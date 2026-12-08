@@ -76,6 +76,9 @@ p = "/etc/fstab"
 lines = open(p, encoding="utf-8").read().splitlines()
 out = []
 for ln in lines:
+    if ln.lstrip().startswith("#"):
+        out.append(ln)
+        continue
     parts = ln.split()
     if len(parts) >= 4 and parts[1] == "/" and "noatime" not in parts[3].split(","):
         parts[3] = parts[3] + ",noatime"
