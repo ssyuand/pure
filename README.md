@@ -1,6 +1,6 @@
 # pure
 
-![Self-Tests: 28/28 passing](https://img.shields.io/badge/Self--Tests-28%2F28%20passing-94e2d5?style=flat-square&labelColor=1e1e2e) ![Runtime deps: zero (stdlib)](https://img.shields.io/badge/Runtime%20Deps-zero%20%C2%B7%20stdlib-89dceb?style=flat-square&labelColor=1e1e2e) ![Cross-CLI SSOT: 4/4 harnesses](https://img.shields.io/badge/Cross--CLI%20SSOT-4%2F4%20harnesses-89b4fa?style=flat-square&labelColor=1e1e2e) ![Python 3.12+](https://img.shields.io/badge/Python-3.12%2B-cba6f7?style=flat-square&labelColor=1e1e2e) ![Platform: Linux · tmux](https://img.shields.io/badge/Platform-Linux%20%C2%B7%20tmux-b4befe?style=flat-square&labelColor=1e1e2e)
+[![CI](https://img.shields.io/github/actions/workflow/status/ssyuand/pure/ci.yml?branch=main&style=flat-square&label=CI&labelColor=1e1e2e&color=94e2d5)](https://github.com/ssyuand/pure/actions/workflows/ci.yml) ![Runtime deps: zero (stdlib)](https://img.shields.io/badge/Runtime%20Deps-zero%20%C2%B7%20stdlib-89dceb?style=flat-square&labelColor=1e1e2e) ![Cross-CLI SSOT: 4/4 harnesses](https://img.shields.io/badge/Cross--CLI%20SSOT-4%2F4%20harnesses-89b4fa?style=flat-square&labelColor=1e1e2e) ![Python 3.12+](https://img.shields.io/badge/Python-3.12%2B-cba6f7?style=flat-square&labelColor=1e1e2e) ![Platform: Linux · tmux](https://img.shields.io/badge/Platform-Linux%20%C2%B7%20tmux-b4befe?style=flat-square&labelColor=1e1e2e) [![License: MIT](https://img.shields.io/badge/License-MIT-b4befe?style=flat-square&labelColor=1e1e2e)](LICENSE)
 
 **Suckless AI agent harness for multi-agent engineering** — a cross-CLI rules single source of truth, a pure-stdlib Discord command center, and a tmux-native runtime that keeps Antigravity, Claude Code and Codex agents observable, steerable and verifiable from anywhere.
 
@@ -11,6 +11,8 @@ No agent framework, no message broker, no database server: ~15.8k lines of Pytho
 ---
 
 ## Verified Numbers
+
+Syntax checks, the full self-test suite and a public-hygiene scan (no private IPs or credential-shaped strings) run on every push and pull request via [GitHub Actions](.github/workflows/ci.yml).
 
 | Metric | Value | Reproduce |
 |---|---|---|
@@ -154,6 +156,10 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\coo\windows\setup.ps1 -Ssh
 
 The SSH target is validated (rejects option-injection and TOML-breaking characters) and resolved before any install starts.
 
+## License
+
+[MIT](LICENSE) © 2026 syuan
+
 ---
 
 ## 中文摘要
@@ -165,3 +171,4 @@ The SSH target is validated (rejects option-injection and TOML-breaking characte
 - **併發與限流**：`fcntl.flock` 跨行程鎖、HTTP 429 `Retry-After` 退避、送出前重讀狀態的 no-clobber 防競態
 - **tmux 原生多 Agent 執行環境**：Chief 主控＋原生 subagent＋常駐跨模型 tmux worker，JSONL 事件匯流排以 `(inode, offset)` 游標保證不漏不重
 - **一鍵建置**：`./launch.sh` 建好 Ubuntu 工具鏈、系統調校與整套 Agent 工作台
+- **持續整合**：每次 push／PR 由 GitHub Actions 跑語法檢查、完整自測與公開倉庫衛生掃描（零私有 IP／零金鑰）
