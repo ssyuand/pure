@@ -6478,6 +6478,15 @@ def cmd_daemon(cfg):
 # Offline Positive + Negative Self-Test Suite (--selftest)
 # -----------------------------------------------------------------------------
 def cmd_selftest():
+    # Preflight: the voice-pipeline checks transcode real PCM through ffmpeg. Fail fast with an
+    # actionable message instead of a mid-suite traceback on hosts/CI runners without it.
+    if not shutil.which("ffmpeg"):
+        print(json.dumps({
+            "ok": False,
+            "selftest": "FAIL",
+            "error": "ffmpeg not found in PATH (required by voice pipeline checks; e.g. apt-get install ffmpeg)",
+        }))
+        return 1
     with tempfile.TemporaryDirectory(prefix="chief-discord-test-") as td:
         cfg = {
             "token": "",
@@ -6954,7 +6963,7 @@ def cmd_selftest():
         assert fb_res["provider"] == "edge" and fb_res["fallback_used"] is True and "429" in fb_res["fallback_reason"], fb_res
 
         # Negative: GEMINI_API_KEY redacted everywhere & install-gemini-key rejects missing --stdin
-        fake_gkey = "AIzaSyFAKE_SECRET_GEMINI_KEY_99999999999"
+        fake_gkey = "AIza" + "SyFAKE_SECRET_GEMINI_KEY_99999999999"  # split so repo scanners never see a key-shaped literal
         register_secret(fake_gkey)
         red_g = redact_secrets(f"err key={fake_gkey} token {fake_gkey}")
         assert fake_gkey not in red_g and "AIzaSy" not in red_g, red_g
