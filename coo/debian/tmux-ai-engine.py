@@ -1831,7 +1831,28 @@ def _probe_repo(name, raw_path):
         return {"name": name, "path": raw_path, "ok": False, "branch": "err", "dirty": 0, "unpushed": None}
 
 
+def _launchd_state(svc):
+    """macOS: launchctl print equivalent of `systemctl is-active` (systemd unit -> com.pure.<name> label)."""
+    base = svc
+    for suffix in (".service", ".timer"):
+        if base.endswith(suffix):
+            base = base[: -len(suffix)]
+            break
+    try:
+        r = subprocess.run(
+            ["launchctl", "print", f"gui/{os.getuid()}/com.pure.{base}"],
+            capture_output=True, text=True, timeout=1.5,
+        )
+    except Exception:
+        return "unknown"
+    if r.returncode != 0:
+        return "inactive"
+    return "active" if re.search(r"\bstate = running\b", r.stdout or "") else "inactive"
+
+
 def _probe_service(svc):
+    if sys.platform == "darwin":
+        return {"service": svc, "status": "active" if _launchd_state(svc) == "active" else "inactive"}
     for cmd in (["systemctl", "--user", "is-active", svc], ["systemctl", "is-active", svc]):
         try:
             r = subprocess.run(cmd, capture_output=True, text=True, timeout=1.5)
@@ -3473,7 +3494,9 @@ def cmd_patrol_check(args):
                 discord_state = str(discord_health.get("service") or "unknown")
         except Exception:
             discord_health = None
-    if discord_health is None:
+    if discord_health is None and sys.platform == "darwin":
+        discord_state = _launchd_state("chief-discord.service")
+    elif discord_health is None:
         try:
             r_ds = subprocess.run(
                 ["systemctl", "--user", "is-active", "chief-discord.service"],

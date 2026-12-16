@@ -2,7 +2,7 @@
 # Ubuntu 一鍵環境建置與系統優化（由原本 Arch 版更新為 Ubuntu 24.04/26.04 通用）
 # 用法：
 #   ./launch.sh                             安裝個人 CLI／開發工具 + SSD/I/O/CPU 系統優化 + Catppuccin AI tmux 工作台（不動現有錄影服務）
-#   ./launch.sh --dotfiles                  只同步 dotfiles、Catppuccin AI tmux 工作台與 TPM 外掛（免 sudo）
+#   ./launch.sh --dotfiles                  只同步 dotfiles、Catppuccin AI tmux 工作台與 TPM 外掛（免 sudo；macOS 僅支援此模式）
 #   ./launch.sh --desktop                   額外安裝桌面工具（alacritty、fcitx5、字型、NvChad）
 #   ./launch.sh --recorder [--bundle FILE]  同時建置／還原錄影主機服務（gs3、gs3-web、netlogd、invariants）
 #   ./launch.sh --pack [OUT.tar.gz]         打包目前這台的機密與本機狀態（供換機 --bundle 還原，並同步備份 Chief 永久記憶）
@@ -10,6 +10,8 @@
 set -euo pipefail
 
 PURE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+IS_MACOS=0
+[ "$(uname -s)" = "Darwin" ] && IS_MACOS=1
 TAIWAN_PROXY_DIR="${TAIWAN_PROXY_DIR:-$HOME/Taiwan-proxy/Taiwan-proxy}"
 WITH_DESKTOP=0
 WITH_RECORDER=0
@@ -90,6 +92,30 @@ install_tmux_plugin() {
   fi
 }
 
+install_launchd_agents() {
+  [ -d "$PURE_DIR/coo/macos" ] || return 0
+  local py3 pyver tmp f
+  py3="$(command -v python3 || true)"
+  if [ -z "$py3" ]; then
+    echo "[pure] 警告：找不到 python3，launchd plist 無法產生（brew install python）。" >&2
+    return 0
+  fi
+  pyver="$("$py3" -c 'import sys; print("%d.%d" % sys.version_info[:2])' 2>/dev/null || echo 0.0)"
+  if ! "$py3" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 12) else 1)' 2>/dev/null; then
+    echo "[pure] 警告：$py3 是 Python $pyver，需要 3.12+（brew install python 後重跑 --dotfiles）。" >&2
+  fi
+  mkdir -p "$HOME/Library/LaunchAgents"
+  mkdir -p -m 700 "$HOME/.local/state/tmux-ai/launchd"
+  tmp="$(mktemp -d)"
+  for f in com.pure.chief-discord.plist com.pure.tmux-fleet-patrol.plist com.pure.chief-proactive.plist; do
+    [ -f "$PURE_DIR/coo/macos/$f" ] || continue
+    sed -e "s|__HOME__|$HOME|g" -e "s|__PYTHON3__|$py3|g" "$PURE_DIR/coo/macos/$f" > "$tmp/$f"
+    install_dotfile "$tmp/$f" "$HOME/Library/LaunchAgents/$f" 644
+  done
+  rm -rf "$tmp"
+  echo "[pure] 已寫入 ~/Library/LaunchAgents/com.pure.*.plist（尚未載入）。啟用：launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.pure.chief-discord.plist"
+}
+
 install_dotfiles_and_tmux() {
   echo "[pure] 同步基礎 dotfiles 與 Catppuccin AI tmux 工作台..."
   mkdir -p "$HOME/.local/bin" "$HOME/.config/debian"
@@ -104,20 +130,28 @@ install_dotfiles_and_tmux() {
     for f in tmux-hub tmux-ai-engine.py tmux-mcp.py chief-discord.py chief-guard sync-agent-rules.sh agy-safe; do
       [ -f "$PURE_DIR/coo/debian/$f" ] && install_dotfile "$PURE_DIR/coo/debian/$f" "$HOME/.config/debian/$f" 755
     done
-    mkdir -p "$HOME/.config/systemd/user"
-    for f in chief-discord.service tmux-fleet-patrol.service tmux-fleet-patrol.timer chief-proactive.service chief-proactive.timer; do
-      [ -f "$PURE_DIR/coo/debian/$f" ] && install_dotfile "$PURE_DIR/coo/debian/$f" "$HOME/.config/systemd/user/$f" 644
-    done
+    if [ "$IS_MACOS" -eq 0 ]; then
+      mkdir -p "$HOME/.config/systemd/user"
+      for f in chief-discord.service tmux-fleet-patrol.service tmux-fleet-patrol.timer chief-proactive.service chief-proactive.timer; do
+        [ -f "$PURE_DIR/coo/debian/$f" ] && install_dotfile "$PURE_DIR/coo/debian/$f" "$HOME/.config/systemd/user/$f" 644
+      done
+    fi
+  fi
+  if [ "$IS_MACOS" -eq 1 ]; then
+    install_launchd_agents
   fi
   if [ -f "$PURE_DIR/coo/gemini/plugins/syuan-core/plugin.json" ]; then
     install_dotfile "$PURE_DIR/coo/gemini/plugins/syuan-core/plugin.json" "$HOME/.gemini/config/plugins/syuan-core/plugin.json" 644
   fi
   if [ -x "$HOME/.config/debian/sync-agent-rules.sh" ] && [ -f "$PURE_DIR/coo/gemini/plugins/syuan-core/rules/AGENTS.md" ]; then
-    AGENT_RULES_MASTER="$PURE_DIR/coo/gemini/plugins/syuan-core/rules/AGENTS.md" "$HOME/.config/debian/sync-agent-rules.sh"
+    # Sync ends with its own --check; a drift report (e.g. a pre-existing ~/.gemini/GEMINI.md from Gemini CLI)
+    # must not abort the rest of the install under set -e.
+    AGENT_RULES_MASTER="$PURE_DIR/coo/gemini/plugins/syuan-core/rules/AGENTS.md" "$HOME/.config/debian/sync-agent-rules.sh" \
+      || echo "[pure] 警告：規則檢查未通過（見上方 [FAIL]），其餘安裝繼續進行。" >&2
   fi
   mkdir -p -m 700 "$HOME/.local/state/assistant" "$HOME/.local/state/tmux-ai"
 
-  if command -v loginctl >/dev/null 2>&1 && command -v systemctl >/dev/null 2>&1; then
+  if [ "$IS_MACOS" -eq 0 ] && command -v loginctl >/dev/null 2>&1 && command -v systemctl >/dev/null 2>&1; then
     local cur_linger=""
     cur_linger="$(loginctl show-user "$USER" -p Linger 2>/dev/null || true)"
     if [[ "$cur_linger" != "Linger=yes" ]]; then
@@ -153,6 +187,13 @@ if [ "$DOTFILES_ONLY" -eq 1 ]; then
   install_dotfiles_and_tmux
   echo "[pure] 完成（dotfiles + Catppuccin AI tmux 工作台）！"
   exit 0
+fi
+
+if [ "$IS_MACOS" -eq 1 ]; then
+  echo "[pure] macOS 目前只支援 --dotfiles（完整安裝、--desktop、--recorder 依賴 apt/systemd，僅限 Ubuntu）。" >&2
+  echo "[pure] 請先安裝：brew install tmux fzf fd bat ripgrep flock python" >&2
+  echo "[pure] 然後執行：./launch.sh --dotfiles" >&2
+  exit 1
 fi
 
 echo "[pure] 更新 apt 並安裝 pkg.txt 工具..."

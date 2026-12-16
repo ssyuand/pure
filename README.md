@@ -1,6 +1,6 @@
 # pure
 
-[![CI](https://img.shields.io/github/actions/workflow/status/ssyuand/pure/ci.yml?branch=main&style=flat-square&label=CI&labelColor=1e1e2e&color=94e2d5)](https://github.com/ssyuand/pure/actions/workflows/ci.yml) ![Runtime deps: zero (stdlib)](https://img.shields.io/badge/Runtime%20Deps-zero%20%C2%B7%20stdlib-89dceb?style=flat-square&labelColor=1e1e2e) ![Cross-CLI SSOT: 4/4 harnesses](https://img.shields.io/badge/Cross--CLI%20SSOT-4%2F4%20harnesses-89b4fa?style=flat-square&labelColor=1e1e2e) ![Python 3.12+](https://img.shields.io/badge/Python-3.12%2B-cba6f7?style=flat-square&labelColor=1e1e2e) ![Platform: Linux · tmux](https://img.shields.io/badge/Platform-Linux%20%C2%B7%20tmux-b4befe?style=flat-square&labelColor=1e1e2e) [![License: MIT](https://img.shields.io/badge/License-MIT-b4befe?style=flat-square&labelColor=1e1e2e)](LICENSE)
+[![CI](https://img.shields.io/github/actions/workflow/status/ssyuand/pure/ci.yml?branch=main&style=flat-square&label=CI&labelColor=1e1e2e&color=94e2d5)](https://github.com/ssyuand/pure/actions/workflows/ci.yml) ![Runtime deps: zero (stdlib)](https://img.shields.io/badge/Runtime%20Deps-zero%20%C2%B7%20stdlib-89dceb?style=flat-square&labelColor=1e1e2e) ![Cross-CLI SSOT: 4/4 harnesses](https://img.shields.io/badge/Cross--CLI%20SSOT-4%2F4%20harnesses-89b4fa?style=flat-square&labelColor=1e1e2e) ![Python 3.12+](https://img.shields.io/badge/Python-3.12%2B-cba6f7?style=flat-square&labelColor=1e1e2e) ![Platform: Linux · macOS · tmux](https://img.shields.io/badge/Platform-Linux%20%C2%B7%20macOS%20%C2%B7%20tmux-b4befe?style=flat-square&labelColor=1e1e2e) [![License: MIT](https://img.shields.io/badge/License-MIT-b4befe?style=flat-square&labelColor=1e1e2e)](LICENSE)
 
 **Suckless AI agent harness for multi-agent engineering** — a cross-CLI rules single source of truth, a pure-stdlib Discord command center, and a tmux-native runtime that keeps Antigravity, Claude Code and Codex agents observable, steerable and verifiable from anywhere.
 
@@ -117,6 +117,7 @@ pure/
     │   ├── chief-guard            # Chief auto-resume supervisor
     │   ├── sync-agent-rules.sh    # rules SSOT sync / --check
     │   └── *.service, *.timer     # systemd user units (bridge, patrol, pulse)
+    ├── macos/                     # launchd plist templates (same three jobs as the systemd units)
     ├── gemini/plugins/syuan-core/ # global agent rules (AGENTS.md) as an Antigravity plugin
     ├── bin/chief-watch            # blocking wait-for-event helper
     ├── windows/                   # Windows 11 terminal bootstrap (Alacritty + AltSnap)
@@ -141,6 +142,21 @@ python3 ~/.config/debian/chief-discord.py --selftest
 Secrets (Discord bot token, TTS keys) are installed via `chief-discord.py install-token --stdin` / `install-gemini-key --stdin` into `0600` files outside the repo. Machine-specific hosts for `fleet --remote` live in `~/.config/pure/fleet-hosts.tsv` (never committed). `./launch.sh --pack-memory` creates a `0600` backup of local agent memory and host config for machine migration.
 
 Workbench keys: `Alt+s` live project / window hub · `Alt+a` floating Chief popup · `Alt+1..9` jump to window.
+
+### macOS
+
+Only `./launch.sh --dotfiles` is supported on macOS; the full bootstrap, `--desktop` and `--recorder` rely on apt/systemd and exit with a hint instead. `--pack-memory` works as on Linux.
+
+```bash
+brew install tmux fzf fd bat ripgrep flock python   # Homebrew python is 3.12+ (the system 3.9 is too old)
+git clone https://github.com/ssyuand/pure.git ~/pure && cd ~/pure
+./launch.sh --dotfiles
+```
+
+- Instead of systemd units, `--dotfiles` renders `coo/macos/*.plist` into `~/Library/LaunchAgents/com.pure.{chief-discord,tmux-fleet-patrol,chief-proactive}.plist` using the `python3` found on your `PATH`. They are written but not loaded.
+- Load: `launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.pure.chief-discord.plist` (same for the other two). Unload: `launchctl bootout gui/$(id -u)/com.pure.chief-discord`. Inspect: `launchctl print gui/$(id -u)/com.pure.chief-discord`.
+- Logs: `~/.local/state/tmux-ai/launchd/<job>.log`.
+- `sync-agent-rules.sh` now moves an existing regular file (for example your own `~/.claude/CLAUDE.md`) to `<file>.bak.<timestamp>` before replacing it with the symlink. This applies on Linux as well.
 
 ### Windows 11 terminal bootstrap
 

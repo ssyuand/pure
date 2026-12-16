@@ -3181,7 +3181,66 @@ def _is_pid_alive(pid):
         return False
 
 
+def _launchd_label(service_name):
+    """Map a systemd unit name to its launchd label (macOS): strip .service/.timer, prefix com.pure."""
+    base = service_name
+    for suffix in (".service", ".timer"):
+        if base.endswith(suffix):
+            base = base[: -len(suffix)]
+            break
+    return "com.pure." + base
+
+
+def _launchd_log_path(service_name, home=None):
+    base = _launchd_label(service_name)[len("com.pure."):]
+    return os.path.join(home or HOME, ".local", "state", "tmux-ai", "launchd", base + ".log")
+
+
+def _launchd_log_tail(service_name, n=12, home=None):
+    """Last n lines of the launchd job log (macOS stand-in for journalctl)."""
+    try:
+        with open(_launchd_log_path(service_name, home), "rb") as f:
+            f.seek(0, os.SEEK_END)
+            size = f.tell()
+            f.seek(max(0, size - 65536))
+            data = f.read()
+        return data.decode("utf-8", errors="replace").splitlines()[-n:]
+    except OSError:
+        return []
+
+
+def _launchd_state(service_name):
+    """launchctl print equivalent of `systemctl is-active` (same vocabulary: active/inactive/unknown)."""
+    label = _launchd_label(service_name)
+    try:
+        r = subprocess.run(["launchctl", "print", f"gui/{os.getuid()}/{label}"], capture_output=True, text=True, timeout=2.0)
+    except Exception:
+        return "unknown"
+    if r.returncode != 0:
+        return "inactive"
+    return "active" if re.search(r"\bstate = running\b", r.stdout or "") else "inactive"
+
+
+def _launchd_enable_now(service_name):
+    """launchctl equivalent of `systemctl --user enable --now`. Returns (ok, error_message)."""
+    label = _launchd_label(service_name)
+    plist = os.path.join(HOME, "Library", "LaunchAgents", label + ".plist")
+    if not os.path.isfile(plist):
+        return False, f"{plist} not found; run ./launch.sh --dotfiles first to install the launchd agents"
+    domain = f"gui/{os.getuid()}"
+    r = subprocess.run(["launchctl", "bootstrap", domain, plist], capture_output=True, text=True)
+    if r.returncode == 0:
+        return True, ""
+    # Already bootstrapped (errno 5/37): restart it so fresh credentials are picked up.
+    r2 = subprocess.run(["launchctl", "kickstart", "-k", f"{domain}/{label}"], capture_output=True, text=True)
+    if r2.returncode == 0:
+        return True, ""
+    return False, f"{r.stderr.strip()} {r2.stderr.strip()}".strip()
+
+
 def _query_service_state(service_name=DEFAULT_SERVICE_NAME, user=True):
+    if sys.platform == "darwin":
+        return _launchd_state(service_name)
     cmd = ["systemctl", "--user", "is-active", service_name] if user else ["systemctl", "is-active", service_name]
     try:
         r = subprocess.run(cmd, capture_output=True, text=True, timeout=2.0)
@@ -3567,10 +3626,13 @@ def _collect_recent_error_lines(limit=5):
             lines.extend(raw[-limit:])
         except OSError:
             pass
-    rc, jout, _ = _run_quick_cmd(
-        ["journalctl", "--user", "-u", DEFAULT_SERVICE_NAME, "-n", "12", "--no-pager", "-o", "cat"],
-        timeout=1.5,
-    )
+    if sys.platform == "darwin":
+        rc, jout = 0, "\n".join(_launchd_log_tail(DEFAULT_SERVICE_NAME, 12))
+    else:
+        rc, jout, _ = _run_quick_cmd(
+            ["journalctl", "--user", "-u", DEFAULT_SERVICE_NAME, "-n", "12", "--no-pager", "-o", "cat"],
+            timeout=1.5,
+        )
     if rc == 0 and jout:
         for ln in jout.splitlines():
             s = ln.strip()
@@ -6308,11 +6370,17 @@ def cmd_install_token(args, cfg):
     cfg["token"] = token
     sync_rc = cmd_sync(["30"], cfg)
 
-    r1 = subprocess.run(["systemctl", "--user", "daemon-reload"], capture_output=True, text=True)
-    r2 = subprocess.run(["systemctl", "--user", "enable", "--now", DEFAULT_SERVICE_NAME], capture_output=True, text=True)
-    if r1.returncode != 0 or r2.returncode != 0:
-        print(f"Error: failed to enable/start {DEFAULT_SERVICE_NAME}: {r1.stderr} {r2.stderr}", file=sys.stderr)
-        return 1
+    if sys.platform == "darwin":
+        ok_svc, svc_err = _launchd_enable_now(DEFAULT_SERVICE_NAME)
+        if not ok_svc:
+            print(f"Error: failed to enable/start {_launchd_label(DEFAULT_SERVICE_NAME)}: {svc_err}", file=sys.stderr)
+            return 1
+    else:
+        r1 = subprocess.run(["systemctl", "--user", "daemon-reload"], capture_output=True, text=True)
+        r2 = subprocess.run(["systemctl", "--user", "enable", "--now", DEFAULT_SERVICE_NAME], capture_output=True, text=True)
+        if r1.returncode != 0 or r2.returncode != 0:
+            print(f"Error: failed to enable/start {DEFAULT_SERVICE_NAME}: {r1.stderr} {r2.stderr}", file=sys.stderr)
+            return 1
 
     print(json.dumps({
         "ok": True,
@@ -6622,10 +6690,11 @@ def cmd_selftest():
     # Preflight: the voice-pipeline checks transcode real PCM through ffmpeg. Fail fast with an
     # actionable message instead of a mid-suite traceback on hosts/CI runners without it.
     if not shutil.which("ffmpeg"):
+        ffmpeg_hint = "brew install ffmpeg" if sys.platform == "darwin" else "apt-get install ffmpeg"
         print(json.dumps({
             "ok": False,
             "selftest": "FAIL",
-            "error": "ffmpeg not found in PATH (required by voice pipeline checks; e.g. apt-get install ffmpeg)",
+            "error": f"ffmpeg not found in PATH (required by voice pipeline checks; e.g. {ffmpeg_hint})",
         }))
         return 1
     with tempfile.TemporaryDirectory(prefix="chief-discord-test-") as td:
@@ -8676,6 +8745,21 @@ def cmd_selftest():
         )
         assert lookup_dynamic_modal("dmodal:corrupt_01", cfg["dynamic_modals_file"], now=1000.0) is None
 
+        # 29. macOS launchd mapping + log-tail fallback (hermetic: never calls launchctl/systemctl)
+        assert _launchd_label("chief-discord.service") == "com.pure.chief-discord"
+        assert _launchd_label("tmux-fleet-patrol.timer") == "com.pure.tmux-fleet-patrol"
+        assert _launchd_label("chief-proactive.service") == "com.pure.chief-proactive"
+        ld_home = os.path.join(td, "launchd-home")
+        ld_log = _launchd_log_path("chief-discord.service", home=ld_home)
+        assert ld_log == os.path.join(ld_home, ".local", "state", "tmux-ai", "launchd", "chief-discord.log")
+        assert _launchd_log_tail("chief-discord.service", home=ld_home) == [], "missing log -> empty"
+        os.makedirs(os.path.dirname(ld_log))
+        with open(ld_log, "w", encoding="utf-8") as f:
+            f.write("old line\n" + "".join(f"info {i}\n" for i in range(20)) + "gateway reconnect Authorization: Bot abc123SECRETabc123SECRETabc\n")
+        ld_tail = _launchd_log_tail("chief-discord.service", n=12, home=ld_home)
+        assert len(ld_tail) == 12 and ld_tail[-1].startswith("gateway reconnect") and "old line" not in ld_tail
+        assert "abc123SECRET" not in redact_secrets(ld_tail[-1])
+
     print(json.dumps({
         "ok": True,
         "selftest": "PASS",
@@ -8709,6 +8793,7 @@ def cmd_selftest():
             "emoji_react_command_and_cleanup_guards",
             "expressive_reaction_palette_mood_custom_emojis_and_ui_guards",
             "bugfix_regressions_429_locking_sticky_components_utf8_wrapup_redaction",
+            "macos_launchd_label_mapping_and_log_tail_fallback",
         ],
     }, ensure_ascii=False))
     return 0
