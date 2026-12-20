@@ -18,6 +18,7 @@ import os
 import random
 import re
 import select
+import shlex
 import shutil
 import signal
 import socket
@@ -85,6 +86,17 @@ PROGRESS_WATCH_MAX_AGE_S = 7200.0
 PROGRESS_STICKY_MIN_MESSAGES = 2
 PROGRESS_STICKY_COOLDOWN_S = 6.0
 PROGRESS_LIVE_FIELD_NAME = "即時動態"
+PROGRESS_MODEL_MAX_CHARS = 64
+PROGRESS_MODEL_GENERIC_HINTS = frozenset({"inherit", "auto", "default", "flash", "flash_lite", "pro"})
+PROGRESS_MODEL_ALLOWED_RE = re.compile(r"[^A-Za-z0-9._:/@+· ()-]")
+PROGRESS_MODEL_EFFORT_LABELS = {"low": "Low", "medium": "Medium", "high": "High", "xhigh": "XHigh"}
+PROGRESS_MODEL_SLUG_RE = re.compile(r"^([a-z0-9]+(?:-[a-z0-9]+)*)-(low|medium|high|xhigh)$")
+PROGRESS_MODEL_SECRET_HINT_RE = re.compile(
+    r"(?<![A-Za-z0-9])(?:sk-[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9]{16,}|xox[baprs]-[A-Za-z0-9-]{10,}|"
+    r"AKIA[0-9A-Z]{16}|Bearer\s+\S+|(?:api[_-]?key|token|secret|password)\s*=)",
+    re.IGNORECASE,
+)
+PROGRESS_AI_CLI_CMDS = frozenset({"agy", "agy-safe", "claude", "codex", "gemini", "aider", "opencode"})
 ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-Z\\-_]")
 
 HEALTH_ACK_MAX_AGE_S = 90.0
@@ -2113,7 +2125,79 @@ def normalize_embed_fields(fields):
     return out
 
 
-def build_progress_embed(title, state, detail="", steps=None, step_done=0, elapsed_s=None, fields=None, spinner_frame=None):
+def _sanitize_model_name(raw_model):
+    """Sanitize and bound a model display identifier; omit malformed or secret-bearing values cleanly."""
+    if not isinstance(raw_model, str):
+        return ""
+    raw = raw_model.strip()
+    if not raw or len(raw) > 120:
+        return ""
+    if any(ch in raw for ch in ("\r", "\n", "\x00")):
+        return ""
+    collapsed = " ".join(re.sub(r"[\x00-\x1f\x7f]", " ", raw).split()).strip()
+    if not collapsed:
+        return ""
+    redacted = redact_secrets(collapsed)
+    if redacted != collapsed or "[REDACTED" in redacted:
+        return ""
+    if PROGRESS_MODEL_SECRET_HINT_RE.search(collapsed):
+        return ""
+    if "://" in collapsed.lower() or "=" in collapsed or collapsed.startswith("/"):
+        return ""
+    no_emoji = _sanitize_progress_text(_strip_button_emojis(collapsed))
+    cleaned = PROGRESS_MODEL_ALLOWED_RE.sub("", no_emoji)
+    cleaned = " ".join(cleaned.split()).strip(" .:-/·")
+    if not cleaned or not any(ch.isalnum() for ch in cleaned):
+        return ""
+    return cleaned[:PROGRESS_MODEL_MAX_CHARS].rstrip(" .:-/·")
+
+
+def _is_generic_model_hint(model_name):
+    return str(model_name or "").strip().lower() in PROGRESS_MODEL_GENERIC_HINTS
+
+
+def _format_model_display_name(raw_model):
+    """Format sanitized model identifier for clean display (e.g. 'gemini-helium-high' -> 'Gemini Helium (High)')."""
+    cleaned = _sanitize_model_name(raw_model)
+    if not cleaned:
+        return ""
+    m = PROGRESS_MODEL_SLUG_RE.match(cleaned)
+    if m:
+        stem, effort = m.group(1), m.group(2)
+        words = [w.capitalize() if not w.isdigit() else w for w in stem.split("-") if w]
+        if words:
+            formatted = f"{' '.join(words)} ({PROGRESS_MODEL_EFFORT_LABELS[effort]})"
+            return formatted[:PROGRESS_MODEL_MAX_CHARS].rstrip(" .:-/·")
+    return cleaned
+
+
+def _resolve_effective_model(
+    explicit_model="",
+    existing_model="",
+    detected_transcript_model="",
+    detected_pane_model="",
+):
+    """Pick highest-fidelity sanitized display model: transcript ground-truth > explicit > existing > pane argv."""
+    tr_m = _format_model_display_name(detected_transcript_model)
+    if tr_m:
+        return tr_m
+    exp_m = _format_model_display_name(explicit_model)
+    cur_m = _format_model_display_name(existing_model)
+    pane_m = _format_model_display_name(detected_pane_model)
+    if exp_m:
+        if cur_m and _is_generic_model_hint(exp_m) and not _is_generic_model_hint(cur_m):
+            return cur_m
+        if pane_m and _is_generic_model_hint(exp_m) and not _is_generic_model_hint(pane_m):
+            return pane_m
+        return exp_m
+    if cur_m:
+        if pane_m and _is_generic_model_hint(cur_m) and not _is_generic_model_hint(pane_m):
+            return pane_m
+        return cur_m
+    return pane_m
+
+
+def build_progress_embed(title, state, detail="", steps=None, step_done=0, elapsed_s=None, fields=None, spinner_frame=None, model=""):
     """Build a polished cold Catppuccin Mocha live progress card embed (ZERO orange, secret-redacted, <=5800 total chars)."""
     st = str(state or "").strip().lower()
     if st not in PROGRESS_STATES:
@@ -2138,10 +2222,13 @@ def build_progress_embed(title, state, detail="", steps=None, step_done=0, elaps
     else:
         leading_icon = meta["icon"]
 
+    clean_model = _format_model_display_name(model)
+    author_parts = [f"{leading_icon} {meta['label']}"]
     if total:
-        author_name = f"{leading_icon} {meta['label']} · {done_n}/{total}"
-    else:
-        author_name = f"{leading_icon} {meta['label']}"
+        author_parts.append(f"{done_n}/{total}")
+    if clean_model:
+        author_parts.append(clean_model)
+    author_name = " · ".join(author_parts)
 
     sections = []
     if step_list:
@@ -2470,8 +2557,176 @@ def _format_transcript_tool_call(tc):
     return f"● {name}", None
 
 
+def _extract_model_from_process_args(args_str):
+    """Extract --model / -m value from an AI CLI command line string; return '' if absent or non-AI CLI."""
+    s = str(args_str or "").strip()
+    if not s:
+        return ""
+    try:
+        tokens = shlex.split(s)
+    except ValueError:
+        tokens = s.split()
+    if not tokens:
+        return ""
+    idx = 0
+    while idx < len(tokens):
+        base = os.path.basename(tokens[idx].strip("'\""))
+        if base == "env":
+            idx += 1
+            while idx < len(tokens) and (tokens[idx].startswith("-") or ("=" in tokens[idx] and not tokens[idx].startswith("-"))):
+                idx += 1
+            continue
+        if base == "timeout":
+            idx += 1
+            while idx < len(tokens) and tokens[idx].startswith("-"):
+                flag = tokens[idx]
+                idx += 1
+                if flag in ("-k", "-s", "--kill-after", "--signal") and idx < len(tokens):
+                    idx += 1
+            if idx < len(tokens):
+                idx += 1  # skip duration argument
+            continue
+        if base == "nice":
+            idx += 1
+            while idx < len(tokens) and tokens[idx].startswith("-"):
+                flag = tokens[idx]
+                idx += 1
+                if flag in ("-n", "--adjustment") and idx < len(tokens):
+                    idx += 1
+            continue
+        if base == "stdbuf":
+            idx += 1
+            while idx < len(tokens) and tokens[idx].startswith("-"):
+                idx += 1
+            continue
+        if "=" in tokens[idx] and not tokens[idx].startswith("-"):
+            idx += 1
+            continue
+        break
+    if idx >= len(tokens):
+        return ""
+    cmd_base = os.path.basename(tokens[idx].strip("'\""))
+    if cmd_base not in PROGRESS_AI_CLI_CMDS:
+        return ""
+    i = idx + 1
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok in ("--model", "-m") and i + 1 < len(tokens):
+            return _sanitize_model_name(tokens[i + 1])
+        if tok.startswith("--model="):
+            return _sanitize_model_name(tok.split("=", 1)[1])
+        if tok.startswith("-m="):
+            return _sanitize_model_name(tok.split("=", 1)[1])
+        i += 1
+    return ""
+
+
+def extract_tmux_pane_model(target, timeout=1.5):
+    """Best-effort extract --model/-m from AI CLI child processes of a tmux pane; returns '' if unclear."""
+    tgt = str(target or "").strip()
+    if not tgt:
+        return ""
+    try:
+        r_pid = subprocess.run(
+            ["tmux", "display-message", "-p", "-t", tgt, "#{pane_pid}"],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+        root_s = (r_pid.stdout or "").strip()
+        if r_pid.returncode != 0 or not root_s.isdigit():
+            return ""
+        root_pid = int(root_s)
+        r_ps = subprocess.run(
+            ["ps", "-eo", "pid=,ppid=,args="],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+        if r_ps.returncode != 0:
+            return ""
+    except Exception:
+        return ""
+
+    children = {}
+    args_by_pid = {}
+    for ln in r_ps.stdout.splitlines():
+        parts = ln.strip().split(None, 2)
+        if len(parts) < 3 or not parts[0].isdigit() or not parts[1].isdigit():
+            continue
+        pid = int(parts[0])
+        ppid = int(parts[1])
+        children.setdefault(ppid, []).append(pid)
+        args_by_pid[pid] = parts[2]
+
+    queue = [root_pid]
+    seen = {root_pid}
+    while queue:
+        cur = queue.pop(0)
+        m = _extract_model_from_process_args(args_by_pid.get(cur, ""))
+        if m:
+            return m
+        for ch in children.get(cur, ()):
+            if ch not in seen:
+                seen.add(ch)
+                queue.append(ch)
+    return ""
+
+
+def _extract_model_from_jsonl_text(text):
+    """Return latest sanitized top-level model string from Antigravity transcript JSONL text."""
+    latest = ""
+    for line in str(text or "").splitlines():
+        s = line.strip()
+        if not s or not s.startswith("{") or '"model"' not in s:
+            continue
+        try:
+            obj = json.loads(s)
+        except Exception:
+            continue
+        if not isinstance(obj, dict):
+            continue
+        raw_m = obj.get("model")
+        if isinstance(raw_m, str):
+            m = _sanitize_model_name(raw_m)
+            if m:
+                latest = m
+    return latest
+
+
+def extract_transcript_model(path, tail_bytes=262144, head_bytes=65536):
+    """Read real executing model from Antigravity transcript.jsonl (tail first, head fallback)."""
+    fpath = str(path or "").strip()
+    if not fpath or not os.path.isfile(fpath):
+        return ""
+    try:
+        with open(fpath, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            size = f.tell()
+            start = max(0, size - int(tail_bytes))
+            prev_is_nl = True
+            if start > 0:
+                f.seek(start - 1)
+                prev_is_nl = f.read(1) == b"\n"
+            else:
+                f.seek(0)
+            raw = f.read()
+        if start > 0 and not prev_is_nl:
+            raw = raw.split(b"\n", 1)[1] if b"\n" in raw else b""
+        model = _extract_model_from_jsonl_text(raw.decode("utf-8", errors="replace"))
+        if model or start == 0:
+            return model
+        with open(fpath, "rb") as f:
+            head_raw = f.read(int(head_bytes))
+        return _extract_model_from_jsonl_text(head_raw.decode("utf-8", errors="replace"))
+    except OSError:
+        return ""
+
+
 def extract_transcript_live_snapshot(path, tail_bytes=262144):
-    """Safely read tail of a transcript JSONL file (aligning mid-file seek to line boundary) and extract snapshot."""
+    """Safely read tail of a transcript JSONL file (aligning mid-file seek to line boundary) and extract snapshot + model."""
     fpath = str(path or "").strip()
     if not fpath or not os.path.isfile(fpath):
         return {"activity": "", "checklist": [], "raw_hash": ""}
@@ -2495,6 +2750,7 @@ def extract_transcript_live_snapshot(path, tail_bytes=262144):
     text = raw.decode("utf-8", errors="replace")
     activities = []
     latest_checklist = []
+    latest_model = ""
     for line in text.splitlines():
         s = line.strip()
         if not s or not s.startswith("{"):
@@ -2505,6 +2761,11 @@ def extract_transcript_live_snapshot(path, tail_bytes=262144):
             continue
         if not isinstance(obj, dict):
             continue
+        raw_m = obj.get("model")
+        if isinstance(raw_m, str):
+            m = _sanitize_model_name(raw_m)
+            if m:
+                latest_model = m
         tool_calls = obj.get("tool_calls")
         if isinstance(tool_calls, list):
             for tc in tool_calls:
@@ -2520,7 +2781,18 @@ def extract_transcript_live_snapshot(path, tail_bytes=262144):
             if chk is not None:
                 latest_checklist = chk
 
-    return _cap_snapshot_payload(activities[-5:], latest_checklist, max_total_chars=700)
+    if not latest_model and start > 0:
+        try:
+            with open(fpath, "rb") as f:
+                head_raw = f.read(65536)
+            latest_model = _extract_model_from_jsonl_text(head_raw.decode("utf-8", errors="replace"))
+        except OSError:
+            pass
+
+    snap = _cap_snapshot_payload(activities[-5:], latest_checklist, max_total_chars=700)
+    if latest_model:
+        snap["model"] = latest_model
+    return snap
 
 
 def format_live_snapshot_field(snap):
@@ -2544,22 +2816,32 @@ def format_live_snapshot_field(snap):
 
 
 def _combine_live_snapshots(pane_snap, file_snap):
-    """Combine optional tmux + transcript snapshots into one redacted snapshot."""
+    """Combine optional tmux + transcript snapshots into one redacted snapshot, preserving detected model."""
     has_pane = bool(pane_snap and pane_snap.get("raw_hash"))
     has_file = bool(file_snap and file_snap.get("raw_hash"))
+    tr_model = str((file_snap or {}).get("model") or "").strip()
     if has_pane and not has_file:
-        return pane_snap
+        out = dict(pane_snap)
+        if tr_model:
+            out["model"] = tr_model
+        return out
     if has_file and not has_pane:
         return file_snap
     if not has_pane and not has_file:
-        return {"activity": "", "checklist": [], "raw_hash": ""}
+        out = {"activity": "", "checklist": [], "raw_hash": ""}
+        if tr_model:
+            out["model"] = tr_model
+        return out
     act_lines = []
     if pane_snap.get("activity"):
         act_lines.extend(pane_snap["activity"].splitlines()[-3:])
     if file_snap.get("activity"):
         act_lines.extend(file_snap["activity"].splitlines()[-3:])
     chk = file_snap.get("checklist") or pane_snap.get("checklist") or []
-    return _cap_snapshot_payload(act_lines, chk, max_total_chars=700)
+    out = _cap_snapshot_payload(act_lines, chk, max_total_chars=700)
+    if tr_model:
+        out["model"] = tr_model
+    return out
 
 
 class ProgressWatcher:
@@ -2580,6 +2862,7 @@ class ProgressWatcher:
         delete_fn=None,
         tmux_capture_fn=None,
         transcript_fn=None,
+        pane_model_fn=None,
         time_fn=None,
         mono_fn=None,
     ):
@@ -2595,6 +2878,7 @@ class ProgressWatcher:
         self.delete_fn = delete_fn
         self.tmux_capture_fn = tmux_capture_fn or capture_tmux_pane
         self.transcript_fn = transcript_fn or extract_transcript_live_snapshot
+        self.pane_model_fn = pane_model_fn or extract_tmux_pane_model
         self.time_fn = time_fn or time.time
         self.mono_fn = mono_fn or time.monotonic
         self._lock = threading.Lock()
@@ -2602,6 +2886,7 @@ class ProgressWatcher:
         self._own_repost_ids = set()
         self._own_repost_order = []
         self._pending_counts = {}
+        self._pane_model_cache = {}
 
     def _record_own_repost_id(self, message_id):
         mid = str(message_id or "").strip()
@@ -2741,6 +3026,7 @@ class ProgressWatcher:
                     rt = {
                         "message_id": mid,
                         "last_hash": None,
+                        "last_model": _format_model_display_name(card.get("model") or ""),
                         "last_patch_mono": now_mono - since_upd_patch,
                         "last_repost_mono": now_mono - since_upd_repost,
                         "messages_after": pending_msgs,
@@ -2753,19 +3039,40 @@ class ProgressWatcher:
                 last_repost_mono = float(rt.get("last_repost_mono") or 0.0)
                 last_patch_mono = float(rt.get("last_patch_mono") or 0.0)
                 cur_last_hash = rt.get("last_hash")
+                cur_last_model = str(rt.get("last_model") or "")
                 cur_spinner = int(rt.get("spinner_frame", -1))
 
             if now_mono < backoff_until:
                 continue
 
+            card_model = str(card.get("model") or "").strip()
+            tr_model = ""
+            pane_model = ""
             if is_watched:
                 pane_snap = extract_tmux_live_snapshot(self.tmux_capture_fn(watch_pane)) if watch_pane else None
                 file_snap = self.transcript_fn(watch_file) if watch_file else None
                 snap = _combine_live_snapshots(pane_snap, file_snap)
                 snap_hash = str(snap.get("raw_hash") or "")
+                tr_model = str(snap.get("model") or "").strip()
+                if watch_pane and not tr_model and (not card_model or _is_generic_model_hint(card_model)):
+                    cached = self._pane_model_cache.get(watch_pane)
+                    if cached and (now_mono - cached[0]) < 15.0:
+                        pane_model = cached[1]
+                    else:
+                        try:
+                            pane_model = str(self.pane_model_fn(watch_pane) or "").strip()
+                        except Exception:
+                            pane_model = ""
+                        self._pane_model_cache[watch_pane] = (now_mono, pane_model)
             else:
                 snap = {"activity": "", "checklist": [], "raw_hash": ""}
                 snap_hash = ""
+
+            eff_model = _resolve_effective_model(
+                existing_model=card_model,
+                detected_transcript_model=tr_model,
+                detected_pane_model=pane_model,
+            )
 
             should_glide = (
                 is_sticky
@@ -2777,7 +3084,8 @@ class ProgressWatcher:
             elif is_watched:
                 since_patch = now_mono - last_patch_mono
                 hash_changed = bool(snap_hash and snap_hash != cur_last_hash)
-                if hash_changed and since_patch >= self.min_patch_s:
+                model_changed = bool(eff_model and eff_model != cur_last_model)
+                if (hash_changed or model_changed) and since_patch >= self.min_patch_s:
                     should_patch = True
                 elif since_patch >= self.heartbeat_s:
                     should_patch = True
@@ -2815,6 +3123,12 @@ class ProgressWatcher:
                         self._cards_state.pop(key, None)
                 continue
 
+            fresh_model = _resolve_effective_model(
+                existing_model=str(fresh.get("model") or ""),
+                detected_transcript_model=tr_model,
+                detected_pane_model=pane_model,
+            )
+
             next_frame = (cur_spinner + 1) % len(PROGRESS_SPINNER_FRAMES) if fresh_watched else None
             fresh_fields = normalize_embed_fields(fresh.get("fields") or [])
             base_fields = [f for f in fresh_fields if f.get("name") != PROGRESS_LIVE_FIELD_NAME]
@@ -2837,6 +3151,7 @@ class ProgressWatcher:
                 elapsed_s=elapsed_s,
                 fields=merged_fields,
                 spinner_frame=next_frame,
+                model=fresh_model,
             )
             payload = {"embeds": [embed]}
 
@@ -2883,6 +3198,8 @@ class ProgressWatcher:
                     else:
                         after_entry["message_id"] = new_mid
                         after_entry["updated_ts"] = post_ts
+                        if fresh_model and fresh_model != str(after_entry.get("model") or ""):
+                            after_entry["model"] = fresh_model
                         after_cards[key] = after_entry
                         save_progress_cards(after_cards, cards_file, now=post_ts)
 
@@ -2915,6 +3232,8 @@ class ProgressWatcher:
                     rt["last_repost_mono"] = now_mono
                     rt["last_patch_mono"] = now_mono
                     rt["last_hash"] = snap_hash or cur_last_hash
+                    if fresh_model:
+                        rt["last_model"] = fresh_model
                     if next_frame is not None:
                         rt["spinner_frame"] = next_frame
                 patched_count += 1
@@ -2926,9 +3245,27 @@ class ProgressWatcher:
                     self.patch_fn(url, self.cfg.get("token"), payload)
                 else:
                     discord_patch_request(url, self.cfg["token"], payload)
+                if fresh_model and fresh_model != str(fresh.get("model") or ""):
+                    try:
+                        upd_ts = float(self.time_fn())
+                        with _locked_registry(cards_file):
+                            upd_cards = load_progress_cards(cards_file, now=upd_ts)
+                            upd_entry = upd_cards.get(key)
+                            if (
+                                isinstance(upd_entry, dict)
+                                and str(upd_entry.get("state") or "").strip().lower() in ("working", "verifying")
+                                and str(upd_entry.get("message_id") or "").strip() == mid
+                            ):
+                                upd_entry["model"] = fresh_model
+                                upd_cards[key] = upd_entry
+                                save_progress_cards(upd_cards, cards_file, now=upd_ts)
+                    except Exception:
+                        pass
                 with self._lock:
                     rt["last_patch_mono"] = now_mono
                     rt["last_hash"] = snap_hash or cur_last_hash
+                    if fresh_model:
+                        rt["last_model"] = fresh_model
                     if next_frame is not None:
                         rt["spinner_frame"] = next_frame
                 patched_count += 1
@@ -5713,7 +6050,9 @@ def cmd_progress(args, cfg, *, send_fn=None, patch_fn=None):
     title = None
     detail = None
     steps_raw = None
-    state = "working" if action == "start" else ""
+    state = "working" if action == "start" else None
+    state_explicit = False
+    model_arg = None
     step_done = None
     field_specs = []
     clear_fields = False
@@ -5757,9 +6096,17 @@ def cmd_progress(args, cfg, *, send_fn=None, patch_fn=None):
             i += 1
         elif tok == "--state" and i + 1 < len(args):
             state = args[i + 1].strip().lower()
+            state_explicit = True
             i += 2
         elif tok.startswith("--state="):
             state = tok.split("=", 1)[1].strip().lower()
+            state_explicit = True
+            i += 1
+        elif tok == "--model" and i + 1 < len(args):
+            model_arg = args[i + 1]
+            i += 2
+        elif tok.startswith("--model="):
+            model_arg = tok.split("=", 1)[1]
             i += 1
         elif tok == "--step-done" and i + 1 < len(args):
             step_done = args[i + 1].strip()
@@ -5887,9 +6234,21 @@ def cmd_progress(args, cfg, *, send_fn=None, patch_fn=None):
             if (watch_file or "").strip()
             else ""
         )
+        tr_model = extract_transcript_model(eff_watch_file) if eff_watch_file else ""
+        explicit_model = _format_model_display_name(model_arg or "")
+        pane_model = (
+            extract_tmux_pane_model(eff_watch_pane)
+            if (eff_watch_pane and not tr_model and (not explicit_model or _is_generic_model_hint(explicit_model)))
+            else ""
+        )
+        eff_model = _resolve_effective_model(
+            explicit_model=model_arg or "",
+            detected_transcript_model=tr_model,
+            detected_pane_model=pane_model,
+        )
         embed = build_progress_embed(
             eff_title, "working", detail=eff_detail, steps=steps, step_done=step_done_int or 0, elapsed_s=0,
-            fields=eff_fields,
+            fields=eff_fields, model=eff_model,
         )
         extra = build_send_extra_payload(embeds=[embed], components=components)
         if modal_specs:
@@ -5917,6 +6276,7 @@ def cmd_progress(args, cfg, *, send_fn=None, patch_fn=None):
                 "steps": steps,
                 "step_done": step_done_int or 0,
                 "state": "working",
+                "model": eff_model,
                 "fields": eff_fields,
                 "components": components if components else [],
                 "watch_pane": eff_watch_pane,
@@ -5929,6 +6289,8 @@ def cmd_progress(args, cfg, *, send_fn=None, patch_fn=None):
         if send_fn is None:
             signal_reply_cleanup(cfg)
         out_start = {"ok": True, "key": key, "message_id": mid, "state": "working", "sticky": eff_sticky}
+        if eff_model:
+            out_start["model"] = eff_model
         if eff_watch_pane:
             out_start["watch_pane"] = eff_watch_pane
         if eff_watch_file:
@@ -5937,7 +6299,7 @@ def cmd_progress(args, cfg, *, send_fn=None, patch_fn=None):
         return 0
 
     # action == "update"
-    if state not in PROGRESS_STATES:
+    if state_explicit and state not in PROGRESS_STATES:
         print(f"Error: invalid --state '{state}' (allowed: {', '.join(PROGRESS_STATES.keys())})", file=sys.stderr)
         return 1
     with _locked_registry(cards_file):
@@ -5946,6 +6308,11 @@ def cmd_progress(args, cfg, *, send_fn=None, patch_fn=None):
     if not isinstance(entry, dict) or not str(entry.get("message_id") or "").isdigit():
         print(f"Error: unknown progress card key '{key}'", file=sys.stderr)
         return 1
+    if not state_explicit:
+        state = str(entry.get("state") or "working").strip().lower()
+        if state not in PROGRESS_STATES:
+            print(f"Error: invalid stored --state '{state}' (allowed: {', '.join(PROGRESS_STATES.keys())})", file=sys.stderr)
+            return 1
     if patch_fn is None and not (cfg.get("token") and cfg.get("channel_id")):
         print("Error: DISCORD_BOT_TOKEN + DISCORD_CHANNEL_ID required for progress update", file=sys.stderr)
         return 1
@@ -5976,9 +6343,29 @@ def cmd_progress(args, cfg, *, send_fn=None, patch_fn=None):
     else:
         eff_components = list(entry.get("components") or [])
 
+    scan_wp = watch_pane.strip() if watch_pane is not None else str(entry.get("watch_pane") or "").strip()
+    if watch_file is not None:
+        scan_wf = os.path.abspath(os.path.expanduser(watch_file.strip())) if watch_file.strip() else ""
+    else:
+        scan_wf = str(entry.get("watch_file") or "").strip()
+    tr_model = extract_transcript_model(scan_wf) if scan_wf else ""
+    existing_model = str(entry.get("model") or "").strip()
+    explicit_model = _format_model_display_name(model_arg or "")
+    pane_model = (
+        extract_tmux_pane_model(scan_wp)
+        if (scan_wp and not tr_model and (not (explicit_model or existing_model) or _is_generic_model_hint(explicit_model or existing_model)))
+        else ""
+    )
+    eff_model = _resolve_effective_model(
+        explicit_model=model_arg or "",
+        existing_model=existing_model,
+        detected_transcript_model=tr_model,
+        detected_pane_model=pane_model,
+    )
+
     embed = build_progress_embed(
         eff_title, state, detail=eff_detail, steps=eff_steps, step_done=eff_done, elapsed_s=elapsed_s,
-        fields=eff_fields,
+        fields=eff_fields, model=eff_model,
     )
     payload = {"embeds": [embed]}
     if clear_components:
@@ -6048,6 +6435,7 @@ def cmd_progress(args, cfg, *, send_fn=None, patch_fn=None):
             "steps": eff_steps,
             "step_done": eff_done,
             "state": state,
+            "model": eff_model,
             "fields": eff_fields,
             "components": eff_components,
             "watch_pane": eff_watch_pane,
@@ -6066,6 +6454,8 @@ def cmd_progress(args, cfg, *, send_fn=None, patch_fn=None):
             log_info(f"progress update post-glide sync PATCH msg={final_mid} ignored: {redact_secrets(sync_exc)}")
 
     out_upd = {"ok": True, "key": key, "message_id": final_mid, "state": state, "sticky": eff_sticky}
+    if eff_model:
+        out_upd["model"] = eff_model
     if eff_watch_pane:
         out_upd["watch_pane"] = eff_watch_pane
     if eff_watch_file:
@@ -8676,6 +9066,115 @@ def cmd_selftest():
         )
         assert lookup_dynamic_modal("dmodal:corrupt_01", cfg["dynamic_modals_file"], now=1000.0) is None
 
+        # 29. Progress card model visibility, transcript auto-detection, state preservation & sanitization (positive + negative)
+        # Positive 29a: explicit --model renders cleanly with parentheses preserved and persists across update without --state
+        m_sent = []
+        m_patched = []
+        assert cmd_progress([
+            "start", "--key", "model-explicit", "--title", "模型顯示測試",
+            "--steps", "準備|執行", "--model", "Gemini Helium (High)",
+        ], cfg, send_fn=lambda u, t, c, extra_payload=None: m_sent.append(extra_payload) or (200, {"id": "990001"})) == 0
+        m_emb0 = m_sent[-1]["embeds"][0]
+        _assert_clean_progress_embed(m_emb0)
+        assert m_emb0["author"]["name"] == "◉ 進行中 · 0/2 · Gemini Helium (High)", m_emb0["author"]["name"]
+
+        # Updating without --state preserves existing 'working' state and persisted model
+        assert cmd_progress([
+            "update", "--key", "model-explicit", "--detail", "未指定 state 仍保留",
+        ], cfg, patch_fn=lambda u, t, p: m_patched.append(p) or (200, {"id": "990001"})) == 0
+        m_emb1 = m_patched[-1]["embeds"][0]
+        assert m_emb1["author"]["name"] == "◉ 進行中 · 0/2 · Gemini Helium (High)", m_emb1["author"]["name"]
+
+        # Transition to verifying, then update again without --state -> preserves 'verifying'
+        assert cmd_progress([
+            "update", "--key", "model-explicit", "--state", "verifying", "--step-done", "1",
+        ], cfg, patch_fn=lambda u, t, p: m_patched.append(p) or (200, {"id": "990001"})) == 0
+        assert cmd_progress([
+            "update", "--key", "model-explicit", "--detail", "驗收細節更新",
+        ], cfg, patch_fn=lambda u, t, p: m_patched.append(p) or (200, {"id": "990001"})) == 0
+        m_emb2 = m_patched[-1]["embeds"][0]
+        assert m_emb2["author"]["name"] == "◎ 獨立驗收中 · 1/2 · Gemini Helium (High)", m_emb2["author"]["name"]
+        assert load_progress_cards(cfg["progress_cards_file"])["model-explicit"]["state"] == "verifying"
+
+        # Positive 29b: real-schema transcript.jsonl overrides generic hint ('flash' / 'inherit') at start & in watcher loop
+        tr_model_path = os.path.join(td, "model-transcript.jsonl")
+        with open(tr_model_path, "w", encoding="utf-8") as mtf:
+            mtf.write(json.dumps({"step_index": 0, "source": "SYSTEM", "content": "start"}) + "\n")
+            mtf.write(json.dumps({
+                "step_index": 1,
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "model": "gemini-4-hydrogen-tiered-high",
+                "tool_calls": [{"name": "read_file", "args": {"Path": '"/tmp/example.py"'}}],
+            }) + "\n")
+        assert _format_model_display_name("gemini-helium-high") == "Gemini Helium (High)"
+        assert _format_model_display_name("gemini-4-neon-xhigh") == "Gemini 4 Neon (XHigh)"
+        assert _format_model_display_name("gemini-4-hydrogen-tiered-high") == "Gemini 4 Hydrogen Tiered (High)"
+        assert cmd_progress([
+            "start", "--key", "model-auto", "--title", "自動偵測模型",
+            "--model", "flash", "--watch-file", tr_model_path,
+        ], cfg, send_fn=lambda u, t, c, extra_payload=None: m_sent.append(extra_payload) or (200, {"id": "990002"})) == 0
+        assert m_sent[-1]["embeds"][0]["author"]["name"] == "◉ 進行中 · Gemini 4 Hydrogen Tiered (High)"
+        assert load_progress_cards(cfg["progress_cards_file"])["model-auto"]["model"] == "Gemini 4 Hydrogen Tiered (High)"
+
+        # Live watcher upgrade: starts with generic 'inherit' and empty transcript, then real model appears -> patches & persists
+        tr_live_m = os.path.join(td, "model-live-watch.jsonl")
+        with open(tr_live_m, "w", encoding="utf-8") as mtf:
+            mtf.write(json.dumps({"step_index": 0, "source": "SYSTEM", "content": "boot"}) + "\n")
+        assert cmd_progress([
+            "start", "--key", "model-watch", "--title", "即時模型升級",
+            "--model", "inherit", "--watch-file", tr_live_m,
+        ], cfg, send_fn=lambda u, t, c, extra_payload=None: m_sent.append(extra_payload) or (200, {"id": "990003"})) == 0
+        assert m_sent[-1]["embeds"][0]["author"]["name"] == "◉ 進行中 · inherit"
+        mw_clock = [float(load_progress_cards(cfg["progress_cards_file"])["model-watch"]["updated_ts"])]
+        mw_patches = []
+        mw = ProgressWatcher(
+            cfg,
+            patch_fn=lambda u, t, p: mw_patches.append(p) or (200, {"id": "990003"}),
+            pane_model_fn=lambda tgt: "",
+            time_fn=lambda: mw_clock[0],
+            mono_fn=lambda: mw_clock[0],
+        )
+        with open(tr_live_m, "a", encoding="utf-8") as mtf:
+            mtf.write(json.dumps({"step_index": 1, "source": "MODEL", "model": "gemini-helium-high"}) + "\n")
+        mw_clock[0] += 2.5
+        assert mw.step() >= 1 and mw_patches
+        assert "Gemini Helium (High)" in mw_patches[-1]["embeds"][0]["author"]["name"]
+        assert load_progress_cards(cfg["progress_cards_file"])["model-watch"]["model"] == "Gemini Helium (High)"
+
+        # Positive 29c: _combine_live_snapshots preserves model & _extract_model_from_process_args handles wrappers
+        comb_snap = _combine_live_snapshots(
+            {"activity": "● Ran x", "checklist": [], "raw_hash": "h1"},
+            {"activity": "● Read y", "checklist": [], "raw_hash": "h2", "model": "gemini-4-neon-high"},
+        )
+        assert comb_snap.get("model") == "gemini-4-neon-high"
+        assert _extract_model_from_process_args("timeout 300 agy -m claude-opus-5-5") == "claude-opus-5-5"
+        assert _extract_model_from_process_args("env FOO=bar nice -n 5 agy-safe --model=gemini-helium-high") == "gemini-helium-high"
+        assert _extract_model_from_process_args("python3 foo.py --model fake-model") == ""
+
+        # Negative 29d: explicit empty/invalid --state rejected; secret/malformed model sanitized away; corrupt/empty transcript returns ''
+        assert cmd_progress(["update", "--key", "model-explicit", "--state", ""], cfg, patch_fn=lambda u, t, p: (200, {"id": "990001"})) == 1
+        assert cmd_progress(["update", "--key", "model-explicit", "--state", "bogus_state"], cfg, patch_fn=lambda u, t, p: (200, {"id": "990001"})) == 1
+        for bad_model in (
+            "sk-FAKE1234567890abcdef123456",
+            "Gemini (sk-FAKE1234567890abcdef123456)",
+            "AIzaSyFAKE_MODEL_SECRET_1234567",
+            "token=supersecret",
+            "https://evil.example/model",
+            "bad\ninjection",
+            "⚡🚀",
+            "x" * 130,
+        ):
+            assert _sanitize_model_name(bad_model) == "", f"bad model not rejected: {bad_model!r}"
+        bad_m_emb = build_progress_embed("安全測試", "working", model="Gemini (sk-FAKE1234567890abcdef123456)")
+        assert bad_m_emb["author"]["name"] == "◉ 進行中"
+        assert "sk-" not in json.dumps(bad_m_emb, ensure_ascii=False)
+        empty_tr_path = os.path.join(td, "empty-tr.jsonl")
+        open(empty_tr_path, "w", encoding="utf-8").close()
+        assert extract_transcript_model(empty_tr_path) == ""
+        assert extract_transcript_model(corrupt_path) == ""
+        assert extract_transcript_model(os.path.join(td, "no-such-tr.jsonl")) == ""
+
     print(json.dumps({
         "ok": True,
         "selftest": "PASS",
@@ -8709,6 +9208,7 @@ def cmd_selftest():
             "emoji_react_command_and_cleanup_guards",
             "expressive_reaction_palette_mood_custom_emojis_and_ui_guards",
             "bugfix_regressions_429_locking_sticky_components_utf8_wrapup_redaction",
+            "progress_card_model_visibility_auto_detect_state_preserve_and_sanitization",
         ],
     }, ensure_ascii=False))
     return 0
@@ -8720,7 +9220,7 @@ def main():
         print(
             "Usage: chief-discord.py <send [--button 'label|style|custom_id' ...] [--select 'id|ph|lbl=val[:desc];...' ...] [--select-json JSON] [--modal-json JSON] [--modal-file PATH] [--components-json JSON | --components-file PATH] [--file PATH ...] [--reply-to MSG_ID] [--stdin | TEXT] | "
             "edit <msg_id> [TEXT | --stdin] [--embed-title T] [--embed-desc D] [--embed-color HEX] [--field 'name|val[|inline]'] [--clear-fields] [--button ...] [--select ...] [--modal-json JSON] [--clear-components] | "
-            "progress <start|update> --key K [--no-sticky | --sticky] [--watch-pane T] [--watch-file PATH] [--field 'name|val[|inline]'] [--clear-fields] ... | "
+            "progress <start|update> --key K [--model NAME] [--no-sticky | --sticky] [--watch-pane T] [--watch-file PATH] [--field 'name|val[|inline]'] [--clear-fields] ... | "
             "panel | speak [--engine auto|gemini|edge] [--gemini-voice V] [--style S] [--voice V] [--rate R] [--pitch P] [--also-text] [--stdin | TEXT] | "
             "react <message_id> <e1> [e2 ...] | emojis [list|sync] | typing-stop | health [--json] | history [N] [--json] | sync [N] | install-token --stdin | install-gemini-key --stdin [--voice V] | daemon | --selftest>",
             file=sys.stderr,

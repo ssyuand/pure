@@ -55,26 +55,81 @@ PATROL_REPOS = [
 ]
 REPORT_STATUSES = ("done", "blocked", "need_input", "progress")
 REPORT_DONE_DEDUP_SECONDS = 20.0
-MAX_LOG_BYTES = 1024 * 1024  # 1 MiB auto-rotation
+MAX_LOG_BYTES = 1024 * 1024  # 1 MiB auto-rotation for usage/inbox logs
+MAX_ERROR_LOG_BYTES = 262144  # 256 KiB bounded rotation for errors.log
+
+
+def _reset_patrol_error_state():
+    if os.path.isfile(PATROL_STATE_FILE):
+        try:
+            _atomic_write_json_private(PATROL_STATE_FILE, {"sig": "", "ts": 0}, mode=0o600)
+        except OSError:
+            pass
+    if os.path.isfile(CHIEF_EVENTS_CURSOR):
+        try:
+            _set_cursor_meta(CHIEF_EVENTS_CURSOR, "last_patrol_fp", "")
+        except Exception:
+            pass
+
+
+def rotate_errors_log(path=None, max_bytes=MAX_ERROR_LOG_BYTES, force=False):
+    """Rotate errors.log -> errors.log.1 with 0600 perms when size >= max_bytes (or force=True with non-empty file)."""
+    target = path or ERROR_LOG
+    rot = target + ".1"
+    parent = os.path.dirname(os.path.abspath(target))
+    os.makedirs(parent, mode=0o700, exist_ok=True)
+    bytes_before = 0
+    rotated = False
+    if os.path.exists(target):
+        try:
+            bytes_before = os.path.getsize(target)
+        except OSError:
+            bytes_before = 0
+        should_rotate = (force and bytes_before > 0) or (not force and max_bytes > 0 and bytes_before >= max_bytes)
+        if should_rotate:
+            os.replace(target, rot)
+            try:
+                os.chmod(rot, 0o600)
+            except OSError:
+                pass
+            rotated = True
+    if rotated or not os.path.exists(target):
+        fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_TRUNC if force else (os.O_WRONLY | os.O_CREAT | os.O_APPEND), 0o600)
+        try:
+            os.fchmod(fd, 0o600)
+        finally:
+            os.close(fd)
+    elif force and bytes_before == 0:
+        try:
+            os.chmod(target, 0o600)
+        except OSError:
+            pass
+    return {
+        "ok": True,
+        "rotated": rotated,
+        "path": target,
+        "archive": rot if os.path.exists(rot) else "",
+        "bytes_before": bytes_before,
+        "max_bytes": int(max_bytes),
+    }
 
 
 def log_error(source, message, detail=""):
     """Append a structured error entry to ~/.local/state/tmux-ai/errors.log."""
     try:
         os.makedirs(LOG_DIR, mode=0o700, exist_ok=True)
-        if os.path.exists(ERROR_LOG) and os.path.getsize(ERROR_LOG) >= MAX_LOG_BYTES:
-            rot = ERROR_LOG + ".1"
-            try:
-                os.replace(ERROR_LOG, rot)
-            except OSError:
-                pass
+        rotate_errors_log(ERROR_LOG, max_bytes=MAX_ERROR_LOG_BYTES)
         ts = time.strftime("%Y-%m-%d %H:%M:%S")
         entry = f"[{ts}] [{source}] {message.strip()}\n"
         if detail:
             for ln in detail.rstrip().splitlines():
                 entry += f"    {ln}\n"
-        with open(ERROR_LOG, "a", encoding="utf-8") as f:
-            f.write(entry)
+        fd = os.open(ERROR_LOG, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        try:
+            os.fchmod(fd, 0o600)
+            os.write(fd, entry.encode("utf-8", errors="replace"))
+        finally:
+            os.close(fd)
     except Exception:
         pass
 
@@ -1322,21 +1377,62 @@ def cmd_errors(limit=40):
     sys.stdout.writelines(lines[-limit:])
 
 
-def cmd_clear_errors():
+def cmd_errors_rotate(args):
+    """CLI handler: rotate errors.log -> errors.log.1 (0600) when >= max_bytes or --force."""
+    target = os.environ.get("CHIEF_ERROR_LOG", ERROR_LOG)
+    max_bytes = MAX_ERROR_LOG_BYTES
+    force = False
+    i = 0
+    while i < len(args):
+        tok = args[i]
+        if tok == "--force":
+            force = True
+            i += 1
+        elif tok == "--max-bytes" and i + 1 < len(args) and args[i + 1].isdigit():
+            max_bytes = int(args[i + 1])
+            i += 2
+        elif tok.startswith("--max-bytes=") and tok.split("=", 1)[1].isdigit():
+            max_bytes = int(tok.split("=", 1)[1])
+            i += 1
+        elif tok == "--path" and i + 1 < len(args):
+            target = args[i + 1]
+            i += 2
+        elif tok.startswith("--path="):
+            target = tok.split("=", 1)[1]
+            i += 1
+        else:
+            print(f"Error: unknown errors-rotate option '{tok}'", file=sys.stderr)
+            sys.exit(1)
     try:
-        os.makedirs(LOG_DIR, mode=0o700, exist_ok=True)
-        with open(ERROR_LOG, "w", encoding="utf-8") as f:
-            f.write("")
-        if os.path.isfile(PATROL_STATE_FILE):
-            try:
-                _atomic_write_json_private(PATROL_STATE_FILE, {"sig": "", "ts": 0}, mode=0o600)
-            except OSError:
-                pass
-        if os.path.isfile(CHIEF_EVENTS_CURSOR):
-            _set_cursor_meta(CHIEF_EVENTS_CURSOR, "last_patrol_fp", "")
-        show_toast("✦ error log cleared", 2500)
+        res = rotate_errors_log(target, max_bytes=max_bytes, force=force)
+        if res["rotated"] and os.path.abspath(target) == os.path.abspath(ERROR_LOG):
+            _reset_patrol_error_state()
+        print(json.dumps(res, ensure_ascii=False))
+    except Exception as e:
+        print(json.dumps({"ok": False, "error": str(e)}, ensure_ascii=False), file=sys.stderr)
+        sys.exit(1)
+
+
+def cmd_errors_clear(show_toast_msg=False):
+    """Archive current errors.log -> errors.log.1 (0600), create fresh 0600 errors.log, and reset patrol state."""
+    target = os.environ.get("CHIEF_ERROR_LOG", ERROR_LOG)
+    try:
+        res = rotate_errors_log(target, max_bytes=MAX_ERROR_LOG_BYTES, force=True)
+        if os.path.abspath(target) == os.path.abspath(ERROR_LOG):
+            _reset_patrol_error_state()
+        if show_toast_msg:
+            show_toast("✦ error log cleared", 2500)
+        else:
+            print(json.dumps(res, ensure_ascii=False))
     except Exception as e:
         log_error("tmux-ai-engine", f"Failed to clear error log: {e}")
+        if not show_toast_msg:
+            print(json.dumps({"ok": False, "error": str(e)}, ensure_ascii=False), file=sys.stderr)
+            sys.exit(1)
+
+
+def cmd_clear_errors():
+    cmd_errors_clear(show_toast_msg=True)
 
 
 def build_dispatch_inner(cli_l, prompt_s):
@@ -3238,7 +3334,7 @@ def _check_patrol_repo_status(name, path):
         return None
 
 
-PATROL_ERROR_MAX_AGE_SEC = 3600.0
+PATROL_ERROR_MAX_AGE_SEC = 1800.0  # 30-minute recency window
 ERROR_LOG_TS_RE = re.compile(r"^\[(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2})\]")
 
 
@@ -3264,12 +3360,36 @@ def _is_benign_error_log_line(line):
 def _is_recent_error_log_line(line, now_ts, max_age_sec=PATROL_ERROR_MAX_AGE_SEC):
     if _is_benign_error_log_line(line):
         return False
+    ts = _parse_error_log_ts(line)
     if max_age_sec is None or max_age_sec <= 0:
         return True
-    ts = _parse_error_log_ts(line)
     if ts is None:
-        return True
+        return False
     return (float(now_ts) - ts) <= float(max_age_sec)
+
+
+def _filter_recent_error_log_lines(errors_lines, now_ts, max_age_sec=PATROL_ERROR_MAX_AGE_SEC):
+    """Return recent non-benign timestamped error lines; legacy un-timestamped orphans never trigger stale alerts."""
+    ref_now = float(now_ts)
+    limit = None if (max_age_sec is None or max_age_sec <= 0) else float(max_age_sec)
+    out = []
+    cur_ts = None
+    cur_benign = True
+    for raw in errors_lines or []:
+        s = (raw or "").strip()
+        if not s:
+            continue
+        ts = _parse_error_log_ts(s)
+        if ts is not None:
+            cur_ts = ts
+            cur_benign = _is_benign_error_log_line(s)
+            if not cur_benign and (limit is None or (ref_now - ts) <= limit):
+                out.append(s)
+        else:
+            # Un-timestamped continuation/legacy orphan lines: never crash or alert endlessly.
+            if limit is None and not _is_benign_error_log_line(s) and cur_ts is None:
+                out.append(s)
+    return out
 
 
 def collect_patrol_issues(
@@ -3334,11 +3454,7 @@ def collect_patrol_issues(
                     "detail": box[:100],
                 })
 
-    clean_errs = [
-        ln.strip()
-        for ln in (errors_lines or [])
-        if ln.strip() and _is_recent_error_log_line(ln, ref_now, max_age_sec=error_max_age_sec)
-    ]
+    clean_errs = _filter_recent_error_log_lines(errors_lines, ref_now, max_age_sec=error_max_age_sec)
     if clean_errs:
         issues.append({
             "kind": "errors_log",
@@ -4147,6 +4263,10 @@ def main():
     elif sub == "errors":
         n = int(sys.argv[2]) if len(sys.argv) > 2 and sys.argv[2].isdigit() else 60
         cmd_errors(n)
+    elif sub == "errors-rotate":
+        cmd_errors_rotate(sys.argv[2:])
+    elif sub == "errors-clear":
+        cmd_errors_clear(show_toast_msg=False)
     elif sub == "clear-errors":
         cmd_clear_errors()
     else:
@@ -4160,7 +4280,7 @@ def main():
             "proactive-pulse [--force] [--min-idle-min N] [--min-gap-min N] [--no-write]|"
             "wait-event [--timeout N] [--interval N] [--progress-interval N]|"
             "mark-read|send|approve|cancel|dispatch <session> <window> <dir> <cli> [prompt]|"
-            "capture <target> [lines]|dismiss <target>|log|errors|clear-errors]",
+            "capture <target> [lines]|dismiss <target>|log|errors|errors-rotate [--max-bytes N] [--force] [--path PATH]|errors-clear|clear-errors]",
             file=sys.stderr,
         )
         sys.exit(1)
