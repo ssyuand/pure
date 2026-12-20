@@ -104,6 +104,12 @@ ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|
 HEALTH_ACK_MAX_AGE_S = 90.0
 HEALTH_INBOX_MAX_LAG_S = 180.0
 MAX_MISSED_HEARTBEAT_ACKS = 2
+HISTORY_MAX_LINES = 1000
+HISTORY_ROTATE_LINES = 1500
+HISTORY_ROTATE_BYTES = 1 * 1024 * 1024
+MEDIA_RETENTION_DAYS = 14
+INBOX_ROTATE_BYTES = 1 * 1024 * 1024
+MAINTENANCE_INTERVAL_S = 3600.0
 BANG_COMMANDS = ("!ping", "!health", "!tabs", "!debug", "!usage")
 SEEN_EMOJI_TEXT = "💭"
 SEEN_EMOJI_IMAGE = "🖼️"
@@ -747,8 +753,141 @@ def merge_history_records(new_records, history_file):
 
         all_recs = sorted(by_id.values(), key=_sort_key_record) + order_fallback
         payload = "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in all_recs).encode("utf-8")
+        if len(all_recs) > HISTORY_ROTATE_LINES or len(payload) > HISTORY_ROTATE_BYTES:
+            all_recs = all_recs[-HISTORY_MAX_LINES:]
+            payload = "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in all_recs).encode("utf-8")
         atomic_write_private(history_file, payload, mode=0o600)
         return len(all_recs)
+
+
+def rotate_history_file(
+    history_file,
+    max_lines=HISTORY_MAX_LINES,
+    trigger_lines=HISTORY_ROTATE_LINES,
+    trigger_bytes=HISTORY_ROTATE_BYTES,
+):
+    """Trim history.jsonl to the latest max_lines when it exceeds trigger_lines or trigger_bytes."""
+    result = {"rotated": False, "before_lines": 0, "after_lines": 0, "before_bytes": 0, "after_bytes": 0}
+    if not history_file or not os.path.isfile(history_file):
+        return result
+    with _locked_registry(history_file):
+        try:
+            before_bytes = int(os.stat(history_file).st_size)
+            with open(history_file, "r", encoding="utf-8", errors="replace") as f:
+                raw_lines = [ln for ln in f.read().splitlines() if ln.strip()]
+        except OSError:
+            return result
+        before_lines = len(raw_lines)
+        result["before_lines"] = before_lines
+        result["before_bytes"] = before_bytes
+        result["after_lines"] = before_lines
+        result["after_bytes"] = before_bytes
+        if before_lines <= trigger_lines and before_bytes <= trigger_bytes:
+            return result
+        keep = max(1, int(max_lines))
+        kept_lines = raw_lines[-keep:]
+        payload = ("\n".join(kept_lines) + "\n").encode("utf-8")
+        atomic_write_private(history_file, payload, mode=0o600)
+        result["rotated"] = True
+        result["after_lines"] = len(kept_lines)
+        result["after_bytes"] = len(payload)
+        return result
+
+
+def prune_media_dir(media_dir, max_age_days=MEDIA_RETENTION_DAYS, now_ts=None):
+    """Prune regular files older than max_age_days inside media_dir (skips symlinks and subdirs)."""
+    result = {"pruned_count": 0, "freed_bytes": 0, "kept_count": 0}
+    if not media_dir or not os.path.isdir(media_dir):
+        return result
+    now = time.time() if now_ts is None else float(now_ts)
+    cutoff = now - (float(max_age_days) * 86400.0)
+    media_real = os.path.realpath(media_dir)
+    try:
+        entries = list(os.scandir(media_dir))
+    except OSError:
+        return result
+    for entry in entries:
+        try:
+            if entry.is_symlink() or not entry.is_file(follow_symlinks=False):
+                continue
+            target_real = os.path.realpath(entry.path)
+            if os.path.commonpath([media_real, target_real]) != media_real:
+                continue
+            st = entry.stat(follow_symlinks=False)
+            if st.st_mtime < cutoff:
+                os.unlink(entry.path)
+                result["pruned_count"] += 1
+                result["freed_bytes"] += int(st.st_size)
+            else:
+                result["kept_count"] += 1
+        except OSError:
+            continue
+    return result
+
+
+def rotate_inbox_file(inbox_file, cursor_file, min_bytes=INBOX_ROTATE_BYTES):
+    """Conservatively rotate inbox.jsonl ONLY when unread_count == 0, cursor matches inode+EOF, and size > min_bytes."""
+    result = {"rotated": False, "before_bytes": 0, "archive_path": "", "reason": ""}
+    if not inbox_file or not os.path.isfile(inbox_file):
+        result["reason"] = "missing_inbox"
+        return result
+    if not cursor_file or not os.path.isfile(cursor_file):
+        result["reason"] = "missing_cursor"
+        return result
+    with _locked_registry(inbox_file):
+        try:
+            st = os.stat(inbox_file)
+        except OSError:
+            result["reason"] = "stat_failed"
+            return result
+        result["before_bytes"] = int(st.st_size)
+        if st.st_size <= int(min_bytes):
+            result["reason"] = "below_threshold"
+            return result
+        try:
+            cobj = json.loads(open(cursor_file, "r", encoding="utf-8").read())
+            if not isinstance(cobj, dict):
+                raise ValueError("cursor not dict")
+            cur_inode = cobj.get("inode")
+            cur_offset = int(cobj.get("offset") or 0)
+        except Exception:
+            result["reason"] = "invalid_cursor"
+            return result
+        if cur_inode != st.st_ino:
+            result["reason"] = "inode_mismatch"
+            return result
+        if cur_offset != st.st_size:
+            result["reason"] = "cursor_not_at_eof"
+            return result
+        stats = get_inbox_stats(inbox_file, cursor_file)
+        if int(stats.get("unread_count") or 0) != 0:
+            result["reason"] = "unread_present"
+            return result
+        archive_path = f"{inbox_file}.1"
+        try:
+            os.replace(inbox_file, archive_path)
+            os.chmod(archive_path, 0o600)
+            fd = os.open(inbox_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            try:
+                os.fchmod(fd, 0o600)
+            finally:
+                os.close(fd)
+        except OSError as exc:
+            result["reason"] = f"rotate_failed:{exc}"
+            return result
+        result["rotated"] = True
+        result["archive_path"] = archive_path
+        result["reason"] = "rotated"
+        return result
+
+
+def run_retention_maintenance(cfg, now_ts=None):
+    """Run safe retention caps across history.jsonl, media/, and inbox.jsonl."""
+    return {
+        "history": rotate_history_file(cfg.get("history_file")),
+        "media": prune_media_dir(cfg.get("media_dir"), now_ts=now_ts),
+        "inbox": rotate_inbox_file(cfg.get("inbox_file"), cfg.get("inbox_cursor")),
+    }
 
 
 def extract_reply_context(msg, history_file=None, history_by_id=None, max_chars=240):
@@ -3863,8 +4002,12 @@ def _run_quick_cmd(cmd, timeout=2.0):
         return 1, "", str(exc)
 
 
-def _extract_pane_model(pane_id):
-    rc, out, _ = _run_quick_cmd(["tmux", "capture-pane", "-p", "-J", "-t", pane_id, "-S", "-10"], timeout=1.0)
+def _extract_pane_model(pane_id, socket=None):
+    cmd = ["tmux"]
+    if socket and socket != "default":
+        cmd.extend(["-L", str(socket)])
+    cmd.extend(["capture-pane", "-p", "-J", "-t", pane_id, "-S", "-10"])
+    rc, out, _ = _run_quick_cmd(cmd, timeout=1.0)
     if rc != 0 or not out:
         return ""
     for ln in reversed(out.splitlines()):
@@ -3889,9 +4032,11 @@ def build_ping_reply(cfg, runtime_state=None):
     return f"pong · gateway {lat_s} · uptime {up_s}"
 
 
-def build_health_embed(cfg, runtime_state=None):
+def build_health_embed(cfg, runtime_state=None, service_state_fn=None):
     """Build cold Catppuccin Mocha Discord Embed for !health (ZERO orange)."""
     from concurrent.futures import ThreadPoolExecutor
+
+    q_svc = service_state_fn or _query_service_state
 
     def _doctor():
         if not os.path.isfile(DEFAULT_TMUX_HUB):
@@ -3902,17 +4047,25 @@ def build_health_embed(cfg, runtime_state=None):
                 return ln.strip()[:80]
         return f"rc={rc}"
 
-    with ThreadPoolExecutor(max_workers=6) as ex:
+    with ThreadPoolExecutor(max_workers=10) as ex:
         f_hlth = ex.submit(evaluate_health, cfg)
         f_watch = ex.submit(_find_chief_watch_pids)
-        f_patrol = ex.submit(_query_service_state, "tmux-fleet-patrol.timer", True)
+        f_patrol = ex.submit(q_svc, "tmux-fleet-patrol.timer", True)
+        f_chief_core = ex.submit(q_svc, "chief-core.service", False)
+        f_wd_timer = ex.submit(q_svc, "chief-watchdog.timer", False)
+        f_bak_timer = ex.submit(q_svc, "chief-context-backup.timer", True)
+        f_compact_timer = ex.submit(q_svc, "chief-auto-compact.timer", True)
         f_doc = ex.submit(_doctor)
-        f_gs3 = ex.submit(_query_service_state, "gs3-engine", False)
-        f_jn = ex.submit(_query_service_state, "janenut-web", False)
+        f_gs3 = ex.submit(q_svc, "gs3-engine", False)
+        f_jn = ex.submit(q_svc, "janenut-web", False)
 
         hlth = f_hlth.result()
         watch_pids = f_watch.result()
         patrol_st = f_patrol.result()
+        chief_core_st = f_chief_core.result()
+        wd_timer_st = f_wd_timer.result()
+        bak_timer_st = f_bak_timer.result()
+        compact_timer_st = f_compact_timer.result()
         doc_str = f_doc.result()
         gs3_st = f_gs3.result()
         jn_st = f_jn.result()
@@ -3926,8 +4079,22 @@ def build_health_embed(cfg, runtime_state=None):
     inb = hlth["inbox"]
     watch_ok = len(watch_pids) > 0
     patrol_ok = patrol_st == "active"
+    chief_core_ok = chief_core_st == "active"
+    wd_timer_ok = wd_timer_st == "active"
+    bak_timer_ok = bak_timer_st == "active"
+    compact_timer_ok = compact_timer_st == "active"
     doc_ok = ("fail=0" in doc_str and "warn=0" in doc_str)
-    all_ok = hlth["ok"] and watch_ok and patrol_ok and doc_ok and used_pct < 90.0
+    all_ok = (
+        hlth["ok"]
+        and watch_ok
+        and patrol_ok
+        and chief_core_ok
+        and wd_timer_ok
+        and bak_timer_ok
+        and compact_timer_ok
+        and doc_ok
+        and used_pct < 90.0
+    )
 
     fields = [
         {
@@ -3947,6 +4114,14 @@ def build_health_embed(cfg, runtime_state=None):
             "name": "patrol timer",
             "value": patrol_st,
             "inline": True,
+        },
+        {
+            "name": "chief core & timers",
+            "value": (
+                f"chief-core `{chief_core_st}` · watchdog `{wd_timer_st}`\n"
+                f"context-backup `{bak_timer_st}` · auto-compact `{compact_timer_st}`"
+            ),
+            "inline": False,
         },
         {
             "name": "tmux doctor",
@@ -3979,8 +4154,36 @@ def build_health_embed(cfg, runtime_state=None):
     }
 
 
-def build_tabs_embed(cfg):
-    """Build cold Catppuccin Mocha Discord Embed for !tabs (live tmux sessions/windows + repo status)."""
+def _list_all_tmux_panes(run_cmd_fn=_run_quick_cmd):
+    """List panes across default tmux socket and isolated -L chief socket (keyed to avoid pane_id collisions)."""
+    fmt = "#{pane_id}\t#{session_name}\t#{window_index}\t#{window_name}\t#{pane_index}\t#{pane_current_command}"
+    panes = []
+    for sock, cmd in (
+        ("default", ["tmux", "list-panes", "-a", "-F", fmt]),
+        ("chief", ["tmux", "-L", "chief", "list-panes", "-a", "-F", fmt]),
+    ):
+        rc, out, _ = run_cmd_fn(cmd, timeout=2.0)
+        if rc != 0 or not out:
+            continue
+        for ln in out.splitlines():
+            parts = ln.split("\t")
+            if len(parts) < 6 or parts[1] == "chief-popup":
+                continue
+            panes.append({
+                "socket": sock,
+                "key": f"{sock}:{parts[0]}",
+                "pane_id": parts[0],
+                "session": parts[1],
+                "window_index": parts[2],
+                "window_name": parts[3],
+                "pane_index": parts[4],
+                "cmd": parts[5],
+            })
+    return panes
+
+
+def build_tabs_embed(cfg, panes_override=None):
+    """Build cold Catppuccin Mocha Discord Embed for !tabs (default + isolated -L chief sockets + repo status)."""
     from concurrent.futures import ThreadPoolExecutor
 
     def _scan_ai():
@@ -3994,25 +4197,6 @@ def build_tabs_embed(cfg):
             except Exception:
                 return []
         return []
-
-    def _list_panes():
-        fmt = "#{pane_id}\t#{session_name}\t#{window_index}\t#{window_name}\t#{pane_index}\t#{pane_current_command}"
-        rc, out, _ = _run_quick_cmd(["tmux", "list-panes", "-a", "-F", fmt], timeout=2.0)
-        panes = []
-        if rc == 0 and out:
-            for ln in out.splitlines():
-                parts = ln.split("\t")
-                if len(parts) < 6 or parts[1] == "chief-popup":
-                    continue
-                panes.append({
-                    "pane_id": parts[0],
-                    "session": parts[1],
-                    "window_index": parts[2],
-                    "window_name": parts[3],
-                    "pane_index": parts[4],
-                    "cmd": parts[5],
-                })
-        return panes
 
     repos = [
         ("pure", os.path.join(HOME, "pure")),
@@ -4041,38 +4225,49 @@ def build_tabs_embed(cfg):
 
     with ThreadPoolExecutor(max_workers=8) as ex:
         f_ai = ex.submit(_scan_ai)
-        f_panes = ex.submit(_list_panes)
+        f_panes = None if panes_override is not None else ex.submit(_list_all_tmux_panes)
         f_repos = [ex.submit(_repo_stat, r) for r in repos]
 
         ai_list = f_ai.result()
-        panes = f_panes.result()
+        panes = list(panes_override) if panes_override is not None else f_panes.result()
         ai_by_pid = {a.get("pane_id"): a for a in ai_list if isinstance(a, dict)}
 
-        model_futs = {
-            p["pane_id"]: ex.submit(_extract_pane_model, p["pane_id"])
-            for p in panes
-            if p["pane_id"] in ai_by_pid
-        }
-        models = {pid: fut.result() for pid, fut in model_futs.items()}
+        model_futs = {}
+        for p in panes:
+            sock = p.get("socket") or "default"
+            pkey = p.get("key") or f"{sock}:{p['pane_id']}"
+            if sock == "chief" or (sock == "default" and p["pane_id"] in ai_by_pid):
+                if panes_override is None:
+                    model_futs[pkey] = ex.submit(_extract_pane_model, p["pane_id"], sock)
+        models = {pkey: fut.result() for pkey, fut in model_futs.items()}
         repo_lines = [fr.result() for fr in f_repos if fr.result()]
 
     has_waiting = False
     working_cnt = 0
     lines = []
     for p in panes:
-        ai = ai_by_pid.get(p["pane_id"])
-        st = ai.get("status", "idle") if ai else "shell"
-        if st == "waiting":
-            has_waiting = True
-        elif st == "working":
-            working_cnt += 1
-        el = ai.get("elapsed_str", "-") if ai else "-"
-        model = models.get(p["pane_id"], "")
-        dot = {"working": "◐", "waiting": "●", "done": "✦", "idle": "○"}.get(st, "·")
-        meta = f"{st} {el}".strip() if st != "shell" else f"shell ({p['cmd']})"
+        sock = p.get("socket") or "default"
+        pkey = p.get("key") or f"{sock}:{p['pane_id']}"
+        ai = ai_by_pid.get(p["pane_id"]) if sock == "default" else None
+        if sock == "chief":
+            st = "chief"
+            el = "-"
+            dot = "✦"
+            meta = f"isolated ({p['cmd']})"
+        else:
+            st = ai.get("status", "idle") if ai else "shell"
+            if st == "waiting":
+                has_waiting = True
+            elif st == "working":
+                working_cnt += 1
+            el = ai.get("elapsed_str", "-") if ai else "-"
+            dot = {"working": "◐", "waiting": "●", "done": "✦", "idle": "○"}.get(st, "·")
+            meta = f"{st} {el}".strip() if st != "shell" else f"shell ({p['cmd']})"
+        model = models.get(pkey, "")
         if model:
             meta += f" · {model}"
-        lines.append(f"{dot} `{p['session']}:{p['window_name']}` ({p['session']}:{p['window_index']}) — {meta}")
+        prefix = "[chief] " if sock == "chief" else ""
+        lines.append(f"{dot} `{prefix}{p['session']}:{p['window_name']}` ({p['session']}:{p['window_index']}) — {meta}")
 
     desc = "\n".join(lines)[:3200] if lines else "(no active tmux tabs)"
     fields = []
@@ -4487,13 +4682,14 @@ def append_inbox_message(record, inbox_file):
         if record.get(extra_k) not in (None, "", {}, []):
             compact[extra_k] = record[extra_k]
     line = (json.dumps(compact, ensure_ascii=False) + "\n").encode("utf-8")
-    fd = os.open(inbox_file, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
-    try:
-        os.fchmod(fd, 0o600)
-        os.write(fd, line)
-        os.fsync(fd)
-    finally:
-        os.close(fd)
+    with _locked_registry(inbox_file):
+        fd = os.open(inbox_file, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        try:
+            os.fchmod(fd, 0o600)
+            os.write(fd, line)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
     return compact
 
 
@@ -7000,6 +7196,21 @@ def cmd_daemon(cfg):
 
     _flush_health()
 
+    def _run_maint():
+        try:
+            m = run_retention_maintenance(cfg)
+            if m["history"]["rotated"] or m["media"]["pruned_count"] > 0 or m["inbox"]["rotated"]:
+                log_info(
+                    f"maintenance: history={m['history']['before_lines']}->{m['history']['after_lines']} "
+                    f"media_pruned={m['media']['pruned_count']} ({m['media']['freed_bytes']}B) "
+                    f"inbox_rotated={m['inbox']['rotated']}"
+                )
+        except Exception as exc:
+            log_info(f"maintenance error: {redact_secrets(exc)}")
+
+    _run_maint()
+    next_maint_mono = time.monotonic() + MAINTENANCE_INTERVAL_S
+
     while not stop_flag["stop"]:
         ws = None
         try:
@@ -7026,6 +7237,9 @@ def cmd_daemon(cfg):
 
             while not stop_flag["stop"] and not ws.closed:
                 now = time.monotonic()
+                if now >= next_maint_mono:
+                    _run_maint()
+                    next_maint_mono = now + MAINTENANCE_INTERVAL_S
                 if next_hb is not None and now >= next_hb:
                     if not hb.on_send(now_mono=now, now_ts=time.time()):
                         _flush_health()
@@ -9763,6 +9977,111 @@ def cmd_selftest():
             p_rt.close_all()
         assert tr_rt["connects"] == 1 and tr_rt["requests"] == 3, tr_rt
 
+        # 32. Health embed checks (chief-core + timers), isolated tmux -L chief tabs, & safe retention/rotation caps
+        # Positive 32a: build_health_embed shows all 4 new units and reports PASS when active
+        h_all_ok = build_health_embed(cfg, runtime_state=mock_runtime, service_state_fn=lambda name, user=True: "active")
+        h_ok_dump = json.dumps(h_all_ok, ensure_ascii=False)
+        for unit_lbl in ("chief-core", "watchdog", "context-backup", "auto-compact"):
+            assert unit_lbl in h_ok_dump, f"missing {unit_lbl} in health embed: {h_ok_dump}"
+        assert h_all_ok["color"] in (EMBED_COLOR_TEAL, EMBED_COLOR_PINK)
+
+        # Negative 32b: inactive chief-auto-compact.timer degrades health embed to ATTENTION/PINK
+        h_bad = build_health_embed(
+            cfg,
+            runtime_state=mock_runtime,
+            service_state_fn=lambda name, user=True: "inactive" if name == "chief-auto-compact.timer" else "active",
+        )
+        assert "ATTENTION" in h_bad["title"] and h_bad["color"] == EMBED_COLOR_PINK, h_bad
+        assert "auto-compact `inactive`" in json.dumps(h_bad, ensure_ascii=False), h_bad
+
+        # Positive 32c: _list_all_tmux_panes merges default + isolated -L chief sockets with distinct keys (%0 collision safe)
+        def _fake_tmux_panes(cmd, timeout=2.0):
+            if "-L" in cmd and "chief" in cmd:
+                return 0, "%0\tchief\t1\tchief\t1\tagy", ""
+            return 0, "%0\tassistant\t1\tportal\t1\tbash\n%5\tchief-popup\t1\tpop\t1\tbash", ""
+        merged_panes = _list_all_tmux_panes(run_cmd_fn=_fake_tmux_panes)
+        assert len(merged_panes) == 2, merged_panes
+        assert {p["key"] for p in merged_panes} == {"default:%0", "chief:%0"}, merged_panes
+        tabs_emb = build_tabs_embed(cfg, panes_override=merged_panes)
+        assert "[chief] chief:chief" in tabs_emb["description"] and "assistant:portal" in tabs_emb["description"], tabs_emb
+        assert "chief-popup" not in tabs_emb["description"] and tabs_emb["color"] in cold_colors
+
+        # Negative 32d: empty/unavailable -L chief socket still returns default panes cleanly
+        def _fake_tmux_no_chief(cmd, timeout=2.0):
+            if "-L" in cmd and "chief" in cmd:
+                return 1, "", "no server running"
+            return 0, "%9\tsystem\t1\tshell\t1\tbash", ""
+        only_def = _list_all_tmux_panes(run_cmd_fn=_fake_tmux_no_chief)
+        assert len(only_def) == 1 and only_def[0]["key"] == "default:%9", only_def
+
+        # 32e: history.jsonl rotation (negative below cap, positive >1500 lines & >1MB cap)
+        rot_dir = os.path.join(td, "retention")
+        os.makedirs(rot_dir, mode=0o700, exist_ok=True)
+        hist_small = os.path.join(rot_dir, "history_small.jsonl")
+        with open(hist_small, "w", encoding="utf-8") as hf:
+            for i in range(10):
+                hf.write(json.dumps({"id": str(i), "content": "ok"}) + "\n")
+        assert rotate_history_file(hist_small)["rotated"] is False
+        assert len(open(hist_small, encoding="utf-8").read().splitlines()) == 10
+
+        hist_big = os.path.join(rot_dir, "history_big.jsonl")
+        with open(hist_big, "w", encoding="utf-8") as hf:
+            for i in range(1600):
+                hf.write(json.dumps({"id": str(i), "content": f"msg-{i}"}) + "\n")
+        r_hb = rotate_history_file(hist_big)
+        assert r_hb["rotated"] is True and r_hb["before_lines"] == 1600 and r_hb["after_lines"] == 1000, r_hb
+        kept_ids = [json.loads(ln)["id"] for ln in open(hist_big, encoding="utf-8") if ln.strip()]
+        assert kept_ids[0] == "600" and kept_ids[-1] == "1599" and (os.stat(hist_big).st_mode & 0o777) == 0o600
+
+        # 32f: media/ retention (>14d regular pruned, recent kept, symlink never followed/deleted)
+        m_dir = os.path.join(rot_dir, "media")
+        os.makedirs(m_dir, mode=0o700, exist_ok=True)
+        now_fix = time.time()
+        f_old = os.path.join(m_dir, "old.png")
+        f_new = os.path.join(m_dir, "new.png")
+        f_ext = os.path.join(rot_dir, "outside.png")
+        for fp, mtime in ((f_old, now_fix - 15 * 86400), (f_new, now_fix - 2 * 86400), (f_ext, now_fix - 30 * 86400)):
+            with open(fp, "wb") as mf:
+                mf.write(b"x" * 128)
+            os.utime(fp, (mtime, mtime))
+        f_sym = os.path.join(m_dir, "link_old.png")
+        os.symlink(f_ext, f_sym)
+        r_mp = prune_media_dir(m_dir, max_age_days=14, now_ts=now_fix)
+        assert r_mp["pruned_count"] == 1 and r_mp["kept_count"] == 1 and r_mp["freed_bytes"] == 128, r_mp
+        assert not os.path.exists(f_old) and os.path.isfile(f_new) and os.path.islink(f_sym) and os.path.isfile(f_ext)
+
+        # 32g: inbox.jsonl conservative rotation (negative guards + positive rotate with inode-cursor safety)
+        inb_rot = os.path.join(rot_dir, "inbox.jsonl")
+        cur_rot = os.path.join(rot_dir, "inbox.cursor")
+        big_line = (json.dumps({"id": "1", "ts": "2026-12-20T00:00:00Z", "content": "a" * 2048}) + "\n").encode("utf-8")
+        # Below threshold -> refused
+        with open(inb_rot, "wb") as inf:
+            inf.write(big_line * 5)
+        st_small = os.stat(inb_rot)
+        atomic_write_private(cur_rot, json.dumps({"inode": st_small.st_ino, "offset": st_small.st_size}).encode("utf-8"), mode=0o600)
+        assert rotate_inbox_file(inb_rot, cur_rot)["reason"] == "below_threshold"
+
+        # Above threshold (>1MB)
+        with open(inb_rot, "wb") as inf:
+            inf.write(big_line * 600)
+        st_big = os.stat(inb_rot)
+        assert st_big.st_size > INBOX_ROTATE_BYTES
+        # Negative: unread present (offset < EOF)
+        atomic_write_private(cur_rot, json.dumps({"inode": st_big.st_ino, "offset": len(big_line) * 10}).encode("utf-8"), mode=0o600)
+        assert rotate_inbox_file(inb_rot, cur_rot)["reason"] == "cursor_not_at_eof"
+        # Negative: inode mismatch
+        atomic_write_private(cur_rot, json.dumps({"inode": st_big.st_ino + 999, "offset": st_big.st_size}).encode("utf-8"), mode=0o600)
+        assert rotate_inbox_file(inb_rot, cur_rot)["reason"] == "inode_mismatch"
+        # Negative: missing cursor
+        assert rotate_inbox_file(inb_rot, os.path.join(rot_dir, "no.cursor"))["reason"] == "missing_cursor"
+        # Positive: matched inode + EOF (unread == 0) + size > 1MB -> rotates safely
+        atomic_write_private(cur_rot, json.dumps({"inode": st_big.st_ino, "offset": st_big.st_size}).encode("utf-8"), mode=0o600)
+        r_ir = rotate_inbox_file(inb_rot, cur_rot)
+        assert r_ir["rotated"] is True and r_ir["archive_path"] == f"{inb_rot}.1", r_ir
+        assert os.stat(inb_rot).st_size == 0 and os.stat(inb_rot).st_ino != st_big.st_ino
+        assert (os.stat(inb_rot).st_mode & 0o777) == 0o600 and (os.stat(f"{inb_rot}.1").st_mode & 0o777) == 0o600
+        assert get_inbox_stats(inb_rot, cur_rot)["unread_count"] == 0
+
     print(json.dumps({
         "ok": True,
         "selftest": "PASS",
@@ -9799,6 +10118,7 @@ def cmd_selftest():
             "progress_card_model_visibility_auto_detect_state_preserve_and_sanitization",
             "context_matched_seen_reactions_per_emoji_cleanup_and_long_wait_typing_keepalive",
             "discord_https_keepalive_pool_reuse_stale_retry_and_no_4xx_5xx_retry",
+            "health_timers_isolated_chief_tabs_and_safe_retention_rotation_caps",
         ],
     }, ensure_ascii=False))
     return 0

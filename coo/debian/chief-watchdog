@@ -9,6 +9,8 @@
 #   4. Verifies the pane process tree actually runs chief-guard / agy / agy-safe
 #      (NOT degraded to a dead/empty bash shell).
 #   5. Verifies user-level chief-discord.service is active (unless --skip-discord).
+#   6. Runs chief-discord.py health --json and warns/logs if ack_age_s or inbox lag
+#      exceeds thresholds, or if tmux-ai-engine.py wait-event is missing (unless --skip-discord).
 
 set -uo pipefail
 
@@ -245,6 +247,100 @@ if [[ "$SKIP_DISCORD" -eq 0 && -S "/run/user/$USER_UID/bus" ]]; then
           systemctl --user restart chief-discord.service || log "warning: failed to restart chief-discord.service"
       fi
     fi
+  fi
+fi
+
+# Check 6: Warn/log on chief-discord health thresholds (ack_age_s, inbox lag) or missing wait-event
+if [[ "$SKIP_DISCORD" -eq 0 ]]; then
+  DISCORD_CLI="${CHIEF_WATCHDOG_DISCORD_CLI:-$USER_HOME/.config/debian/chief-discord.py}"
+  ACK_MAX_AGE_S="${CHIEF_WATCHDOG_ACK_MAX_AGE_S:-90}"
+  INBOX_MAX_LAG_S="${CHIEF_WATCHDOG_INBOX_MAX_LAG_S:-180}"
+  WAIT_EVENT_PATTERN="${CHIEF_WATCHDOG_WAIT_EVENT_PATTERN:-tmux-ai-engine.py wait-event}"
+
+  if [[ -f "$DISCORD_CLI" ]]; then
+    health_json="$(run_as_user env XDG_RUNTIME_DIR="/run/user/$USER_UID" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$USER_UID/bus" \
+      python3 "$DISCORD_CLI" health --json 2>/dev/null || true)"
+    if [[ -z "$health_json" ]]; then
+      log "WARNING: chief-discord.py health --json produced no output"
+    else
+      while IFS= read -r wline; do
+        [[ -n "$wline" ]] && log "$wline"
+      done < <(python3 - "$health_json" "$ACK_MAX_AGE_S" "$INBOX_MAX_LAG_S" <<'PY'
+import json, sys
+
+raw = sys.argv[1]
+ack_max = float(sys.argv[2])
+lag_max = float(sys.argv[3])
+try:
+    obj = json.loads(raw)
+except Exception as exc:
+    print(f"WARNING: chief-discord health JSON invalid ({exc})")
+    sys.exit(0)
+if not isinstance(obj, dict):
+    print("WARNING: chief-discord health JSON not an object")
+    sys.exit(0)
+
+ack_age = obj.get("ack_age_s")
+if ack_age is not None:
+    try:
+        if float(ack_age) > ack_max:
+            print(f"WARNING: chief-discord ack_age_s={float(ack_age):.1f}s exceeds threshold {ack_max:.0f}s")
+    except (TypeError, ValueError):
+        pass
+
+inbox = obj.get("inbox") if isinstance(obj.get("inbox"), dict) else {}
+unread = int(inbox.get("unread_count") or 0)
+lag = inbox.get("oldest_unread_age_s")
+if unread > 0 and lag is not None:
+    try:
+        if float(lag) > lag_max:
+            print(f"WARNING: chief-discord inbox lag={float(lag):.1f}s ({unread} unread) exceeds threshold {lag_max:.0f}s")
+    except (TypeError, ValueError):
+        pass
+
+if not obj.get("ok", False):
+    reasons = obj.get("reasons") or []
+    summary = "; ".join(str(r) for r in reasons[:5]) or "unspecified"
+    print(f"WARNING: chief-discord health FAIL ({summary})")
+PY
+)
+    fi
+  fi
+
+  if ! python3 - "$USER_UID" "$WAIT_EVENT_PATTERN" <<'PY'
+import os, sys
+
+uid = int(sys.argv[1])
+pattern = sys.argv[2]
+exclude = {os.getpid(), os.getppid()}
+
+for entry in os.listdir("/proc"):
+    if not entry.isdigit():
+        continue
+    pid = int(entry)
+    if pid in exclude:
+        continue
+    try:
+        st = os.stat(f"/proc/{pid}")
+        if st.st_uid != uid:
+            continue
+        with open(f"/proc/{pid}/cmdline", "rb") as f:
+            raw = f.read()
+        if not raw:
+            continue
+        argv = [p.decode("utf-8", "ignore") for p in raw.split(b"\x00") if p]
+        joined = " ".join(argv)
+        if pattern in joined:
+            # Skip shell wrappers that only carry the pattern in -c or script invocation
+            if os.path.basename(argv[0]) in ("bash", "sh", "zsh") and "-c" in argv:
+                continue
+            sys.exit(0)
+    except OSError:
+        continue
+sys.exit(1)
+PY
+  then
+    log "WARNING: chief wait-event watcher missing (pattern: $WAIT_EVENT_PATTERN)"
   fi
 fi
 

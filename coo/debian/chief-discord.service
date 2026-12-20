@@ -1,5 +1,5 @@
 [Unit]
-Description=Chief Discord Two-Way Bridge (#chief <-> tmux assistant:1.1)
+Description=Chief Discord Two-Way Bridge (#chief <-> inbox.jsonl / tmux -L chief)
 After=network-online.target
 Wants=network-online.target
 

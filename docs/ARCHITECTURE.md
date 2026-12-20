@@ -45,7 +45,7 @@ flowchart TD
 
     subgraph timers["Maintenance & Resilience Timers (systemd --user)"]
         bak["chief-context-backup.timer (15m SQLite online snapshot)"]
-        compact["chief-auto-compact.timer (06:00 Asia/Taipei idle compact)"]
+        compact["chief-auto-compact.timer (every 4h Asia/Taipei idle compact)"]
         mw["agy-model-watch.timer (daily model & release radar)"]
         patrol["tmux-fleet-patrol.timer (fleet health patrol)"]
     end
