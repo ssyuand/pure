@@ -1,0 +1,948 @@
+#!/usr/bin/env python3
+"""pure — Unified control-plane CLI for Pure v2 (Chief, Discord, backups, models, health)."""
+
+from __future__ import annotations
+
+import argparse
+import concurrent.futures
+import datetime as dt
+import json
+import os
+import re
+import shutil
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+from typing import Any
+
+HOME_DIR = Path.home()
+DEBIAN_DIR = HOME_DIR / ".config" / "debian"
+LOCAL_BIN = HOME_DIR / ".local" / "bin"
+PURE_REPO = Path(os.environ.get("PURE_REPO", str(HOME_DIR / "pure")))
+PINNED_CONV_ID_PATH = HOME_DIR / ".local" / "state" / "assistant" / "chief-conversation-id"
+ERRORS_LOG_PATH = HOME_DIR / ".local" / "state" / "tmux-ai" / "errors.log"
+
+# Cold Catppuccin Mocha ANSI truecolor (zero orange)
+RESET = "\033[0m"
+BOLD = "\033[1m"
+DIM = "\033[2m"
+MAUVE = "\033[38;2;203;166;247m"
+LAVENDER = "\033[38;2;180;190;254m"
+SKY = "\033[38;2;137;220;235m"
+BLUE = "\033[38;2;137;180;250m"
+TEAL = "\033[38;2;148;226;213m"
+GREEN = "\033[38;2;166;227;161m"
+YELLOW = "\033[38;2;249;226;175m"
+RED = "\033[38;2;243;139;168m"
+MUTED = "\033[38;2;108;112;134m"
+TEXT = "\033[38;2;205;214;244m"
+
+
+def use_color() -> bool:
+    if os.environ.get("NO_COLOR"):
+        return False
+    return sys.stdout.isatty()
+
+
+def paint(text: str, *codes: str) -> str:
+    if not use_color() or not codes:
+        return text
+    return "".join(codes) + text + RESET
+
+
+def resolve_tool(name: str, *, prefer_debian: bool = False) -> Path | None:
+    """Resolve an executable from installed paths or ~/pure repo."""
+    candidates: list[Path] = []
+    if prefer_debian:
+        candidates.extend([DEBIAN_DIR / name, PURE_REPO / "coo" / "debian" / name, LOCAL_BIN / name])
+    else:
+        candidates.extend([LOCAL_BIN / name, PURE_REPO / "coo" / "bin" / name, DEBIAN_DIR / name])
+    for cand in candidates:
+        if cand.is_file() and os.access(cand, os.X_OK):
+            return cand
+    found = shutil.which(name)
+    return Path(found) if found else None
+
+
+def run_cmd(
+    args: list[str],
+    *,
+    timeout: float = 10.0,
+    env: dict[str, str] | None = None,
+    cwd: Path | None = None,
+) -> tuple[int, str, str]:
+    try:
+        proc = subprocess.run(
+            args,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            env=env,
+            cwd=str(cwd) if cwd else None,
+        )
+        return proc.returncode, proc.stdout, proc.stderr
+    except subprocess.TimeoutExpired:
+        return 124, "", f"timeout after {timeout}s"
+    except FileNotFoundError as exc:
+        return 127, "", str(exc)
+    except OSError as exc:
+        return 1, "", str(exc)
+
+
+def parse_json_output(text: str) -> dict[str, Any] | None:
+    raw = text.strip()
+    if not raw:
+        return None
+    try:
+        val = json.loads(raw)
+        return val if isinstance(val, dict) else None
+    except json.JSONDecodeError:
+        pass
+    for line in reversed(raw.splitlines()):
+        line = line.strip()
+        if line.startswith("{") and line.endswith("}"):
+            try:
+                val = json.loads(line)
+                if isinstance(val, dict):
+                    return val
+            except json.JSONDecodeError:
+                continue
+    return None
+
+
+def mask_conv_id(conv_id: str | None) -> str | None:
+    if not conv_id:
+        return None
+    s = conv_id.strip()
+    if len(s) <= 8:
+        return s
+    return f"{s[:8]}..."
+
+
+def format_age(iso_utc: str | None) -> str:
+    if not iso_utc:
+        return "unknown"
+    try:
+        ts = dt.datetime.fromisoformat(iso_utc.replace("Z", "+00:00"))
+        delta = max(0.0, (dt.datetime.now(dt.timezone.utc) - ts).total_seconds())
+    except ValueError:
+        return "unknown"
+    if delta < 60:
+        return f"{int(delta)}s"
+    if delta < 3600:
+        return f"{int(delta // 60)}m"
+    if delta < 86400:
+        return f"{int(delta // 3600)}h{int((delta % 3600) // 60):02d}m"
+    return f"{int(delta // 86400)}d"
+
+
+def read_pinned_conv_id() -> str | None:
+    if not PINNED_CONV_ID_PATH.is_file():
+        return None
+    try:
+        raw = PINNED_CONV_ID_PATH.read_text(encoding="utf-8").strip()
+        return raw or None
+    except OSError:
+        return None
+
+
+def find_chief_agy_pid(conv_id: str | None) -> tuple[int | None, int | None]:
+    proc_root = Path("/proc")
+    if not proc_root.is_dir():
+        return None, None
+    found_pid: int | None = None
+    for entry in proc_root.iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            raw_cmd = (entry / "cmdline").read_bytes()
+        except OSError:
+            continue
+        argv = [p.decode("utf-8", errors="ignore") for p in raw_cmd.split(b"\x00") if p]
+        if not argv:
+            continue
+        exe_name = Path(argv[0]).name
+        if exe_name != "agy":
+            continue
+        if conv_id and "--conversation" in argv:
+            idx = argv.index("--conversation")
+            if idx + 1 < len(argv) and argv[idx + 1] == conv_id:
+                found_pid = int(entry.name)
+                break
+    oom_adj: int | None = None
+    if found_pid is not None:
+        try:
+            oom_adj = int((proc_root / str(found_pid) / "oom_score_adj").read_text(encoding="utf-8").strip())
+        except (OSError, ValueError):
+            oom_adj = None
+    return found_pid, oom_adj
+
+
+def collect_chief() -> dict[str, Any]:
+    conv_id = read_pinned_conv_id()
+    rc_core, out_core, _ = run_cmd(["systemctl", "is-active", "chief-core.service"], timeout=3)
+    rc_wd, out_wd, _ = run_cmd(["systemctl", "is-active", "chief-watchdog.timer"], timeout=3)
+    pid, oom = find_chief_agy_pid(conv_id)
+
+    portal_status = "absent"
+    rc_tmux, out_tmux, _ = run_cmd(
+        ["tmux", "list-windows", "-t", "assistant", "-F", "#{window_index}|#{window_name}|#{pane_current_command}"],
+        timeout=3,
+    )
+    if rc_tmux == 0:
+        for line in out_tmux.splitlines():
+            parts = line.split("|")
+            if parts and parts[0] == "1":
+                portal_status = f"assistant:1 ({parts[1] if len(parts) > 1 else 'ok'})"
+                break
+
+    return {
+        "service": out_core.strip() or f"rc={rc_core}",
+        "active": rc_core == 0 and out_core.strip() == "active",
+        "agy_pid": pid,
+        "oom_score_adj": oom,
+        "watchdog_timer": out_wd.strip() or f"rc={rc_wd}",
+        "watchdog_active": rc_wd == 0 and out_wd.strip() == "active",
+        "portal": portal_status,
+        "conv_id_short": mask_conv_id(conv_id),
+    }
+
+
+def collect_discord() -> dict[str, Any]:
+    rc_svc, out_svc, _ = run_cmd(["systemctl", "--user", "is-active", "chief-discord.service"], timeout=3)
+    tool = resolve_tool("chief-discord.py", prefer_debian=True)
+    health: dict[str, Any] = {}
+    if tool:
+        rc_h, out_h, _ = run_cmd([str(tool), "health", "--json"], timeout=4)
+        parsed = parse_json_output(out_h)
+        if parsed is not None:
+            health = parsed
+        elif rc_h != 0:
+            health = {"ok": False, "status": "ERROR"}
+    inbox = health.get("inbox") if isinstance(health.get("inbox"), dict) else {}
+    return {
+        "service": out_svc.strip() or f"rc={rc_svc}",
+        "active": rc_svc == 0 and out_svc.strip() == "active",
+        "ok": bool(health.get("ok")),
+        "state": health.get("state") or "UNKNOWN",
+        "heartbeat_ms": health.get("heartbeat_ms"),
+        "unread_count": inbox.get("unread_count", 0),
+        "missed_acks": health.get("missed_acks", 0),
+    }
+
+
+def collect_backup() -> dict[str, Any]:
+    rc_tmr, out_tmr, _ = run_cmd(["systemctl", "--user", "is-active", "chief-context-backup.timer"], timeout=3)
+    tool = resolve_tool("chief-context-backup", prefer_debian=False)
+    status_data: dict[str, Any] = {}
+    if tool:
+        _, out_s, _ = run_cmd([str(tool), "--status"], timeout=4)
+        parsed = parse_json_output(out_s)
+        if parsed is not None:
+            status_data = parsed
+    manifest = status_data.get("manifest") if isinstance(status_data.get("manifest"), dict) else {}
+    last_status = status_data.get("last_status") if isinstance(status_data.get("last_status"), dict) else {}
+    remote = last_status.get("remote") if isinstance(last_status.get("remote"), dict) else {}
+    ts_utc = manifest.get("timestamp_utc")
+    return {
+        "timer": out_tmr.strip() or f"rc={rc_tmr}",
+        "timer_active": rc_tmr == 0 and out_tmr.strip() == "active",
+        "snapshot_id": manifest.get("snapshot_id"),
+        "age": format_age(ts_utc),
+        "timestamp_utc": ts_utc,
+        "integrity_check": manifest.get("integrity_check") or "missing",
+        "snapshot_count": status_data.get("snapshot_count", 0),
+        "remote_status": remote.get("status") or "unknown",
+        "remote_ok": bool(remote.get("ok")),
+    }
+
+
+def collect_models_api(include_quota: bool = False) -> dict[str, Any]:
+    mw_tool = resolve_tool("agy-model-watch", prefer_debian=True)
+    agy_safe = resolve_tool("agy-safe", prefer_debian=True)
+    mw: dict[str, Any] = {}
+    api: dict[str, Any] = {}
+    quota_data: Any = None
+
+    if mw_tool:
+        _, out_mw, _ = run_cmd([str(mw_tool), "--status"], timeout=4)
+        mw = parse_json_output(out_mw) or {}
+
+    if agy_safe:
+        _, out_api, _ = run_cmd([str(agy_safe), "api-usage", "--json"], timeout=4)
+        api = parse_json_output(out_api) or {}
+        if include_quota:
+            rc_q, out_q, err_q = run_cmd([str(agy_safe), "usage", "--json"], timeout=12)
+            parsed_q = parse_json_output(out_q)
+            if parsed_q is not None:
+                quota_data = parsed_q
+            else:
+                quota_data = {
+                    "ok": rc_q == 0,
+                    "raw": (out_q or err_q).strip()[:500],
+                }
+
+    latest_rel = mw.get("releases_latest") if isinstance(mw.get("releases_latest"), dict) else {}
+    tokens_24h = api.get("local_24h_tokens") if isinstance(api.get("local_24h_tokens"), dict) else {}
+    result: dict[str, Any] = {
+        "model_count": mw.get("model_count", 0),
+        "latest_release": latest_rel.get("version"),
+        "latest_release_date": latest_rel.get("date"),
+        "last_checked_at": mw.get("last_checked_at"),
+        "backup_key_configured": bool(api.get("backup_key_configured")),
+        "fallback_attempts": api.get("fallback_attempts", 0),
+        "local_24h_tokens": {
+            "input_tokens": tokens_24h.get("input_tokens", 0),
+            "cache_read_tokens": tokens_24h.get("cache_read_tokens", 0),
+            "output_tokens": tokens_24h.get("output_tokens", 0),
+            "steps": tokens_24h.get("steps", 0),
+        },
+    }
+    if include_quota:
+        result["quota"] = quota_data
+    return result
+
+
+def read_memory_info() -> dict[str, int]:
+    info: dict[str, int] = {}
+    try:
+        for line in Path("/proc/meminfo").read_text(encoding="utf-8").splitlines():
+            parts = line.split()
+            if len(parts) >= 2 and parts[0] in ("MemTotal:", "MemAvailable:"):
+                info[parts[0].rstrip(":")] = int(parts[1]) * 1024
+    except (OSError, ValueError):
+        pass
+    return info
+
+
+def collect_host() -> dict[str, Any]:
+    mem = read_memory_info()
+    disk = shutil.disk_usage("/")
+    engine = resolve_tool("tmux-ai-engine.py", prefer_debian=True)
+    patrol: dict[str, Any] = {"ok": False, "issues": []}
+    if engine:
+        _, out_p, _ = run_cmd([str(engine), "patrol-check", "--no-write"], timeout=5)
+        parsed = parse_json_output(out_p)
+        if parsed is not None:
+            patrol = parsed
+
+    git_head = "unknown"
+    git_dirty = 0
+    if (PURE_REPO / ".git").exists():
+        rc_h, out_h, _ = run_cmd(["git", "-C", str(PURE_REPO), "rev-parse", "--short", "HEAD"], timeout=3)
+        if rc_h == 0:
+            git_head = out_h.strip()
+        rc_s, out_s, _ = run_cmd(["git", "-C", str(PURE_REPO), "status", "--porcelain"], timeout=3)
+        if rc_s == 0:
+            git_dirty = len([ln for ln in out_s.splitlines() if ln.strip()])
+
+    issues = patrol.get("issues") if isinstance(patrol.get("issues"), list) else []
+    return {
+        "ram_total_gib": round(mem.get("MemTotal", 0) / (1024 ** 3), 2),
+        "ram_avail_gib": round(mem.get("MemAvailable", 0) / (1024 ** 3), 2),
+        "disk_total_gib": round(disk.total / (1024 ** 3), 1),
+        "disk_free_gib": round(disk.free / (1024 ** 3), 1),
+        "patrol_ok": bool(patrol.get("ok")),
+        "patrol_issues": len(issues),
+        "git_head": git_head,
+        "git_dirty": git_dirty,
+    }
+
+
+def gather_status(include_quota: bool = False) -> dict[str, Any]:
+    started = time.monotonic()
+    with concurrent.futures.ThreadPoolExecutor(max_workers=5) as ex:
+        f_chief = ex.submit(collect_chief)
+        f_discord = ex.submit(collect_discord)
+        f_backup = ex.submit(collect_backup)
+        f_models = ex.submit(collect_models_api, include_quota)
+        f_host = ex.submit(collect_host)
+        payload = {
+            "timestamp_utc": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "chief": f_chief.result(),
+            "discord": f_discord.result(),
+            "backup": f_backup.result(),
+            "models_api": f_models.result(),
+            "host": f_host.result(),
+        }
+    payload["elapsed_ms"] = int((time.monotonic() - started) * 1000)
+    return payload
+
+
+def badge(ok: bool, label: str = "") -> str:
+    if ok:
+        return paint(f"✓ {label}".strip(), GREEN)
+    return paint(f"✕ {label}".strip(), RED)
+
+
+def fmt_compact(n: int) -> str:
+    if n >= 1_000_000:
+        return f"{n / 1_000_000:.1f}M"
+    if n >= 1_000:
+        return f"{n / 1_000:.1f}K"
+    return str(n)
+
+
+def render_status(data: dict[str, Any]) -> None:
+    c = data["chief"]
+    d = data["discord"]
+    b = data["backup"]
+    m = data["models_api"]
+    h = data["host"]
+    tok = m["local_24h_tokens"]
+
+    rule = paint("─" * 64, MUTED)
+    stamp = f"{data['timestamp_utc']} ({data['elapsed_ms']}ms)"
+    print(f"{paint('◉ PURE v2 CONTROL PLANE', BOLD, MAUVE)}  {paint(stamp, MUTED)}")
+    print(rule)
+
+    c_ok = bool(c["active"] and c["watchdog_active"] and c["oom_score_adj"] == -900)
+    oom_txt = str(c["oom_score_adj"]) if c["oom_score_adj"] is not None else "n/a"
+    pid_txt = str(c["agy_pid"]) if c["agy_pid"] is not None else "n/a"
+    print(
+        f"  {badge(c_ok)} {paint('Chief   ', BOLD, LAVENDER)} "
+        f"svc={c['service']}  pid={pid_txt}  oom={oom_txt}  "
+        f"wd={c['watchdog_timer']}  portal={c['portal']}  conv={c['conv_id_short'] or 'none'}"
+    )
+
+    d_ok = bool(d["active"] and d["ok"] and d["state"] == "READY")
+    hb_txt = f"{d['heartbeat_ms']}ms" if d["heartbeat_ms"] is not None else "n/a"
+    print(
+        f"  {badge(d_ok)} {paint('Discord ', BOLD, SKY)} "
+        f"svc={d['service']}  state={d['state']}  hb={hb_txt}  unread={d['unread_count']}"
+    )
+
+    b_ok = bool(b["timer_active"] and b["integrity_check"] == "ok" and b["remote_ok"])
+    print(
+        f"  {badge(b_ok)} {paint('Backup  ', BOLD, TEAL)} "
+        f"snap={b['snapshot_id'] or 'none'} ({b['age']})  db={b['integrity_check']}  "
+        f"mirror={b['remote_status']}  timer={b['timer']}  kept={b['snapshot_count']}"
+    )
+
+    rel = f"{m['latest_release']} ({m['latest_release_date']})" if m.get("latest_release") else "none"
+    key_txt = "ready" if m["backup_key_configured"] else "missing"
+    print(
+        f"  {badge(m['model_count'] > 0)} {paint('Models  ', BOLD, BLUE)} "
+        f"count={m['model_count']}  latest={rel}  key={key_txt}  "
+        f"24h=in:{fmt_compact(tok['input_tokens'])}/out:{fmt_compact(tok['output_tokens'])}/cache:{fmt_compact(tok['cache_read_tokens'])}"
+    )
+    if "quota" in m:
+        q = m["quota"]
+        q_str = json.dumps(q) if isinstance(q, dict) else str(q)
+        print(f"    {paint('◎ Quota', MUTED)}  {q_str[:160]}")
+
+    h_ok = bool(h["patrol_ok"] and h["patrol_issues"] == 0)
+    dirty_txt = "clean" if h["git_dirty"] == 0 else f"dirty:{h['git_dirty']}"
+    print(
+        f"  {badge(h_ok)} {paint('Host    ', BOLD, TEXT)} "
+        f"ram={h['ram_avail_gib']:.1f}/{h['ram_total_gib']:.1f}G  "
+        f"disk={h['disk_free_gib']:.1f}/{h['disk_total_gib']:.1f}G  "
+        f"patrol={h['patrol_issues']} issues  pure={h['git_head']} ({dirty_txt})"
+    )
+    print(rule)
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    data = gather_status(include_quota=args.quota)
+    if args.json:
+        print(json.dumps(data, indent=2))
+    else:
+        render_status(data)
+    return 0
+
+
+def cmd_doctor(args: argparse.Namespace) -> int:
+    checks: list[tuple[str, list[str], bool]] = []
+    tmux_hub = resolve_tool("tmux-hub", prefer_debian=True)
+    sync_rules = resolve_tool("sync-agent-rules.sh", prefer_debian=True)
+    discord_cli = resolve_tool("chief-discord.py", prefer_debian=True)
+    engine = resolve_tool("tmux-ai-engine.py", prefer_debian=True)
+
+    if tmux_hub:
+        checks.append(("tmux-hub --doctor", [str(tmux_hub), "--doctor", "--fix" if args.fix else "--check"], True))
+    if sync_rules:
+        checks.append(("sync-agent-rules --check", [str(sync_rules), "--check"], True))
+    if discord_cli:
+        checks.append(("chief-discord health", [str(discord_cli), "health", "--json"], True))
+    if engine:
+        checks.append(("patrol-check", [str(engine), "patrol-check", "--no-write"], True))
+
+    print(paint("◉ PURE v2 DOCTOR", BOLD, MAUVE))
+    fails = 0
+    for label, cmd, critical in checks:
+        t0 = time.monotonic()
+        rc, out, err = run_cmd(cmd, timeout=20)
+        ms = int((time.monotonic() - t0) * 1000)
+        ok = rc == 0
+        if label in ("chief-discord health", "patrol-check"):
+            parsed = parse_json_output(out)
+            ok = ok and bool(parsed and parsed.get("ok"))
+        if not ok and critical:
+            fails += 1
+        detail = ""
+        for line in reversed((out or err).splitlines()):
+            if line.strip():
+                detail = line.strip()[:88]
+                break
+        print(f"  {badge(ok)} {label:<26} {paint(f'{ms:>4}ms', MUTED)}  {detail}")
+
+    if fails:
+        print(paint(f"DOCTOR FAIL ({fails} critical failure(s))", BOLD, RED))
+        return 1
+    print(paint(f"DOCTOR PASS ({len(checks)}/{len(checks)} gates ok)", BOLD, GREEN))
+    return 0
+
+
+def discover_shell_scripts(repo: Path) -> list[Path]:
+    found: list[Path] = []
+    for rel in ("launch.sh", ".github/scripts/hygiene-check.sh"):
+        p = repo / rel
+        if p.is_file():
+            found.append(p)
+    for folder in (repo / "coo" / "debian", repo / "coo" / "bin"):
+        if not folder.is_dir():
+            continue
+        for child in sorted(folder.iterdir()):
+            if not child.is_file():
+                continue
+            if child.suffix == ".sh":
+                found.append(child)
+                continue
+            try:
+                first_line = child.read_text(encoding="utf-8", errors="ignore").splitlines()[:1]
+            except OSError:
+                continue
+            if first_line and first_line[0].startswith("#!") and ("bash" in first_line[0] or "sh" in first_line[0]):
+                found.append(child)
+    # Deduplicate preserving order
+    seen: set[Path] = set()
+    uniq: list[Path] = []
+    for p in found:
+        if p not in seen:
+            seen.add(p)
+            uniq.append(p)
+    return uniq
+
+
+def discover_python_scripts(repo: Path) -> list[Path]:
+    found: list[Path] = []
+    for folder in (repo / "coo" / "debian", repo / "coo" / "bin"):
+        if not folder.is_dir():
+            continue
+        for child in sorted(folder.iterdir()):
+            if not child.is_file():
+                continue
+            if child.suffix == ".py":
+                found.append(child)
+                continue
+            try:
+                first_line = child.read_text(encoding="utf-8", errors="ignore").splitlines()[:1]
+            except OSError:
+                continue
+            if first_line and first_line[0].startswith("#!") and "python" in first_line[0]:
+                found.append(child)
+    return found
+
+
+def run_test_suite(*, fast: bool = False, ci: bool = False) -> int:
+    repo = PURE_REPO
+    results: list[tuple[str, str, int, str]] = []  # (name, status, ms, detail)
+
+    def record(name: str, status: str, ms: int, detail: str) -> None:
+        results.append((name, status, ms, detail))
+
+    def exec_step(name: str, cmd: list[str], *, env: dict[str, str] | None = None, timeout: float = 120.0) -> None:
+        t0 = time.monotonic()
+        rc, out, err = run_cmd(cmd, timeout=timeout, env=env, cwd=repo if repo.is_dir() else None)
+        ms = int((time.monotonic() - t0) * 1000)
+        summary_line = ""
+        search_text = out if rc == 0 and out.strip() else (out + "\n" + err)
+        for line in reversed(search_text.splitlines()):
+            s = line.strip()
+            if s and ("SELFTEST PASS" in s or "PASS" in s or "HYGIENE_OK" in s or "ok" == s.lower()):
+                summary_line = s[:72]
+                break
+        if not summary_line:
+            for line in reversed(search_text.splitlines()):
+                s = line.strip()
+                if s:
+                    summary_line = s[:72]
+                    break
+        if rc == 0:
+            record(name, "PASS", ms, summary_line or "ok")
+        else:
+            record(name, "FAIL", ms, summary_line or f"exit {rc}")
+
+    # 1. Python syntax checks
+    py_files = discover_python_scripts(repo)
+    if py_files:
+        exec_step(
+            f"py_compile ({len(py_files)})",
+            [sys.executable, "-m", "py_compile", *[str(p) for p in py_files]],
+            timeout=30,
+        )
+    else:
+        record("py_compile", "SKIP", 0, "repo not found")
+
+    # 2. Shell syntax checks
+    sh_files = discover_shell_scripts(repo)
+    if sh_files:
+        t0 = time.monotonic()
+        bad: list[str] = []
+        for sf in sh_files:
+            rc, _, _ = run_cmd(["bash", "-n", str(sf)], timeout=10)
+            if rc != 0:
+                bad.append(sf.name)
+        ms = int((time.monotonic() - t0) * 1000)
+        if not bad:
+            record(f"bash -n ({len(sh_files)})", "PASS", ms, f"{len(sh_files)} scripts ok")
+        else:
+            record(f"bash -n ({len(sh_files)})", "FAIL", ms, "failed: " + ",".join(bad))
+    else:
+        record("bash -n", "SKIP", 0, "repo not found")
+
+    # 3. Subsystem selftests
+    agy_safe = resolve_tool("agy-safe", prefer_debian=True)
+    if agy_safe:
+        exec_step("agy-safe --selftest", [sys.executable, str(agy_safe), "--selftest"], timeout=60)
+    else:
+        record("agy-safe --selftest", "FAIL", 0, "missing agy-safe")
+
+    mw = resolve_tool("agy-model-watch", prefer_debian=True)
+    if mw:
+        exec_step("agy-model-watch --selftest", [sys.executable, str(mw), "--selftest"], timeout=60)
+    else:
+        record("agy-model-watch --selftest", "FAIL", 0, "missing agy-model-watch")
+
+    bak = resolve_tool("chief-context-backup", prefer_debian=False)
+    if bak:
+        exec_step("chief-context-backup --selftest", [sys.executable, str(bak), "--selftest"], timeout=60)
+    else:
+        record("chief-context-backup --selftest", "FAIL", 0, "missing chief-context-backup")
+
+    discord = resolve_tool("chief-discord.py", prefer_debian=True)
+    if fast:
+        record("chief-discord.py --selftest", "SKIP", 0, "skipped (--fast)")
+    elif discord:
+        with tempfile.TemporaryDirectory(prefix="pure-ci-discord-") as tmp_home:
+            env = dict(os.environ)
+            if ci:
+                env["HOME"] = tmp_home
+            exec_step("chief-discord.py --selftest", [sys.executable, str(discord), "--selftest"], env=env, timeout=180)
+    else:
+        record("chief-discord.py --selftest", "FAIL", 0, "missing chief-discord.py")
+
+    if os.environ.get("PURE_SELFTEST_CHILD") == "1":
+        record("pure --selftest", "SKIP", 0, "child guard")
+    else:
+        child_env = dict(os.environ)
+        child_env["PURE_SELFTEST_CHILD"] = "1"
+        exec_step("pure --selftest", [sys.executable, str(Path(__file__).resolve()), "--selftest"], env=child_env, timeout=60)
+
+    # 4. Public repo hygiene guard
+    hygiene = repo / ".github" / "scripts" / "hygiene-check.sh"
+    if hygiene.is_file():
+        exec_step("hygiene-check.sh", ["bash", str(hygiene)], timeout=30)
+    else:
+        record("hygiene-check.sh", "SKIP" if ci else "FAIL", 0, "hygiene-check.sh missing")
+
+    print(paint(f"◉ PURE v2 TEST SUITE (fast={fast} ci={ci})", BOLD, MAUVE))
+    print(paint("─" * 78, MUTED))
+    passed = failed = skipped = 0
+    for name, status, ms, detail in results:
+        if status == "PASS":
+            passed += 1
+            tag = paint("✓ PASS", GREEN)
+        elif status == "SKIP":
+            skipped += 1
+            tag = paint("○ SKIP", YELLOW)
+        else:
+            failed += 1
+            tag = paint("✕ FAIL", RED)
+        print(f"  {tag}  {name:<32} {paint(f'{ms:>5}ms', MUTED)}  {detail}")
+    print(paint("─" * 78, MUTED))
+    summary = f"SUMMARY pass={passed} fail={failed} skip={skipped} total={len(results)}"
+    print(paint(summary, BOLD, RED if failed else GREEN))
+    return 1 if failed else 0
+
+
+def cmd_test(args: argparse.Namespace) -> int:
+    return run_test_suite(fast=args.fast, ci=args.ci)
+
+
+def cmd_chief(args: argparse.Namespace) -> int:
+    action = args.chief_action
+    if action == "attach":
+        chief_bin = resolve_tool("chief", prefer_debian=False)
+        if not chief_bin:
+            print("ERROR: chief launcher not found", file=sys.stderr)
+            return 1
+        exec_args = [str(chief_bin)] + (["--direct"] if args.direct else [])
+        os.execv(str(chief_bin), exec_args)
+    if action == "status":
+        data = {
+            "chief": collect_chief(),
+            "backup": collect_backup(),
+        }
+        print(json.dumps(data, indent=2))
+        return 0
+    if action == "logs":
+        rc, out, err = run_cmd(
+            ["journalctl", "-u", "chief-core.service", "-n", str(args.tail), "--no-pager"],
+            timeout=10,
+        )
+        if out:
+            print(out, end="")
+        if err:
+            print(err, end="", file=sys.stderr)
+        return rc
+    if action == "backup":
+        bak = resolve_tool("chief-context-backup", prefer_debian=False)
+        if not bak:
+            print("ERROR: chief-context-backup not found", file=sys.stderr)
+            return 1
+        cmd = [str(bak)]
+        if args.no_remote:
+            cmd.append("--no-remote")
+        if args.remote:
+            cmd.extend(["--remote", args.remote])
+        if args.dest:
+            cmd.extend(["--dest", args.dest])
+        return subprocess.run(cmd).returncode
+    if action == "restore":
+        if not args.snapshot:
+            print("ERROR: pure chief restore requires <snapshot_id|latest>", file=sys.stderr)
+            return 2
+        bak = resolve_tool("chief-context-backup", prefer_debian=False)
+        if not bak:
+            print("ERROR: chief-context-backup not found", file=sys.stderr)
+            return 1
+        cmd = [str(bak), "--restore", args.snapshot]
+        if args.dest:
+            cmd.extend(["--dest", args.dest])
+        if args.target_root:
+            cmd.extend(["--target-root", args.target_root])
+        if args.dry_run:
+            cmd.append("--dry-run")
+        return subprocess.run(cmd).returncode
+    if action == "restart":
+        if not args.yes:
+            print(
+                "REFUSED: 'pure chief restart' interrupts the live Chief supervisor. "
+                "Re-run with --yes to confirm.",
+                file=sys.stderr,
+            )
+            return 2
+        return subprocess.run(["sudo", "systemctl", "restart", "chief-core.service"]).returncode
+    print(f"ERROR: unknown chief action: {action}", file=sys.stderr)
+    return 2
+
+
+def cmd_models(args: argparse.Namespace) -> int:
+    mw = resolve_tool("agy-model-watch", prefer_debian=True)
+    if not mw:
+        print("ERROR: agy-model-watch not found", file=sys.stderr)
+        return 1
+    action = args.models_action
+    if action == "status":
+        return subprocess.run([str(mw), "--status"]).returncode
+    if action == "check":
+        return subprocess.run([str(mw), "--check"]).returncode
+    if action == "list":
+        rc, out, err = run_cmd([str(mw), "--status"], timeout=5)
+        if rc != 0:
+            if err:
+                print(err, end="", file=sys.stderr)
+            return rc
+        data = parse_json_output(out) or {}
+        models = data.get("models") if isinstance(data.get("models"), list) else []
+        for name in models:
+            print(name)
+        return 0
+    print(f"ERROR: unknown models action: {action}", file=sys.stderr)
+    return 2
+
+
+def cmd_logs(args: argparse.Namespace) -> int:
+    engine = resolve_tool("tmux-ai-engine.py", prefer_debian=True)
+    if not engine:
+        print("ERROR: tmux-ai-engine.py not found", file=sys.stderr)
+        return 1
+    if args.clear_stale:
+        return subprocess.run([str(engine), "errors-clear"]).returncode
+    if args.rotate:
+        return subprocess.run([str(engine), "errors-rotate"]).returncode
+    rc, out, err = run_cmd([str(engine), "errors"], timeout=5)
+    if out:
+        lines = out.splitlines()
+        tail_n = max(1, args.tail)
+        print("\n".join(lines[-tail_n:]))
+    if err:
+        print(err, end="", file=sys.stderr)
+    return rc
+
+
+def run_selftest() -> int:
+    self_path = str(Path(__file__).resolve())
+    child_env = dict(os.environ)
+    child_env["PURE_SELFTEST_CHILD"] = "1"
+
+    # Positive 1: status --json returns valid JSON with all 5 sections
+    rc, out, err = run_cmd([sys.executable, self_path, "status", "--json"], timeout=15, env=child_env)
+    assert rc == 0, f"status --json failed: rc={rc} err={err}"
+    status_obj = json.loads(out)
+    for key in ("chief", "discord", "backup", "models_api", "host"):
+        assert key in status_obj, f"Missing section {key} in status --json"
+
+    # Positive 2: ANSI palette contains zero orange (#fab387)
+    src_text = Path(__file__).read_text(encoding="utf-8")
+    forbidden_orange = "250;179;" + "135"
+    assert forbidden_orange not in src_text, "Orange ANSI code forbidden"
+
+    # Negative 1: invalid subcommand exits non-zero
+    rc_bad, _, _ = run_cmd([sys.executable, self_path, "nonexistent-cmd"], timeout=5, env=child_env)
+    assert rc_bad != 0, "Invalid subcommand must exit non-zero"
+
+    # Negative 2: pure chief restart without --yes MUST be refused
+    rc_rst, _, err_rst = run_cmd([sys.executable, self_path, "chief", "restart"], timeout=5, env=child_env)
+    assert rc_rst != 0 and "REFUSED" in err_rst, f"restart without --yes was not refused: rc={rc_rst} err={err_rst}"
+
+    # Positive 3 + Negative 3: pure chief restore --dry-run against temp backup
+    bak_tool = resolve_tool("chief-context-backup", prefer_debian=False)
+    assert bak_tool is not None, "chief-context-backup missing"
+    with tempfile.TemporaryDirectory(prefix="pure-cli-selftest-") as tmp:
+        root = Path(tmp)
+        dest = root / "backups"
+        snap_dir = dest / "snapshots" / "20261220-120000"
+        (snap_dir / "db").mkdir(parents=True)
+        db_file = snap_dir / "db" / "selftest-conv.db"
+        conn = sqlite3.connect(str(db_file))
+        conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)")
+        conn.execute("INSERT INTO t (v) VALUES ('ok')")
+        conn.commit()
+        conn.close()
+        (snap_dir / "manifest.json").write_text(
+            json.dumps({"snapshot_id": "20261220-120000", "conv_id": "selftest-conv"}),
+            encoding="utf-8",
+        )
+        os.symlink("snapshots/20261220-120000", dest / "latest")
+
+        target_root = root / "target"
+        rc_dry, out_dry, err_dry = run_cmd(
+            [
+                sys.executable,
+                self_path,
+                "chief",
+                "restore",
+                "latest",
+                "--dest",
+                str(dest),
+                "--target-root",
+                str(target_root),
+                "--dry-run",
+            ],
+            timeout=10,
+            env=child_env,
+        )
+        assert rc_dry == 0, f"restore --dry-run failed: rc={rc_dry} err={err_dry}"
+        dry_obj = json.loads(out_dry)
+        assert dry_obj["ok"] is True and dry_obj["dry_run"] is True
+        assert not target_root.exists()
+
+        # Corrupt snapshot must fail via pure chief restore
+        bad_snap = dest / "snapshots" / "20261219-010101"
+        (bad_snap / "db").mkdir(parents=True)
+        (bad_snap / "db" / "selftest-conv.db").write_bytes(b"corrupt" * 300)
+        rc_corrupt, _, _ = run_cmd(
+            [
+                sys.executable,
+                self_path,
+                "chief",
+                "restore",
+                "20261219-010101",
+                "--dest",
+                str(dest),
+                "--target-root",
+                str(target_root),
+                "--dry-run",
+            ],
+            timeout=10,
+            env=child_env,
+        )
+        assert rc_corrupt != 0, "Corrupt snapshot restore must fail"
+
+    # Positive 4: --ci --fast mode passes
+    rc_ci, out_ci, err_ci = run_cmd([sys.executable, self_path, "test", "--ci", "--fast"], timeout=90, env=child_env)
+    assert rc_ci == 0, f"pure test --ci --fast failed:\n{out_ci}\n{err_ci}"
+
+    print("SELFTEST PASS: positive (status --json, zero-orange palette, restore --dry-run, test --ci --fast) + negative (invalid cmd, restart guard, corrupt restore)")
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="pure", description="Unified control-plane CLI for Pure v2.")
+    parser.add_argument("--selftest", action="store_true", help="Run built-in positive and negative self-tests.")
+    sub = parser.add_subparsers(dest="command")
+
+    p_status = sub.add_parser("status", help="Show single-screen Pure v2 system cockpit.")
+    p_status.add_argument("--json", action="store_true", help="Output strict JSON.")
+    p_status.add_argument("--quota", action="store_true", help="Include subscription quota query.")
+
+    p_doctor = sub.add_parser("doctor", help="Run system health & alignment gates.")
+    p_doctor.add_argument("--fix", action="store_true", help="Auto-fix repairable tmux-hub issues.")
+
+    p_test = sub.add_parser("test", help="Run unified selftest, syntax, and hygiene suite.")
+    p_test.add_argument("--fast", action="store_true", help="Skip slower Discord selftest.")
+    p_test.add_argument("--ci", action="store_true", help="CI-friendly hermetic mode.")
+
+    p_chief = sub.add_parser("chief", help="Manage Chief of Staff supervisor & backups.")
+    p_chief.add_argument("chief_action", choices=["attach", "status", "logs", "backup", "restore", "restart"])
+    p_chief.add_argument("snapshot", nargs="?", help="Snapshot ID or 'latest' (for restore).")
+    p_chief.add_argument("--direct", action="store_true", help="Attach directly to isolated -L chief server.")
+    p_chief.add_argument("--tail", type=int, default=40, help="Log lines to show (default: 40).")
+    p_chief.add_argument("--no-remote", action="store_true", help="Skip remote mirror (for backup).")
+    p_chief.add_argument("--remote", help="Override remote rsync destination (for backup).")
+    p_chief.add_argument("--dest", help="Override local backup directory.")
+    p_chief.add_argument("--target-root", help="Alternate restore target root.")
+    p_chief.add_argument("--dry-run", action="store_true", help="Validate restore without writing.")
+    p_chief.add_argument("--yes", action="store_true", help="Confirm destructive restart.")
+
+    p_models = sub.add_parser("models", help="Inspect Antigravity model baseline & radar.")
+    p_models.add_argument("models_action", choices=["status", "check", "list"])
+
+    p_logs = sub.add_parser("logs", help="View, rotate, or clear stale errors.log.")
+    p_logs.add_argument("--clear-stale", action="store_true", help="Clear stale errors.log.")
+    p_logs.add_argument("--rotate", action="store_true", help="Rotate errors.log if oversized.")
+    p_logs.add_argument("--tail", type=int, default=40, help="Number of lines to show (default: 40).")
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv if argv is not None else sys.argv[1:])
+    if args.selftest:
+        return run_selftest()
+    if args.command is None:
+        return cmd_status(argparse.Namespace(json=False, quota=False))
+    if args.command == "status":
+        return cmd_status(args)
+    if args.command == "doctor":
+        return cmd_doctor(args)
+    if args.command == "test":
+        return cmd_test(args)
+    if args.command == "chief":
+        return cmd_chief(args)
+    if args.command == "models":
+        return cmd_models(args)
+    if args.command == "logs":
+        return cmd_logs(args)
+    parser.print_help()
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

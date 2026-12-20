@@ -22,6 +22,7 @@ Environment=TMUX_TMPDIR=/tmp
 Environment=PATH=__HOME__/.local/bin:__HOME__/.config/debian:/usr/local/bin:/usr/bin:/bin
 Environment=CHIEF_GUARD_IMMORTAL=1
 Environment=CHIEF_GUARD_NO_SHELL=1
+Environment=CHIEF_CORE_AUTO_ARM=1
 ExecStart=__HOME__/.config/debian/chief-core
 StandardOutput=journal
 StandardError=journal

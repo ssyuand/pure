@@ -20,16 +20,26 @@ WORK_DIR="${CHIEF_CORE_WORKDIR:-$HOME/hermes}"
 POLL_INTERVAL="${CHIEF_CORE_POLL_INTERVAL:-2}"
 CUSTOM_CMD=""
 ERR_LOG="${CHIEF_CORE_ERROR_LOG:-$HOME/.local/state/tmux-ai/errors.log}"
+AUTO_ARM="${CHIEF_CORE_AUTO_ARM:-}"
+READY_REGEX="${CHIEF_CORE_READY_REGEX:-for shortcuts}"
+ARM_TIMEOUT="${CHIEF_CORE_ARM_TIMEOUT:-90}"
+ARM_WAIT_EVENT_PATTERN="${CHIEF_CORE_WAIT_EVENT_PATTERN:-tmux-ai-engine\\.py wait-event}"
+DEFAULT_ARM_PROMPT="Auto-arm after boot/resurrection: immediately arm your background Discord hook via ~/.config/debian/tmux-ai-engine.py wait-event, check ~/.config/debian/chief-discord.py inbox for any unread messages, process them if present, and stay silent if the inbox is empty."
+ARM_PROMPT="${CHIEF_CORE_ARM_PROMPT:-$DEFAULT_ARM_PROMPT}"
 
 usage() {
   cat <<'EOF'
 Usage: chief-core [OPTIONS]
-  --socket NAME       Isolated tmux socket name (default: chief)
-  --session NAME      Isolated tmux session name (default: chief)
-  --tmux-conf PATH    tmux config path (default: ~/.config/debian/chief-tmux.conf)
-  --workdir DIR       Working directory for Chief pane (default: ~/hermes or ~)
-  --cmd COMMAND       Override pane command (for isolated selftests)
-  -h, --help          Show this help
+  --socket NAME         Isolated tmux socket name (default: chief)
+  --session NAME        Isolated tmux session name (default: chief)
+  --tmux-conf PATH      tmux config path (default: ~/.config/debian/chief-tmux.conf)
+  --workdir DIR         Working directory for Chief pane (default: ~/hermes or ~)
+  --cmd COMMAND         Override pane command (for isolated selftests)
+  --auto-arm            Enable one-shot post-boot Discord hook auto-arm
+  --no-auto-arm         Disable post-boot Discord hook auto-arm
+  --ready-regex REGEX   Pane readiness regex (default: "for shortcuts")
+  --arm-timeout SEC     Auto-arm poll timeout in seconds (default: 90)
+  -h, --help            Show this help
 EOF
 }
 
@@ -80,6 +90,32 @@ while [[ $# -gt 0 ]]; do
       CUSTOM_CMD="${1#*=}"
       shift
       ;;
+    --auto-arm)
+      AUTO_ARM="1"
+      shift
+      ;;
+    --no-auto-arm)
+      AUTO_ARM="0"
+      shift
+      ;;
+    --ready-regex)
+      [[ $# -ge 2 ]] || { echo "[chief-core] --ready-regex requires a value" >&2; exit 2; }
+      READY_REGEX="$2"
+      shift 2
+      ;;
+    --ready-regex=*)
+      READY_REGEX="${1#*=}"
+      shift
+      ;;
+    --arm-timeout)
+      [[ $# -ge 2 ]] || { echo "[chief-core] --arm-timeout requires a value" >&2; exit 2; }
+      ARM_TIMEOUT="$2"
+      shift 2
+      ;;
+    --arm-timeout=*)
+      ARM_TIMEOUT="${1#*=}"
+      shift
+      ;;
     -h|--help)
       usage
       exit 0
@@ -94,7 +130,17 @@ done
 
 [[ -n "$SOCK" ]] || { echo "[chief-core] --socket cannot be empty" >&2; exit 2; }
 [[ -n "$SESS" ]] || { echo "[chief-core] --session cannot be empty" >&2; exit 2; }
+[[ "$ARM_TIMEOUT" =~ ^[0-9]+$ && "$ARM_TIMEOUT" -ge 1 ]] || { echo "[chief-core] --arm-timeout must be a positive integer" >&2; exit 2; }
 [[ -d "$WORK_DIR" ]] || WORK_DIR="$HOME"
+
+if [[ -z "$AUTO_ARM" ]]; then
+  if [[ -n "$CUSTOM_CMD" ]]; then
+    AUTO_ARM="0"
+  else
+    AUTO_ARM="1"
+  fi
+fi
+[[ "$AUTO_ARM" == "0" || "$AUTO_ARM" == "1" ]] || { echo "[chief-core] CHIEF_CORE_AUTO_ARM must be 0 or 1" >&2; exit 2; }
 
 log_info() {
   printf '%s [chief-core] %s\n' "$(date -u +'%Y-%m-%dT%H:%M:%SZ')" "$*"
@@ -168,19 +214,68 @@ tmux -L "$SOCK" set-option -g remain-on-exit off 2>/dev/null || true
 tmux -L "$SOCK" set-option -t "=$SESS" remain-on-exit off 2>/dev/null || true
 
 init_pane="$(tmux -L "$SOCK" list-panes -t "=$SESS" -F '#{pane_id}|#{pane_pid}' 2>/dev/null | head -n 1 || true)"
-log_info "supervising isolated Chief (socket=$SOCK session=$SESS pane=${init_pane:-unknown})"
+log_info "supervising isolated Chief (socket=$SOCK session=$SESS pane=${init_pane:-unknown} auto_arm=$AUTO_ARM)"
 
 STOP_REQUESTED=0
 SLEEP_PID=""
+ARM_PID=""
 
-on_stop() {
-  STOP_REQUESTED=1
+cleanup_children() {
   if [[ -n "${SLEEP_PID:-}" ]]; then
     kill "$SLEEP_PID" 2>/dev/null || true
   fi
+  if [[ -n "${ARM_PID:-}" ]]; then
+    kill "$ARM_PID" 2>/dev/null || true
+    wait "$ARM_PID" 2>/dev/null || true
+    ARM_PID=""
+  fi
+}
+
+on_stop() {
+  STOP_REQUESTED=1
+  cleanup_children
 }
 
 trap on_stop TERM INT
+trap cleanup_children EXIT
+
+auto_arm_helper() {
+  local elapsed=0
+  local target_pane=""
+  local pane_text=""
+  while [[ "$elapsed" -lt "$ARM_TIMEOUT" ]]; do
+    if ! tmux -L "$SOCK" has-session -t "=$SESS" 2>/dev/null; then
+      return 0
+    fi
+    target_pane="$(tmux -L "$SOCK" list-panes -t "=$SESS" -F '#{pane_id}' 2>/dev/null | head -n 1 || true)"
+    if [[ -n "$target_pane" ]]; then
+      pane_text="$(tmux -L "$SOCK" capture-pane -p -t "$target_pane" 2>/dev/null || true)"
+      if [[ -n "$pane_text" ]] && printf '%s\n' "$pane_text" | grep -qE -- "$READY_REGEX"; then
+        if [[ -n "$ARM_WAIT_EVENT_PATTERN" ]] && pgrep -f -- "$ARM_WAIT_EVENT_PATTERN" >/dev/null 2>&1; then
+          log_info "auto-arm skipped: wait-event already running (socket=$SOCK session=$SESS pane=$target_pane)"
+          return 0
+        fi
+        if tmux -L "$SOCK" send-keys -t "$target_pane" -l -- "$ARM_PROMPT" 2>/dev/null; then
+          sleep 0.2
+          tmux -L "$SOCK" send-keys -t "$target_pane" Enter 2>/dev/null || true
+          log_info "auto-arm prompt sent (socket=$SOCK session=$SESS pane=$target_pane elapsed=${elapsed}s)"
+        else
+          log_info "auto-arm warning: failed to send prompt (socket=$SOCK session=$SESS pane=$target_pane)"
+        fi
+        return 0
+      fi
+    fi
+    sleep 1
+    elapsed=$((elapsed + 1))
+  done
+  log_info "auto-arm timed out after ${ARM_TIMEOUT}s (socket=$SOCK session=$SESS)"
+  return 0
+}
+
+if [[ "$AUTO_ARM" == "1" ]]; then
+  auto_arm_helper &
+  ARM_PID=$!
+fi
 
 while true; do
   if [[ "$STOP_REQUESTED" -eq 1 ]]; then

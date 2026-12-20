@@ -1983,6 +1983,40 @@ if os.path.isfile(mw_svc) and os.path.isfile(mw_tmr):
 else:
     results.append(("Models", "FAIL", "model-watch timer", "unit file(s) missing"))
 
+# 9. Unified Pure control-plane CLI & context backup
+pure_bin = os.path.join(home, ".local/bin/pure")
+if os.access(pure_bin, os.X_OK):
+    try:
+        import ast
+        with open(pure_bin, "r", encoding="utf-8") as f:
+            ast.parse(f.read(), filename=pure_bin)
+        results.append(("Pure", "PASS", "pure CLI", "executable + syntax ok"))
+    except Exception as exc:
+        results.append(("Pure", "FAIL", "pure CLI", f"syntax error: {str(exc)[:36]}"))
+else:
+    results.append(("Pure", "FAIL", "pure CLI", "missing or not executable"))
+
+cbak_bin = os.path.join(home, ".local/bin/chief-context-backup")
+cbak_svc = os.path.join(home, ".config/systemd/user/chief-context-backup.service")
+cbak_tmr = os.path.join(home, ".config/systemd/user/chief-context-backup.timer")
+if os.access(cbak_bin, os.X_OK) and os.path.isfile(cbak_svc) and os.path.isfile(cbak_tmr):
+    try:
+        import ast
+        with open(cbak_bin, "r", encoding="utf-8") as f:
+            ast.parse(f.read(), filename=cbak_bin)
+        if shutil.which("systemctl"):
+            rc_cbt, out_cbt = run_out(["systemctl", "--user", "is-enabled", "chief-context-backup.timer"])
+            if rc_cbt == 0 and out_cbt.strip() == "enabled":
+                results.append(("Backup", "PASS", "chief-context-backup", "executable + timer enabled"))
+            else:
+                results.append(("Backup", "FAIL", "chief-context-backup", f"timer={out_cbt.strip() or f'rc={rc_cbt}'}"))
+        else:
+            results.append(("Backup", "WARN", "chief-context-backup", "executable + units (no systemctl)"))
+    except Exception as exc:
+        results.append(("Backup", "FAIL", "chief-context-backup", f"syntax error: {str(exc)[:36]}"))
+else:
+    results.append(("Backup", "FAIL", "chief-context-backup", "missing binary or unit file(s)"))
+
 fails = sum(1 for _, lv, _, _ in results if lv == "FAIL")
 warns = sum(1 for _, lv, _, _ in results if lv == "WARN")
 passes = sum(1 for _, lv, _, _ in results if lv == "PASS")

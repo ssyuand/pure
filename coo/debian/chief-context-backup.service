@@ -1,0 +1,10 @@
+[Unit]
+Description=Chief live conversation context backup (SQLite online + brain + assistant + optional remote mirror)
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/chief-context-backup
+Nice=15
+IOSchedulingClass=idle
+NoNewPrivileges=yes
+TimeoutStartSec=180

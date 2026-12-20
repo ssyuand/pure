@@ -1,0 +1,1114 @@
+#!/usr/bin/env python3
+"""Zero-corruption rotating backup & verified restore for Chief's conversation context."""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import fcntl
+import hashlib
+import json
+import os
+import posixpath
+import re
+import shlex
+import shutil
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+from typing import Any
+
+HOME_DIR = Path.home()
+PINNED_CONV_ID_PATH = HOME_DIR / ".local" / "state" / "assistant" / "chief-conversation-id"
+ANTIGRAVITY_DIR = HOME_DIR / ".gemini" / "antigravity-cli"
+ASSISTANT_STATE_DIR = HOME_DIR / ".local" / "state" / "assistant"
+DEFAULT_DEST_DIR = HOME_DIR / "backups" / "chief-context"
+DEFAULT_REMOTE_CONFIG_PATH = HOME_DIR / ".config" / "pure" / "backup-remote"
+DEFAULT_REMOTE_DIR = "backups/chief-context/latest"
+
+RETAIN_RECENT_COUNT = 32
+RETAIN_DAILY_DAYS = 14
+REMOTE_TIMEOUT_SEC = 30
+SNAPSHOT_RE = re.compile(r"^(\d{8})-(\d{6})(?:-(\d+))?$")
+SAFE_CONV_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+SAFE_REMOTE_HOST_RE = re.compile(r"^[A-Za-z0-9._-]+(?:@[A-Za-z0-9._-]+)?$")
+SAFE_REMOTE_PATH_RE = re.compile(r"^[A-Za-z0-9._/-]+$")
+
+
+class BackupError(RuntimeError):
+    """Raised when local backup, config validation, or restore verification fails."""
+
+
+def log(msg: str) -> None:
+    now = dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    print(f"[{now}] {msg}", flush=True)
+
+
+def validate_conv_id(conv_id: str) -> str:
+    conv_id = conv_id.strip()
+    if not conv_id or ".." in conv_id or not SAFE_CONV_ID_RE.match(conv_id):
+        raise BackupError(f"Invalid conversation ID: {conv_id!r}")
+    return conv_id
+
+
+def resolve_conv_id(
+    cli_conv_id: str | None,
+    *,
+    pinned_path: Path = PINNED_CONV_ID_PATH,
+) -> str:
+    if cli_conv_id is not None:
+        return validate_conv_id(cli_conv_id)
+    env_conv_id = os.environ.get("CHIEF_CONV_ID", "").strip()
+    if env_conv_id:
+        return validate_conv_id(env_conv_id)
+    if pinned_path.is_file():
+        raw = pinned_path.read_text(encoding="utf-8").strip()
+        if raw:
+            return validate_conv_id(raw)
+    raise BackupError(
+        f"No conversation ID configured; pass --conv-id, set CHIEF_CONV_ID, "
+        f"or write {pinned_path}"
+    )
+
+
+def parse_remote_spec(spec: str) -> tuple[str, str]:
+    raw = spec.strip()
+    if not raw:
+        raise BackupError("Remote backup destination cannot be empty")
+    if any(ch in raw for ch in ("\n", "\r", "\x00")):
+        raise BackupError(f"Invalid control character in remote destination: {raw!r}")
+    if ":" in raw:
+        host, remote_path = raw.split(":", 1)
+    else:
+        host, remote_path = raw, DEFAULT_REMOTE_DIR
+    host = host.strip()
+    if not host or host.startswith("-") or not SAFE_REMOTE_HOST_RE.match(host):
+        raise BackupError(f"Invalid remote host target: {host!r}")
+    remote_path = remote_path.strip()
+    if remote_path.startswith("~/"):
+        remote_path = remote_path[2:]
+    elif remote_path == "~":
+        remote_path = ""
+    remote_path = remote_path.rstrip("/")
+    if not remote_path:
+        remote_path = DEFAULT_REMOTE_DIR
+    if remote_path.startswith("/") or ".." in remote_path.split("/"):
+        raise BackupError(f"Remote path must be relative to remote home without '..': {remote_path!r}")
+    norm_path = posixpath.normpath(remote_path)
+    if norm_path in ("", ".") or norm_path.startswith("/") or ".." in norm_path.split("/"):
+        raise BackupError(f"Invalid normalized remote path: {remote_path!r}")
+    if not SAFE_REMOTE_PATH_RE.match(norm_path):
+        raise BackupError(f"Unsafe characters in remote path: {norm_path!r}")
+    return host, norm_path
+
+
+def load_remote_config_file(path: Path) -> str | None:
+    if not path.exists() and not path.is_symlink():
+        return None
+    if path.is_symlink():
+        raise BackupError(f"Refusing symlink remote config: {path}")
+    st = path.lstat()
+    if not path.is_file():
+        raise BackupError(f"Remote config is not a regular file: {path}")
+    mode = st.st_mode & 0o777
+    if mode != 0o600:
+        raise BackupError(
+            f"Remote config {path} must have mode 0600 (got {oct(mode)})"
+        )
+    for line in path.read_text(encoding="utf-8").splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        return stripped
+    return None
+
+
+def resolve_remote_target(
+    cli_remote: str | None = None,
+    *,
+    config_path: Path = DEFAULT_REMOTE_CONFIG_PATH,
+    enable_remote: bool = True,
+) -> tuple[str, str] | None:
+    if not enable_remote:
+        return None
+    if cli_remote is not None:
+        return parse_remote_spec(cli_remote)
+    env_remote = os.environ.get("CHIEF_BACKUP_REMOTE", "").strip()
+    if env_remote:
+        return parse_remote_spec(env_remote)
+    file_spec = load_remote_config_file(config_path)
+    if file_spec is None:
+        return None
+    return parse_remote_spec(file_spec)
+
+
+def ensure_private_dir(path: Path) -> None:
+    path.mkdir(parents=True, exist_ok=True)
+    os.chmod(path, 0o700)
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def count_lines(path: Path) -> int:
+    if not path.is_file():
+        return 0
+    count = 0
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            count += chunk.count(b"\n")
+    return count
+
+
+def dir_stats(path: Path) -> tuple[int, int]:
+    if not path.exists():
+        return (0, 0)
+    files = 0
+    total_bytes = 0
+    for root, _, filenames in os.walk(path):
+        for name in filenames:
+            fp = Path(root) / name
+            if fp.is_file() and not fp.is_symlink():
+                files += 1
+                total_bytes += fp.stat().st_size
+    return (files, total_bytes)
+
+
+def check_sqlite_integrity(db_path: Path) -> str:
+    if not db_path.is_file():
+        raise BackupError(f"SQLite DB missing: {db_path}")
+    # immutable=1 prevents SQLite from creating stray -wal/-shm sidecars when verifying static copies.
+    uri = f"{db_path.resolve().as_uri()}?mode=ro&immutable=1"
+    try:
+        conn = sqlite3.connect(uri, uri=True, timeout=10.0)
+        try:
+            rows = conn.execute("PRAGMA integrity_check").fetchall()
+        finally:
+            conn.close()
+    except sqlite3.DatabaseError as exc:
+        raise BackupError(f"PRAGMA integrity_check error for {db_path}: {exc}") from exc
+    values = [r[0] for r in rows]
+    if values != ["ok"]:
+        raise BackupError(f"PRAGMA integrity_check failed for {db_path}: {values!r}")
+    return "ok"
+
+
+def backup_sqlite_online(src_db: Path, dst_db: Path) -> dict[str, Any]:
+    if not src_db.is_file():
+        raise BackupError(f"Source SQLite DB not found: {src_db}")
+    ensure_private_dir(dst_db.parent)
+    src_uri = f"{src_db.resolve().as_uri()}?mode=ro"
+    src_conn = sqlite3.connect(src_uri, uri=True, timeout=15.0)
+    dst_conn = sqlite3.connect(str(dst_db), timeout=15.0)
+    try:
+        src_conn.backup(dst_conn, pages=256, sleep=0.01)
+        dst_conn.commit()
+    finally:
+        dst_conn.close()
+        src_conn.close()
+    os.chmod(dst_db, 0o600)
+    integrity = check_sqlite_integrity(dst_db)
+    return {
+        "file": dst_db.name,
+        "size_bytes": dst_db.stat().st_size,
+        "sha256": sha256_file(dst_db),
+        "integrity_check": integrity,
+    }
+
+
+def rsync_tree(src_dir: Path, dst_dir: Path, link_dest_dir: Path | None = None) -> None:
+    ensure_private_dir(dst_dir)
+    if not src_dir.is_dir():
+        return
+    cmd = ["rsync", "-a", "--delete"]
+    if link_dest_dir is not None and link_dest_dir.is_dir():
+        cmd.extend(["--link-dest", str(link_dest_dir.resolve())])
+    cmd.extend([f"{src_dir}/", f"{dst_dir}/"])
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+    if proc.returncode != 0:
+        raise BackupError(
+            f"rsync failed ({proc.returncode}) for {src_dir}: {proc.stderr.strip()}"
+        )
+
+
+def parse_snapshot_dt(name: str) -> dt.datetime | None:
+    match = SNAPSHOT_RE.match(name)
+    if not match:
+        return None
+    try:
+        return dt.datetime.strptime(f"{match.group(1)}-{match.group(2)}", "%Y%m%d-%H%M%S")
+    except ValueError:
+        return None
+
+
+def next_snapshot_name(snapshots_dir: Path, now: dt.datetime | None = None) -> str:
+    now = now or dt.datetime.now()
+    base = now.strftime("%Y%m%d-%H%M%S")
+    if not (snapshots_dir / base).exists():
+        return base
+    seq = 1
+    while (snapshots_dir / f"{base}-{seq}").exists():
+        seq += 1
+    return f"{base}-{seq}"
+
+
+def apply_retention(
+    snapshots_dir: Path,
+    protected_name: str | None = None,
+    retain_recent: int = RETAIN_RECENT_COUNT,
+    retain_days: int = RETAIN_DAILY_DAYS,
+) -> list[str]:
+    entries: list[tuple[dt.datetime, str]] = []
+    for child in snapshots_dir.iterdir():
+        if not child.is_dir() or child.name.startswith("."):
+            continue
+        parsed = parse_snapshot_dt(child.name)
+        if parsed is not None:
+            entries.append((parsed, child.name))
+
+    entries.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    if not entries:
+        return []
+
+    keep: set[str] = set()
+    if protected_name:
+        keep.add(protected_name)
+
+    for _, name in entries[:retain_recent]:
+        keep.add(name)
+
+    newest_date = entries[0][0].date()
+    cutoff_date = newest_date - dt.timedelta(days=retain_days - 1)
+    seen_days: set[dt.date] = set()
+    for snap_dt, name in entries:
+        day = snap_dt.date()
+        if day >= cutoff_date and day not in seen_days:
+            keep.add(name)
+            seen_days.add(day)
+
+    removed: list[str] = []
+    for _, name in entries:
+        if name not in keep:
+            shutil.rmtree(snapshots_dir / name)
+            removed.append(name)
+    return removed
+
+
+def update_latest_symlink(dest_dir: Path, snapshot_name: str) -> None:
+    tmp_link = dest_dir / f".latest.tmp.{os.getpid()}"
+    if tmp_link.exists() or tmp_link.is_symlink():
+        tmp_link.unlink()
+    os.symlink(f"snapshots/{snapshot_name}", tmp_link)
+    os.replace(tmp_link, dest_dir / "latest")
+
+
+def sync_to_remote(latest_dir: Path, remote_target: str, remote_dir: str) -> dict[str, Any]:
+    started = time.monotonic()
+    ssh_opts = "ssh -o BatchMode=yes -o ConnectTimeout=10"
+    parts = remote_dir.split("/")
+    parent_dirs = [posixpath.join(*parts[:i]) for i in range(1, len(parts) + 1)]
+    mkdir_cmd = [
+        "ssh",
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        "ConnectTimeout=10",
+        remote_target,
+        (
+            f"mkdir -p ~/{shlex.quote(remote_dir)} && "
+            "chmod 0700 " + " ".join(f"~/{shlex.quote(d)}" for d in parent_dirs)
+        ),
+    ]
+    try:
+        mk = subprocess.run(mkdir_cmd, capture_output=True, text=True, timeout=REMOTE_TIMEOUT_SEC)
+        if mk.returncode != 0:
+            return {
+                "ok": False,
+                "status": "ssh_mkdir_failed",
+                "error": mk.stderr.strip() or f"exit {mk.returncode}",
+                "duration_sec": round(time.monotonic() - started, 3),
+            }
+
+        rsync_cmd = [
+            "rsync",
+            "-az",
+            "--delete",
+            "-e",
+            ssh_opts,
+            f"{latest_dir}/",
+            f"{remote_target}:{remote_dir}/",
+        ]
+        rs = subprocess.run(rsync_cmd, capture_output=True, text=True, timeout=REMOTE_TIMEOUT_SEC)
+        if rs.returncode != 0:
+            return {
+                "ok": False,
+                "status": "rsync_failed",
+                "error": rs.stderr.strip() or f"exit {rs.returncode}",
+                "duration_sec": round(time.monotonic() - started, 3),
+            }
+        return {
+            "ok": True,
+            "status": "synced",
+            "target": f"{remote_target}:~/{remote_dir}/",
+            "duration_sec": round(time.monotonic() - started, 3),
+        }
+    except subprocess.TimeoutExpired as exc:
+        return {
+            "ok": False,
+            "status": "timeout",
+            "error": f"timed out after {REMOTE_TIMEOUT_SEC}s ({exc.cmd[0]})",
+            "duration_sec": round(time.monotonic() - started, 3),
+        }
+
+
+def run_backup(
+    *,
+    conv_id: str,
+    dest_dir: Path,
+    antigravity_dir: Path = ANTIGRAVITY_DIR,
+    assistant_dir: Path = ASSISTANT_STATE_DIR,
+    enable_remote: bool = True,
+    cli_remote: str | None = None,
+    remote_config_path: Path = DEFAULT_REMOTE_CONFIG_PATH,
+) -> dict[str, Any]:
+    os.umask(0o077)
+    conv_id = validate_conv_id(conv_id)
+    remote_spec = resolve_remote_target(
+        cli_remote,
+        config_path=remote_config_path,
+        enable_remote=enable_remote,
+    )
+
+    ensure_private_dir(dest_dir.parent)
+    ensure_private_dir(dest_dir)
+    snapshots_dir = dest_dir / "snapshots"
+    ensure_private_dir(snapshots_dir)
+
+    lock_path = dest_dir / ".backup.lock"
+    lock_fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+    os.chmod(lock_path, 0o600)
+    try:
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise BackupError(f"Another backup is already running ({lock_path})") from exc
+
+        started = time.monotonic()
+        snap_name = next_snapshot_name(snapshots_dir)
+        staging_dir = snapshots_dir / f".staging-{snap_name}-{os.getpid()}"
+        if staging_dir.exists():
+            shutil.rmtree(staging_dir)
+        ensure_private_dir(staging_dir)
+
+        latest_link = dest_dir / "latest"
+        prev_snap: Path | None = None
+        if latest_link.is_symlink() or latest_link.is_dir():
+            resolved = latest_link.resolve()
+            if resolved.is_dir():
+                prev_snap = resolved
+
+        try:
+            src_conv_db = antigravity_dir / "conversations" / f"{conv_id}.db"
+            src_sum_db = antigravity_dir / "conversation_summaries.db"
+            src_brain_dir = antigravity_dir / "brain" / conv_id
+
+            conv_db_info = backup_sqlite_online(src_conv_db, staging_dir / "db" / f"{conv_id}.db")
+            sum_db_info = backup_sqlite_online(
+                src_sum_db, staging_dir / "db" / "conversation_summaries.db"
+            )
+
+            prev_brain = (prev_snap / "brain" / conv_id) if prev_snap else None
+            dst_brain = staging_dir / "brain" / conv_id
+            rsync_tree(src_brain_dir, dst_brain, prev_brain)
+
+            prev_assistant = (prev_snap / "assistant") if prev_snap else None
+            dst_assistant = staging_dir / "assistant"
+            rsync_tree(assistant_dir, dst_assistant, prev_assistant)
+
+            transcript_path = dst_brain / ".system_generated" / "logs" / "transcript.jsonl"
+            transcript_full_path = dst_brain / ".system_generated" / "logs" / "transcript_full.jsonl"
+            brain_files, brain_bytes = dir_stats(dst_brain)
+            asst_files, asst_bytes = dir_stats(dst_assistant)
+
+            manifest = {
+                "snapshot_id": snap_name,
+                "timestamp_utc": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "timestamp_local": dt.datetime.now().astimezone().isoformat(timespec="seconds"),
+                "conv_id": conv_id,
+                "integrity_check": "ok",
+                "databases": {
+                    "conversation": conv_db_info,
+                    "conversation_summaries": sum_db_info,
+                },
+                "transcript_lines": count_lines(transcript_path),
+                "transcript_full_lines": count_lines(transcript_full_path),
+                "brain": {"files": brain_files, "bytes": brain_bytes},
+                "assistant": {"files": asst_files, "bytes": asst_bytes},
+                "duration_sec": round(time.monotonic() - started, 3),
+            }
+            manifest_path = staging_dir / "manifest.json"
+            manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+            os.chmod(manifest_path, 0o600)
+
+            final_dir = snapshots_dir / snap_name
+            os.replace(staging_dir, final_dir)
+            os.chmod(final_dir, 0o700)
+            update_latest_symlink(dest_dir, snap_name)
+        except Exception:
+            if staging_dir.exists():
+                shutil.rmtree(staging_dir, ignore_errors=True)
+            raise
+
+        pruned = apply_retention(snapshots_dir, protected_name=snap_name)
+
+        if not enable_remote:
+            remote_result: dict[str, Any] = {"ok": True, "status": "skipped_no_remote"}
+        elif remote_spec is None:
+            remote_result = {"ok": True, "status": "unconfigured"}
+        else:
+            remote_target, remote_dir = remote_spec
+            remote_result = sync_to_remote(dest_dir / "latest", remote_target, remote_dir)
+
+        status_payload = {
+            "snapshot_id": snap_name,
+            "conv_id": conv_id,
+            "local_ok": True,
+            "integrity_check": "ok",
+            "pruned_count": len(pruned),
+            "pruned": pruned,
+            "remote": remote_result,
+            "updated_at": dt.datetime.now().astimezone().isoformat(timespec="seconds"),
+        }
+        status_path = dest_dir / "last_status.json"
+        status_path.write_text(json.dumps(status_payload, indent=2) + "\n", encoding="utf-8")
+        os.chmod(status_path, 0o600)
+
+        return {
+            "manifest": manifest,
+            "pruned": pruned,
+            "remote": remote_result,
+            "snapshot_dir": str(snapshots_dir / snap_name),
+        }
+    finally:
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        finally:
+            os.close(lock_fd)
+
+
+def resolve_snapshot_dir(dest_dir: Path, snapshot_ref: str) -> tuple[str, Path]:
+    ref = snapshot_ref.strip()
+    if ref == "latest":
+        latest = dest_dir / "latest"
+        if not latest.exists():
+            raise BackupError(f"Latest snapshot symlink missing: {latest}")
+        resolved = latest.resolve()
+        if not resolved.is_dir():
+            raise BackupError(f"Latest snapshot target is not a directory: {resolved}")
+        return resolved.name, resolved
+    if ".." in ref or "/" in ref or "\\" in ref or not SNAPSHOT_RE.match(ref):
+        raise BackupError(f"Invalid snapshot ID: {snapshot_ref!r}")
+    snap_dir = dest_dir / "snapshots" / ref
+    if not snap_dir.is_dir():
+        raise BackupError(f"Snapshot not found: {snap_dir}")
+    return ref, snap_dir
+
+
+def check_live_restore_blockers(
+    conv_id: str,
+    *,
+    proc_root: Path = Path("/proc"),
+) -> list[str]:
+    reasons: list[str] = []
+    if shutil.which("systemctl"):
+        try:
+            rc = subprocess.run(
+                ["systemctl", "is-active", "--quiet", "chief-core.service"],
+                capture_output=True,
+                timeout=5,
+            ).returncode
+            if rc == 0:
+                reasons.append("chief-core.service is active")
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+    target_db_name = f"{conv_id}.db"
+    if proc_root.is_dir():
+        for entry in proc_root.iterdir():
+            if not entry.name.isdigit():
+                continue
+            pid = entry.name
+            try:
+                cmdline = (entry / "cmdline").read_bytes().decode("utf-8", errors="ignore")
+            except OSError:
+                continue
+            if "agy" not in cmdline and "antigravity" not in cmdline:
+                continue
+            if conv_id in cmdline:
+                reasons.append(f"active agy process PID {pid} references conversation {conv_id[:8]}")
+                continue
+            fd_dir = entry / "fd"
+            try:
+                for fd in fd_dir.iterdir():
+                    try:
+                        link_target = os.readlink(fd)
+                    except OSError:
+                        continue
+                    if link_target.endswith(f"/{target_db_name}") or link_target.endswith(
+                        f"/{target_db_name}-wal"
+                    ):
+                        reasons.append(f"active process PID {pid} holds open {target_db_name}")
+                        break
+            except OSError:
+                continue
+    return reasons
+
+
+def pre_restore_backup_path(target: Path, stamp: str) -> Path:
+    candidate = target.parent / f"{target.name}.pre-restore"
+    if not candidate.exists() and not candidate.is_symlink():
+        return candidate
+    seq = 1
+    while True:
+        alt = target.parent / f"{target.name}.pre-restore.{stamp}-{seq}"
+        if not alt.exists() and not alt.is_symlink():
+            return alt
+        seq += 1
+
+
+def restore_file_atomic(src: Path, dst: Path, stamp: str, backups: list[str]) -> None:
+    ensure_private_dir(dst.parent)
+    if dst.exists() or dst.is_symlink():
+        bak = pre_restore_backup_path(dst, stamp)
+        os.replace(dst, bak)
+        backups.append(str(bak))
+    tmp_dst = dst.parent / f".{dst.name}.restore.{os.getpid()}"
+    try:
+        shutil.copy2(src, tmp_dst)
+        os.chmod(tmp_dst, 0o600)
+        with tmp_dst.open("rb") as fh:
+            os.fsync(fh.fileno())
+        os.replace(tmp_dst, dst)
+    except Exception:
+        if tmp_dst.exists():
+            tmp_dst.unlink(missing_ok=True)
+        raise
+
+
+def restore_dir_safe(src: Path, dst: Path, stamp: str, backups: list[str]) -> None:
+    ensure_private_dir(dst.parent)
+    if dst.exists() or dst.is_symlink():
+        bak = pre_restore_backup_path(dst, stamp)
+        os.replace(dst, bak)
+        backups.append(str(bak))
+    rsync_tree(src, dst)
+
+
+def run_restore(
+    *,
+    snapshot_ref: str,
+    dest_dir: Path,
+    target_root: Path | None = None,
+    dry_run: bool = False,
+    _live_blocker_fn=check_live_restore_blockers,
+) -> dict[str, Any]:
+    snap_id, snap_dir = resolve_snapshot_dir(dest_dir, snapshot_ref)
+    db_dir = snap_dir / "db"
+    if not db_dir.is_dir():
+        raise BackupError(f"Snapshot db directory missing: {db_dir}")
+
+    db_files = sorted(p for p in db_dir.iterdir() if p.is_file() and p.name.endswith(".db"))
+    if not db_files:
+        raise BackupError(f"Snapshot contains no .db files: {db_dir}")
+
+    manifest: dict[str, Any] = {}
+    manifest_file = snap_dir / "manifest.json"
+    if manifest_file.is_file():
+        try:
+            manifest = json.loads(manifest_file.read_text(encoding="utf-8"))
+        except json.JSONDecodeError as exc:
+            raise BackupError(f"Corrupt manifest.json in snapshot {snap_id}: {exc}") from exc
+
+    # Verify EVERY .db file in snapshot BEFORE touching any target.
+    verified_dbs: dict[str, str] = {}
+    for db_file in db_files:
+        verified_dbs[db_file.name] = check_sqlite_integrity(db_file)
+
+    conv_id = str(manifest.get("conv_id") or "").strip()
+    if conv_id:
+        conv_id = validate_conv_id(conv_id)
+    else:
+        for db_file in db_files:
+            if db_file.name != "conversation_summaries.db":
+                conv_id = validate_conv_id(db_file.stem)
+                break
+    if not conv_id:
+        raise BackupError(f"Cannot determine conversation ID for snapshot {snap_id}")
+
+    is_live_target = target_root is None
+    resolved_root = HOME_DIR if target_root is None else target_root.resolve()
+    target_ag = resolved_root / ".gemini" / "antigravity-cli"
+    target_asst = resolved_root / ".local" / "state" / "assistant"
+
+    blockers: list[str] = []
+    if is_live_target:
+        blockers = _live_blocker_fn(conv_id)
+        if blockers and not dry_run:
+            raise BackupError(
+                "Refusing live restore while active: " + "; ".join(blockers)
+            )
+
+    plan_items: list[dict[str, str]] = []
+    db_mapping: list[tuple[Path, Path]] = []
+    for db_file in db_files:
+        if db_file.name == "conversation_summaries.db":
+            dst_db = target_ag / "conversation_summaries.db"
+        else:
+            dst_db = target_ag / "conversations" / db_file.name
+        db_mapping.append((db_file, dst_db))
+        plan_items.append({"kind": "db", "src": str(db_file), "dst": str(dst_db)})
+
+    src_brain = snap_dir / "brain" / conv_id
+    dst_brain = target_ag / "brain" / conv_id
+    if src_brain.is_dir():
+        plan_items.append({"kind": "dir", "src": str(src_brain), "dst": str(dst_brain)})
+
+    src_asst = snap_dir / "assistant"
+    if src_asst.is_dir():
+        plan_items.append({"kind": "dir", "src": str(src_asst), "dst": str(target_asst)})
+
+    if dry_run:
+        return {
+            "ok": True,
+            "dry_run": True,
+            "snapshot_id": snap_id,
+            "conv_id": conv_id,
+            "target_root": str(resolved_root),
+            "is_live_target": is_live_target,
+            "live_guard": {"blocked": bool(blockers), "reasons": blockers},
+            "verified_dbs": verified_dbs,
+            "plan": plan_items,
+        }
+
+    stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
+    pre_backups: list[str] = []
+    restored_dbs: dict[str, str] = {}
+    for src_db, dst_db in db_mapping:
+        restore_file_atomic(src_db, dst_db, stamp, pre_backups)
+        # Move aside stale WAL/SHM sidecars so SQLite opens the restored DB cleanly.
+        for suffix in ("-wal", "-shm"):
+            sidecar = Path(f"{dst_db}{suffix}")
+            if sidecar.exists() or sidecar.is_symlink():
+                bak = pre_restore_backup_path(sidecar, stamp)
+                os.replace(sidecar, bak)
+                pre_backups.append(str(bak))
+        restored_dbs[dst_db.name] = check_sqlite_integrity(dst_db)
+
+    if src_brain.is_dir():
+        restore_dir_safe(src_brain, dst_brain, stamp, pre_backups)
+    if src_asst.is_dir():
+        restore_dir_safe(src_asst, target_asst, stamp, pre_backups)
+
+    return {
+        "ok": True,
+        "dry_run": False,
+        "snapshot_id": snap_id,
+        "conv_id": conv_id,
+        "target_root": str(resolved_root),
+        "is_live_target": is_live_target,
+        "verified_dbs": verified_dbs,
+        "restored_dbs": restored_dbs,
+        "pre_restore_backups": pre_backups,
+        "restored_items": plan_items,
+    }
+
+
+def show_status(dest_dir: Path) -> int:
+    latest = dest_dir / "latest"
+    snapshots_dir = dest_dir / "snapshots"
+    snap_count = 0
+    if snapshots_dir.is_dir():
+        snap_count = sum(
+            1
+            for p in snapshots_dir.iterdir()
+            if p.is_dir() and not p.name.startswith(".") and parse_snapshot_dt(p.name) is not None
+        )
+    dest_mode = oct(dest_dir.stat().st_mode & 0o777) if dest_dir.exists() else "missing"
+    manifest = None
+    manifest_file = latest / "manifest.json"
+    if manifest_file.is_file():
+        manifest = json.loads(manifest_file.read_text(encoding="utf-8"))
+    last_status = None
+    status_file = dest_dir / "last_status.json"
+    if status_file.is_file():
+        last_status = json.loads(status_file.read_text(encoding="utf-8"))
+
+    out = {
+        "dest_dir": str(dest_dir),
+        "dest_mode": dest_mode,
+        "latest_target": os.readlink(latest) if latest.is_symlink() else None,
+        "snapshot_count": snap_count,
+        "manifest": manifest,
+        "last_status": last_status,
+    }
+    print(json.dumps(out, indent=2))
+    return 0 if manifest else 1
+
+
+def run_selftest() -> int:
+    log("Running chief-context-backup self-test (positive + negative)...")
+    with tempfile.TemporaryDirectory(prefix="chief-ctx-selftest-") as tmp:
+        root = Path(tmp)
+        src_ag = root / "antigravity"
+        src_asst = root / "assistant"
+        dest = root / "backups" / "chief-context"
+        conv_id = "test-conv-0001"
+        (src_ag / "conversations").mkdir(parents=True)
+        brain_logs = src_ag / "brain" / conv_id / ".system_generated" / "logs"
+        brain_logs.mkdir(parents=True)
+        src_asst.mkdir(parents=True)
+
+        conv_db = src_ag / "conversations" / f"{conv_id}.db"
+        sum_db = src_ag / "conversation_summaries.db"
+
+        writer_conv = sqlite3.connect(str(conv_db))
+        writer_conv.execute("PRAGMA journal_mode=WAL;")
+        writer_conv.execute("CREATE TABLE msgs (id INTEGER PRIMARY KEY, body TEXT);")
+        writer_conv.execute("INSERT INTO msgs (body) VALUES ('hello chief');")
+        writer_conv.commit()
+        writer_conv.execute("INSERT INTO msgs (body) VALUES ('wal frame active');")
+        writer_conv.commit()
+
+        writer_sum = sqlite3.connect(str(sum_db))
+        writer_sum.execute("PRAGMA journal_mode=WAL;")
+        writer_sum.execute("CREATE TABLE summaries (id TEXT PRIMARY KEY, title TEXT);")
+        writer_sum.execute("INSERT INTO summaries VALUES ('1', 'live summary');")
+        writer_sum.commit()
+
+        transcript = brain_logs / "transcript.jsonl"
+        transcript.write_text('{"turn":1}\n{"turn":2}\n', encoding="utf-8")
+        artifact = src_ag / "brain" / conv_id / "unchanged.txt"
+        artifact.write_text("immutable-artifact-data\n", encoding="utf-8")
+        (src_asst / "MEMORY.md").write_text("# Memory\n", encoding="utf-8")
+
+        missing_remote_cfg = root / "missing-backup-remote"
+
+        try:
+            # Positive 1: hot WAL backup + missing backup-remote skips cleanly as "unconfigured"
+            res1 = run_backup(
+                conv_id=conv_id,
+                dest_dir=dest,
+                antigravity_dir=src_ag,
+                assistant_dir=src_asst,
+                enable_remote=True,
+                remote_config_path=missing_remote_cfg,
+            )
+            assert res1["manifest"]["integrity_check"] == "ok"
+            assert res1["manifest"]["transcript_lines"] == 2
+            assert res1["remote"]["ok"] is True
+            assert res1["remote"]["status"] == "unconfigured", res1["remote"]
+            assert (dest.stat().st_mode & 0o777) == 0o700
+            snap1_target = (dest / "latest").resolve()
+            assert snap1_target.is_dir()
+
+            check_c = sqlite3.connect(str(snap1_target / "db" / f"{conv_id}.db"))
+            rows = check_c.execute("SELECT body FROM msgs ORDER BY id").fetchall()
+            check_c.close()
+            assert [r[0] for r in rows] == ["hello chief", "wal frame active"], rows
+
+            # Positive 2: second backup hardlinks unchanged brain file via --link-dest
+            run_backup(
+                conv_id=conv_id,
+                dest_dir=dest,
+                antigravity_dir=src_ag,
+                assistant_dir=src_asst,
+                enable_remote=False,
+            )
+            snap2_target = (dest / "latest").resolve()
+            assert snap2_target != snap1_target
+            ino1 = (snap1_target / "brain" / conv_id / "unchanged.txt").stat().st_ino
+            ino2 = (snap2_target / "brain" / conv_id / "unchanged.txt").stat().st_ino
+            assert ino1 == ino2, f"Expected hardlink inode match: {ino1} != {ino2}"
+
+            # Positive 3: valid 0600 remote config parsed cleanly
+            good_remote_cfg = root / "good-backup-remote"
+            good_remote_cfg.write_text("backup-user@backup-host:~/backups/chief-context/latest/\n", encoding="utf-8")
+            os.chmod(good_remote_cfg, 0o600)
+            parsed = resolve_remote_target(config_path=good_remote_cfg, enable_remote=True)
+            assert parsed == ("backup-user@backup-host", "backups/chief-context/latest"), parsed
+
+            # Positive 4: restore --dry-run produces validation plan without writing
+            restore_root = root / "restore-target"
+            dry = run_restore(snapshot_ref="latest", dest_dir=dest, target_root=restore_root, dry_run=True)
+            assert dry["ok"] is True and dry["dry_run"] is True
+            assert not restore_root.exists(), "dry-run must not write target_root"
+
+            # Positive 5: restore to offline target_root with existing data creates .pre-restore backups & verifies integrity
+            existing_db_dir = restore_root / ".gemini" / "antigravity-cli" / "conversations"
+            existing_db_dir.mkdir(parents=True)
+            existing_db = existing_db_dir / f"{conv_id}.db"
+            existing_db.write_bytes(b"old-data")
+            Path(f"{existing_db}-wal").write_bytes(b"stale-wal")
+            restored = run_restore(snapshot_ref="latest", dest_dir=dest, target_root=restore_root, dry_run=False)
+            assert restored["ok"] is True and restored["restored_dbs"][f"{conv_id}.db"] == "ok"
+            assert (existing_db_dir / f"{conv_id}.db.pre-restore").read_bytes() == b"old-data"
+            assert (existing_db_dir / f"{conv_id}.db-wal.pre-restore").read_bytes() == b"stale-wal"
+            assert not Path(f"{existing_db}-wal").exists()
+            rc_conn = sqlite3.connect(str(existing_db))
+            rc_rows = rc_conn.execute("SELECT body FROM msgs ORDER BY id").fetchall()
+            rc_conn.close()
+            assert [r[0] for r in rc_rows] == ["hello chief", "wal frame active"], rc_rows
+            assert (restore_root / ".local" / "state" / "assistant" / "MEMORY.md").is_file()
+
+            # Positive 6: retention keeps latest 32 + 1/day for 14 days, prunes older
+            ret_dir = root / "retention-test"
+            ret_dir.mkdir()
+            base_day = dt.date(2026, 12, 20)
+            for idx in range(35):
+                hh = idx // 4
+                mm = (idx % 4) * 15
+                (ret_dir / f"{base_day.strftime('%Y%m%d')}-{hh:02d}{mm:02d}00").mkdir()
+            for offset in range(1, 20):
+                d = base_day - dt.timedelta(days=offset)
+                (ret_dir / f"{d.strftime('%Y%m%d')}-120000").mkdir()
+            removed = apply_retention(ret_dir, retain_recent=32, retain_days=14)
+            remaining = sorted(p.name for p in ret_dir.iterdir() if p.is_dir())
+            assert len(remaining) == 45, f"Expected 45 kept, got {len(remaining)}"
+            assert len(removed) == 9, f"Expected 9 removed, got {len(removed)}"
+
+            # Negative 1: 0640 backup-remote config refused
+            bad_mode_cfg = root / "bad-mode-remote"
+            bad_mode_cfg.write_text("backup-user@backup-host:~/backups/chief-context/latest/\n", encoding="utf-8")
+            os.chmod(bad_mode_cfg, 0o640)
+            bad_mode_rejected = False
+            try:
+                resolve_remote_target(config_path=bad_mode_cfg, enable_remote=True)
+            except BackupError:
+                bad_mode_rejected = True
+            assert bad_mode_rejected, "0640 backup-remote must be rejected"
+
+            # Negative 2: symlink backup-remote config refused
+            sym_cfg = root / "sym-backup-remote"
+            sym_cfg.symlink_to(good_remote_cfg)
+            sym_rejected = False
+            try:
+                resolve_remote_target(config_path=sym_cfg, enable_remote=True)
+            except BackupError:
+                sym_rejected = True
+            assert sym_rejected, "symlink backup-remote must be rejected"
+
+            # Negative 3: missing conv ID (no CLI, no env, no pinned file) refused
+            saved_env = os.environ.pop("CHIEF_CONV_ID", None)
+            try:
+                no_conv_rejected = False
+                try:
+                    resolve_conv_id(None, pinned_path=root / "missing-conv-id")
+                except BackupError:
+                    no_conv_rejected = True
+                assert no_conv_rejected, "missing conv_id must be rejected"
+            finally:
+                if saved_env is not None:
+                    os.environ["CHIEF_CONV_ID"] = saved_env
+
+            # Negative 4: corrupt snapshot DB refused on --restore without modifying target
+            corrupt_snap = dest / "snapshots" / "20261201-010101"
+            (corrupt_snap / "db").mkdir(parents=True)
+            (corrupt_snap / "db" / f"{conv_id}.db").write_bytes(b"NOT-A-SQLITE-DB" * 200)
+            corrupt_target = root / "corrupt-restore-target"
+            corrupt_restore_rejected = False
+            try:
+                run_restore(snapshot_ref="20261201-010101", dest_dir=dest, target_root=corrupt_target)
+            except BackupError:
+                corrupt_restore_rejected = True
+            assert corrupt_restore_rejected, "Corrupt snapshot DB must be refused on restore!"
+            assert not corrupt_target.exists(), "Failed restore must not touch target!"
+
+            # Negative 5: live restore guard blocks active Chief/agy
+            live_guard_rejected = False
+            try:
+                run_restore(
+                    snapshot_ref="latest",
+                    dest_dir=dest,
+                    target_root=None,
+                    dry_run=False,
+                    _live_blocker_fn=lambda _cid: ["chief-core.service is active"],
+                )
+            except BackupError as exc:
+                live_guard_rejected = "Refusing live restore" in str(exc)
+            assert live_guard_rejected, "Live restore guard must block active chief-core!"
+
+            # Negative 6: corrupted source DB fails backup & leaves latest unchanged
+            writer_conv.close()
+            writer_sum.close()
+            before_latest = os.readlink(dest / "latest")
+            with conv_db.open("r+b") as fh:
+                fh.seek(1024)
+                fh.write(b"\xff" * 4096)
+
+            failed_as_expected = False
+            try:
+                run_backup(
+                    conv_id=conv_id,
+                    dest_dir=dest,
+                    antigravity_dir=src_ag,
+                    assistant_dir=src_asst,
+                    enable_remote=False,
+                )
+            except (BackupError, sqlite3.DatabaseError):
+                failed_as_expected = True
+            assert failed_as_expected, "Corrupted DB unexpectedly passed backup!"
+            after_latest = os.readlink(dest / "latest")
+            assert before_latest == after_latest, "latest symlink changed on failed backup!"
+            leftover_staging = [
+                p.name for p in (dest / "snapshots").iterdir() if p.name.startswith(".staging-")
+            ]
+            assert not leftover_staging, f"Staging dir leaked: {leftover_staging}"
+
+            # Negative 7: invalid conv_id and snapshot traversal rejected
+            for bad_fn, bad_val in (
+                (validate_conv_id, "../evil"),
+                (lambda s: resolve_snapshot_dir(dest, s), "../../etc"),
+            ):
+                rejected = False
+                try:
+                    bad_fn(bad_val)
+                except BackupError:
+                    rejected = True
+                assert rejected, f"Traversal {bad_val!r} was not rejected!"
+
+            # Negative 8: lock contention rejected
+            lock_fd = os.open(str(dest / ".backup.lock"), os.O_CREAT | os.O_RDWR, 0o600)
+            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            lock_rejected = False
+            try:
+                run_backup(
+                    conv_id=conv_id,
+                    dest_dir=dest,
+                    antigravity_dir=src_ag,
+                    assistant_dir=src_asst,
+                    enable_remote=False,
+                )
+            except BackupError as exc:
+                if "already running" in str(exc):
+                    lock_rejected = True
+            finally:
+                fcntl.flock(lock_fd, fcntl.LOCK_UN)
+                os.close(lock_fd)
+            assert lock_rejected, "Concurrent lock was not rejected!"
+        finally:
+            try:
+                writer_conv.close()
+            except Exception:
+                pass
+            try:
+                writer_sum.close()
+            except Exception:
+                pass
+
+    log(
+        "SELFTEST PASS: positive (WAL online backup, hardlinks, unconfigured remote skip, "
+        "0600 remote cfg, restore dry-run & offline restore w/ .pre-restore, retention) + "
+        "negative (0640/symlink remote cfg, missing conv_id, corrupt restore, live guard, "
+        "corrupt source DB, path traversal, lock contention)"
+    )
+    return 0
+
+
+def parse_args(argv: list[str]) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Back up and restore Chief's conversation context.")
+    parser.add_argument("--conv-id", help="Conversation ID to back up (defaults to pinned ID).")
+    parser.add_argument(
+        "--dest",
+        type=Path,
+        default=DEFAULT_DEST_DIR,
+        help=f"Local backup directory (default: {DEFAULT_DEST_DIR}).",
+    )
+    parser.add_argument(
+        "--remote",
+        help="Remote rsync destination (user@host:~/path). Overrides CHIEF_BACKUP_REMOTE and ~/.config/pure/backup-remote.",
+    )
+    parser.add_argument(
+        "--no-remote",
+        action="store_true",
+        help="Skip best-effort rsync mirror to remote host.",
+    )
+    parser.add_argument(
+        "--restore",
+        metavar="SNAPSHOT",
+        help="Restore snapshot ID or 'latest' after PRAGMA integrity_check verification.",
+    )
+    parser.add_argument(
+        "--target-root",
+        type=Path,
+        help="Alternate root directory for --restore (for offline/test restores).",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Validate and print JSON restore plan without writing any files.",
+    )
+    parser.add_argument(
+        "--selftest",
+        action="store_true",
+        help="Run built-in positive and negative self-tests in a temporary directory.",
+    )
+    parser.add_argument(
+        "--status",
+        action="store_true",
+        help="Show current backup status and latest manifest as JSON.",
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv if argv is not None else sys.argv[1:])
+    if args.selftest:
+        return run_selftest()
+    if args.status:
+        return show_status(args.dest)
+    if args.restore is not None:
+        report = run_restore(
+            snapshot_ref=args.restore,
+            dest_dir=args.dest,
+            target_root=args.target_root,
+            dry_run=args.dry_run,
+        )
+        print(json.dumps(report, indent=2))
+        return 0
+
+    conv_id = resolve_conv_id(args.conv_id)
+    result = run_backup(
+        conv_id=conv_id,
+        dest_dir=args.dest,
+        enable_remote=not args.no_remote,
+        cli_remote=args.remote,
+    )
+    m = result["manifest"]
+    r = result["remote"]
+    log(
+        f"LOCAL OK snap={m['snapshot_id']} conv={conv_id[:12]} "
+        f"conv_db={m['databases']['conversation']['size_bytes']}B "
+        f"sum_db={m['databases']['conversation_summaries']['size_bytes']}B "
+        f"brain={m['brain']['files']}files/{m['brain']['bytes']}B "
+        f"transcript_lines={m['transcript_lines']} pruned={len(result['pruned'])} "
+        f"duration={m['duration_sec']}s remote={r['status']}"
+    )
+    if not r.get("ok"):
+        log(f"REMOTE WARN ({r.get('status')}): {r.get('error')}")
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except BackupError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        raise SystemExit(1)

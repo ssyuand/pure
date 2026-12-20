@@ -1,0 +1,10 @@
+[Unit]
+Description=Periodic backup of Chief live conversation context every 15 minutes
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=15min
+Persistent=true
+
+[Install]
+WantedBy=timers.target
