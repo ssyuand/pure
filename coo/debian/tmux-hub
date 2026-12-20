@@ -20,7 +20,8 @@ trap '__tmux_hub_log_err "$?" "$LINENO" "$BASH_COMMAND"' ERR
 #   --status <dir>          Ultra-fast top-right context (git + silent alerts)
 #   --workspace [--login|--popup] [--cmd-file=PATH]
 #                           Alt+s AI Hub: 28/72 live preview + pure nvim nav
-#   --chief-popup           Alt+a Floating Chief of Staff (isolated tmux -L chief)
+#   --assistant [client]    Alt+a Toggle permanent Chief Page 1 (assistant:1)
+#   --chief-popup           Legacy floating Chief popup (isolated tmux -L chief)
 #   --memory                Chief Tasks, Handoff & Permanent Memory
 #   --usage [days]          Event-driven tmux usage & friction summary
 #   --fleet / --fleet-remote  Local & 5-host read-only fleet health check
@@ -1159,6 +1160,11 @@ cmd_workspace() {
         ;;
       r|ctrl-r)
         [[ "$kind" == "sess" || "$kind" == "win" ]] || continue
+        if [[ "$kind" == "win" && "$win_ref" == "assistant:1" ]] || [[ "$kind" == "sess" && "$sname" == "assistant" ]]; then
+          printf '\n  %s✦ Chief Page 1 (assistant:1) is permanent and cannot be renamed%s\n' "$C_RED" "$C_RESET"
+          sleep 1
+          continue
+        fi
         local new_name=""
         if [[ "$kind" == "win" ]]; then
           printf '\n  Rename window %s%s%s to (blank to cancel): ' "$C_PURPLE" "$win_ref" "$C_RESET"
@@ -1184,8 +1190,8 @@ cmd_workspace() {
         [[ "$kind" == "sess" || "$kind" == "win" ]] || continue
         if [[ "$kind" == "win" ]]; then
           if [[ "$win_ref" == "assistant:1" ]]; then
-            printf '\n  %s✦ Chief of Staff (assistant:1) is protected%s\n' "$C_RED" "$C_RESET"
-            sleep 1
+            printf '\n  %s✦ Chief Page 1 (assistant:1) is permanent and cannot be closed%s\n' "$C_RED" "$C_RESET"
+            sleep 1.2
             continue
           fi
           printf '\n  %sClose window "%s"? [y/N]: %s' "$C_RED" "$win_ref" "$C_RESET"
@@ -1195,6 +1201,11 @@ cmd_workspace() {
             "$HOME/.config/debian/tmux-ai-engine.py" dismiss "$win_ref" >/dev/null 2>&1 || true
           fi
         else
+          if [[ "$sname" == "assistant" ]]; then
+            printf '\n  %s✦ Chief Page 1 workspace (assistant) is permanent and cannot be closed%s\n' "$C_RED" "$C_RESET"
+            sleep 1.2
+            continue
+          fi
           printf '\n  %sClose workspace "%s"? All windows inside will stop [y/N]: %s' "$C_RED" "$sname" "$C_RESET"
           local ans=""
           IFS= read -r ans || continue
@@ -1242,7 +1253,7 @@ CHIEF_TMUX_SOCKET="${CHIEF_TMUX_SOCKET:-chief}"
 CHIEF_TMUX_SESSION="${CHIEF_TMUX_SESSION:-chief}"
 
 has_chief_session() {
-  env -u TMUX tmux -L "$CHIEF_TMUX_SOCKET" has-session -t "=$CHIEF_TMUX_SESSION" 2>/dev/null
+  env -u TMUX -u TMUX_PANE TMUX_TMPDIR=/tmp tmux -L "$CHIEF_TMUX_SOCKET" has-session -t "=$CHIEF_TMUX_SESSION" 2>/dev/null
 }
 
 ensure_chief_server() {
@@ -1271,7 +1282,7 @@ ensure_chief_server() {
     fi
   fi
 
-  # Direct fallback if systemd --user is unavailable or did not start in time
+  # Direct fallback if systemd is unavailable or did not start in time
   local dir="$HOME/hermes"
   [[ -d "$dir" ]] || dir="$HOME"
   local conf="$HOME/.config/debian/chief-tmux.conf"
@@ -1280,36 +1291,127 @@ ensure_chief_server() {
   [[ -f "$conf" ]] && tmux_f_args=(-f "$conf")
 
   if [[ -x "$guard" ]]; then
-    env -u TMUX -u TMUX_PANE tmux -L "$CHIEF_TMUX_SOCKET" "${tmux_f_args[@]}" new-session -d -s "$CHIEF_TMUX_SESSION" -n "chief" -c "$dir" \
+    env -u TMUX -u TMUX_PANE TMUX_TMPDIR=/tmp tmux -L "$CHIEF_TMUX_SOCKET" "${tmux_f_args[@]}" new-session -d -s "$CHIEF_TMUX_SESSION" -n "chief" -c "$dir" \
       "env -u TMUX -u TMUX_PANE DISABLE_AUTO_TMUX=1 CHIEF_GUARD_IMMORTAL=1 CHIEF_GUARD_NO_SHELL=1 $(printf '%q' "$guard") --continue"
   else
     local boot_prompt="Read ~/.config/debian/assistant-brief.md, ~/.local/state/assistant/MEMORY.md, ~/.local/state/assistant/TASKS.md, ~/.local/state/assistant/HANDOFF.md, and ~/hermes/AGENTS.md, then run ~/.config/debian/tmux-ai-engine.py json. Greet me concisely in Traditional Chinese with 1-line status of each active worker/agent and top pending items from TASKS.md. Stay ready to orchestrate."
     local boot_cmd
     printf -v boot_cmd 'if command -v agy-safe >/dev/null 2>&1; then agy-safe --managed --continue || agy-safe --managed -i %q; elif command -v agy >/dev/null 2>&1; then agy --dangerously-skip-permissions --continue || agy --dangerously-skip-permissions -i %q; fi; exec bash -l' "$boot_prompt" "$boot_prompt"
-    env -u TMUX -u TMUX_PANE tmux -L "$CHIEF_TMUX_SOCKET" "${tmux_f_args[@]}" new-session -d -s "$CHIEF_TMUX_SESSION" -n "chief" -c "$dir" \
+    env -u TMUX -u TMUX_PANE TMUX_TMPDIR=/tmp tmux -L "$CHIEF_TMUX_SOCKET" "${tmux_f_args[@]}" new-session -d -s "$CHIEF_TMUX_SESSION" -n "chief" -c "$dir" \
       "env -u TMUX -u TMUX_PANE DISABLE_AUTO_TMUX=1 bash -lc $(printf '%q' "$boot_cmd")"
   fi
   if [[ -f "$conf" ]]; then
-    env -u TMUX tmux -L "$CHIEF_TMUX_SOCKET" source-file "$conf" 2>/dev/null || true
+    env -u TMUX -u TMUX_PANE TMUX_TMPDIR=/tmp tmux -L "$CHIEF_TMUX_SOCKET" source-file "$conf" 2>/dev/null || true
   fi
-  env -u TMUX tmux -L "$CHIEF_TMUX_SOCKET" set-option -g remain-on-exit off 2>/dev/null || true
-  env -u TMUX tmux -L "$CHIEF_TMUX_SOCKET" set-option -t "=$CHIEF_TMUX_SESSION" remain-on-exit off 2>/dev/null || true
+  env -u TMUX -u TMUX_PANE TMUX_TMPDIR=/tmp tmux -L "$CHIEF_TMUX_SOCKET" set-option -g remain-on-exit off 2>/dev/null || true
+  env -u TMUX -u TMUX_PANE TMUX_TMPDIR=/tmp tmux -L "$CHIEF_TMUX_SOCKET" set-option -t "=$CHIEF_TMUX_SESSION" remain-on-exit off 2>/dev/null || true
 }
 
 ensure_assistant_session() {
   ensure_chief_server
+  local dir="$HOME/hermes"
+  [[ -d "$dir" ]] || dir="$HOME"
+  local portal="$HOME/.config/debian/chief-portal"
+  local portal_cmd
+  if [[ -x "$portal" ]]; then
+    printf -v portal_cmd '%q --socket %q --session %q' "$portal" "$CHIEF_TMUX_SOCKET" "$CHIEF_TMUX_SESSION"
+  else
+    printf -v portal_cmd 'env -u TMUX -u TMUX_PANE TMUX_TMPDIR=/tmp tmux -L %q attach-session -t =%q' "$CHIEF_TMUX_SOCKET" "$CHIEF_TMUX_SESSION"
+  fi
+
+  if ! has_session "assistant"; then
+    tmux new-session -d -s "assistant" -n "chief" -c "$dir" "$portal_cmd"
+  else
+    local has_w1=0
+    if tmux list-windows -t "=assistant" -F '#{window_index}' 2>/dev/null | grep -qx '1'; then
+      has_w1=1
+    fi
+    if [[ "$has_w1" -eq 0 ]]; then
+      tmux new-window -d -t "=assistant:1" -n "chief" -c "$dir" "$portal_cmd" 2>/dev/null || {
+        local new_wid
+        new_wid="$(tmux new-window -d -P -F '#{window_id}' -t "=assistant:" -n "chief" -c "$dir" "$portal_cmd")"
+        tmux move-window -d -s "$new_wid" -t "=assistant:1" 2>/dev/null || true
+      }
+    else
+      local pinfo="" pstart="" rest="" ppid="" pdead="" is_portal=0
+      pinfo="$(tmux list-panes -t "=assistant:1" -F '#{pane_start_command}|#{pane_pid}|#{pane_dead}' 2>/dev/null | head -n 1 || true)"
+      pstart="${pinfo%%|*}"
+      rest="${pinfo#*|}"
+      ppid="${rest%%|*}"
+      pdead="${rest#*|}"
+      if [[ "$pstart" == *"chief-portal"* ]]; then
+        is_portal=1
+      elif [[ -n "$ppid" && -r "/proc/$ppid/cmdline" ]] && tr '\0' ' ' < "/proc/$ppid/cmdline" 2>/dev/null | grep -q 'chief-portal'; then
+        is_portal=1
+      fi
+      if [[ "$is_portal" -eq 1 ]]; then
+        if [[ "$pdead" == "1" ]]; then
+          tmux respawn-pane -k -t "=assistant:1.1" -c "$dir" "$portal_cmd" 2>/dev/null || true
+        fi
+      else
+        local new_wid
+        new_wid="$(tmux new-window -d -P -F '#{window_id}' -t "=assistant:" -n "chief" -c "$dir" "$portal_cmd")"
+        tmux swap-window -d -s "$new_wid" -t "=assistant:1" 2>/dev/null || true
+      fi
+    fi
+  fi
+
+  tmux rename-window -t "=assistant:1" "chief" 2>/dev/null || true
+  tmux set-window-option -t "=assistant:1" automatic-rename off 2>/dev/null || true
+  tmux set-window-option -t "=assistant:1" allow-rename off 2>/dev/null || true
 }
 
 cmd_assistant() {
+  local client="${1:-}"
+  [[ "$client" == "#{"* ]] && client=""
   (env -u TMUX "$HOME/.config/debian/tmux-ai-engine.py" chief-read &>/dev/null &) || true
   if [[ "${TMUX:-}" == *"/${CHIEF_TMUX_SOCKET},"* ]]; then
     toast_msg "✦ Already in isolated Chief" 2500
     return 0
   fi
-  if [[ -n "${TMUX:-}" ]]; then
-    local self
-    self="$(realpath "$0" 2>/dev/null || printf '%s' "$0")"
-    tmux display-popup -EE -w 86% -h 84% -T " ✦ Chief of Staff (Alt+a detach) " "$self --chief-popup"
+  if [[ -n "${TMUX:-}" || -n "$client" ]]; then
+    ensure_assistant_session
+    local -a c_args=()
+    [[ -n "$client" ]] && c_args=(-c "$client")
+    local cur_ref=""
+    cur_ref="$(tmux display-message "${c_args[@]}" -p '#{session_name}:#{window_index}' 2>/dev/null || true)"
+
+    if [[ "$cur_ref" == "assistant:1" ]]; then
+      local prev=""
+      prev="$(tmux show-options -gqv @chief_prev_target 2>/dev/null || true)"
+      if [[ -n "$prev" && "$prev" != "assistant:1" ]] && \
+         tmux list-windows -a -F '#{session_name}:#{window_index}' 2>/dev/null | grep -qxF -- "$prev"; then
+        local prev_sess="${prev%%:*}"
+        tmux select-window -t "=$prev" 2>/dev/null || true
+        tmux switch-client "${c_args[@]}" -t "=$prev_sess" 2>/dev/null || tmux switch-client "${c_args[@]}" -t "=$prev" 2>/dev/null || true
+        return 0
+      fi
+      if [[ -n "$prev" ]]; then
+        local prev_sess="${prev%%:*}"
+        if [[ "$prev_sess" != "assistant" ]] && has_session "$prev_sess"; then
+          tmux switch-client "${c_args[@]}" -t "=$prev_sess" 2>/dev/null || true
+          return 0
+        fi
+      fi
+      local other_aw=""
+      other_aw="$(tmux list-windows -t "=assistant" -F '#{window_index}' 2>/dev/null | grep -vx '1' | head -n 1 || true)"
+      if [[ -n "$other_aw" ]]; then
+        tmux select-window -t "=assistant:${other_aw}" 2>/dev/null || true
+        return 0
+      fi
+      local alt_s=""
+      alt_s="$(tmux list-sessions -F '#{session_name}' 2>/dev/null | grep -vxF "assistant" | grep -vxF "chief-popup" | head -n 1 || true)"
+      if [[ -n "$alt_s" ]]; then
+        tmux switch-client "${c_args[@]}" -t "=$alt_s" 2>/dev/null || true
+        return 0
+      fi
+      toast_msg "✦ Already on Chief Page 1" 2000
+      return 0
+    fi
+
+    [[ -n "$cur_ref" ]] && tmux set-option -gq @chief_prev_target "$cur_ref" 2>/dev/null || true
+    tmux select-window -t "=assistant:1" 2>/dev/null || true
+    tmux switch-client "${c_args[@]}" -t "=assistant" 2>/dev/null || true
     return 0
   fi
   cmd_assistant_boot
@@ -1317,16 +1419,20 @@ cmd_assistant() {
 
 cmd_assistant_boot() {
   (env -u TMUX "$HOME/.config/debian/tmux-ai-engine.py" chief-read &>/dev/null &) || true
-  ensure_chief_server
+  ensure_assistant_session
+  if [[ -n "${TMUX:-}" ]]; then
+    cmd_assistant
+    return 0
+  fi
   clear
-  exec env -u TMUX -u TMUX_PANE tmux -L "$CHIEF_TMUX_SOCKET" attach-session -t "=$CHIEF_TMUX_SESSION"
+  exec tmux attach-session -t "=assistant" \; select-window -t "=assistant:1"
 }
 
 cmd_chief_popup() {
   (env -u TMUX "$HOME/.config/debian/tmux-ai-engine.py" track chief_popup &>/dev/null &) || true
   (env -u TMUX "$HOME/.config/debian/tmux-ai-engine.py" chief-read &>/dev/null &) || true
   ensure_chief_server
-  exec env -u TMUX -u TMUX_PANE tmux -L "$CHIEF_TMUX_SOCKET" attach-session -t "=$CHIEF_TMUX_SESSION"
+  exec env -u TMUX -u TMUX_PANE TMUX_TMPDIR=/tmp tmux -L "$CHIEF_TMUX_SOCKET" attach-session -t "=$CHIEF_TMUX_SESSION"
 }
 
 cmd_init_projects() {
@@ -1567,6 +1673,7 @@ doctor_fix() {
     "$HOME/.config/debian/tmux-ai-engine.py" \
     "$HOME/.config/debian/tmux-mcp.py" \
     "$HOME/.config/debian/chief-core" \
+    "$HOME/.config/debian/chief-portal" \
     "$HOME/.local/bin/chief" \
     "$HOME/.local/bin/chief-watch" 2>/dev/null || true
   if command -v tmux >/dev/null 2>&1 && tmux info >/dev/null 2>&1; then
@@ -1679,7 +1786,7 @@ if rc_srv == 0:
 
     orange_hex = "#" + "fab387"
     orange_hits = []
-    for fname in ("tmux.conf", "chief-tmux.conf", "tmux-ai-engine.py", "tmux-hub"):
+    for fname in ("tmux.conf", "chief-tmux.conf", "chief-portal", "tmux-ai-engine.py", "tmux-hub"):
         fpath = os.path.join(home, ".config/debian", fname)
         try:
             with open(fpath, "r", encoding="utf-8", errors="ignore") as f:
@@ -1799,6 +1906,13 @@ if os.access(chief_core, os.X_OK):
     results.append(("Chief", "PASS" if rc_cc == 0 else "FAIL", "chief-core", "executable + bash -n ok" if rc_cc == 0 else out_cc[:42]))
 else:
     results.append(("Chief", "FAIL", "chief-core", "missing or not executable"))
+
+chief_portal = os.path.join(home, ".config/debian/chief-portal")
+if os.access(chief_portal, os.X_OK):
+    rc_cp_sh, out_cp_sh = run_out(["bash", "-n", chief_portal])
+    results.append(("Chief", "PASS" if rc_cp_sh == 0 else "FAIL", "chief-portal", "executable + bash -n ok" if rc_cp_sh == 0 else out_cp_sh[:42]))
+else:
+    results.append(("Chief", "FAIL", "chief-portal", "missing or not executable"))
 
 sys_chief_unit = "/etc/systemd/system/chief-core.service"
 legacy_user_unit = os.path.join(home, ".config/systemd/user/chief-core.service")
@@ -2133,11 +2247,20 @@ CMD_FILE=""
 
 case "${1:-}" in
   --assistant)
-    cmd_assistant
+    shift
+    cmd_assistant "${1:-}"
     exit 0
     ;;
   --assistant-boot)
     cmd_assistant_boot
+    exit 0
+    ;;
+  --ensure-chief)
+    ensure_chief_server
+    exit 0
+    ;;
+  --ensure-assistant)
+    ensure_assistant_session
     exit 0
     ;;
   --chief-popup)

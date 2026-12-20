@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# chief — Attach a thin viewer client to the isolated Chief of Staff tmux server (-L chief).
-# Detaching (Alt+a / Ctrl+B d) or closing the terminal NEVER kills Chief.
+# chief — Open the permanent Chief of Staff Page 1 (`assistant:1`) in workspace tmux,
+# or pass `--direct` to attach directly to the isolated `-L chief` server.
+# Closing/detaching viewers NEVER kills Chief (supervised by PID 1 chief-core.service).
 set -euo pipefail
 
 if [[ "${TMUX:-}" == *"/chief,"* ]]; then
@@ -9,7 +10,7 @@ if [[ "${TMUX:-}" == *"/chief,"* ]]; then
 fi
 
 if [[ "${1:-}" == "--direct" ]]; then
-  exec env -u TMUX -u TMUX_PANE tmux -L chief attach-session -t "=chief"
+  exec env -u TMUX -u TMUX_PANE TMUX_TMPDIR=/tmp tmux -L chief attach-session -t "=chief"
 fi
 
 if [[ -x "$HOME/.config/debian/tmux-hub" ]]; then
@@ -19,4 +20,4 @@ if [[ -x "$HOME/.config/debian/tmux-hub" ]]; then
   exec "$HOME/.config/debian/tmux-hub" --assistant-boot
 fi
 
-exec env -u TMUX -u TMUX_PANE tmux -L chief attach-session -t "=chief"
+exec env -u TMUX -u TMUX_PANE TMUX_TMPDIR=/tmp tmux -L chief attach-session -t "=chief"

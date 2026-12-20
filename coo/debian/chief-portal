@@ -1,0 +1,125 @@
+#!/usr/bin/env bash
+# chief-portal — Thin auto-reattaching portal into the isolated Chief of Staff
+# tmux server (`tmux -L chief`, supervised by PID 1 `chief-core.service`).
+#
+# Runs inside outer workspace tmux Page 1 (`assistant:1`, named `chief`).
+# If detached or if `chief-core.service` briefly restarts, this portal waits 1s
+# with a subtle Catppuccin Mocha status line and automatically reattaches so
+# Page 1 NEVER exits or drops to a bash prompt.
+
+set -uo pipefail
+
+export PATH="$HOME/.local/bin:$HOME/.config/debian:/usr/local/bin:/usr/bin:/bin:${PATH:-}"
+
+SOCK="${CHIEF_TMUX_SOCKET:-chief}"
+SESS="${CHIEF_TMUX_SESSION:-chief}"
+ONCE=0
+
+usage() {
+  cat <<'EOF'
+Usage: chief-portal [OPTIONS]
+  --socket NAME     Isolated Chief tmux socket (default: chief)
+  --session NAME    Isolated Chief tmux session (default: chief)
+  --once            Attach once and exit (for automated tests)
+  -h, --help        Show this help
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --socket)
+      [[ $# -ge 2 ]] || { echo "[chief-portal] --socket requires a value" >&2; exit 2; }
+      SOCK="$2"
+      shift 2
+      ;;
+    --socket=*)
+      SOCK="${1#*=}"
+      shift
+      ;;
+    --session)
+      [[ $# -ge 2 ]] || { echo "[chief-portal] --session requires a value" >&2; exit 2; }
+      SESS="$2"
+      shift 2
+      ;;
+    --session=*)
+      SESS="${1#*=}"
+      shift
+      ;;
+    --once)
+      ONCE=1
+      shift
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    *)
+      echo "[chief-portal] Unknown option: $1" >&2
+      usage >&2
+      exit 2
+      ;;
+  esac
+done
+
+[[ -n "$SOCK" ]] || { echo "[chief-portal] --socket cannot be empty" >&2; exit 2; }
+[[ -n "$SESS" ]] || { echo "[chief-portal] --session cannot be empty" >&2; exit 2; }
+
+# Ignore raw SIGINT so stray Ctrl+C never terminates Page 1; exit cleanly on HUP/TERM
+trap '' INT
+trap 'exit 0' HUP TERM
+
+has_chief() {
+  env -u TMUX -u TMUX_PANE TMUX_TMPDIR=/tmp tmux -L "$SOCK" has-session -t "=$SESS" 2>/dev/null
+}
+
+show_reconnecting() {
+  printf '\033[2J\033[H\n  \033[38;2;203;166;247m✦\033[0m \033[38;2;180;190;254mReconnecting to isolated Chief (PID 1)...\033[0m\n'
+}
+
+ensure_chief_up() {
+  if has_chief; then
+    return 0
+  fi
+
+  if [[ "$SOCK" == "chief" ]]; then
+    if command -v systemctl >/dev/null 2>&1 && { [[ -f /etc/systemd/system/chief-core.service ]] || systemctl cat chief-core.service >/dev/null 2>&1; }; then
+      if ! systemctl is-active --quiet chief-core.service 2>/dev/null; then
+        sudo -n systemctl start chief-core.service >/dev/null 2>&1 || true
+      fi
+      local _i
+      for _i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+        has_chief && return 0
+        sleep 0.2
+      done
+    fi
+    if [[ -x "$HOME/.config/debian/tmux-hub" ]]; then
+      CHIEF_TMUX_SOCKET="$SOCK" CHIEF_TMUX_SESSION="$SESS" "$HOME/.config/debian/tmux-hub" --ensure-chief >/dev/null 2>&1 || true
+      has_chief && return 0
+    fi
+  fi
+
+  return 1
+}
+
+while true; do
+  if ! ensure_chief_up; then
+    if [[ "$ONCE" -eq 1 ]]; then
+      printf '[chief-portal] target session %s:%s not available\n' "$SOCK" "$SESS" >&2
+      exit 1
+    fi
+    show_reconnecting
+    sleep 1
+    continue
+  fi
+
+  (env -u TMUX "$HOME/.config/debian/tmux-ai-engine.py" chief-read >/dev/null 2>&1 &) || true
+  rc=0
+  env -u TMUX -u TMUX_PANE TMUX_TMPDIR=/tmp tmux -L "$SOCK" attach-session -t "=$SESS" || rc=$?
+
+  if [[ "$ONCE" -eq 1 ]]; then
+    exit "$rc"
+  fi
+
+  show_reconnecting
+  sleep 1
+done

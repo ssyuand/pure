@@ -335,6 +335,10 @@ def tool_kill(args: dict[str, Any]) -> tuple[dict[str, Any], bool]:
     if err or panes is None:
         return {"error": err}, True
 
+    chief_page1 = [p for p in panes if p.get("session") == "assistant" and str(p.get("window_index")) == "1"]
+    if chief_page1:
+        return {"error": "REFUSED: Chief Page 1 (assistant:1) is permanent and cannot be closed."}, True
+
     protected = [p for p in panes if is_protected_pane(p)]
     if protected and not force:
         desc = ", ".join(f"{p['pane_id']}({p['command']})" for p in protected)
