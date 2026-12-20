@@ -11,6 +11,7 @@ import base64
 import contextlib
 import fcntl
 import hashlib
+import http.client
 import inspect
 import io
 import json
@@ -867,8 +868,176 @@ def normalize_discord_message(msg, media_dir, source="gateway", download_media=T
 
 
 # -----------------------------------------------------------------------------
-# Discord REST API Helpers (Pure stdlib)
+# Discord REST API Helpers (Pure stdlib, keep-alive HTTPSConnection pool)
 # -----------------------------------------------------------------------------
+class _PooledHTTPResponse:
+    """Minimal context-manager response compatible with urllib.request.urlopen callers."""
+
+    def __init__(self, status, headers, body):
+        self.status = int(status)
+        self.headers = headers
+        self._body = body
+
+    def read(self, amt=None):
+        if amt is None:
+            return self._body
+        return self._body[:amt]
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        return False
+
+
+class _DiscordHTTPSPool:
+    """Thread-safe keep-alive HTTPSConnection pool for Discord REST API (stdlib only).
+
+    Reuses persistent TLS connections per (host, port) in a bounded per-host idle pool.
+    Transparently closes and retries once on stale/dropped reused keep-alive sockets
+    (RemoteDisconnected, BadStatusLine, CannotSendRequest, BrokenPipeError, ConnectionResetError).
+    Never retries HTTP 4xx/5xx responses or fresh-connection failures.
+    """
+
+    _STALE_ERRORS = (
+        http.client.RemoteDisconnected,
+        http.client.BadStatusLine,
+        http.client.CannotSendRequest,
+        BrokenPipeError,
+        ConnectionResetError,
+    )
+
+    def __init__(self, max_idle_per_host=4, conn_factory=None, allowed_hosts=None):
+        self._max_idle = max(1, int(max_idle_per_host))
+        self._conn_factory = conn_factory or (
+            lambda host, port, timeout: http.client.HTTPSConnection(host, port, timeout=timeout)
+        )
+        self._allowed_hosts = frozenset(
+            h.lower() for h in (allowed_hosts or ("discord.com", "ptb.discord.com", "canary.discord.com"))
+        )
+        self._lock = threading.Lock()
+        self._idle = {}
+
+    def can_handle(self, url):
+        parsed = urllib.parse.urlsplit(str(url or ""))
+        if parsed.scheme.lower() != "https":
+            return False
+        host = (parsed.hostname or "").lower()
+        return host in self._allowed_hosts
+
+    def _acquire(self, key, timeout):
+        with self._lock:
+            bucket = self._idle.get(key)
+            while bucket:
+                conn = bucket.pop()
+                conn.timeout = timeout
+                sock = getattr(conn, "sock", None)
+                if sock is None:
+                    self._close_quiet(conn)
+                    continue
+                if hasattr(sock, "settimeout"):
+                    try:
+                        sock.settimeout(timeout)
+                    except OSError:
+                        self._close_quiet(conn)
+                        continue
+                return conn, True
+        return self._conn_factory(key[0], key[1], timeout), False
+
+    def _release(self, key, conn):
+        if conn is None or getattr(conn, "sock", None) is None:
+            self._close_quiet(conn)
+            return
+        with self._lock:
+            bucket = self._idle.setdefault(key, [])
+            if len(bucket) < self._max_idle:
+                bucket.append(conn)
+                return
+        self._close_quiet(conn)
+
+    @staticmethod
+    def _close_quiet(conn):
+        if conn is None:
+            return
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+    def close_all(self):
+        with self._lock:
+            conns = [c for bucket in self._idle.values() for c in bucket]
+            self._idle.clear()
+        for c in conns:
+            self._close_quiet(c)
+
+    def request(self, method, url, body=None, headers=None, timeout=15):
+        parsed = urllib.parse.urlsplit(str(url))
+        if parsed.scheme.lower() != "https" or not parsed.hostname:
+            raise ValueError(f"Unsupported URL for _DiscordHTTPSPool: {url}")
+        host = parsed.hostname
+        port = parsed.port or 443
+        key = (host, port)
+        target = parsed.path or "/"
+        if parsed.query:
+            target = f"{target}?{parsed.query}"
+
+        req_headers = dict(headers or {})
+        if not any(k.lower() == "connection" for k in req_headers):
+            req_headers["Connection"] = "keep-alive"
+        if body is not None and not any(k.lower() == "content-length" for k in req_headers):
+            req_headers["Content-Length"] = str(len(body))
+
+        for attempt in range(2):
+            conn, reused = self._acquire(key, timeout)
+            try:
+                conn.request(method.upper(), target, body=body, headers=req_headers)
+                resp = conn.getresponse()
+                raw = resp.read()
+                status = resp.status
+                reason = resp.reason
+                resp_headers = resp.headers
+                conn_hdr = ""
+                if resp_headers is not None:
+                    conn_hdr = str(resp_headers.get("Connection") or resp_headers.get("connection") or "").lower()
+                should_close = any(p.strip() == "close" for p in conn_hdr.split(",")) or bool(
+                    getattr(resp, "will_close", False)
+                )
+                if should_close:
+                    self._close_quiet(conn)
+                else:
+                    self._release(key, conn)
+                if not (200 <= status < 300):
+                    raise urllib.error.HTTPError(url, status, reason, resp_headers, io.BytesIO(raw))
+                return _PooledHTTPResponse(status, resp_headers, raw)
+            except urllib.error.HTTPError:
+                raise
+            except self._STALE_ERRORS:
+                self._close_quiet(conn)
+                if reused and attempt == 0:
+                    continue
+                raise
+            except Exception:
+                self._close_quiet(conn)
+                raise
+
+
+_DISCORD_HTTP_POOL = _DiscordHTTPSPool()
+
+
+def _discord_urlopen(req, timeout=15):
+    """Route Discord REST HTTPS requests through keep-alive pool; fall back to urllib otherwise."""
+    if _DISCORD_HTTP_POOL.can_handle(req.full_url):
+        return _DISCORD_HTTP_POOL.request(
+            req.get_method(),
+            req.full_url,
+            body=req.data,
+            headers=dict(req.header_items()),
+            timeout=timeout,
+        )
+    return urllib.request.urlopen(req, timeout=timeout)
+
+
 def discord_json_request(method, url, token=None, payload=None, timeout=15):
     headers = {"User-Agent": DISCORD_USER_AGENT}
     if token:
@@ -879,7 +1048,7 @@ def discord_json_request(method, url, token=None, payload=None, timeout=15):
         data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with _discord_urlopen(req, timeout=timeout) as resp:
             raw = resp.read()
             return resp.status, (json.loads(raw.decode("utf-8")) if raw else {})
     except urllib.error.HTTPError as e:
@@ -949,7 +1118,7 @@ def discord_send_request(url, token, content, file_paths=None, timeout=30, extra
 
     req = urllib.request.Request(url, data=body, headers=headers, method="POST")
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with _discord_urlopen(req, timeout=timeout) as resp:
             raw = resp.read()
             return resp.status, (json.loads(raw.decode("utf-8")) if raw else {})
     except urllib.error.HTTPError as e:
@@ -1005,7 +1174,7 @@ def discord_patch_request(url, token, payload, timeout=30):
     body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     req = urllib.request.Request(url, data=body, headers=headers, method="PATCH")
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with _discord_urlopen(req, timeout=timeout) as resp:
             raw = resp.read()
             return resp.status, (json.loads(raw.decode("utf-8")) if raw else {})
     except urllib.error.HTTPError as e:
@@ -1381,7 +1550,7 @@ def trigger_typing(cfg, timeout=2.5, background=True):
                 },
                 method="POST",
             )
-            with urllib.request.urlopen(req, timeout=timeout):
+            with _discord_urlopen(req, timeout=timeout):
                 pass
         except Exception:
             pass
@@ -1428,7 +1597,7 @@ def _reaction_http_with_retry(
                 headers["Content-Length"] = "0"
                 data = b""
             req = urllib.request.Request(url, data=data, headers=headers, method=method)
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
+            with _discord_urlopen(req, timeout=timeout) as resp:
                 if not (200 <= getattr(resp, "status", 200) < 300):
                     raise DiscordHTTPError(getattr(resp, "status", 500), f"HTTP {getattr(resp, 'status', 500)}")
                 return True
@@ -4668,7 +4837,7 @@ def send_interaction_callback(interaction_id, interaction_token, payload, timeou
         method="POST",
     )
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with _discord_urlopen(req, timeout=timeout) as resp:
             return (200 <= resp.status < 300), f"HTTP {resp.status}"
     except urllib.error.HTTPError as exc:
         err_body = ""
@@ -9349,6 +9518,251 @@ def cmd_selftest():
         time.sleep(0.08)
         assert not lw_ka.active
 
+        # 31. Keep-alive _DiscordHTTPSPool: connection reuse, thread safety, stale retry, no 4xx/5xx blind retry
+        class _FakeResp:
+            def __init__(self, status=200, body=b'{"ok":true}', headers=None, will_close=False, reason="OK"):
+                self.status = status
+                self._body = body
+                self.headers = http.client.HTTPMessage()
+                for k, v in (headers or {"Connection": "keep-alive"}).items():
+                    self.headers[k] = v
+                self.will_close = will_close
+                self.reason = reason
+
+            def read(self):
+                return self._body
+
+        class _FakeConn:
+            def __init__(self, tracker, script):
+                self.tracker = tracker
+                self.script = script
+                self.timeout = None
+                self.sock = None
+                self.closed = False
+                self.calls = []
+                self.id = tracker["connects"]
+
+            def request(self, method, target, body=None, headers=None):
+                self.tracker["requests"] += 1
+                self.calls.append((method, target, body, dict(headers or {}), self.timeout))
+                self.sock = self._FakeSock()
+                outcome = self.script(self, method, target, body, headers)
+                if isinstance(outcome, BaseException):
+                    raise outcome
+                self._pending_resp = outcome
+
+            def getresponse(self):
+                return self._pending_resp
+
+            def close(self):
+                self.closed = True
+                self.sock = None
+
+            class _FakeSock:
+                def __init__(self):
+                    self.timeouts = []
+
+                def settimeout(self, t):
+                    self.timeouts.append(t)
+
+        def _make_tracker():
+            return {"connects": 0, "requests": 0, "conns": []}
+
+        def _make_factory(tracker, script_fn):
+            lock = threading.Lock()
+            def _factory(host, port, timeout):
+                with lock:
+                    tracker["connects"] += 1
+                    conn = _FakeConn(tracker, script_fn(tracker["connects"]))
+                    conn.timeout = timeout
+                    tracker["conns"].append(conn)
+                    return conn
+            return _factory
+
+        # Positive 31a: 4 consecutive Discord REST requests reuse 1 TLS connection
+        tr_pos = _make_tracker()
+        p_pos = _DiscordHTTPSPool(
+            max_idle_per_host=2,
+            conn_factory=_make_factory(
+                tr_pos,
+                lambda cid: (lambda c, m, t, b, h: _FakeResp(200, f'{{"n":{len(c.calls)}}}'.encode("utf-8"))),
+            ),
+        )
+        for i_r, (meth, path, body) in enumerate([
+            ("POST", "/api/v10/channels/1/typing", b""),
+            ("PUT", "/api/v10/channels/1/messages/2/reactions/%F0%9F%91%80/@me", b""),
+            ("GET", "/api/v10/channels/1/messages?limit=5", None),
+            ("PATCH", "/api/v10/channels/1/messages/2", b'{"content":"hi"}'),
+        ], start=1):
+            with p_pos.request(meth, f"https://discord.com{path}", body=body, headers={"User-Agent": "t"}, timeout=7.5) as r:
+                assert r.status == 200
+                assert r.read() == f'{{"n":{i_r}}}'.encode("utf-8")
+        assert tr_pos["connects"] == 1 and tr_pos["requests"] == 4, tr_pos
+        c0 = tr_pos["conns"][0]
+        assert all(any(k.lower() == "connection" and v.lower() == "keep-alive" for k, v in call[3].items()) for call in c0.calls)
+        assert c0.calls[0][3].get("Content-Length") == "0"
+        assert c0.calls[3][3].get("Content-Length") == str(len(b'{"content":"hi"}'))
+        p_pos.close_all()
+        assert c0.closed is True
+
+        # Positive 31b: concurrent requests stay thread-safe and honor max_idle_per_host cap
+        tr_thr = _make_tracker()
+        p_thr = _DiscordHTTPSPool(
+            max_idle_per_host=2,
+            conn_factory=_make_factory(
+                tr_thr,
+                lambda cid: (lambda c, m, t, b, h: (time.sleep(0.01) or _FakeResp(200, b"{}"))),
+            ),
+        )
+        thr_errs = []
+        def _worker():
+            try:
+                for _ in range(3):
+                    with p_thr.request("GET", "https://discord.com/api/v10/users/@me", timeout=5.0) as r:
+                        assert r.status == 200
+            except Exception as exc:
+                thr_errs.append(exc)
+        threads = [threading.Thread(target=_worker) for _ in range(6)]
+        for th in threads:
+            th.start()
+        for th in threads:
+            th.join()
+        assert not thr_errs, thr_errs
+        assert tr_thr["requests"] == 18
+        assert len(p_thr._idle.get(("discord.com", 443), [])) <= 2
+        p_thr.close_all()
+
+        # Negative 31c: stale/dropped reused connection transparently reconnects ONCE and succeeds
+        for stale_exc in (
+            http.client.RemoteDisconnected("Remote end closed connection without response"),
+            BrokenPipeError(32, "Broken pipe"),
+            http.client.BadStatusLine(""),
+            ConnectionResetError(104, "Connection reset by peer"),
+        ):
+            tr_st = _make_tracker()
+            def _st_script(cid, _exc=stale_exc):
+                if cid == 1:
+                    calls = {"n": 0}
+                    def _s(c, m, t, b, h):
+                        calls["n"] += 1
+                        if calls["n"] == 1:
+                            return _FakeResp(200, b'{"step":1}')
+                        return _exc
+                    return _s
+                return lambda c, m, t, b, h: _FakeResp(200, b'{"step":"recovered"}')
+            p_st = _DiscordHTTPSPool(conn_factory=_make_factory(tr_st, _st_script))
+            with p_st.request("GET", "https://discord.com/api/v10/a", timeout=5.0) as r1:
+                assert r1.status == 200 and r1.read() == b'{"step":1}'
+            with p_st.request("POST", "https://discord.com/api/v10/channels/1/typing", body=b"", timeout=5.0) as r2:
+                assert r2.status == 200 and r2.read() == b'{"step":"recovered"}'
+            assert tr_st["connects"] == 2 and tr_st["conns"][0].closed is True
+            with p_st.request("GET", "https://discord.com/api/v10/b", timeout=5.0) as r3:
+                assert r3.status == 200
+            assert tr_st["connects"] == 2, f"expected reuse of recovered conn for {stale_exc!r}: {tr_st}"
+            p_st.close_all()
+
+        # Negative 31d: HTTP 4xx/5xx errors are NEVER retried blindly (exact 1 request each)
+        tr_err = _make_tracker()
+        err_codes_iter = iter([400, 404, 429, 500])
+        p_err = _DiscordHTTPSPool(
+            conn_factory=_make_factory(
+                tr_err,
+                lambda cid: (lambda c, m, t, b, h: _FakeResp(
+                    next(err_codes_iter),
+                    b'{"message":"nope"}',
+                    headers={"Connection": "keep-alive", "Retry-After": "0.5"},
+                )),
+            ),
+        )
+        for expected_code in (400, 404, 429, 500):
+            before = tr_err["requests"]
+            raised_err = None
+            try:
+                p_err.request("PATCH", "https://discord.com/api/v10/channels/1/messages/2", body=b"{}", timeout=5.0)
+            except urllib.error.HTTPError as exc:
+                raised_err = exc
+            assert raised_err is not None and raised_err.code == expected_code
+            assert raised_err.read() == b'{"message":"nope"}'
+            assert tr_err["requests"] == before + 1, f"HTTP {expected_code} must not be retried"
+        assert tr_err["connects"] == 1
+        p_err.close_all()
+
+        # Negative 31e: Connection: close closes socket and does not return it to idle pool
+        tr_cls = _make_tracker()
+        p_cls = _DiscordHTTPSPool(
+            conn_factory=_make_factory(
+                tr_cls,
+                lambda cid: (lambda c, m, t, b, h: _FakeResp(200, b"{}", headers={"Connection": "close"})),
+            ),
+        )
+        with p_cls.request("GET", "https://discord.com/api/v10/a", timeout=5.0) as r_cls:
+            assert r_cls.status == 200
+        assert tr_cls["conns"][0].closed is True
+        assert not p_cls._idle.get(("discord.com", 443))
+
+        # Negative 31f: can_handle restricts pool strictly to Discord HTTPS hosts
+        assert p_cls.can_handle("https://discord.com/api/v10/channels/1/typing") is True
+        assert p_cls.can_handle("http://discord.com/api/v10/channels/1/typing") is False
+        assert p_cls.can_handle("https://cdn.discordapp.com/attachments/1/2/a.png") is False
+        assert p_cls.can_handle("https://generativelanguage.googleapis.com/v1beta/models") is False
+        assert p_cls.can_handle("https://discord.com.evil.example/api/v10/x") is False
+
+        # Negative 31g: fresh connection stale error is NOT retried
+        tr_fr = _make_tracker()
+        p_fr = _DiscordHTTPSPool(
+            conn_factory=_make_factory(
+                tr_fr,
+                lambda cid: (lambda c, m, t, b, h: http.client.RemoteDisconnected("down")),
+            ),
+        )
+        try:
+            p_fr.request("GET", "https://discord.com/api/v10/a", timeout=5.0)
+            raise AssertionError("expected RemoteDisconnected")
+        except http.client.RemoteDisconnected:
+            pass
+        assert tr_fr["connects"] == 1 and tr_fr["conns"][0].closed is True
+
+        # Negative 31h: persistent stale error after 1 reconnect fails cleanly with idle empty
+        tr_ps = _make_tracker()
+        def _ps_script(cid):
+            if cid == 1:
+                calls = {"n": 0}
+                def _s(c, m, t, b, h):
+                    calls["n"] += 1
+                    return _FakeResp(200, b"{}") if calls["n"] == 1 else http.client.RemoteDisconnected("stale")
+                return _s
+            return lambda c, m, t, b, h: http.client.RemoteDisconnected("still down")
+        p_ps = _DiscordHTTPSPool(conn_factory=_make_factory(tr_ps, _ps_script))
+        with p_ps.request("GET", "https://discord.com/api/v10/a", timeout=5.0):
+            pass
+        try:
+            p_ps.request("GET", "https://discord.com/api/v10/b", timeout=5.0)
+            raise AssertionError("expected RemoteDisconnected after retry")
+        except http.client.RemoteDisconnected:
+            pass
+        assert tr_ps["connects"] == 2 and all(c.closed for c in tr_ps["conns"])
+        assert not p_ps._idle.get(("discord.com", 443))
+
+        # Positive 31i: hot Discord REST helpers share _DISCORD_HTTP_POOL
+        tr_rt = _make_tracker()
+        p_rt = _DiscordHTTPSPool(
+            conn_factory=_make_factory(
+                tr_rt,
+                lambda cid: (lambda c, m, t, b, h: _FakeResp(200, b'{"ok":true}')),
+            ),
+        )
+        prev_pool = globals()["_DISCORD_HTTP_POOL"]
+        globals()["_DISCORD_HTTP_POOL"] = p_rt
+        try:
+            assert trigger_typing({"token": "tok", "channel_id": "123"}, timeout=2.5, background=False) is True
+            assert _reaction_http_with_retry("PUT", "https://discord.com/api/v10/channels/123/messages/456/reactions/%F0%9F%91%80/@me", "tok", timeout=3.0) is True
+            st_rt, obj_rt = discord_json_request("GET", "https://discord.com/api/v10/channels/123/messages?limit=1", token="tok", timeout=5.0)
+            assert st_rt == 200 and obj_rt == {"ok": True}
+        finally:
+            globals()["_DISCORD_HTTP_POOL"] = prev_pool
+            p_rt.close_all()
+        assert tr_rt["connects"] == 1 and tr_rt["requests"] == 3, tr_rt
+
     print(json.dumps({
         "ok": True,
         "selftest": "PASS",
@@ -9384,6 +9798,7 @@ def cmd_selftest():
             "bugfix_regressions_429_locking_sticky_components_utf8_wrapup_redaction",
             "progress_card_model_visibility_auto_detect_state_preserve_and_sanitization",
             "context_matched_seen_reactions_per_emoji_cleanup_and_long_wait_typing_keepalive",
+            "discord_https_keepalive_pool_reuse_stale_retry_and_no_4xx_5xx_retry",
         ],
     }, ensure_ascii=False))
     return 0
