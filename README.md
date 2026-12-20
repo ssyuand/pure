@@ -12,16 +12,33 @@ No agent framework, no message broker, no database server: ~15.8k lines of Pytho
 
 ## Verified Numbers
 
-Syntax checks, the full self-test suite and a public-hygiene scan (no private IPs or credential-shaped strings) run on every push and pull request via [GitHub Actions](.github/workflows/ci.yml).
+Syntax checks, the full unified `pure test --ci` self-test suite, and a public-hygiene scan (no private IPs or credential-shaped strings) run on every push and pull request via [GitHub Actions](.github/workflows/ci.yml).
 
 | Metric | Value | Reproduce |
 |---|---|---|
+| Unified control-plane test suite (positive + negative, hermetic CI) | **9 / 9 gates PASS** | `python3 coo/bin/pure test --ci` |
 | Discord bridge self-test suite (offline, positive + negative cases) | **28 / 28 PASS** | `python3 coo/debian/chief-discord.py --selftest` |
 | Cross-harness rule SSOT (Antigravity · Claude Code ×2 · Codex) | **4 / 4 linked, 0 drift** | `coo/debian/sync-agent-rules.sh --check` |
 | Real-time progress watcher | **1.5 s poll / 2.0 s min PATCH interval**, zero LLM calls | `PROGRESS_WATCH_POLL_S`, `PROGRESS_WATCH_MIN_PATCH_S` |
+| Event bus wakeup polling | **0.2 s default** (`wait-event --interval 0.2`) | `tmux-ai-engine.py` |
 | Gateway liveness | zombie socket declared after **2 missed heartbeat ACKs** | `HeartbeatTracker` |
 | Concurrency safety | cross-process registry locking via **`fcntl.flock`** | `chief-discord.py` registry lock |
 | Third-party runtime dependencies | **0** (stdlib only, hand-rolled RFC 6455 WebSocket) | `grep -hE '^(import\|from) ' coo/debian/*.py` |
+
+---
+
+## Pure v2 Control Plane (`pure` CLI)
+
+Pure v2 consolidates health monitoring, online context backups, idle compaction, model tracking, and full verification behind one zero-dependency CLI (`coo/bin/pure`). See [**docs/ARCHITECTURE.md**](docs/ARCHITECTURE.md) for the full topology diagram, state/security contract, and failure-recovery matrix.
+
+| Command | Description |
+|---|---|
+| `pure status [--json] [--quota]` | Single-screen cockpit covering Chief PID/OOM, Discord Gateway, backup age/integrity, model baseline, and host health. |
+| `pure doctor [--fix]` | Alignment gates: `tmux-hub --doctor`, `sync-agent-rules.sh --check`, `chief-discord health`, and `patrol-check`. |
+| `pure test [--fast] [--ci]` | Runs `py_compile`, `bash -n`, `agy-safe`, `agy-model-watch`, `chief-context-backup`, `chief-auto-compact`, `chief-discord.py`, `pure --selftest`, and `hygiene-check.sh`. |
+| `pure chief <attach\|status\|logs\|backup\|restore\|compact\|restart>` | Manages the isolated PID 1 `chief-core.service` (`tmux -L chief`), online SQLite snapshots, safe off-peak `/compact`, and `--yes`-guarded restarts. |
+| `pure models <status\|check\|list>` | Tracks Antigravity model inventory and official release diffs with zero-noise reporting. |
+| `pure logs [--tail N] [--rotate] [--clear-stale]` | Bounds and inspects `~/.local/state/tmux-ai/errors.log`. |
 
 ---
 
@@ -107,6 +124,7 @@ Readers persist `(inode, offset)` cursors, so restarts resume exactly where they
 ```text
 pure/
 ├── launch.sh                      # one-command bootstrap (tools, system tuning, dotfiles, agent stack)
+├── docs/ARCHITECTURE.md           # Pure v2 topology, control plane, security & failure-recovery spec
 ├── pkg.txt                        # CLI / dev toolchain packages
 └── coo/
     ├── debian/                    # agent harness + tmux workbench (deployed to ~/.config/debian)
@@ -114,11 +132,19 @@ pure/
     │   ├── tmux-ai-engine.py      # agent state engine + JSONL event bus
     │   ├── tmux-mcp.py            # MCP stdio server for tmux control
     │   ├── tmux-hub               # navigator + --doctor health audit
+    │   ├── chief-core             # isolated -L chief PID 1 supervisor + auto-arm hook
     │   ├── chief-guard            # Chief auto-resume supervisor
+    │   ├── chief-auto-compact     # safe off-peak idle compaction (+ --selftest)
+    │   ├── agy-model-watch        # daily model/release baseline radar (+ --selftest)
+    │   ├── agy-safe               # quota & backup-key wrapper (+ --selftest)
     │   ├── sync-agent-rules.sh    # rules SSOT sync / --check
-    │   └── *.service, *.timer     # systemd user units (bridge, patrol, pulse)
+    │   └── *.service, *.timer     # systemd user/system units (bridge, patrol, backup, compact)
     ├── gemini/plugins/syuan-core/ # global agent rules (AGENTS.md) as an Antigravity plugin
-    ├── bin/chief-watch            # blocking wait-for-event helper
+    ├── bin/
+    │   ├── pure                   # unified Pure v2 control-plane CLI
+    │   ├── chief                  # workspace portal launcher (assistant:1)
+    │   ├── chief-context-backup   # online SQLite + brain + assistant backup/restore
+    │   └── chief-watch            # blocking wait-for-event helper
     ├── windows/                   # Windows 11 terminal bootstrap (Alacritty + AltSnap)
     └── custom/, alacritty.toml …  # editor, terminal and font configuration
 ```

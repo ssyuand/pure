@@ -1,0 +1,610 @@
+#!/usr/bin/env python3
+"""chief-auto-compact — Safe off-peak idle context compaction for Chief of Staff.
+
+Safety gates (all must pass before any mutation):
+  1. Chief service active (for default socket) or target tmux session exists, AND
+     resolved pane shows the idle ready prompt (default: 'for shortcuts').
+  2. Last human Discord message in inbox.jsonl (if present) is >= --idle-mins old.
+  3. Zero active non-idle subagent/tool child processes under agy
+     (ignoring wait-event and tmux-mcp.py).
+
+Actions when safe:
+  1. Run chief-context-backup FIRST; abort with non-zero rc if backup fails.
+  2. Run `agy conversations compact --yes` (best-effort disk shrinking).
+  3. Send `/compact` + Enter to the resolved pane on `tmux -L <socket>`.
+  4. Atomically write JSON status to ~/.local/state/pure/auto-compact-status.json (0600).
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+from typing import Any
+
+HOME_DIR = Path.home()
+DEFAULT_SOCKET = "chief"
+DEFAULT_SESSION = "chief"
+DEFAULT_IDLE_MINS = 15.0
+DEFAULT_READY_REGEX = "for shortcuts"
+DEFAULT_INBOX_PATH = HOME_DIR / ".local" / "share" / "chief-discord" / "inbox.jsonl"
+DEFAULT_STATUS_PATH = HOME_DIR / ".local" / "state" / "pure" / "auto-compact-status.json"
+DEFAULT_BACKUP_BIN = HOME_DIR / ".local" / "bin" / "chief-context-backup"
+IDLE_CHILD_PATTERNS = (
+    "wait-event",
+    "tmux-mcp.py",
+)
+
+
+def utc_now_iso() -> str:
+    return dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def run_cmd(
+    args: list[str],
+    *,
+    timeout: float = 30.0,
+    env: dict[str, str] | None = None,
+) -> tuple[int, str, str]:
+    try:
+        proc = subprocess.run(
+            args,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            env=env,
+        )
+        return proc.returncode, proc.stdout, proc.stderr
+    except subprocess.TimeoutExpired:
+        return 124, "", f"timeout after {timeout}s"
+    except FileNotFoundError as exc:
+        return 127, "", str(exc)
+    except OSError as exc:
+        return 1, "", str(exc)
+
+
+def write_status_atomic(path: Path, payload: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(path.parent, 0o700)
+    except OSError:
+        pass
+    fd, tmp_name = tempfile.mkstemp(prefix=".auto-compact-", suffix=".tmp", dir=str(path.parent))
+    try:
+        os.chmod(tmp_name, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, indent=2, ensure_ascii=False)
+            fh.write("\n")
+        os.replace(tmp_name, path)
+        os.chmod(path, 0o600)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def parse_timestamp(val: Any) -> dt.datetime | None:
+    if isinstance(val, (int, float)):
+        return dt.datetime.fromtimestamp(float(val), tz=dt.timezone.utc)
+    if isinstance(val, str):
+        raw = val.strip()
+        if not raw:
+            return None
+        try:
+            return dt.datetime.fromtimestamp(float(raw), tz=dt.timezone.utc)
+        except ValueError:
+            pass
+        try:
+            parsed = dt.datetime.fromisoformat(raw.replace("Z", "+00:00"))
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=dt.timezone.utc)
+            return parsed.astimezone(dt.timezone.utc)
+        except ValueError:
+            return None
+    return None
+
+
+def last_discord_age_mins(inbox_path: Path, now_utc: dt.datetime | None = None) -> float | None:
+    if not inbox_path.is_file():
+        return None
+    now = now_utc or dt.datetime.now(dt.timezone.utc)
+    try:
+        lines = inbox_path.read_text(encoding="utf-8", errors="ignore").splitlines()
+    except OSError:
+        return None
+    for line in reversed(lines):
+        raw = line.strip()
+        if not raw:
+            continue
+        try:
+            obj = json.loads(raw)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(obj, dict):
+            continue
+        ts = parse_timestamp(obj.get("ts") or obj.get("timestamp") or obj.get("created_at"))
+        if ts is not None:
+            return max(0.0, (now - ts).total_seconds() / 60.0)
+    return None
+
+
+def find_busy_children(root_pid: int | None, proc_root: Path = Path("/proc")) -> list[dict[str, Any]]:
+    """Inspect descendant processes of agy (or root_pid) excluding known idle helpers."""
+    if root_pid is None or root_pid <= 0 or not proc_root.is_dir():
+        return []
+
+    children_map: dict[int, list[tuple[int, str, str]]] = {}
+    self_pid = os.getpid()
+
+    for entry in proc_root.iterdir():
+        if not entry.name.isdigit():
+            continue
+        pid = int(entry.name)
+        try:
+            stat_text = (entry / "stat").read_text(encoding="utf-8", errors="ignore")
+            rparen = stat_text.rfind(")")
+            if rparen == -1:
+                continue
+            fields = stat_text[rparen + 2 :].split()
+            if len(fields) < 2:
+                continue
+            ppid = int(fields[1])
+            raw_cmd = (entry / "cmdline").read_bytes()
+            argv = [p.decode("utf-8", errors="ignore") for p in raw_cmd.split(b"\x00") if p]
+            cmdline = " ".join(argv)
+            exe_name = Path(argv[0]).name if argv else ""
+        except (OSError, ValueError):
+            continue
+        children_map.setdefault(ppid, []).append((pid, exe_name, cmdline))
+
+    # Locate agy process(es) under root_pid so wrapper shells (chief-guard) are skipped cleanly.
+    def collect_descendants(start_pid: int) -> list[tuple[int, str, str]]:
+        seen: set[int] = set()
+        out: list[tuple[int, str, str]] = []
+        stack = list(children_map.get(start_pid, []))
+        while stack:
+            pid, exe, cmd = stack.pop()
+            if pid in seen:
+                continue
+            seen.add(pid)
+            out.append((pid, exe, cmd))
+            stack.extend(children_map.get(pid, []))
+        return out
+
+    # Check if root_pid itself is agy.
+    target_roots: list[int] = []
+    try:
+        raw_root_cmd = (proc_root / str(root_pid) / "cmdline").read_bytes()
+        root_argv = [p.decode("utf-8", errors="ignore") for p in raw_root_cmd.split(b"\x00") if p]
+        if root_argv and Path(root_argv[0]).name == "agy":
+            target_roots.append(root_pid)
+    except OSError:
+        pass
+
+    if not target_roots:
+        for pid, exe, _cmd in collect_descendants(root_pid):
+            if exe == "agy":
+                target_roots.append(pid)
+
+    if not target_roots:
+        return []
+
+    busy: list[dict[str, Any]] = []
+    for agy_pid in target_roots:
+        for pid, exe, cmd in collect_descendants(agy_pid):
+            if pid == self_pid:
+                continue
+            if any(pat in cmd for pat in IDLE_CHILD_PATTERNS):
+                continue
+            if "chief-auto-compact" in cmd:
+                continue
+            busy.append({"pid": pid, "exe": exe, "cmd": cmd[:120]})
+    return busy
+
+
+def resolve_chief_pane(tmux_bin: str, socket: str, session: str) -> tuple[bool, str | None, int | None]:
+    rc_has, _, _ = run_cmd([tmux_bin, "-L", socket, "has-session", "-t", f"={session}"], timeout=5)
+    if rc_has != 0:
+        return False, None, None
+    rc_lp, out_lp, _ = run_cmd(
+        [tmux_bin, "-L", socket, "list-panes", "-t", f"={session}", "-F", "#{pane_id}|#{pane_pid}|#{pane_dead}"],
+        timeout=5,
+    )
+    if rc_lp != 0:
+        return True, None, None
+    for line in out_lp.splitlines():
+        parts = line.strip().split("|")
+        if len(parts) >= 3 and parts[0] and parts[2] != "1":
+            try:
+                pane_pid = int(parts[1])
+            except ValueError:
+                pane_pid = None
+            return True, parts[0], pane_pid
+    return True, None, None
+
+
+def execute_auto_compact(
+    *,
+    socket: str = DEFAULT_SOCKET,
+    session: str = DEFAULT_SESSION,
+    idle_mins: float = DEFAULT_IDLE_MINS,
+    dry_run: bool = False,
+    inbox_path: Path | None = None,
+    status_path: Path | None = None,
+    backup_bin: str | None = None,
+    agy_bin: str | None = None,
+    tmux_bin: str | None = None,
+    ready_regex: str | None = None,
+    skip_systemd_check: bool = False,
+    now_utc: dt.datetime | None = None,
+) -> tuple[int, dict[str, Any]]:
+    eff_inbox = inbox_path or Path(os.environ.get("CHIEF_AUTO_COMPACT_INBOX", str(DEFAULT_INBOX_PATH)))
+    eff_status = status_path or Path(os.environ.get("CHIEF_AUTO_COMPACT_STATUS", str(DEFAULT_STATUS_PATH)))
+    eff_backup = backup_bin or os.environ.get("CHIEF_AUTO_COMPACT_BACKUP_BIN", str(DEFAULT_BACKUP_BIN))
+    eff_agy = agy_bin or os.environ.get("CHIEF_AUTO_COMPACT_AGY_BIN") or shutil.which("agy") or "agy"
+    eff_tmux = tmux_bin or os.environ.get("CHIEF_AUTO_COMPACT_TMUX_BIN") or shutil.which("tmux") or "tmux"
+    eff_ready = ready_regex or os.environ.get("CHIEF_AUTO_COMPACT_READY_REGEX", DEFAULT_READY_REGEX)
+
+    status: dict[str, Any] = {
+        "timestamp_utc": (now_utc or dt.datetime.now(dt.timezone.utc)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "ok": False,
+        "action": "dry_run" if dry_run else "run",
+        "reason": "",
+        "socket": socket,
+        "session": session,
+        "pane_id": None,
+        "idle_mins_threshold": idle_mins,
+        "last_discord_age_mins": None,
+        "busy_children": [],
+        "backup_ok": None,
+        "backup_rc": None,
+        "disk_compact_ok": None,
+        "disk_compact_rc": None,
+        "compact_sent": False,
+    }
+
+    # Gate 1a: service active (for default socket) + tmux session & pane resolution
+    if not skip_systemd_check and socket == DEFAULT_SOCKET and shutil.which("systemctl"):
+        rc_svc, out_svc, _ = run_cmd(["systemctl", "is-active", "chief-core.service"], timeout=5)
+        if rc_svc != 0 or out_svc.strip() != "active":
+            status["ok"] = True
+            status["reason"] = "service_inactive"
+            write_status_atomic(eff_status, status)
+            return 0, status
+
+    has_sess, pane_id, pane_pid = resolve_chief_pane(eff_tmux, socket, session)
+    if not has_sess or not pane_id:
+        status["ok"] = True
+        status["reason"] = "session_inactive"
+        write_status_atomic(eff_status, status)
+        return 0, status
+    status["pane_id"] = pane_id
+
+    # Gate 1b: pane capture shows ready prompt marker (not currently generating/running)
+    rc_cap, out_cap, _ = run_cmd([eff_tmux, "-L", socket, "capture-pane", "-p", "-t", pane_id], timeout=5)
+    if rc_cap != 0 or not out_cap.strip():
+        status["ok"] = True
+        status["reason"] = "pane_busy"
+        write_status_atomic(eff_status, status)
+        return 0, status
+    non_empty_tail = [ln for ln in out_cap.splitlines() if ln.strip()][-16:]
+    if not re.search(eff_ready, "\n".join(non_empty_tail)):
+        status["ok"] = True
+        status["reason"] = "pane_busy"
+        write_status_atomic(eff_status, status)
+        return 0, status
+
+    # Gate 2: recent Discord activity check
+    age_mins = last_discord_age_mins(eff_inbox, now_utc=now_utc)
+    if age_mins is not None:
+        status["last_discord_age_mins"] = round(age_mins, 2)
+        if age_mins < idle_mins:
+            status["ok"] = True
+            status["reason"] = "recent_activity"
+            write_status_atomic(eff_status, status)
+            return 0, status
+
+    # Gate 3: zero active non-idle child processes under agy
+    busy_children = find_busy_children(pane_pid)
+    status["busy_children"] = busy_children
+    if busy_children:
+        status["ok"] = True
+        status["reason"] = "child_busy"
+        write_status_atomic(eff_status, status)
+        return 0, status
+
+    if dry_run:
+        status["ok"] = True
+        status["reason"] = "dry_run_ready"
+        write_status_atomic(eff_status, status)
+        return 0, status
+
+    # Action 1: Mandatory safety backup FIRST
+    if not Path(eff_backup).is_file() or not os.access(eff_backup, os.X_OK):
+        status["ok"] = False
+        status["reason"] = "backup_failed"
+        status["backup_ok"] = False
+        status["backup_rc"] = 127
+        status["error"] = f"backup binary missing or not executable: {eff_backup}"
+        write_status_atomic(eff_status, status)
+        return 1, status
+
+    rc_bak, _out_bak, err_bak = run_cmd([eff_backup], timeout=180)
+    status["backup_rc"] = rc_bak
+    status["backup_ok"] = rc_bak == 0
+    if rc_bak != 0:
+        status["ok"] = False
+        status["reason"] = "backup_failed"
+        status["error"] = (err_bak or "backup returned non-zero").strip()[:240]
+        write_status_atomic(eff_status, status)
+        return 1, status
+
+    # Action 2: Best-effort disk shrinking of idle historical conversations
+    rc_disk, _out_disk, err_disk = run_cmd([eff_agy, "conversations", "compact", "--yes"], timeout=120)
+    status["disk_compact_rc"] = rc_disk
+    status["disk_compact_ok"] = rc_disk == 0
+    if rc_disk != 0 and err_disk.strip():
+        status["disk_compact_note"] = err_disk.strip()[:240]
+
+    # Action 3: Send /compact + Enter to resolved pane_id
+    rc_txt, _out_txt, err_txt = run_cmd(
+        [eff_tmux, "-L", socket, "send-keys", "-t", pane_id, "-l", "--", "/compact"],
+        timeout=5,
+    )
+    if rc_txt != 0:
+        status["ok"] = False
+        status["reason"] = "send_failed"
+        status["error"] = (err_txt or "tmux send-keys /compact failed").strip()[:240]
+        write_status_atomic(eff_status, status)
+        return 1, status
+    time.sleep(0.2)
+    rc_ent, _out_ent, err_ent = run_cmd(
+        [eff_tmux, "-L", socket, "send-keys", "-t", pane_id, "Enter"],
+        timeout=5,
+    )
+    if rc_ent != 0:
+        status["ok"] = False
+        status["reason"] = "send_failed"
+        status["error"] = (err_ent or "tmux send-keys Enter failed").strip()[:240]
+        write_status_atomic(eff_status, status)
+        return 1, status
+
+    status["compact_sent"] = True
+    status["ok"] = True
+    status["reason"] = "compacted"
+    write_status_atomic(eff_status, status)
+    return 0, status
+
+
+def _write_exec(path: Path, content: str) -> None:
+    path.write_text(content, encoding="utf-8")
+    os.chmod(path, 0o755)
+
+
+def run_selftest() -> int:
+    with tempfile.TemporaryDirectory(prefix="chief-auto-compact-test-") as tmp:
+        root = Path(tmp)
+        log_file = root / "calls.jsonl"
+        inbox = root / "inbox.jsonl"
+        status_path = root / "state" / "auto-compact-status.json"
+        pane_text_file = root / "pane.txt"
+        backup_rc_file = root / "backup.rc"
+
+        fake_tmux = root / "fake-tmux"
+        _write_exec(
+            fake_tmux,
+            f"""#!/usr/bin/env python3
+import json, pathlib, sys
+args = sys.argv[1:]
+log = pathlib.Path({str(log_file)!r})
+pane_text = pathlib.Path({str(pane_text_file)!r}).read_text(encoding="utf-8")
+with log.open("a", encoding="utf-8") as fh:
+    fh.write(json.dumps({{"tool": "tmux", "args": args}}) + "\\n")
+if "has-session" in args:
+    sys.exit(0)
+if "list-panes" in args:
+    print("%42|999999|0")
+    sys.exit(0)
+if "capture-pane" in args:
+    print(pane_text)
+    sys.exit(0)
+if "send-keys" in args:
+    sys.exit(0)
+sys.exit(0)
+""",
+        )
+
+        fake_backup = root / "fake-backup"
+        _write_exec(
+            fake_backup,
+            f"""#!/usr/bin/env python3
+import json, pathlib, sys
+rc = int(pathlib.Path({str(backup_rc_file)!r}).read_text(encoding="utf-8").strip())
+with pathlib.Path({str(log_file)!r}).open("a", encoding="utf-8") as fh:
+    fh.write(json.dumps({{"tool": "backup", "rc": rc}}) + "\\n")
+if rc != 0:
+    print("simulated backup failure", file=sys.stderr)
+sys.exit(rc)
+""",
+        )
+
+        fake_agy = root / "fake-agy"
+        _write_exec(
+            fake_agy,
+            f"""#!/usr/bin/env python3
+import json, pathlib, sys
+with pathlib.Path({str(log_file)!r}).open("a", encoding="utf-8") as fh:
+    fh.write(json.dumps({{"tool": "agy", "args": sys.argv[1:]}}) + "\\n")
+sys.exit(0)
+""",
+        )
+
+        def read_calls() -> list[dict[str, Any]]:
+            if not log_file.is_file():
+                return []
+            return [json.loads(ln) for ln in log_file.read_text(encoding="utf-8").splitlines() if ln.strip()]
+
+        def reset_log() -> None:
+            if log_file.exists():
+                log_file.unlink()
+
+        now = dt.datetime(2026, 12, 21, 0, 0, 0, tzinfo=dt.timezone.utc)
+        old_ts = (now - dt.timedelta(minutes=30)).isoformat()
+        recent_ts = (now - dt.timedelta(minutes=5)).isoformat()
+
+        # Positive: idle + ready prompt + old message + backup ok -> backup, disk compact, /compact sent once
+        reset_log()
+        pane_text_file.write_text("Ready\n? for shortcuts\n", encoding="utf-8")
+        backup_rc_file.write_text("0\n", encoding="utf-8")
+        inbox.write_text(json.dumps({"id": "1", "ts": old_ts, "content": "hi"}) + "\n", encoding="utf-8")
+        rc, res = execute_auto_compact(
+            socket="test-sock",
+            session="test-sess",
+            idle_mins=15.0,
+            inbox_path=inbox,
+            status_path=status_path,
+            backup_bin=str(fake_backup),
+            agy_bin=str(fake_agy),
+            tmux_bin=str(fake_tmux),
+            skip_systemd_check=True,
+            now_utc=now,
+        )
+        calls = read_calls()
+        send_calls = [c for c in calls if c["tool"] == "tmux" and "send-keys" in c["args"]]
+        backup_calls = [c for c in calls if c["tool"] == "backup"]
+        agy_calls = [c for c in calls if c["tool"] == "agy"]
+        assert rc == 0 and res["ok"] is True and res["reason"] == "compacted", res
+        assert res["compact_sent"] is True
+        assert len(backup_calls) == 1, calls
+        assert len(agy_calls) == 1 and agy_calls[0]["args"] == ["conversations", "compact", "--yes"], calls
+        assert len(send_calls) == 2 and "/compact" in send_calls[0]["args"] and "Enter" in send_calls[1]["args"], calls
+        assert (status_path.stat().st_mode & 0o777) == 0o600
+
+        # Negative 1: recent Discord message (<15m) -> skip, 0 /compact, 0 backup
+        reset_log()
+        inbox.write_text(json.dumps({"id": "2", "ts": recent_ts, "content": "busy"}) + "\n", encoding="utf-8")
+        rc, res = execute_auto_compact(
+            socket="test-sock",
+            session="test-sess",
+            idle_mins=15.0,
+            inbox_path=inbox,
+            status_path=status_path,
+            backup_bin=str(fake_backup),
+            agy_bin=str(fake_agy),
+            tmux_bin=str(fake_tmux),
+            skip_systemd_check=True,
+            now_utc=now,
+        )
+        calls = read_calls()
+        assert rc == 0 and res["ok"] is True and res["reason"] == "recent_activity", res
+        assert not any(c["tool"] == "backup" for c in calls)
+        assert not any(c["tool"] == "tmux" and "send-keys" in c["args"] for c in calls)
+
+        # Negative 2: backup failure -> non-zero rc, 0 /compact
+        reset_log()
+        inbox.write_text(json.dumps({"id": "3", "ts": old_ts, "content": "old"}) + "\n", encoding="utf-8")
+        backup_rc_file.write_text("2\n", encoding="utf-8")
+        rc, res = execute_auto_compact(
+            socket="test-sock",
+            session="test-sess",
+            idle_mins=15.0,
+            inbox_path=inbox,
+            status_path=status_path,
+            backup_bin=str(fake_backup),
+            agy_bin=str(fake_agy),
+            tmux_bin=str(fake_tmux),
+            skip_systemd_check=True,
+            now_utc=now,
+        )
+        calls = read_calls()
+        assert rc != 0 and res["ok"] is False and res["reason"] == "backup_failed", res
+        assert res["compact_sent"] is False
+        assert not any(c["tool"] == "agy" for c in calls)
+        assert not any(c["tool"] == "tmux" and "send-keys" in c["args"] for c in calls)
+
+        # Negative 3: busy pane (no ready marker) -> skip, 0 /compact, 0 backup
+        reset_log()
+        backup_rc_file.write_text("0\n", encoding="utf-8")
+        pane_text_file.write_text("Running tool...\nWorking\n", encoding="utf-8")
+        rc, res = execute_auto_compact(
+            socket="test-sock",
+            session="test-sess",
+            idle_mins=15.0,
+            inbox_path=inbox,
+            status_path=status_path,
+            backup_bin=str(fake_backup),
+            agy_bin=str(fake_agy),
+            tmux_bin=str(fake_tmux),
+            skip_systemd_check=True,
+            now_utc=now,
+        )
+        calls = read_calls()
+        assert rc == 0 and res["ok"] is True and res["reason"] == "pane_busy", res
+        assert not any(c["tool"] == "backup" for c in calls)
+        assert not any(c["tool"] == "tmux" and "send-keys" in c["args"] for c in calls)
+
+        # Negative 4: active non-idle child process detection under agy
+        proc_root = root / "fake-proc"
+        for pid, ppid, cmdline in [
+            (100, 1, b"agy\x00--conversation\x00abc\x00"),
+            (101, 100, b"python3\x00/home/user/.config/debian/tmux-mcp.py\x00"),
+            (102, 100, b"python3\x00/home/user/.config/debian/tmux-ai-engine.py\x00wait-event\x00--interval\x000.2\x00"),
+        ]:
+            pdir = proc_root / str(pid)
+            pdir.mkdir(parents=True)
+            (pdir / "stat").write_text(f"{pid} (proc) S {ppid} 1 1\n", encoding="utf-8")
+            (pdir / "cmdline").write_bytes(cmdline)
+        assert find_busy_children(100, proc_root=proc_root) == []
+
+        busy_dir = proc_root / "103"
+        busy_dir.mkdir(parents=True)
+        (busy_dir / "stat").write_text("103 (bash) S 100 1 1\n", encoding="utf-8")
+        (busy_dir / "cmdline").write_bytes(b"pytest\x00-q\x00")
+        busy = find_busy_children(100, proc_root=proc_root)
+        assert len(busy) == 1 and busy[0]["pid"] == 103, busy
+
+    print("SELFTEST PASS: positive (compact+backup+0600) + negative (recent_activity, backup_failed, pane_busy, child_busy)")
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="chief-auto-compact", description="Safe off-peak idle compaction for Chief.")
+    parser.add_argument("--run", action="store_true", help="Run safety gates and compact when safe (default).")
+    parser.add_argument("--dry-run", action="store_true", help="Evaluate safety gates without backing up or sending /compact.")
+    parser.add_argument("--idle-mins", type=float, default=DEFAULT_IDLE_MINS, help="Minimum idle minutes since last Discord message (default: 15).")
+    parser.add_argument("--socket", default=DEFAULT_SOCKET, help="Isolated tmux socket name (default: chief).")
+    parser.add_argument("--session", default=DEFAULT_SESSION, help="Isolated tmux session name (default: chief).")
+    parser.add_argument("--selftest", action="store_true", help="Run offline positive + negative self-tests.")
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv if argv is not None else sys.argv[1:])
+    if args.selftest:
+        return run_selftest()
+    if args.idle_mins < 0:
+        print("ERROR: --idle-mins must be >= 0", file=sys.stderr)
+        return 2
+    rc, status = execute_auto_compact(
+        socket=args.socket,
+        session=args.session,
+        idle_mins=args.idle_mins,
+        dry_run=args.dry_run,
+    )
+    print(json.dumps(status, ensure_ascii=False))
+    return rc
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

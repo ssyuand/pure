@@ -1,0 +1,10 @@
+[Unit]
+Description=Daily off-peak idle context compaction for Chief (06:00 Asia/Taipei)
+
+[Timer]
+OnCalendar=*-*-* 06:00:00 Asia/Taipei
+RandomizedDelaySec=10m
+Persistent=true
+
+[Install]
+WantedBy=timers.target

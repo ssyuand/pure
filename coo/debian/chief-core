@@ -24,7 +24,7 @@ AUTO_ARM="${CHIEF_CORE_AUTO_ARM:-}"
 READY_REGEX="${CHIEF_CORE_READY_REGEX:-for shortcuts}"
 ARM_TIMEOUT="${CHIEF_CORE_ARM_TIMEOUT:-90}"
 ARM_WAIT_EVENT_PATTERN="${CHIEF_CORE_WAIT_EVENT_PATTERN:-tmux-ai-engine\\.py wait-event}"
-DEFAULT_ARM_PROMPT="Auto-arm after boot/resurrection: immediately arm your background Discord hook via ~/.config/debian/tmux-ai-engine.py wait-event, check ~/.config/debian/chief-discord.py inbox for any unread messages, process them if present, and stay silent if the inbox is empty."
+DEFAULT_ARM_PROMPT="Auto-arm after boot/resurrection: immediately arm your background Discord hook via ~/.config/debian/tmux-ai-engine.py wait-event --interval 0.2, check ~/.config/debian/chief-discord.py inbox for any unread messages, process them if present, and stay silent if the inbox is empty."
 ARM_PROMPT="${CHIEF_CORE_ARM_PROMPT:-$DEFAULT_ARM_PROMPT}"
 
 usage() {

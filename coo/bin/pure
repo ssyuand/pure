@@ -21,7 +21,19 @@ from typing import Any
 HOME_DIR = Path.home()
 DEBIAN_DIR = HOME_DIR / ".config" / "debian"
 LOCAL_BIN = HOME_DIR / ".local" / "bin"
-PURE_REPO = Path(os.environ.get("PURE_REPO", str(HOME_DIR / "pure")))
+def _detect_pure_repo() -> Path:
+    env_repo = os.environ.get("PURE_REPO")
+    if env_repo:
+        return Path(env_repo)
+    script_parent = Path(__file__).resolve().parent
+    if script_parent.name == "bin" and script_parent.parent.name == "coo":
+        cand = script_parent.parent.parent
+        if (cand / ".github").is_dir() or (cand / "launch.sh").is_file():
+            return cand
+    return HOME_DIR / "pure"
+
+
+PURE_REPO = _detect_pure_repo()
 PINNED_CONV_ID_PATH = HOME_DIR / ".local" / "state" / "assistant" / "chief-conversation-id"
 ERRORS_LOG_PATH = HOME_DIR / ".local" / "state" / "tmux-ai" / "errors.log"
 
@@ -559,10 +571,11 @@ def run_test_suite(*, fast: bool = False, ci: bool = False) -> int:
         rc, out, err = run_cmd(cmd, timeout=timeout, env=env, cwd=repo if repo.is_dir() else None)
         ms = int((time.monotonic() - t0) * 1000)
         summary_line = ""
-        search_text = out if rc == 0 and out.strip() else (out + "\n" + err)
+        search_text = out if rc == 0 and out.strip() else (err + "\n" + out)
+        keywords = ("SELFTEST PASS", "PASS", "HYGIENE_OK") if rc == 0 else ("✕ FAIL", "FAIL", "AssertionError", "ERROR", "Error:")
         for line in reversed(search_text.splitlines()):
             s = line.strip()
-            if s and ("SELFTEST PASS" in s or "PASS" in s or "HYGIENE_OK" in s or "ok" == s.lower()):
+            if s and (any(k in s for k in keywords) or (rc == 0 and s.lower() == "ok")):
                 summary_line = s[:72]
                 break
         if not summary_line:
@@ -622,6 +635,12 @@ def run_test_suite(*, fast: bool = False, ci: bool = False) -> int:
         exec_step("chief-context-backup --selftest", [sys.executable, str(bak), "--selftest"], timeout=60)
     else:
         record("chief-context-backup --selftest", "FAIL", 0, "missing chief-context-backup")
+
+    ac = resolve_tool("chief-auto-compact", prefer_debian=True)
+    if ac:
+        exec_step("chief-auto-compact --selftest", [sys.executable, str(ac), "--selftest"], timeout=60)
+    else:
+        record("chief-auto-compact --selftest", "FAIL", 0, "missing chief-auto-compact")
 
     discord = resolve_tool("chief-discord.py", prefer_debian=True)
     if fast:
@@ -727,6 +746,15 @@ def cmd_chief(args: argparse.Namespace) -> int:
             cmd.extend(["--target-root", args.target_root])
         if args.dry_run:
             cmd.append("--dry-run")
+        return subprocess.run(cmd).returncode
+    if action == "compact":
+        ac = resolve_tool("chief-auto-compact", prefer_debian=True)
+        if not ac:
+            print("ERROR: chief-auto-compact not found", file=sys.stderr)
+            return 1
+        cmd = [str(ac), "--dry-run" if args.dry_run else "--run"]
+        if args.idle_mins is not None:
+            cmd.extend(["--idle-mins", str(args.idle_mins)])
         return subprocess.run(cmd).returncode
     if action == "restart":
         if not args.yes:
@@ -899,7 +927,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_test.add_argument("--ci", action="store_true", help="CI-friendly hermetic mode.")
 
     p_chief = sub.add_parser("chief", help="Manage Chief of Staff supervisor & backups.")
-    p_chief.add_argument("chief_action", choices=["attach", "status", "logs", "backup", "restore", "restart"])
+    p_chief.add_argument("chief_action", choices=["attach", "status", "logs", "backup", "restore", "compact", "restart"])
     p_chief.add_argument("snapshot", nargs="?", help="Snapshot ID or 'latest' (for restore).")
     p_chief.add_argument("--direct", action="store_true", help="Attach directly to isolated -L chief server.")
     p_chief.add_argument("--tail", type=int, default=40, help="Log lines to show (default: 40).")
@@ -907,7 +935,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_chief.add_argument("--remote", help="Override remote rsync destination (for backup).")
     p_chief.add_argument("--dest", help="Override local backup directory.")
     p_chief.add_argument("--target-root", help="Alternate restore target root.")
-    p_chief.add_argument("--dry-run", action="store_true", help="Validate restore without writing.")
+    p_chief.add_argument("--idle-mins", type=float, default=None, help="Override idle threshold in minutes (for compact).")
+    p_chief.add_argument("--dry-run", action="store_true", help="Validate restore/compact without mutating.")
     p_chief.add_argument("--yes", action="store_true", help="Confirm destructive restart.")
 
     p_models = sub.add_parser("models", help="Inspect Antigravity model baseline & radar.")

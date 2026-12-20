@@ -20,7 +20,7 @@ concurrency:
 
 jobs:
   verify:
-    name: Lint, self-tests & public hygiene
+    name: Unified pure test --ci suite
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -35,29 +35,7 @@ jobs:
           command -v ffmpeg >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends ffmpeg; }
           ffmpeg -version | head -1
 
-      - name: Python syntax (py_compile)
-        run: python3 -m py_compile coo/debian/chief-discord.py coo/debian/tmux-ai-engine.py coo/debian/tmux-mcp.py coo/debian/agy-safe
-
-      - name: agy-safe wrapper self-tests (offline, hermetic)
-        run: python3 coo/debian/agy-safe --selftest
-
-      - name: Shell syntax (bash -n)
-        run: |
-          for f in launch.sh coo/debian/tmux-hub coo/debian/sync-agent-rules.sh coo/debian/chief-guard .github/scripts/hygiene-check.sh; do
-            bash -n "$f" && echo "ok  $f"
-          done
-
-      - name: Discord bridge self-tests (offline, hermetic HOME)
-        run: |
-          export HOME="$(mktemp -d)"
-          python3 coo/debian/chief-discord.py --selftest | tee selftest.log
-          python3 - <<'EOF'
-          import json
-          last = [l for l in open("selftest.log", encoding="utf-8") if l.lstrip().startswith("{")][-1]
-          d = json.loads(last)
-          assert d.get("selftest") == "PASS", d
-          print(f"SELFTEST PASS {len(d['checks'])}/{len(d['checks'])} checks")
-          EOF
-
-      - name: Public hygiene guard (no private IPs / secrets)
-        run: .github/scripts/hygiene-check.sh
+      - name: Run unified Pure v2 CI suite (pure test --ci)
+        env:
+          PURE_REPO: ${{ github.workspace }}
+        run: python3 coo/bin/pure test --ci

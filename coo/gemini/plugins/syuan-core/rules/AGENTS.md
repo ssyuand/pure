@@ -37,7 +37,7 @@ These baseline rules apply to **every** agent (Chief and workers) across **every
 - **Tiered Hybrid Delegation (Native Subagents First + Lean Persistent Tmux Workers)**:
   - **Universal Discord Progress Mirroring**: ALWAYS mirror delegated tasks (subagent `--watch-file` or tmux worker `--watch-pane`) to `#chief` Discord via an in-place sticky `progress` card **regardless of whether the owner issued the request from Terminal or Discord** — never wait to be reminded!
   1. **Native Subagents (`invoke_subagent`) by default** for research, audits, copy/rule edits, scripts, single-pass fixes, parallel exploration, and image generation — mirror multi-step progress to `#chief` Discord via in-place `progress` cards. Match model tier to task complexity:
-     - **Chief main thread**: `Orchestrator (Neon)` (Neon planner + Helium executor) or `Gemini Neon (High)` when full flagship reasoning is needed.
+     - **Chief main thread**: `Gemini Helium (Medium)` (fast conversational response, instant triage & delegation; offload heavy reasoning, coding, and deep debugging to heavyweight subagents rather than slowing down Chief's reply loop).
      - **Routine lookup, audits, copy/rule edits, lightweight scripts**: `Gemini Helium (Medium)` (fast, quota-efficient, 512K context).
      - **Coding, refactors, system hardening, positive+negative verification**: `Gemini Helium (High)` (built for high-frequency coding & parallel subagents).
      - **Adversarial bug-hunting / deep multi-service architecture**: `Gemini Helium (XHigh)` or `Gemini Neon (High)`; when Gemini pool is tight, cross-pool to `Claude Sonnet 5.5` / `Claude Opus 5.5`.

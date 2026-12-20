@@ -2017,6 +2017,27 @@ if os.access(cbak_bin, os.X_OK) and os.path.isfile(cbak_svc) and os.path.isfile(
 else:
     results.append(("Backup", "FAIL", "chief-context-backup", "missing binary or unit file(s)"))
 
+cac_bin = os.path.join(home, ".config/debian/chief-auto-compact")
+cac_svc = os.path.join(home, ".config/systemd/user/chief-auto-compact.service")
+cac_tmr = os.path.join(home, ".config/systemd/user/chief-auto-compact.timer")
+if os.access(cac_bin, os.X_OK) and os.path.isfile(cac_svc) and os.path.isfile(cac_tmr):
+    try:
+        import ast
+        with open(cac_bin, "r", encoding="utf-8") as f:
+            ast.parse(f.read(), filename=cac_bin)
+        if shutil.which("systemctl"):
+            rc_cact, out_cact = run_out(["systemctl", "--user", "is-enabled", "chief-auto-compact.timer"])
+            if rc_cact == 0 and out_cact.strip() == "enabled":
+                results.append(("Backup", "PASS", "chief-auto-compact", "executable + timer enabled"))
+            else:
+                results.append(("Backup", "FAIL", "chief-auto-compact", f"timer={out_cact.strip() or f'rc={rc_cact}'}"))
+        else:
+            results.append(("Backup", "WARN", "chief-auto-compact", "executable + units (no systemctl)"))
+    except Exception as exc:
+        results.append(("Backup", "FAIL", "chief-auto-compact", f"syntax error: {str(exc)[:36]}"))
+else:
+    results.append(("Backup", "FAIL", "chief-auto-compact", "missing binary or unit file(s)"))
+
 fails = sum(1 for _, lv, _, _ in results if lv == "FAIL")
 warns = sum(1 for _, lv, _, _ in results if lv == "WARN")
 passes = sum(1 for _, lv, _, _ in results if lv == "PASS")

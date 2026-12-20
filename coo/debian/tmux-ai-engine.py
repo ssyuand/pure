@@ -3907,7 +3907,7 @@ def cmd_proactive_pulse(args):
 def cmd_wait_event(args):
     """Multi-track local supervisor: Discord inbox + persistent worker REPORT + deduped chief-events + screen DONE/WAITING/ERROR/STALLED/PROGRESS (rc=124 on timeout)."""
     timeout_s = 3600.0
-    interval_s = 5.0
+    interval_s = 0.2
     progress_interval_s = 180.0
     inbox_path = os.environ.get("CHIEF_REPORT_INBOX", INBOX_LOG)
     inbox_cursor_path = os.environ.get("CHIEF_REPORT_INBOX_CURSOR", INBOX_CURSOR)
@@ -3931,10 +3931,10 @@ def cmd_wait_event(args):
             timeout_s = max(1.0, float(tok.split("=", 1)[1]))
             i += 1
         elif tok == "--interval" and i + 1 < len(args):
-            interval_s = max(0.2, float(args[i + 1]))
+            interval_s = max(0.1, float(args[i + 1]))
             i += 2
         elif tok.startswith("--interval="):
-            interval_s = max(0.2, float(tok.split("=", 1)[1]))
+            interval_s = max(0.1, float(tok.split("=", 1)[1]))
             i += 1
         elif tok == "--progress-interval" and i + 1 < len(args):
             progress_interval_s = max(0.0, float(args[i + 1]))
