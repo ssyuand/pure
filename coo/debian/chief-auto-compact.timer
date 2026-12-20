@@ -1,8 +1,8 @@
 [Unit]
-Description=Daily off-peak idle context compaction for Chief (06:00 Asia/Taipei)
+Description=Periodic idle context compaction for Chief (every 4 hours, Asia/Taipei)
 
 [Timer]
-OnCalendar=*-*-* 06:00:00 Asia/Taipei
+OnCalendar=*-*-* 00/4:00:00 Asia/Taipei
 RandomizedDelaySec=10m
 Persistent=true
 
