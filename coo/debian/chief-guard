@@ -14,6 +14,7 @@ WORK_DIR="${CHIEF_GUARD_DIR:-$HOME/hermes}"
 STATE_DIR="${CHIEF_GUARD_STATE_DIR:-$HOME/.local/state/assistant}"
 LOCK_FILE="$STATE_DIR/chief-guard.lock"
 STOP_FILE="$STATE_DIR/chief-guard.stop"
+CHIEF_CONV_FILE="${CHIEF_GUARD_CONV_FILE:-$STATE_DIR/chief-conversation-id}"
 DEFAULT_BOOT_PROMPT="Read ~/.config/debian/assistant-brief.md, ~/.local/state/assistant/MEMORY.md, ~/.local/state/assistant/TASKS.md, ~/.local/state/assistant/HANDOFF.md, and ~/hermes/AGENTS.md, then run ~/.config/debian/tmux-ai-engine.py json. Greet me concisely in Traditional Chinese with 1-line status of each active worker/agent and top pending items from TASKS.md. Stay ready to orchestrate."
 
 mkdir -p -m 700 "$STATE_DIR" 2>/dev/null || true
@@ -80,20 +81,37 @@ IMMORTAL_MODE="${CHIEF_GUARD_IMMORTAL:-0}"
 COOLDOWN_SECS="${CHIEF_GUARD_COOLDOWN_SECS:-120}"
 ERR_LOG="${CHIEF_GUARD_ERROR_LOG:-$HOME/.local/state/tmux-ai/errors.log}"
 
+read_pinned_conversation_id() {
+  local cid=""
+  if [[ -f "$CHIEF_CONV_FILE" ]]; then
+    cid="$(head -n 1 "$CHIEF_CONV_FILE" 2>/dev/null | tr -d '[:space:]' || true)"
+  fi
+  if [[ "$cid" =~ ^[A-Za-z0-9_-]{8,128}$ ]]; then
+    printf '%s' "$cid"
+    return 0
+  fi
+  return 1
+}
+
 while true; do
   START_TS="$(date +%s)"
   RC=0
+  RESUME_ARGS=(--continue)
+  PINNED_CONV_ID=""
+  if PINNED_CONV_ID="$(read_pinned_conversation_id)"; then
+    RESUME_ARGS=(--conversation "$PINNED_CONV_ID")
+  fi
   if [[ "$(basename "$AGY_CMD")" == "agy-safe" ]]; then
     if [[ "$FIRST_RUN" -eq 1 && "$MODE" == "boot" ]]; then
       AGY_PREFLIGHT_QUOTA="${AGY_PREFLIGHT_QUOTA:-1}" "$AGY_CMD" --managed -i "$BOOT_PROMPT" || RC=$?
     else
-      AGY_PREFLIGHT_QUOTA="${AGY_PREFLIGHT_QUOTA:-1}" "$AGY_CMD" --managed --continue || RC=$?
+      AGY_PREFLIGHT_QUOTA="${AGY_PREFLIGHT_QUOTA:-1}" "$AGY_CMD" --managed "${RESUME_ARGS[@]}" || RC=$?
     fi
   else
     if [[ "$FIRST_RUN" -eq 1 && "$MODE" == "boot" ]]; then
       "$AGY_CMD" --dangerously-skip-permissions -i "$BOOT_PROMPT" || RC=$?
     else
-      "$AGY_CMD" --dangerously-skip-permissions --continue || RC=$?
+      "$AGY_CMD" --dangerously-skip-permissions "${RESUME_ARGS[@]}" || RC=$?
     fi
   fi
   FIRST_RUN=0

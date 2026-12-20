@@ -1,0 +1,9 @@
+[Unit]
+Description=Chief of Staff Independent Health Watchdog
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/chief-watchdog --user __USER__ --service chief-core.service --socket chief --session chief
+StandardOutput=journal
+StandardError=journal

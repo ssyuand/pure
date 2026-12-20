@@ -1,0 +1,251 @@
+#!/usr/bin/env bash
+# chief-watchdog — Independent 60s health watchdog for the immortal Chief of Staff.
+# Designed to run from PID 1 systemd timer (/etc/systemd/system/chief-watchdog.timer).
+#
+# Checks:
+#   1. Respects explicit owner maintenance stop sentinel ($STOP_FILE).
+#   2. Verifies chief-core.service is active under PID 1.
+#   3. Verifies isolated tmux socket (-L chief) session (=chief) exists.
+#   4. Verifies the pane process tree actually runs chief-guard / agy / agy-safe
+#      (NOT degraded to a dead/empty bash shell).
+#   5. Verifies user-level chief-discord.service is active (unless --skip-discord).
+
+set -uo pipefail
+
+export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:${PATH:-}"
+
+SERVICE="${CHIEF_WATCHDOG_SERVICE:-chief-core.service}"
+SOCK="${CHIEF_WATCHDOG_SOCKET:-chief}"
+SESS="${CHIEF_WATCHDOG_SESSION:-chief}"
+USER_NAME="${CHIEF_WATCHDOG_USER:-${SUDO_USER:-$(id -un)}}"
+STOP_FILE=""
+CMD_PATTERN='(^|/|[[:space:]])(chief-guard|agy-safe|agy)([[:space:]]|$)'
+DRY_RUN=0
+SKIP_DISCORD=0
+
+usage() {
+  cat <<'EOF'
+Usage: chief-watchdog [OPTIONS]
+  --service NAME        Systemd service to supervise (default: chief-core.service)
+  --socket NAME         Isolated tmux socket name (default: chief)
+  --session NAME        Isolated tmux session name (default: chief)
+  --user USER           Target Linux user owning Chief (default: current/SUDO_USER)
+  --stop-file PATH      Intentional stop sentinel path
+  --cmd-pattern REGEX   Expected command regex in Chief pane tree (default: chief-guard|agy-safe|agy)
+  --dry-run             Log planned actions without mutating systemd services
+  --skip-discord        Skip user chief-discord.service check (for isolated drills)
+  -h, --help            Show this help
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --service)
+      [[ $# -ge 2 ]] || { echo "[chief-watchdog] --service requires a value" >&2; exit 2; }
+      SERVICE="$2"
+      shift 2
+      ;;
+    --service=*)
+      SERVICE="${1#*=}"
+      shift
+      ;;
+    --socket)
+      [[ $# -ge 2 ]] || { echo "[chief-watchdog] --socket requires a value" >&2; exit 2; }
+      SOCK="$2"
+      shift 2
+      ;;
+    --socket=*)
+      SOCK="${1#*=}"
+      shift
+      ;;
+    --session)
+      [[ $# -ge 2 ]] || { echo "[chief-watchdog] --session requires a value" >&2; exit 2; }
+      SESS="$2"
+      shift 2
+      ;;
+    --session=*)
+      SESS="${1#*=}"
+      shift
+      ;;
+    --user)
+      [[ $# -ge 2 ]] || { echo "[chief-watchdog] --user requires a value" >&2; exit 2; }
+      USER_NAME="$2"
+      shift 2
+      ;;
+    --user=*)
+      USER_NAME="${1#*=}"
+      shift
+      ;;
+    --stop-file)
+      [[ $# -ge 2 ]] || { echo "[chief-watchdog] --stop-file requires a value" >&2; exit 2; }
+      STOP_FILE="$2"
+      shift 2
+      ;;
+    --stop-file=*)
+      STOP_FILE="${1#*=}"
+      shift
+      ;;
+    --cmd-pattern)
+      [[ $# -ge 2 ]] || { echo "[chief-watchdog] --cmd-pattern requires a value" >&2; exit 2; }
+      CMD_PATTERN="$2"
+      shift 2
+      ;;
+    --cmd-pattern=*)
+      CMD_PATTERN="${1#*=}"
+      shift
+      ;;
+    --dry-run)
+      DRY_RUN=1
+      shift
+      ;;
+    --skip-discord)
+      SKIP_DISCORD=1
+      shift
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    *)
+      echo "[chief-watchdog] Unknown option: $1" >&2
+      usage >&2
+      exit 2
+      ;;
+  esac
+done
+
+PASSWD_LINE="$(getent passwd "$USER_NAME" 2>/dev/null || true)"
+if [[ -z "$PASSWD_LINE" ]]; then
+  echo "[chief-watchdog] ERROR: user not found: $USER_NAME" >&2
+  exit 1
+fi
+USER_UID="$(printf '%s' "$PASSWD_LINE" | cut -d: -f3)"
+USER_HOME="$(printf '%s' "$PASSWD_LINE" | cut -d: -f6)"
+[[ -n "$STOP_FILE" ]] || STOP_FILE="$USER_HOME/.local/state/assistant/chief-guard.stop"
+
+log() {
+  printf '%s [chief-watchdog] %s\n' "$(date -u +'%Y-%m-%dT%H:%M:%SZ')" "$*"
+}
+
+run_as_user() {
+  if [[ "$(id -un)" == "$USER_NAME" ]]; then
+    env -u TMUX -u TMUX_PANE HOME="$USER_HOME" USER="$USER_NAME" TMUX_TMPDIR=/tmp "$@"
+  elif command -v runuser >/dev/null 2>&1 && [[ "$(id -u)" -eq 0 ]]; then
+    runuser -u "$USER_NAME" -- env -u TMUX -u TMUX_PANE HOME="$USER_HOME" USER="$USER_NAME" TMUX_TMPDIR=/tmp "$@"
+  else
+    sudo -n -u "$USER_NAME" -- env -u TMUX -u TMUX_PANE HOME="$USER_HOME" USER="$USER_NAME" TMUX_TMPDIR=/tmp "$@"
+  fi
+}
+
+run_systemctl() {
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    log "[dry-run] would run: systemctl $*"
+    return 0
+  fi
+  if [[ "$(id -u)" -eq 0 ]]; then
+    systemctl "$@"
+  else
+    sudo -n systemctl "$@"
+  fi
+}
+
+# Check 1: Respect owner's explicit intentional stop sentinel
+if [[ -f "$STOP_FILE" ]]; then
+  log "intentional stop sentinel present ($STOP_FILE); skipping revival"
+  exit 0
+fi
+
+# Check 2: System-level chief-core.service active under PID 1
+CHIEF_REVIVED=0
+if ! systemctl is-active --quiet "$SERVICE"; then
+  log "service $SERVICE is inactive; reviving via systemctl start"
+  run_systemctl start "$SERVICE"
+  CHIEF_REVIVED=1
+  if [[ "$DRY_RUN" -eq 0 ]]; then
+    for _ in 1 2 3 4 5 6 7 8 9 10; do
+      if run_as_user tmux -L "$SOCK" has-session -t "=$SESS" 2>/dev/null; then
+        log "revived $SERVICE and confirmed isolated session =$SESS on socket $SOCK"
+        break
+      fi
+      sleep 0.3
+    done
+  fi
+fi
+
+# Check 3 & 4: Isolated tmux session alive AND pane process tree healthy (not degraded dead shell)
+if [[ "$CHIEF_REVIVED" -eq 0 ]]; then
+  if ! run_as_user tmux -L "$SOCK" has-session -t "=$SESS" 2>/dev/null; then
+    log "isolated session =$SESS missing on socket $SOCK while $SERVICE active; restarting $SERVICE"
+    run_systemctl restart "$SERVICE"
+  else
+    pane_info="$(run_as_user tmux -L "$SOCK" list-panes -t "=$SESS" -F '#{pane_pid}|#{pane_dead}' 2>/dev/null | head -n 1 || true)"
+    pane_pid="${pane_info%%|*}"
+    pane_dead="${pane_info#*|}"
+
+    if [[ -z "$pane_pid" || ! "$pane_pid" =~ ^[0-9]+$ || "$pane_dead" == "1" ]]; then
+      log "isolated pane dead/missing (pane_info=${pane_info:-empty}); restarting $SERVICE"
+      run_systemctl restart "$SERVICE"
+    else
+      tree_ok=0
+      python3 - "$pane_pid" "$CMD_PATTERN" <<'PY' && tree_ok=1 || tree_ok=0
+import os, re, sys
+
+root_pid = sys.argv[1]
+pattern = sys.argv[2]
+# Translate POSIX [[:space:]] if present into Python \s
+py_pat = pattern.replace("[[:space:]]", r"\s")
+rx = re.compile(py_pat)
+
+stack = [root_pid]
+seen = set()
+while stack:
+    pid = stack.pop()
+    if pid in seen or not pid.isdigit():
+        continue
+    seen.add(pid)
+    try:
+        with open(f"/proc/{pid}/comm", "r", encoding="utf-8", errors="ignore") as f:
+            comm = f.read().strip()
+        with open(f"/proc/{pid}/cmdline", "rb") as f:
+            cmdline = f.read().replace(b"\x00", b" ").decode("utf-8", "ignore").strip()
+        if rx.search(comm) or rx.search(cmdline):
+            sys.exit(0)
+        task_dir = f"/proc/{pid}/task"
+        if os.path.isdir(task_dir):
+            for tid in os.listdir(task_dir):
+                ch_path = os.path.join(task_dir, tid, "children")
+                if os.path.isfile(ch_path):
+                    with open(ch_path, "r", encoding="utf-8", errors="ignore") as cf:
+                        for child in cf.read().split():
+                            if child not in seen:
+                                stack.append(child)
+    except OSError:
+        continue
+sys.exit(1)
+PY
+      if [[ "$tree_ok" -ne 1 ]]; then
+        log "degraded pane detected (pane_pid=$pane_pid has no process matching $CMD_PATTERN); restarting $SERVICE"
+        run_systemctl restart "$SERVICE"
+      fi
+    fi
+  fi
+fi
+
+# Check 5: User-level chief-discord.service (only if installed/enabled and --skip-discord not set)
+if [[ "$SKIP_DISCORD" -eq 0 && -S "/run/user/$USER_UID/bus" ]]; then
+  if run_as_user env XDG_RUNTIME_DIR="/run/user/$USER_UID" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$USER_UID/bus" \
+       systemctl --user is-enabled --quiet chief-discord.service 2>/dev/null; then
+    if ! run_as_user env XDG_RUNTIME_DIR="/run/user/$USER_UID" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$USER_UID/bus" \
+         systemctl --user is-active --quiet chief-discord.service 2>/dev/null; then
+      log "chief-discord.service inactive for user $USER_NAME; restarting"
+      if [[ "$DRY_RUN" -eq 1 ]]; then
+        log "[dry-run] would run: systemctl --user restart chief-discord.service"
+      else
+        run_as_user env XDG_RUNTIME_DIR="/run/user/$USER_UID" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$USER_UID/bus" \
+          systemctl --user restart chief-discord.service || log "warning: failed to restart chief-discord.service"
+      fi
+    fi
+  fi
+fi
+
+exit 0

@@ -1,0 +1,11 @@
+[Unit]
+Description=Chief of Staff Independent 60s Watchdog Timer
+
+[Timer]
+OnBootSec=60s
+OnUnitActiveSec=60s
+AccuracySec=5s
+Unit=chief-watchdog.service
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,30 @@
+[Unit]
+Description=Chief of Staff Immortal Isolated Tmux Server (PID 1, tmux -L chief)
+After=network-online.target systemd-user-sessions.service
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=__USER__
+Group=__GROUP__
+WorkingDirectory=__WORKDIR__
+OOMScoreAdjust=-900
+Restart=always
+RestartSec=5
+TimeoutStopSec=10
+Environment=HOME=__HOME__
+Environment=USER=__USER__
+Environment=LOGNAME=__USER__
+Environment=XDG_RUNTIME_DIR=/run/user/__UID__
+Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/__UID__/bus
+Environment=TMUX_TMPDIR=/tmp
+Environment=PATH=__HOME__/.local/bin:__HOME__/.config/debian:/usr/local/bin:/usr/bin:/bin
+Environment=CHIEF_GUARD_IMMORTAL=1
+Environment=CHIEF_GUARD_NO_SHELL=1
+ExecStart=__HOME__/.config/debian/chief-core
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

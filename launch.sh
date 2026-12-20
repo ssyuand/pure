@@ -90,7 +90,44 @@ install_tmux_plugin() {
   fi
 }
 
-install_dotfiles_and_tmux() {
+install_chief_system_units() {
+  local target_user="${USER:-$(id -un)}"
+  local target_group target_uid target_home target_workdir
+  target_group="$(id -gn "$target_user")"
+  target_uid="$(id -u "$target_user")"
+  target_home="$HOME"
+  target_workdir="$target_home/hermes"
+  [ -d "$target_workdir" ] || target_workdir="$target_home"
+
+  echo "[pure] 安裝系統層 PID 1 Chief 守護服務與 60s Watchdog..."
+  local tmp_dir
+  tmp_dir="$(mktemp -d)"
+  sed \
+    -e "s|__USER__|$target_user|g" \
+    -e "s|__GROUP__|$target_group|g" \
+    -e "s|__HOME__|$target_home|g" \
+    -e "s|__UID__|$target_uid|g" \
+    -e "s|__WORKDIR__|$target_workdir|g" \
+    "$PURE_DIR/coo/debian/chief-core.system.service" > "$tmp_dir/chief-core.service"
+  sed \
+    -e "s|__USER__|$target_user|g" \
+    -e "s|__GROUP__|$target_group|g" \
+    -e "s|__HOME__|$target_home|g" \
+    -e "s|__UID__|$target_uid|g" \
+    -e "s|__WORKDIR__|$target_workdir|g" \
+    "$PURE_DIR/coo/debian/chief-watchdog.system.service" > "$tmp_dir/chief-watchdog.service"
+
+  sudo install -o root -g root -m 755 "$PURE_DIR/coo/debian/chief-watchdog" /usr/local/sbin/chief-watchdog
+  sudo install -o root -g root -m 644 "$tmp_dir/chief-core.service" /etc/systemd/system/chief-core.service
+  sudo install -o root -g root -m 644 "$tmp_dir/chief-watchdog.service" /etc/systemd/system/chief-watchdog.service
+  sudo install -o root -g root -m 644 "$PURE_DIR/coo/debian/chief-watchdog.system.timer" /etc/systemd/system/chief-watchdog.timer
+  rm -rf -- "$tmp_dir"
+  sudo systemctl daemon-reload
+  sudo systemctl enable chief-core.service
+}
+
+install_dotfiles_and_tmux
+install_chief_system_units() {
   echo "[pure] 同步基礎 dotfiles 與 Catppuccin AI tmux 工作台..."
   mkdir -p "$HOME/.local/bin" "$HOME/.config/debian"
   [ -x /usr/bin/fdfind ] && ln -sf /usr/bin/fdfind "$HOME/.local/bin/fd"
@@ -98,18 +135,21 @@ install_dotfiles_and_tmux() {
 
   if [ -d "$PURE_DIR/coo/debian" ]; then
     local f
-    for f in tmux.conf chief-tmux.conf bashrc assistant-brief.md chief-core.service chief-discord.service tmux-fleet-patrol.service tmux-fleet-patrol.timer chief-proactive.service chief-proactive.timer; do
+    for f in tmux.conf chief-tmux.conf bashrc assistant-brief.md chief-core.system.service chief-watchdog.system.service chief-watchdog.system.timer chief-discord.service tmux-fleet-patrol.service tmux-fleet-patrol.timer chief-proactive.service chief-proactive.timer; do
       [ -f "$PURE_DIR/coo/debian/$f" ] && install_dotfile "$PURE_DIR/coo/debian/$f" "$HOME/.config/debian/$f" 644
     done
-    for f in tmux-hub tmux-ai-engine.py tmux-mcp.py chief-discord.py chief-guard chief-core sync-agent-rules.sh agy-safe; do
+    for f in tmux-hub tmux-ai-engine.py tmux-mcp.py chief-discord.py chief-guard chief-core chief-watchdog sync-agent-rules.sh agy-safe; do
       [ -f "$PURE_DIR/coo/debian/$f" ] && install_dotfile "$PURE_DIR/coo/debian/$f" "$HOME/.config/debian/$f" 755
     done
     mkdir -p "$HOME/.config/systemd/user"
-    for f in chief-core.service chief-discord.service tmux-fleet-patrol.service tmux-fleet-patrol.timer chief-proactive.service chief-proactive.timer; do
+    for f in chief-discord.service tmux-fleet-patrol.service tmux-fleet-patrol.timer chief-proactive.service chief-proactive.timer; do
       [ -f "$PURE_DIR/coo/debian/$f" ] && install_dotfile "$PURE_DIR/coo/debian/$f" "$HOME/.config/systemd/user/$f" 644
     done
-    if command -v systemctl >/dev/null 2>&1 && systemctl --user daemon-reload >/dev/null 2>&1; then
-      systemctl --user enable chief-core.service >/dev/null 2>&1 || true
+    # Retire legacy user-level chief-core.service if present (superseded by PID 1 system unit)
+    if [ -e "$HOME/.config/systemd/user/chief-core.service" ]; then
+      systemctl --user disable chief-core.service >/dev/null 2>&1 || true
+      rm -f "$HOME/.config/systemd/user/chief-core.service" "$HOME/.config/debian/chief-core.service"
+      systemctl --user daemon-reload >/dev/null 2>&1 || true
     fi
   fi
   if [ -f "$PURE_DIR/coo/gemini/plugins/syuan-core/plugin.json" ]; then
@@ -211,7 +251,44 @@ open(p, "w", encoding="utf-8").write("\n".join(out) + "\n")
 PY
 sudo mount -o remount,noatime / || true
 
+install_chief_system_units() {
+  local target_user="${USER:-$(id -un)}"
+  local target_group target_uid target_home target_workdir
+  target_group="$(id -gn "$target_user")"
+  target_uid="$(id -u "$target_user")"
+  target_home="$HOME"
+  target_workdir="$target_home/hermes"
+  [ -d "$target_workdir" ] || target_workdir="$target_home"
+
+  echo "[pure] 安裝系統層 PID 1 Chief 守護服務與 60s Watchdog..."
+  local tmp_dir
+  tmp_dir="$(mktemp -d)"
+  sed \
+    -e "s|__USER__|$target_user|g" \
+    -e "s|__GROUP__|$target_group|g" \
+    -e "s|__HOME__|$target_home|g" \
+    -e "s|__UID__|$target_uid|g" \
+    -e "s|__WORKDIR__|$target_workdir|g" \
+    "$PURE_DIR/coo/debian/chief-core.system.service" > "$tmp_dir/chief-core.service"
+  sed \
+    -e "s|__USER__|$target_user|g" \
+    -e "s|__GROUP__|$target_group|g" \
+    -e "s|__HOME__|$target_home|g" \
+    -e "s|__UID__|$target_uid|g" \
+    -e "s|__WORKDIR__|$target_workdir|g" \
+    "$PURE_DIR/coo/debian/chief-watchdog.system.service" > "$tmp_dir/chief-watchdog.service"
+
+  sudo install -o root -g root -m 755 "$PURE_DIR/coo/debian/chief-watchdog" /usr/local/sbin/chief-watchdog
+  sudo install -o root -g root -m 644 "$tmp_dir/chief-core.service" /etc/systemd/system/chief-core.service
+  sudo install -o root -g root -m 644 "$tmp_dir/chief-watchdog.service" /etc/systemd/system/chief-watchdog.service
+  sudo install -o root -g root -m 644 "$PURE_DIR/coo/debian/chief-watchdog.system.timer" /etc/systemd/system/chief-watchdog.timer
+  rm -rf -- "$tmp_dir"
+  sudo systemctl daemon-reload
+  sudo systemctl enable chief-core.service
+}
+
 install_dotfiles_and_tmux
+install_chief_system_units
 
 if [ "$WITH_DESKTOP" -eq 1 ]; then
   echo "[pure] 安裝桌面套件、字型與 NvChad..."

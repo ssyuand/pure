@@ -1250,9 +1250,18 @@ ensure_chief_server() {
     return 0
   fi
 
-  # Prefer systemd --user supervisor for the default isolated Chief socket
+  # Prefer PID 1 system-level chief-core.service when installed, else fallback to user unit
   if [[ "$CHIEF_TMUX_SOCKET" == "chief" ]] && command -v systemctl >/dev/null 2>&1; then
-    if systemctl --user cat chief-core.service >/dev/null 2>&1; then
+    if [[ -f /etc/systemd/system/chief-core.service ]] || systemctl cat chief-core.service >/dev/null 2>&1; then
+      if ! systemctl is-active --quiet chief-core.service 2>/dev/null; then
+        sudo -n systemctl start chief-core.service >/dev/null 2>&1 || true
+      fi
+      local _i
+      for _i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+        has_chief_session && return 0
+        sleep 0.2
+      done
+    elif systemctl --user cat chief-core.service >/dev/null 2>&1; then
       systemctl --user start chief-core.service >/dev/null 2>&1 || true
       local _i
       for _i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
@@ -1776,7 +1785,7 @@ results.append((
     f"{len(rule_targets)}/{len(rule_targets)} linked to ~/pure" if not bad_rules else f"drift: {', '.join(bad_rules)}",
 ))
 
-# 7. Isolated Chief of Staff supervisor & locked tmux config
+# 7. Isolated Chief of Staff PID 1 supervisor, OOM protection & watchdog
 chief_conf = os.path.join(home, ".config/debian/chief-tmux.conf")
 results.append((
     "Chief",
@@ -1791,19 +1800,39 @@ if os.access(chief_core, os.X_OK):
 else:
     results.append(("Chief", "FAIL", "chief-core", "missing or not executable"))
 
-chief_unit = os.path.join(home, ".config/systemd/user/chief-core.service")
-if not os.path.isfile(chief_unit):
-    results.append(("Chief", "FAIL", "chief-core.service", "unit file missing"))
+sys_chief_unit = "/etc/systemd/system/chief-core.service"
+legacy_user_unit = os.path.join(home, ".config/systemd/user/chief-core.service")
+if os.path.exists(legacy_user_unit):
+    results.append(("Chief", "FAIL", "chief-core.service", "duplicate legacy user unit present"))
+elif not os.path.isfile(sys_chief_unit):
+    results.append(("Chief", "FAIL", "chief-core.service", "PID 1 unit missing"))
 elif shutil.which("systemctl"):
-    rc_en, out_en = run_out(["systemctl", "--user", "is-enabled", "chief-core.service"])
-    if rc_en == 0 and out_en.strip() == "enabled":
-        results.append(("Chief", "PASS", "chief-core.service", "enabled"))
-    elif "Failed to connect to bus" in out_en or "System has not been booted" in out_en:
-        results.append(("Chief", "WARN", "chief-core.service", "unit present (no user dbus)"))
+    rc_en, out_en = run_out(["systemctl", "is-enabled", "chief-core.service"])
+    rc_sh, out_sh = run_out(["systemctl", "show", "chief-core.service", "-p", "OOMScoreAdjust", "-p", "StartLimitIntervalUSec"])
+    oom_ok = "OOMScoreAdjust=-900" in out_sh
+    sl_ok = "StartLimitIntervalUSec=0" in out_sh
+    if rc_en == 0 and out_en.strip() == "enabled" and oom_ok and sl_ok:
+        results.append(("Chief", "PASS", "chief-core.service", "PID 1 enabled · OOM=-900 · no start-limit"))
     else:
-        results.append(("Chief", "FAIL", "chief-core.service", f"not enabled ({out_en.strip() or f'rc={rc_en}'})"))
+        bad = []
+        if not (rc_en == 0 and out_en.strip() == "enabled"):
+            bad.append(f"state={out_en.strip() or f'rc={rc_en}'}")
+        if not oom_ok:
+            bad.append("OOM!=-900")
+        if not sl_ok:
+            bad.append("StartLimit!=0")
+        results.append(("Chief", "FAIL", "chief-core.service", ", ".join(bad)))
 else:
     results.append(("Chief", "WARN", "chief-core.service", "unit present (no systemctl)"))
+
+wd_bin = "/usr/local/sbin/chief-watchdog"
+wd_svc = "/etc/systemd/system/chief-watchdog.service"
+wd_tmr = "/etc/systemd/system/chief-watchdog.timer"
+if os.access(wd_bin, os.X_OK) and os.path.isfile(wd_svc) and os.path.isfile(wd_tmr):
+    rc_wd, out_wd = run_out(["bash", "-n", wd_bin])
+    results.append(("Chief", "PASS" if rc_wd == 0 else "FAIL", "chief-watchdog", "installed + 60s timer present" if rc_wd == 0 else out_wd[:42]))
+else:
+    results.append(("Chief", "FAIL", "chief-watchdog", "missing /usr/local/sbin/chief-watchdog or timer"))
 
 chief_bin = os.path.join(home, ".local/bin/chief")
 results.append((

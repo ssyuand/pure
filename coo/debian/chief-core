@@ -4,9 +4,10 @@
 # from the normal workspace tmux server so killing tabs, sessions, or even
 # `tmux kill-server` on the default server can NEVER kill Chief.
 #
-# Designed to run under systemd --user (`chief-core.service`, Restart=always).
+# Designed to run under PID 1 systemd (/etc/systemd/system/chief-core.service,
+# Restart=always, StartLimitIntervalSec=0, OOMScoreAdjust=-900).
 # If the isolated server or Chief pane ever dies unexpectedly, chief-core logs
-# the failure and exits non-zero so systemd resurrects it automatically.
+# the failure and exits non-zero so PID 1 resurrects it automatically.
 
 set -uo pipefail
 
