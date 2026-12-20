@@ -22,7 +22,10 @@ mkdir -p -m 700 "$STATE_DIR" 2>/dev/null || true
 if command -v flock >/dev/null 2>&1; then
   exec 9>"$LOCK_FILE"
   if ! flock -n 9; then
-    printf '\n[chief-guard] Another Chief guardian is already active (%s). Dropping to shell.\n' "$LOCK_FILE"
+    printf '\n[chief-guard] Another Chief guardian is already active (%s).\n' "$LOCK_FILE"
+    if [[ "${CHIEF_GUARD_NO_SHELL:-0}" == "1" ]]; then
+      exit 1
+    fi
     exec bash -l
   fi
 fi
@@ -73,6 +76,8 @@ RAPID_EXITS=0
 RAPID_THRESHOLD="${CHIEF_GUARD_RAPID_THRESHOLD:-5}"
 MAX_RAPID_EXITS="${CHIEF_GUARD_MAX_RAPID_EXITS:-6}"
 BACKOFF_SCHEDULE="${CHIEF_GUARD_BACKOFF_SCHEDULE:-3 6 15 30 60}"
+IMMORTAL_MODE="${CHIEF_GUARD_IMMORTAL:-0}"
+COOLDOWN_SECS="${CHIEF_GUARD_COOLDOWN_SECS:-120}"
 ERR_LOG="${CHIEF_GUARD_ERROR_LOG:-$HOME/.local/state/tmux-ai/errors.log}"
 
 while true; do
@@ -110,6 +115,30 @@ while true; do
   fi
 
   if (( RAPID_EXITS >= MAX_RAPID_EXITS )); then
+    if [[ "$IMMORTAL_MODE" == "1" ]]; then
+      MSG="[chief-guard] Circuit breaker cooldown: Chief exited rapidly ${RAPID_EXITS}x consecutively (threshold <${RAPID_THRESHOLD}s, last rc=${RC}). Cooling down ${COOLDOWN_SECS}s before retrying."
+      printf '\n%s\n' "$MSG"
+      mkdir -p -m 700 "$(dirname "$ERR_LOG")" 2>/dev/null || true
+      (
+        umask 077
+        printf '%s %s\n' "$(date -u +'%Y-%m-%dT%H:%M:%SZ')" "$MSG" >> "$ERR_LOG"
+        chmod 600 "$ERR_LOG" 2>/dev/null || true
+      ) 2>/dev/null || true
+      for (( c = COOLDOWN_SECS; c > 0; c-- )); do
+        if [[ -f "$STOP_FILE" ]]; then
+          rm -f -- "$STOP_FILE" 2>/dev/null || true
+          printf '\n[chief-guard] Intentional stop sentinel detected during cooldown.\n'
+          if [[ "${CHIEF_GUARD_NO_SHELL:-0}" == "1" ]]; then
+            exit 0
+          fi
+          exec bash -l
+        fi
+        sleep 1 &
+        wait $! 2>/dev/null || true
+      done
+      RAPID_EXITS=0
+      continue
+    fi
     MSG="[chief-guard] Circuit breaker tripped: Chief exited rapidly ${RAPID_EXITS}x consecutively (threshold <${RAPID_THRESHOLD}s, last rc=${RC}). Stopping auto-resume loop."
     printf '\n%s\n' "$MSG"
     mkdir -p -m 700 "$(dirname "$ERR_LOG")" 2>/dev/null || true

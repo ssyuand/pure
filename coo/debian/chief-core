@@ -138,7 +138,7 @@ build_launch_cmd() {
   fi
   local guard="$HOME/.config/debian/chief-guard"
   if [[ -x "$guard" ]]; then
-    printf 'env -u TMUX -u TMUX_PANE DISABLE_AUTO_TMUX=1 %q --continue' "$guard"
+    printf 'env -u TMUX -u TMUX_PANE DISABLE_AUTO_TMUX=1 CHIEF_GUARD_IMMORTAL=1 CHIEF_GUARD_NO_SHELL=1 %q --continue' "$guard"
     return 0
   fi
   log_death "chief-guard not found or not executable at $guard"
