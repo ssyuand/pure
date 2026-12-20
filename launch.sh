@@ -98,16 +98,20 @@ install_dotfiles_and_tmux() {
 
   if [ -d "$PURE_DIR/coo/debian" ]; then
     local f
-    for f in tmux.conf chief-tmux.conf bashrc assistant-brief.md chief-core.system.service chief-watchdog.system.service chief-watchdog.system.timer chief-discord.service tmux-fleet-patrol.service tmux-fleet-patrol.timer chief-proactive.service chief-proactive.timer; do
+    for f in tmux.conf chief-tmux.conf bashrc assistant-brief.md chief-core.system.service chief-watchdog.system.service chief-watchdog.system.timer chief-discord.service tmux-fleet-patrol.service tmux-fleet-patrol.timer chief-proactive.service chief-proactive.timer agy-model-watch.service agy-model-watch.timer; do
       [ -f "$PURE_DIR/coo/debian/$f" ] && install_dotfile "$PURE_DIR/coo/debian/$f" "$HOME/.config/debian/$f" 644
     done
-    for f in tmux-hub tmux-ai-engine.py tmux-mcp.py chief-discord.py chief-guard chief-core chief-portal chief-watchdog sync-agent-rules.sh agy-safe; do
+    for f in tmux-hub tmux-ai-engine.py tmux-mcp.py chief-discord.py chief-guard chief-core chief-portal chief-watchdog sync-agent-rules.sh agy-safe agy-model-watch; do
       [ -f "$PURE_DIR/coo/debian/$f" ] && install_dotfile "$PURE_DIR/coo/debian/$f" "$HOME/.config/debian/$f" 755
     done
     mkdir -p "$HOME/.config/systemd/user"
-    for f in chief-discord.service tmux-fleet-patrol.service tmux-fleet-patrol.timer chief-proactive.service chief-proactive.timer; do
+    for f in chief-discord.service tmux-fleet-patrol.service tmux-fleet-patrol.timer chief-proactive.service chief-proactive.timer agy-model-watch.service agy-model-watch.timer; do
       [ -f "$PURE_DIR/coo/debian/$f" ] && install_dotfile "$PURE_DIR/coo/debian/$f" "$HOME/.config/systemd/user/$f" 644
     done
+    if command -v systemctl >/dev/null 2>&1 && [ -f "$HOME/.config/systemd/user/agy-model-watch.timer" ]; then
+      systemctl --user daemon-reload >/dev/null 2>&1 || true
+      systemctl --user enable --now agy-model-watch.timer >/dev/null 2>&1 || true
+    fi
     # Retire legacy user-level chief-core.service if present (superseded by PID 1 system unit)
     if [ -e "$HOME/.config/systemd/user/chief-core.service" ]; then
       systemctl --user disable chief-core.service >/dev/null 2>&1 || true

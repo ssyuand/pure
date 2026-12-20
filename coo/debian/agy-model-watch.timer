@@ -1,0 +1,11 @@
+[Unit]
+Description=Run agy-model-watch daily at 10:00 Asia/Taipei
+
+[Timer]
+OnCalendar=*-*-* 10:00:00 Asia/Taipei
+RandomizedDelaySec=15m
+Persistent=true
+Unit=agy-model-watch.service
+
+[Install]
+WantedBy=timers.target

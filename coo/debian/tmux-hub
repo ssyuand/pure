@@ -1956,6 +1956,33 @@ results.append((
     "executable" if os.access(chief_bin, os.X_OK) else "missing +x",
 ))
 
+# 8. Zero-noise daily model radar (agy-model-watch + user timer)
+mw_bin = os.path.join(home, ".config/debian/agy-model-watch")
+mw_svc = os.path.join(home, ".config/systemd/user/agy-model-watch.service")
+mw_tmr = os.path.join(home, ".config/systemd/user/agy-model-watch.timer")
+if os.access(mw_bin, os.X_OK):
+    try:
+        import ast
+        with open(mw_bin, "r", encoding="utf-8") as f:
+            ast.parse(f.read(), filename=mw_bin)
+        results.append(("Models", "PASS", "agy-model-watch", "executable + syntax ok"))
+    except Exception as exc:
+        results.append(("Models", "FAIL", "agy-model-watch", f"syntax error: {str(exc)[:36]}"))
+else:
+    results.append(("Models", "FAIL", "agy-model-watch", "missing or not executable"))
+
+if os.path.isfile(mw_svc) and os.path.isfile(mw_tmr):
+    if shutil.which("systemctl"):
+        rc_mwt, out_mwt = run_out(["systemctl", "--user", "is-enabled", "agy-model-watch.timer"])
+        if rc_mwt == 0 and out_mwt.strip() == "enabled":
+            results.append(("Models", "PASS", "model-watch timer", "daily timer enabled"))
+        else:
+            results.append(("Models", "FAIL", "model-watch timer", f"state={out_mwt.strip() or f'rc={rc_mwt}'}"))
+    else:
+        results.append(("Models", "WARN", "model-watch timer", "units present (no systemctl)"))
+else:
+    results.append(("Models", "FAIL", "model-watch timer", "unit file(s) missing"))
+
 fails = sum(1 for _, lv, _, _ in results if lv == "FAIL")
 warns = sum(1 for _, lv, _, _ in results if lv == "WARN")
 passes = sum(1 for _, lv, _, _ in results if lv == "PASS")

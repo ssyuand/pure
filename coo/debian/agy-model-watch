@@ -1,0 +1,681 @@
+#!/usr/bin/env python3
+"""agy-model-watch — Zero-noise daily radar for newly unlocked Antigravity models.
+
+Zero-dependency Python 3 stdlib executable.
+- Fetches live unlocked models via `agy-safe models` (fallback: `agy models`),
+  scrubbing GEMINI_API_KEY / GEMINI_BACKUP_API_KEY so subscription models list cleanly.
+- Checks https://antigravity.google/api/releases.json (`latest.models.version` + `date`).
+- Persists baseline atomically to ~/.local/state/pure/known-models.json (mode 0600).
+- Strictly zero-noise: 0 new models and unchanged releases.json -> exit 0, 100% silent.
+- Never corrupts baseline on transient CLI/network/state failures.
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime
+import json
+import os
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import urllib.error
+import urllib.request
+from typing import Callable
+
+DEFAULT_STATE_PATH = os.path.expanduser("~/.local/state/pure/known-models.json")
+RELEASES_URL = "https://antigravity.google/api/releases.json"
+DOCS_BASE_URL = "https://antigravity.google"
+DOCS_MODELS_URL = "https://antigravity.google/docs/models"
+DISCORD_BIN = os.path.expanduser("~/.config/debian/chief-discord.py")
+
+RELEASES_TIMEOUT = 8
+CLI_TIMEOUT = 30
+DISCORD_TIMEOUT = 30
+
+ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
+MODEL_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{1,80}$")
+MULTI_SPACE_RE = re.compile(r"\s{2,}")
+
+
+class StateError(RuntimeError):
+    """Raised when the persisted baseline file is unreadable or malformed."""
+
+
+def utc_now_iso() -> str:
+    return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def scrub_env() -> dict[str, str]:
+    env = os.environ.copy()
+    env.pop("GEMINI_API_KEY", None)
+    env.pop("GEMINI_BACKUP_API_KEY", None)
+    extra_dirs = [
+        os.path.expanduser("~/.local/bin"),
+        os.path.expanduser("~/.config/debian"),
+        "/usr/local/bin",
+        "/usr/bin",
+        "/bin",
+    ]
+    cur_path = env.get("PATH", "")
+    parts = [p for p in cur_path.split(":") if p]
+    for d in reversed(extra_dirs):
+        if d not in parts:
+            parts.insert(0, d)
+    env["PATH"] = ":".join(parts)
+    return env
+
+
+def find_model_cli_candidates() -> list[tuple[str, str]]:
+    candidates: list[tuple[str, str]] = []
+    seen: set[str] = set()
+
+    def add(label: str, path: str | None) -> None:
+        if not path:
+            return
+        real = os.path.realpath(path)
+        if real in seen:
+            return
+        if os.path.isfile(path) and os.access(path, os.X_OK):
+            seen.add(real)
+            candidates.append((label, path))
+
+    add("agy-safe", os.path.expanduser("~/.config/debian/agy-safe"))
+    add("agy-safe", shutil.which("agy-safe"))
+    add("agy-safe", os.path.expanduser("~/.local/bin/agy-safe"))
+    add("agy", shutil.which("agy"))
+    add("agy", os.path.expanduser("~/.local/bin/agy"))
+    add("agy", "/usr/local/bin/agy")
+    return candidates
+
+
+def parse_models_output(raw: str) -> dict[str, str]:
+    cleaned = ANSI_RE.sub("", raw or "")
+    models: dict[str, str] = {}
+    for raw_line in cleaned.splitlines():
+        if "\r" in raw_line:
+            raw_line = raw_line.rsplit("\r", 1)[-1]
+        line = raw_line.strip()
+        if not line:
+            continue
+        low = line.lower()
+        if "fetching available models" in low:
+            continue
+        if "\t" in line:
+            mid, display = line.split("\t", 1)
+        else:
+            parts = MULTI_SPACE_RE.split(line, maxsplit=1)
+            if len(parts) != 2:
+                continue
+            mid, display = parts
+        mid = mid.strip()
+        display = display.strip()
+        if not display or not MODEL_ID_RE.match(mid):
+            continue
+        models[mid] = display
+    return dict(sorted(models.items()))
+
+
+def fetch_live_models() -> tuple[dict[str, str], str]:
+    candidates = find_model_cli_candidates()
+    if not candidates:
+        raise RuntimeError("no executable agy-safe or agy CLI found")
+    env = scrub_env()
+    errors: list[str] = []
+    for label, path in candidates:
+        try:
+            proc = subprocess.run(
+                [path, "models"],
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=CLI_TIMEOUT,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            errors.append(f"{label} ({path}): {exc}")
+            continue
+        if proc.returncode != 0:
+            err_snip = (proc.stderr or proc.stdout or "").strip().replace("\n", " ")[:160]
+            errors.append(f"{label} rc={proc.returncode}: {err_snip}")
+            continue
+        models = parse_models_output(proc.stdout)
+        if not models:
+            errors.append(f"{label}: returned empty or unparseable model list")
+            continue
+        return models, f"{label} models"
+    raise RuntimeError("failed to fetch live models: " + "; ".join(errors))
+
+
+def normalize_release_models(data: object) -> dict[str, str] | None:
+    if not isinstance(data, dict):
+        return None
+    latest = data.get("latest")
+    if not isinstance(latest, dict):
+        return None
+    m = latest.get("models")
+    if not isinstance(m, dict):
+        return None
+    version = str(m.get("version") or "").strip()
+    date = str(m.get("date") or "").strip()
+    url = str(m.get("url") or "").strip()
+    if not version:
+        return None
+    return {"version": version, "date": date, "url": url}
+
+
+def fetch_releases_meta(url: str = RELEASES_URL, timeout: int = RELEASES_TIMEOUT) -> dict[str, str] | None:
+    req = urllib.request.Request(
+        url,
+        headers={"User-Agent": "agy-model-watch/1.0", "Accept": "application/json"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            if getattr(resp, "status", 200) != 200:
+                return None
+            payload = resp.read(2 * 1024 * 1024)
+        data = json.loads(payload.decode("utf-8"))
+        return normalize_release_models(data)
+    except (urllib.error.URLError, TimeoutError, OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        print(f"agy-model-watch: warning: releases.json unavailable ({exc})", file=sys.stderr)
+        return None
+
+
+def validate_state_schema(obj: object) -> dict:
+    if not isinstance(obj, dict):
+        raise StateError("state root must be a JSON object")
+    models = obj.get("models")
+    if not isinstance(models, dict) or not all(
+        isinstance(k, str) and isinstance(v, str) for k, v in models.items()
+    ):
+        raise StateError("state.models must be an object mapping model IDs to display names")
+    seen = obj.get("seen_model_ids")
+    if seen is not None and (not isinstance(seen, list) or not all(isinstance(x, str) for x in seen)):
+        raise StateError("state.seen_model_ids must be a list of strings")
+    rel = obj.get("releases_latest")
+    if rel is not None and (
+        not isinstance(rel, dict)
+        or not all(isinstance(k, str) and isinstance(v, str) for k, v in rel.items())
+    ):
+        raise StateError("state.releases_latest must be an object or null")
+    return obj
+
+
+def load_state(path: str) -> dict | None:
+    if not os.path.exists(path):
+        return None
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise StateError(f"failed to read baseline state {path}: {exc}") from exc
+    return validate_state_schema(data)
+
+
+def atomic_write_json(path: str, data: dict) -> None:
+    parent = os.path.dirname(os.path.abspath(path))
+    os.makedirs(parent, mode=0o700, exist_ok=True)
+    tmp_path = ""
+    try:
+        fd, tmp_path = tempfile.mkstemp(prefix=".known-models.", dir=parent)
+        os.fchmod(fd, 0o600)
+        encoded = (json.dumps(data, indent=2, ensure_ascii=False, sort_keys=True) + "\n").encode("utf-8")
+        with os.fdopen(fd, "wb") as f:
+            f.write(encoded)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, path)
+        os.chmod(path, 0o600)
+    except BaseException:
+        if tmp_path and os.path.exists(tmp_path):
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+        raise
+
+
+def build_state(
+    models: dict[str, str],
+    releases_latest: dict[str, str] | None,
+    source: str,
+    prev_state: dict | None = None,
+    now_iso: str | None = None,
+    updated: bool = True,
+) -> dict:
+    now = now_iso or utc_now_iso()
+    sorted_models = dict(sorted(models.items()))
+    prev_seen = set(prev_state.get("seen_model_ids", [])) if prev_state else set()
+    prev_models = set(prev_state.get("models", {}).keys()) if prev_state else set()
+    seen_ids = sorted(prev_seen | prev_models | set(sorted_models.keys()))
+    rel = releases_latest if releases_latest is not None else (prev_state.get("releases_latest") if prev_state else None)
+    last_updated = now if updated else (prev_state.get("last_updated_at") if prev_state else now)
+    return {
+        "schema_version": 1,
+        "source": source,
+        "models": sorted_models,
+        "seen_model_ids": seen_ids,
+        "releases_latest": rel,
+        "last_checked_at": now,
+        "last_updated_at": last_updated,
+    }
+
+
+def resolve_changelog_url(rel: dict[str, str] | None) -> str | None:
+    if not rel:
+        return None
+    raw = (rel.get("url") or "").strip()
+    if not raw:
+        return None
+    if raw.startswith("https://"):
+        return raw
+    if raw.startswith("/"):
+        return DOCS_BASE_URL + raw
+    return None
+
+
+def format_notification(
+    new_models: list[tuple[str, str]],
+    prev_release: dict[str, str] | None,
+    live_release: dict[str, str] | None,
+    release_bumped: bool,
+    total_count: int,
+) -> str:
+    lines = ["◎ agy-model-watch — New model update detected", ""]
+    if new_models:
+        lines.append(f"▸ Newly unlocked models ({len(new_models)}):")
+        for mid, display in new_models:
+            lines.append(f"  • {display} ({mid})")
+        lines.append("")
+    if release_bumped and live_release:
+        prev_ver = (prev_release or {}).get("version") or "unknown"
+        prev_date = (prev_release or {}).get("date") or "unknown"
+        new_ver = live_release.get("version") or "unknown"
+        new_date = live_release.get("date") or "unknown"
+        lines.append("▸ Releases feed:")
+        lines.append(f"  • {prev_ver} ({prev_date}) → {new_ver} ({new_date})")
+        lines.append("")
+    lines.append("▸ Action: Review specs and rolling-update syuan-core §2 tiering if superior.")
+    lines.append(f"▸ Docs: {DOCS_MODELS_URL}")
+    changelog_url = resolve_changelog_url(live_release)
+    if changelog_url:
+        lines.append(f"▸ Changelog: {changelog_url}")
+    lines.append(f"▸ Tracked live models: {total_count}")
+    return "\n".join(lines)
+
+
+def send_discord_notification(message: str) -> None:
+    if not os.path.isfile(DISCORD_BIN):
+        raise RuntimeError(f"chief-discord.py not found at {DISCORD_BIN}")
+    proc = subprocess.run(
+        [sys.executable, DISCORD_BIN, "send", "--stdin"],
+        input=message,
+        text=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        timeout=DISCORD_TIMEOUT,
+    )
+    if proc.returncode != 0:
+        err_snip = (proc.stderr or proc.stdout or "").strip().replace("\n", " ")[:200]
+        raise RuntimeError(f"chief-discord.py send failed (rc={proc.returncode}): {err_snip}")
+
+
+def run_init(
+    state_path: str,
+    model_fetcher: Callable[[], tuple[dict[str, str], str]] = fetch_live_models,
+    releases_fetcher: Callable[[], dict[str, str] | None] = fetch_releases_meta,
+) -> tuple[int, dict]:
+    live_models, source = model_fetcher()
+    if not live_models:
+        raise RuntimeError("empty live model list")
+    live_release = releases_fetcher()
+    state = build_state(live_models, live_release, source, prev_state=None, updated=True)
+    atomic_write_json(state_path, state)
+    summary = {
+        "action": "init",
+        "state_path": state_path,
+        "model_count": len(state["models"]),
+        "releases_latest": state["releases_latest"],
+        "source": source,
+        "notified": False,
+    }
+    return 0, summary
+
+
+def run_check(
+    state_path: str,
+    model_fetcher: Callable[[], tuple[dict[str, str], str]] = fetch_live_models,
+    releases_fetcher: Callable[[], dict[str, str] | None] = fetch_releases_meta,
+    notifier: Callable[[str], None] = send_discord_notification,
+) -> int:
+    prev_state = load_state(state_path)
+    live_models, source = model_fetcher()
+    if not live_models:
+        raise RuntimeError("empty live model list")
+    live_release = releases_fetcher()
+
+    if prev_state is None:
+        state = build_state(live_models, live_release, source, prev_state=None, updated=True)
+        atomic_write_json(state_path, state)
+        print(
+            f"agy-model-watch: seeded baseline silently ({len(state['models'])} models)",
+            file=sys.stderr,
+        )
+        return 0
+
+    known_ids = set(prev_state.get("models", {}).keys()) | set(prev_state.get("seen_model_ids", []))
+    new_models = sorted((mid, disp) for mid, disp in live_models.items() if mid not in known_ids)
+
+    prev_release = prev_state.get("releases_latest")
+    prev_ver = (prev_release or {}).get("version", "").strip() if isinstance(prev_release, dict) else ""
+    live_ver = (live_release or {}).get("version", "").strip() if isinstance(live_release, dict) else ""
+    release_bumped = bool(prev_ver and live_ver and live_ver != prev_ver)
+
+    if not new_models and not release_bumped:
+        # Silently backfill releases_latest if baseline previously lacked it.
+        if not prev_ver and live_ver:
+            state = build_state(live_models, live_release, source, prev_state=prev_state, updated=False)
+            atomic_write_json(state_path, state)
+        return 0
+
+    msg = format_notification(
+        new_models=new_models,
+        prev_release=prev_release,
+        live_release=live_release,
+        release_bumped=release_bumped,
+        total_count=len(live_models),
+    )
+    notifier(msg)
+    new_state = build_state(live_models, live_release, source, prev_state=prev_state, updated=True)
+    atomic_write_json(state_path, new_state)
+    return 0
+
+
+def build_status(state_path: str) -> dict:
+    state = load_state(state_path)
+    if state is None:
+        return {"state_path": state_path, "exists": False}
+    st = os.stat(state_path)
+    models = state["models"]
+    helium_models = sorted(mid for mid in models if "helium" in mid)
+    return {
+        "state_path": state_path,
+        "exists": True,
+        "mode": oct(stat.S_IMODE(st.st_mode)),
+        "model_count": len(models),
+        "seen_count": len(state.get("seen_model_ids", list(models.keys()))),
+        "has_gemini_helium": bool(helium_models),
+        "helium_models": helium_models,
+        "releases_latest": state.get("releases_latest"),
+        "source": state.get("source"),
+        "last_checked_at": state.get("last_checked_at"),
+        "last_updated_at": state.get("last_updated_at"),
+        "models": sorted(models.keys()),
+    }
+
+
+def run_selftest() -> int:
+    passed = 0
+    forbidden_orange = "#" + "fab387"
+
+    def check(cond: bool, label: str) -> None:
+        nonlocal passed
+        if not cond:
+            raise AssertionError(f"selftest failed: {label}")
+        passed += 1
+
+    with tempfile.TemporaryDirectory(prefix="agy-model-watch-test-") as td:
+        state_path = os.path.join(td, "state", "known-models.json")
+        sent: list[str] = []
+
+        def fake_notify(msg: str) -> None:
+            sent.append(msg)
+
+        base_models = {
+            "gemini-4-neon-high": "Gemini Neon (High)",
+            "gemini-helium-high": "Gemini Helium (High)",
+            "gemini-helium-medium": "Gemini Helium (Medium)",
+        }
+        base_rel = {
+            "version": "gemini-helium",
+            "date": "2026-12-18",
+            "url": "/docs/changelog/?tab=hub#rel-models-gemini-helium",
+        }
+
+        # 1. Parser test (ANSI + spinner CR + prose rejection)
+        raw_out = (
+            "\r\x1b[32m⠋ Fetching available models...\x1b[0m\r⠙ Fetching available models...\r"
+            "gemini-helium-high\tGemini Helium (High)\n"
+            "WARNING: ignore me\n"
+            "INVALID_ID!\tBad Model\n"
+            "gemini-4-neon-high  Gemini Neon (High)\n"
+        )
+        parsed = parse_models_output(raw_out)
+        check(
+            parsed == {
+                "gemini-4-neon-high": "Gemini Neon (High)",
+                "gemini-helium-high": "Gemini Helium (High)",
+            },
+            "parse_models_output strips ANSI/spinner and rejects invalid lines",
+        )
+
+        # 2. Positive: --init creates 0600 baseline silently
+        rc, summary = run_init(
+            state_path,
+            model_fetcher=lambda: (dict(base_models), "mock"),
+            releases_fetcher=lambda: dict(base_rel),
+        )
+        check(rc == 0 and summary["model_count"] == 3, "init returns count=3")
+        mode = stat.S_IMODE(os.stat(state_path).st_mode)
+        check(mode == 0o600, f"baseline mode is 0600 (got {oct(mode)})")
+        check(len(sent) == 0, "init sends 0 notifications")
+
+        # 3. Positive: unchanged --check emits 0 notifications
+        rc = run_check(
+            state_path,
+            model_fetcher=lambda: (dict(base_models), "mock"),
+            releases_fetcher=lambda: dict(base_rel),
+            notifier=fake_notify,
+        )
+        check(rc == 0 and len(sent) == 0, "unchanged check sends 0 notifications")
+
+        # 4. Positive: synthetic new model triggers exactly 1 notification & updates state
+        ext_models = dict(base_models)
+        ext_models["gemini-5-argon-high"] = "Gemini Argon (High)"
+        rc = run_check(
+            state_path,
+            model_fetcher=lambda: (dict(ext_models), "mock"),
+            releases_fetcher=lambda: dict(base_rel),
+            notifier=fake_notify,
+        )
+        check(rc == 0 and len(sent) == 1, "new model triggers exactly 1 notification")
+        msg = sent[-1]
+        check("gemini-5-argon-high" in msg, "notification names new model id")
+        check(DOCS_MODELS_URL in msg, "notification contains clickable docs URL")
+        check(f"`{DOCS_MODELS_URL}`" not in msg, "docs URL is not wrapped in backticks")
+        check(forbidden_orange not in msg.lower(), "notification contains zero orange hex")
+        check(build_status(state_path)["model_count"] == 4, "state updated to 4 models")
+
+        # Second check after update is silent
+        rc = run_check(
+            state_path,
+            model_fetcher=lambda: (dict(ext_models), "mock"),
+            releases_fetcher=lambda: dict(base_rel),
+            notifier=fake_notify,
+        )
+        check(rc == 0 and len(sent) == 1, "repeat check after new model is silent")
+
+        # 5. Positive: releases.json version bump alone triggers exactly 1 notification
+        bumped_rel = {
+            "version": "gemini-5-argon",
+            "date": "2026-12-25",
+            "url": "/docs/changelog/?tab=hub#rel-models-gemini-5-argon",
+        }
+        rc = run_check(
+            state_path,
+            model_fetcher=lambda: (dict(ext_models), "mock"),
+            releases_fetcher=lambda: dict(bumped_rel),
+            notifier=fake_notify,
+        )
+        check(rc == 0 and len(sent) == 2, "releases.json bump triggers 1 notification")
+        check("gemini-5-argon" in sent[-1], "release bump notification names new version")
+        check(
+            "https://antigravity.google/docs/changelog/?tab=hub#rel-models-gemini-5-argon" in sent[-1],
+            "release bump notification includes full changelog URL",
+        )
+        check(
+            build_status(state_path)["releases_latest"]["version"] == "gemini-5-argon",
+            "state releases_latest updated",
+        )
+
+        # 6. Positive: offline releases.json preserves previous release metadata silently
+        rc = run_check(
+            state_path,
+            model_fetcher=lambda: (dict(ext_models), "mock"),
+            releases_fetcher=lambda: None,
+            notifier=fake_notify,
+        )
+        check(rc == 0 and len(sent) == 2, "offline releases.json does not alert")
+        check(
+            build_status(state_path)["releases_latest"]["version"] == "gemini-5-argon",
+            "offline releases.json preserves previous release",
+        )
+
+        # 7. Negative: notification failure does NOT advance state
+        pre_fail_bytes = open(state_path, "rb").read()
+        ext2_models = dict(ext_models)
+        ext2_models["gemini-6-xenon-high"] = "Gemini Xenon (High)"
+
+        def failing_notify(_msg: str) -> None:
+            raise RuntimeError("discord unavailable")
+
+        failed = False
+        try:
+            run_check(
+                state_path,
+                model_fetcher=lambda: (dict(ext2_models), "mock"),
+                releases_fetcher=lambda: dict(bumped_rel),
+                notifier=failing_notify,
+            )
+        except RuntimeError:
+            failed = True
+        check(failed, "notification failure raises error")
+        check(open(state_path, "rb").read() == pre_fail_bytes, "notification failure preserves baseline")
+
+        # 8. Negative: transient CLI failure exits non-zero & preserves baseline
+        def failing_fetch() -> tuple[dict[str, str], str]:
+            raise RuntimeError("cli timeout")
+
+        failed = False
+        try:
+            run_check(
+                state_path,
+                model_fetcher=failing_fetch,
+                releases_fetcher=lambda: dict(bumped_rel),
+                notifier=fake_notify,
+            )
+        except RuntimeError:
+            failed = True
+        check(failed, "CLI failure raises error")
+        check(open(state_path, "rb").read() == pre_fail_bytes, "CLI failure preserves baseline")
+        check(len(sent) == 2, "CLI failure sends 0 notifications")
+
+        # 9. Negative: empty CLI output raises & preserves baseline
+        failed = False
+        try:
+            run_check(
+                state_path,
+                model_fetcher=lambda: ({}, "mock"),
+                releases_fetcher=lambda: dict(bumped_rel),
+                notifier=fake_notify,
+            )
+        except RuntimeError:
+            failed = True
+        check(failed, "empty model list raises error")
+        check(open(state_path, "rb").read() == pre_fail_bytes, "empty model list preserves baseline")
+
+        # 10. Negative: malformed JSON state raises & preserves raw bytes
+        bad_path = os.path.join(td, "bad.json")
+        bad_bytes = b"{not-valid-json"
+        with open(bad_path, "wb") as f:
+            f.write(bad_bytes)
+        failed = False
+        try:
+            run_check(
+                bad_path,
+                model_fetcher=lambda: (dict(base_models), "mock"),
+                releases_fetcher=lambda: dict(base_rel),
+                notifier=fake_notify,
+            )
+        except StateError:
+            failed = True
+        check(failed, "malformed JSON state raises StateError")
+        check(open(bad_path, "rb").read() == bad_bytes, "malformed JSON state preserved untouched")
+
+        # 11. Positive: missing baseline on --check seeds silently
+        fresh_path = os.path.join(td, "fresh.json")
+        rc = run_check(
+            fresh_path,
+            model_fetcher=lambda: (dict(base_models), "mock"),
+            releases_fetcher=lambda: None,
+            notifier=fake_notify,
+        )
+        check(rc == 0 and len(sent) == 2, "missing baseline check seeds silently")
+        check(build_status(fresh_path)["releases_latest"] is None, "fresh offline baseline has null release")
+
+        # 12. Positive: backfilling previously absent releases_latest is silent
+        rc = run_check(
+            fresh_path,
+            model_fetcher=lambda: (dict(base_models), "mock"),
+            releases_fetcher=lambda: dict(base_rel),
+            notifier=fake_notify,
+        )
+        check(rc == 0 and len(sent) == 2, "release backfill emits 0 notifications")
+        check(
+            build_status(fresh_path)["releases_latest"]["version"] == "gemini-helium",
+            "release backfill stored cleanly",
+        )
+
+    print(f"SELFTEST_OK checks={passed}")
+    return 0
+
+
+def parse_args(argv: list[str]) -> argparse.Namespace:
+    p = argparse.ArgumentParser(
+        prog="agy-model-watch",
+        description="Zero-noise daily radar for newly unlocked Antigravity models.",
+    )
+    mode = p.add_mutually_exclusive_group()
+    mode.add_argument("--init", action="store_true", help="Seed baseline silently (0 Discord messages).")
+    mode.add_argument("--check", action="store_true", help="Check for new models vs baseline (default).")
+    mode.add_argument("--status", action="store_true", help="Print baseline status summary as JSON.")
+    mode.add_argument("--selftest", action="store_true", help="Run isolated positive + negative selftests.")
+    p.add_argument("--state", default=DEFAULT_STATE_PATH, help="Override baseline state JSON path.")
+    return p.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(sys.argv[1:] if argv is None else argv)
+    state_path = os.path.expanduser(args.state)
+    try:
+        if args.selftest:
+            return run_selftest()
+        if args.init:
+            rc, summary = run_init(state_path)
+            print(json.dumps(summary, indent=2, ensure_ascii=False))
+            return rc
+        if args.status:
+            status = build_status(state_path)
+            print(json.dumps(status, indent=2, ensure_ascii=False))
+            return 0 if status.get("exists") else 1
+        return run_check(state_path)
+    except (StateError, RuntimeError) as exc:
+        print(f"agy-model-watch: ERROR: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

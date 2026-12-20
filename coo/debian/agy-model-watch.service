@@ -1,0 +1,11 @@
+[Unit]
+Description=Daily Antigravity model radar (zero-noise diff against baseline)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=%h/.config/debian/agy-model-watch --check
+Environment=PYTHONUNBUFFERED=1
+StandardOutput=journal
+StandardError=journal
