@@ -830,6 +830,13 @@ def run_selftest() -> int:
     forbidden_orange = "250;179;" + "135"
     assert forbidden_orange not in src_text, "Orange ANSI code forbidden"
 
+    # Removal regression: AGENTS.md must not mandate Discord progress cards
+    rules_path = PURE_REPO / "coo" / "gemini" / "plugins" / "syuan-core" / "rules" / "AGENTS.md"
+    if rules_path.is_file():
+        rules_text = rules_path.read_text(encoding="utf-8")
+        assert "Universal Discord Progress Mirroring" not in rules_text, "Removed Discord progress mirroring rule still present"
+        assert "No Discord Progress Cards" in rules_text, "Owner override 'No Discord Progress Cards' missing"
+
     # Negative 1: invalid subcommand exits non-zero
     rc_bad, _, _ = run_cmd([sys.executable, self_path, "nonexistent-cmd"], timeout=5, env=child_env)
     assert rc_bad != 0, "Invalid subcommand must exit non-zero"
