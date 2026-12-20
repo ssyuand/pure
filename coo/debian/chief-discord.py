@@ -11,6 +11,7 @@ import base64
 import contextlib
 import fcntl
 import hashlib
+import inspect
 import io
 import json
 import mimetypes
@@ -103,6 +104,9 @@ HEALTH_ACK_MAX_AGE_S = 90.0
 HEALTH_INBOX_MAX_LAG_S = 180.0
 MAX_MISSED_HEARTBEAT_ACKS = 2
 BANG_COMMANDS = ("!ping", "!health", "!tabs", "!debug", "!usage")
+SEEN_EMOJI_TEXT = "👀"
+SEEN_EMOJI_IMAGE = "🖼️"
+SEEN_EMOJI_AUDIO = "🎧"
 SEEN_EMOJI_ENC = "%F0%9F%91%80"  # 👀
 CUSTOM_EMOJI_TOKEN_RE = re.compile(r"^(?:<a?:)?([A-Za-z0-9_]+):(\d+)>?$")
 REACTION_MOODS = {
@@ -262,9 +266,9 @@ def encode_reaction_for_url(resolved_emoji):
     return urllib.parse.quote(str(resolved_emoji), safe="")
 
 
-TYPING_KEEPALIVE_INITIAL_DELAY_S = 2.0
+TYPING_KEEPALIVE_INITIAL_DELAY_S = 0.2
 TYPING_KEEPALIVE_INTERVAL_S = 7.0
-TYPING_KEEPALIVE_MAX_S = 75.0
+TYPING_KEEPALIVE_MAX_S = 180.0
 QUIET_WRAPUP_MESSAGES = frozenset({
     "好", "好的", "可以", "很棒", "很好", "ok", "OK", "收到", "了解",
     "就這樣吧", "就這樣", "沒事", "沒事了", "算了", "停", "停下來", "效果我很滿意",
@@ -1394,7 +1398,7 @@ REACTION_PACING_S = 0.30
 REACTION_429_MAX_RETRIES = 2
 REACTION_429_MAX_SLEEP_S = 3.0
 PENDING_SEEN_MAX_AGE_S = 3600.0
-PENDING_SEEN_MAX_ITEMS = 5
+PENDING_SEEN_MAX_ITEMS = 12
 
 
 def _reaction_http_with_retry(
@@ -1456,18 +1460,30 @@ def _reaction_http_with_retry(
     return False
 
 
-def _seen_reaction_url(cfg, msg_id):
+def select_seen_emoji(record):
+    """Pick context-matched instant read-receipt emoji: 🎧 for audio/voice, 🖼️ for image, 👀 for text."""
+    rec = record if isinstance(record, dict) else {}
+    if rec.get("audio"):
+        return SEEN_EMOJI_AUDIO
+    if rec.get("images"):
+        return SEEN_EMOJI_IMAGE
+    return SEEN_EMOJI_TEXT
+
+
+def _seen_reaction_url(cfg, msg_id, emoji=SEEN_EMOJI_TEXT):
     ch_id = str(cfg.get("channel_id") or "").strip()
     mid = str(msg_id or "").strip()
     if not ch_id or not mid:
         return ""
-    return f"{DISCORD_API}/channels/{ch_id}/messages/{mid}/reactions/{SEEN_EMOJI_ENC}/@me"
+    em = str(emoji or SEEN_EMOJI_TEXT).strip() or SEEN_EMOJI_TEXT
+    enc = SEEN_EMOJI_ENC if em == SEEN_EMOJI_TEXT else encode_reaction_for_url(em)
+    return f"{DISCORD_API}/channels/{ch_id}/messages/{mid}/reactions/{enc}/@me"
 
 
-def _put_seen_reaction_sync(cfg, msg_id, timeout=5.0, request_fn=None, sleep_fn=None):
-    """Fail-safe PUT 👀 read receipt on a human message (never raises or blocks inbox delivery)."""
+def _put_seen_reaction_sync(cfg, msg_id, timeout=5.0, request_fn=None, sleep_fn=None, emoji=SEEN_EMOJI_TEXT):
+    """Fail-safe PUT context-matched read receipt on a human message (never raises or blocks inbox delivery)."""
     token = (cfg.get("token") or "").strip()
-    url = _seen_reaction_url(cfg, msg_id)
+    url = _seen_reaction_url(cfg, msg_id, emoji=emoji)
     if not url or (not token and request_fn is None):
         return False
     try:
@@ -1482,10 +1498,10 @@ def _put_seen_reaction_sync(cfg, msg_id, timeout=5.0, request_fn=None, sleep_fn=
         return False
 
 
-def _delete_seen_reaction_sync(cfg, msg_id, timeout=5.0, request_fn=None, sleep_fn=None):
-    """Fail-safe DELETE 👀 read receipt when Chief replies or silences typing."""
+def _delete_seen_reaction_sync(cfg, msg_id, timeout=5.0, request_fn=None, sleep_fn=None, emoji=SEEN_EMOJI_TEXT):
+    """Fail-safe DELETE read receipt when Chief replies or silences typing."""
     token = (cfg.get("token") or "").strip()
-    url = _seen_reaction_url(cfg, msg_id)
+    url = _seen_reaction_url(cfg, msg_id, emoji=emoji)
     if not url or (not token and request_fn is None):
         return False
     try:
@@ -1514,32 +1530,35 @@ def _extract_pending_seen_items(obj, now_ts, max_age_s=PENDING_SEEN_MAX_AGE_S):
     if not isinstance(obj, dict):
         return items
     fallback_ts = float(obj.get("ts") or now_ts)
+    fallback_emoji = str(obj.get("emoji") or SEEN_EMOJI_TEXT).strip() or SEEN_EMOJI_TEXT
     if isinstance(obj.get("items"), list):
         for it in obj["items"]:
             if not isinstance(it, dict):
                 continue
             mid = str(it.get("id") or "").strip()
             its = float(it.get("ts") or fallback_ts)
+            em = str(it.get("emoji") or SEEN_EMOJI_TEXT).strip() or SEEN_EMOJI_TEXT
             if mid and (now_ts - its) <= max_age_s:
-                items.append({"id": mid, "ts": its})
+                items.append({"id": mid, "ts": its, "emoji": em})
     elif isinstance(obj.get("message_ids"), list):
         if (now_ts - fallback_ts) <= max_age_s:
             for raw in obj["message_ids"]:
                 mid = str(raw).strip()
                 if mid:
-                    items.append({"id": mid, "ts": fallback_ts})
+                    items.append({"id": mid, "ts": fallback_ts, "emoji": fallback_emoji})
     elif obj.get("message_id"):
         if (now_ts - fallback_ts) <= max_age_s:
             mid = str(obj["message_id"]).strip()
             if mid:
-                items.append({"id": mid, "ts": fallback_ts})
+                items.append({"id": mid, "ts": fallback_ts, "emoji": fallback_emoji})
     return items[-PENDING_SEEN_MAX_ITEMS:]
 
 
-def save_pending_seen(cfg, msg_id, now=None):
+def save_pending_seen(cfg, msg_id, now=None, emoji=SEEN_EMOJI_TEXT):
     mid = str(msg_id or "").strip()
     if not mid:
         return
+    em = str(emoji or SEEN_EMOJI_TEXT).strip() or SEEN_EMOJI_TEXT
     pfile = _pending_seen_path(cfg)
     now_ts = float(now if now is not None else time.time())
     with _locked_registry(pfile):
@@ -1551,7 +1570,7 @@ def save_pending_seen(cfg, msg_id, now=None):
             except Exception:
                 prev_items = []
         prev_items = [it for it in prev_items if it["id"] != mid]
-        prev_items.append({"id": mid, "ts": round(now_ts, 3)})
+        prev_items.append({"id": mid, "ts": round(now_ts, 3), "emoji": em})
         prev_items = prev_items[-PENDING_SEEN_MAX_ITEMS:]
         prev_ids = [it["id"] for it in prev_items]
         try:
@@ -1560,56 +1579,65 @@ def save_pending_seen(cfg, msg_id, now=None):
                 (json.dumps({
                     "message_id": mid,
                     "message_ids": prev_ids,
+                    "emoji": em,
                     "items": prev_items,
                     "ts": round(now_ts, 3),
-                }) + "\n").encode("utf-8"),
+                }, ensure_ascii=False) + "\n").encode("utf-8"),
                 mode=0o600,
             )
         except OSError:
             pass
 
 
-def trigger_seen_receipt(cfg, msg_id, background=True, request_fn=None):
-    """Persist pending 👀 message ID and fire non-blocking PUT reaction (strictly fail-safe)."""
+def trigger_seen_receipt(cfg, msg_id, background=True, request_fn=None, emoji=SEEN_EMOJI_TEXT):
+    """Persist pending message ID + emoji and fire non-blocking PUT reaction (strictly fail-safe)."""
     mid = str(msg_id or "").strip()
     if not mid:
         return False
-    save_pending_seen(cfg, mid)
+    em = str(emoji or SEEN_EMOJI_TEXT).strip() or SEEN_EMOJI_TEXT
+    save_pending_seen(cfg, mid, emoji=em)
     if background:
         t = threading.Thread(
             target=_put_seen_reaction_sync,
             args=(cfg, mid),
-            kwargs={"timeout": 5.0, "request_fn": request_fn},
+            kwargs={"timeout": 5.0, "request_fn": request_fn, "emoji": em},
             name="discord-seen-put",
             daemon=True,
         )
         t.start()
         return True
-    return _put_seen_reaction_sync(cfg, mid, timeout=5.0, request_fn=request_fn)
+    return _put_seen_reaction_sync(cfg, mid, timeout=5.0, request_fn=request_fn, emoji=em)
 
 
 def clear_pending_seen(cfg, request_fn=None, sleep_fn=None, now=None):
-    """Clear all pending 👀 bot reactions and remove pending-seen.json cleanly (non-fatal)."""
+    """Clear all pending bot read-receipt reactions (per stored emoji) and remove pending-seen.json (non-fatal)."""
     pfile = _pending_seen_path(cfg)
     now_ts = float(now if now is not None else time.time())
-    mids = []
+    pending_items = []
     with _locked_registry(pfile):
         if os.path.isfile(pfile):
             try:
                 obj = json.loads(open(pfile, "r", encoding="utf-8").read())
-                mids = [it["id"] for it in _extract_pending_seen_items(obj, now_ts)]
+                pending_items = _extract_pending_seen_items(obj, now_ts)
             except Exception:
-                mids = []
+                pending_items = []
             try:
                 os.unlink(pfile)
             except OSError:
                 pass
     slp = sleep_fn if sleep_fn is not None else (time.sleep if request_fn is None else (lambda _s: None))
     cleared = 0
-    for idx, mid in enumerate(mids):
+    for idx, it in enumerate(pending_items):
         if idx > 0:
             slp(REACTION_PACING_S)
-        if _delete_seen_reaction_sync(cfg, mid, timeout=5.0, request_fn=request_fn, sleep_fn=slp):
+        if _delete_seen_reaction_sync(
+            cfg,
+            it["id"],
+            timeout=5.0,
+            request_fn=request_fn,
+            sleep_fn=slp,
+            emoji=it.get("emoji") or SEEN_EMOJI_TEXT,
+        ):
             cleared += 1
     return cleared
 
@@ -1642,7 +1670,7 @@ def signal_reply_cleanup(cfg, request_fn=None, now_mono=None, sleep_fn=None):
 
 
 class TypingKeepalive:
-    """Single lightweight background typing-keepalive loop (2s initial delay, every 7s, hard 75s ceiling)."""
+    """Single lightweight background typing-keepalive loop (0.2s initial delay, every 7s, hard 180s ceiling)."""
 
     def __init__(
         self,
@@ -5101,11 +5129,23 @@ def process_gateway_message(
         )
         return {"action": "bang_command", "command": bang_cmd, "result": bres, "record": record}
 
-    # Instant 👀 read receipt + continuous typing keepalive (skip typing on pure quiet wrap-up acks)
+    # Instant context-matched read receipt (🎧 audio, 🖼️ image, 👀 text) + continuous typing keepalive
+    seen_emoji = select_seen_emoji(record)
     if seen_fn is not None:
-        seen_fn(cfg, record["id"])
+        try:
+            sig_params = inspect.signature(seen_fn).parameters.values()
+            accepts_emoji = (
+                sum(1 for p in sig_params if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)) >= 3
+                or any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in sig_params)
+            )
+        except (TypeError, ValueError):
+            accepts_emoji = False
+        if accepts_emoji:
+            seen_fn(cfg, record["id"], seen_emoji)
+        else:
+            seen_fn(cfg, record["id"])
     else:
-        trigger_seen_receipt(cfg, record["id"], background=True)
+        trigger_seen_receipt(cfg, record["id"], background=True, emoji=seen_emoji)
 
     quiet_wrapup = (
         not record["images"]
@@ -5131,6 +5171,7 @@ def process_gateway_message(
         "action": "enqueued_inbox",
         "ok": True,
         "quiet_wrapup": quiet_wrapup,
+        "seen_emoji": seen_emoji,
         "inbox_record": inbox_rec,
         "record": record,
         "rejected_attachments": rejected,
@@ -8661,7 +8702,7 @@ def cmd_selftest():
         assert load_progress_cards(cfg["progress_cards_file"])["sticky-404"]["message_id"] == "953002"
 
         # 25. Anti-ghost-typing initial delay + quiet wrap-up guard (positive + negative)
-        assert TYPING_KEEPALIVE_INITIAL_DELAY_S == 2.0
+        assert TYPING_KEEPALIVE_INITIAL_DELAY_S == 0.2
         assert is_quiet_wrapup_message("幫我查一下直播狀態") is False
         for wrap_txt in ("就這樣吧", "停", "很好", "  ok  ", "OK", "效果我很滿意"):
             assert is_quiet_wrapup_message(wrap_txt) is True, wrap_txt
@@ -9175,6 +9216,139 @@ def cmd_selftest():
         assert extract_transcript_model(corrupt_path) == ""
         assert extract_transcript_model(os.path.join(td, "no-such-tr.jsonl")) == ""
 
+        # 30. Context-matched seen reactions (🎧/🖼️/👀), per-emoji pending-seen auto-clear, and long-wait typing keepalive
+        assert TYPING_KEEPALIVE_INTERVAL_S == 7.0 and TYPING_KEEPALIVE_INTERVAL_S < 8.0
+        assert TYPING_KEEPALIVE_MAX_S == 180.0 and PENDING_SEEN_MAX_ITEMS == 12
+        assert select_seen_emoji({"audio": ["a.ogg"]}) == "🎧"
+        assert select_seen_emoji({"images": ["p.png"]}) == "🖼️"
+        assert select_seen_emoji({"audio": ["a.ogg"], "images": ["p.png"]}) == "🎧"
+        assert select_seen_emoji({"files": ["d.pdf"]}) == "👀"
+        assert select_seen_emoji({}) == "👀"
+
+        # Positive 30a: text -> 👀, image -> 🖼️, audio -> 🎧, mixed audio+image -> 🎧; cleanup deletes EXACT emojis
+        if os.path.exists(cfg["pending_seen_file"]):
+            os.unlink(cfg["pending_seen_file"])
+        cm_ops = []
+        def mock_cm_req(method, url, token, timeout=5.0):
+            cm_ops.append((method, url))
+            return True
+        cm_seen = lambda c, mid, em: trigger_seen_receipt(c, mid, background=False, request_fn=mock_cm_req, emoji=em)
+        r_cm_txt = process_gateway_message({
+            "id": "99001",
+            "channel_id": cfg["channel_id"],
+            "author": {"id": "333", "global_name": "syuan", "username": "syuan", "bot": False},
+            "content": "查一下狀態",
+            "timestamp": "2026-12-21T02:20:00+08:00",
+        }, cfg, download_media=False, notify_fn=mock_notify, seen_fn=cm_seen, typing_fn=lambda c: None)
+        r_cm_img = process_gateway_message({
+            "id": "99002",
+            "channel_id": cfg["channel_id"],
+            "author": {"id": "333", "global_name": "syuan", "username": "syuan", "bot": False},
+            "content": "ok",
+            "attachments": [{"filename": "shot.png", "content_type": "image/png", "size": 1024, "url": "https://cdn.discordapp.com/attachments/1/2/shot.png"}],
+            "timestamp": "2026-12-21T02:20:01+08:00",
+        }, cfg, download_media=False, notify_fn=mock_notify, seen_fn=cm_seen, typing_fn=lambda c: None)
+        r_cm_aud = process_gateway_message({
+            "id": "99003",
+            "channel_id": cfg["channel_id"],
+            "author": {"id": "333", "global_name": "syuan", "username": "syuan", "bot": False},
+            "content": "",
+            "attachments": [{"filename": "voice.ogg", "content_type": "audio/ogg", "size": 2048, "url": "https://cdn.discordapp.com/attachments/1/2/voice.ogg"}],
+            "timestamp": "2026-12-21T02:20:02+08:00",
+        }, cfg, download_media=False, notify_fn=mock_notify, seen_fn=cm_seen, typing_fn=lambda c: None)
+        r_cm_mix = process_gateway_message({
+            "id": "99004",
+            "channel_id": cfg["channel_id"],
+            "author": {"id": "333", "global_name": "syuan", "username": "syuan", "bot": False},
+            "content": "both",
+            "attachments": [
+                {"filename": "pic.jpg", "content_type": "image/jpeg", "size": 1024, "url": "https://cdn.discordapp.com/attachments/1/2/pic.jpg"},
+                {"filename": "clip.mp3", "content_type": "audio/mpeg", "size": 2048, "url": "https://cdn.discordapp.com/attachments/1/2/clip.mp3"},
+            ],
+            "timestamp": "2026-12-21T02:20:03+08:00",
+        }, cfg, download_media=False, notify_fn=mock_notify, seen_fn=cm_seen, typing_fn=lambda c: None)
+        assert r_cm_txt["seen_emoji"] == "👀"
+        assert r_cm_img["seen_emoji"] == "🖼️" and r_cm_img["quiet_wrapup"] is False
+        assert r_cm_aud["seen_emoji"] == "🎧" and r_cm_aud["quiet_wrapup"] is False
+        assert r_cm_mix["seen_emoji"] == "🎧"
+        saved_cm = json.loads(open(cfg["pending_seen_file"], encoding="utf-8").read())
+        assert [(it["id"], it["emoji"]) for it in saved_cm["items"]] == [
+            ("99001", "👀"), ("99002", "🖼️"), ("99003", "🎧"), ("99004", "🎧"),
+        ], saved_cm
+        cleared_cm = signal_reply_cleanup(cfg, request_fn=mock_cm_req)
+        assert cleared_cm == 4, cleared_cm
+        assert not os.path.exists(cfg["pending_seen_file"])
+        put_ops = [u for m, u in cm_ops if m == "PUT"]
+        del_ops = [u for m, u in cm_ops if m == "DELETE"]
+        assert len(put_ops) == 4 and len(del_ops) == 4
+        assert "/99001/reactions/%F0%9F%91%80/@me" in put_ops[0] and "/99001/reactions/%F0%9F%91%80/@me" in del_ops[0]
+        assert "/99002/reactions/%F0%9F%96%BC%EF%B8%8F/@me" in put_ops[1] and "/99002/reactions/%F0%9F%96%BC%EF%B8%8F/@me" in del_ops[1]
+        assert "/99003/reactions/%F0%9F%8E%A7/@me" in put_ops[2] and "/99003/reactions/%F0%9F%8E%A7/@me" in del_ops[2]
+        assert "/99004/reactions/%F0%9F%8E%A7/@me" in put_ops[3] and "/99004/reactions/%F0%9F%8E%A7/@me" in del_ops[3]
+
+        # Positive 30b: legacy pending-seen.json without emoji defaults cleanly to clearing 👀
+        atomic_write_private(
+            cfg["pending_seen_file"],
+            json.dumps({"message_id": "99010", "message_ids": ["99010"], "ts": time.time()}).encode("utf-8"),
+            mode=0o600,
+        )
+        leg_ops = []
+        assert clear_pending_seen(cfg, request_fn=lambda m, u, t, timeout=5.0: leg_ops.append((m, u)) or True) == 1
+        assert len(leg_ops) == 1 and leg_ops[0][0] == "DELETE" and "/99010/reactions/%F0%9F%91%80/@me" in leg_ops[0][1]
+
+        # Positive 30c: burst of 8 messages retained and cleared; negative cap enforced at PENDING_SEEN_MAX_ITEMS (12)
+        for i_b in range(8):
+            save_pending_seen(cfg, str(99100 + i_b), emoji=("🖼️" if i_b % 2 else "👀"))
+        burst_saved = json.loads(open(cfg["pending_seen_file"], encoding="utf-8").read())
+        assert len(burst_saved["items"]) == 8
+        burst_ops = []
+        assert clear_pending_seen(cfg, request_fn=lambda m, u, t, timeout=5.0: burst_ops.append((m, u)) or True) == 8
+        assert len(burst_ops) == 8
+        for i_b in range(PENDING_SEEN_MAX_ITEMS + 5):
+            save_pending_seen(cfg, str(99200 + i_b), emoji="🎧")
+        cap_saved = json.loads(open(cfg["pending_seen_file"], encoding="utf-8").read())
+        assert len(cap_saved["items"]) == PENDING_SEEN_MAX_ITEMS
+        os.unlink(cfg["pending_seen_file"])
+
+        # Negative 30d: bot media message & doc-only human message behavior + corrupt pending-seen.json + DELETE 404 safety
+        neg_cm_seen = []
+        r_cm_bot_img = process_gateway_message({
+            "id": "99301",
+            "channel_id": cfg["channel_id"],
+            "author": {"id": "222", "username": "ChiefBot", "bot": True},
+            "content": "",
+            "attachments": [{"filename": "bot.png", "content_type": "image/png", "size": 1024, "url": "https://cdn.discordapp.com/attachments/1/2/bot.png"}],
+            "timestamp": "2026-12-21T02:21:00+08:00",
+        }, cfg, download_media=False, notify_fn=mock_notify, seen_fn=lambda c, m, e: neg_cm_seen.append((m, e)), typing_fn=lambda c: None)
+        assert r_cm_bot_img["action"] == "recorded_only_bot" and neg_cm_seen == []
+        r_cm_doc = process_gateway_message({
+            "id": "99302",
+            "channel_id": cfg["channel_id"],
+            "author": {"id": "333", "global_name": "syuan", "username": "syuan", "bot": False},
+            "content": "report",
+            "attachments": [{"filename": "notes.pdf", "content_type": "application/pdf", "size": 1024, "url": "https://cdn.discordapp.com/attachments/1/2/notes.pdf"}],
+            "timestamp": "2026-12-21T02:21:01+08:00",
+        }, cfg, download_media=False, notify_fn=mock_notify, seen_fn=lambda c, m, e: neg_cm_seen.append((m, e)), typing_fn=lambda c: None)
+        assert r_cm_doc["seen_emoji"] == "👀" and neg_cm_seen == [("99302", "👀")]
+        atomic_write_private(cfg["pending_seen_file"], b"{corrupt json", mode=0o600)
+        assert clear_pending_seen(cfg, request_fn=lambda m, u, t, timeout=5.0: True) == 0
+        assert not os.path.exists(cfg["pending_seen_file"])
+        save_pending_seen(cfg, "99303", emoji="🖼️")
+        def mock_del_404(method, url, token, timeout=5.0):
+            raise urllib.error.HTTPError(url, 404, "Not Found", {}, None)
+        assert clear_pending_seen(cfg, request_fn=mock_del_404) == 0
+        assert not os.path.exists(cfg["pending_seen_file"])
+
+        # Positive 30e: long-wait typing keepalive refreshes repeatedly while thinking until stopped
+        lw_ticks = []
+        lw_ka = TypingKeepalive(interval_s=0.04, max_secs=1.0, initial_delay_s=0.02, typing_fn=lambda c: lw_ticks.append(time.monotonic()))
+        lw_ka.start_or_reset(cfg)
+        time.sleep(0.22)
+        assert lw_ka.active and len(lw_ticks) >= 4, f"Expected continuous refreshes >=4, got {len(lw_ticks)}"
+        signal_reply_cleanup(cfg, request_fn=mock_cm_req)
+        time.sleep(0.08)
+        assert not lw_ka.active
+
     print(json.dumps({
         "ok": True,
         "selftest": "PASS",
@@ -9209,6 +9383,7 @@ def cmd_selftest():
             "expressive_reaction_palette_mood_custom_emojis_and_ui_guards",
             "bugfix_regressions_429_locking_sticky_components_utf8_wrapup_redaction",
             "progress_card_model_visibility_auto_detect_state_preserve_and_sanitization",
+            "context_matched_seen_reactions_per_emoji_cleanup_and_long_wait_typing_keepalive",
         ],
     }, ensure_ascii=False))
     return 0
