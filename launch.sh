@@ -98,16 +98,19 @@ install_dotfiles_and_tmux() {
 
   if [ -d "$PURE_DIR/coo/debian" ]; then
     local f
-    for f in tmux.conf bashrc assistant-brief.md chief-discord.service tmux-fleet-patrol.service tmux-fleet-patrol.timer chief-proactive.service chief-proactive.timer; do
+    for f in tmux.conf chief-tmux.conf bashrc assistant-brief.md chief-core.service chief-discord.service tmux-fleet-patrol.service tmux-fleet-patrol.timer chief-proactive.service chief-proactive.timer; do
       [ -f "$PURE_DIR/coo/debian/$f" ] && install_dotfile "$PURE_DIR/coo/debian/$f" "$HOME/.config/debian/$f" 644
     done
-    for f in tmux-hub tmux-ai-engine.py tmux-mcp.py chief-discord.py chief-guard sync-agent-rules.sh agy-safe; do
+    for f in tmux-hub tmux-ai-engine.py tmux-mcp.py chief-discord.py chief-guard chief-core sync-agent-rules.sh agy-safe; do
       [ -f "$PURE_DIR/coo/debian/$f" ] && install_dotfile "$PURE_DIR/coo/debian/$f" "$HOME/.config/debian/$f" 755
     done
     mkdir -p "$HOME/.config/systemd/user"
-    for f in chief-discord.service tmux-fleet-patrol.service tmux-fleet-patrol.timer chief-proactive.service chief-proactive.timer; do
+    for f in chief-core.service chief-discord.service tmux-fleet-patrol.service tmux-fleet-patrol.timer chief-proactive.service chief-proactive.timer; do
       [ -f "$PURE_DIR/coo/debian/$f" ] && install_dotfile "$PURE_DIR/coo/debian/$f" "$HOME/.config/systemd/user/$f" 644
     done
+    if command -v systemctl >/dev/null 2>&1 && systemctl --user daemon-reload >/dev/null 2>&1; then
+      systemctl --user enable chief-core.service >/dev/null 2>&1 || true
+    fi
   fi
   if [ -f "$PURE_DIR/coo/gemini/plugins/syuan-core/plugin.json" ]; then
     install_dotfile "$PURE_DIR/coo/gemini/plugins/syuan-core/plugin.json" "$HOME/.gemini/config/plugins/syuan-core/plugin.json" 644
@@ -126,6 +129,7 @@ install_dotfiles_and_tmux() {
   fi
 
   [ -f "$PURE_DIR/coo/bin/chief-watch" ] && install_dotfile "$PURE_DIR/coo/bin/chief-watch" "$HOME/.local/bin/chief-watch" 755
+  [ -f "$PURE_DIR/coo/bin/chief" ] && install_dotfile "$PURE_DIR/coo/bin/chief" "$HOME/.local/bin/chief" 755
   [ -f "$HOME/.config/debian/agy-safe" ] && ln -sf "$HOME/.config/debian/agy-safe" "$HOME/.local/bin/agy-safe"
   [ -f "$PURE_DIR/coo/.tmux.conf" ] && install_dotfile "$PURE_DIR/coo/.tmux.conf" "$HOME/.tmux.conf" 644
   [ -f "$PURE_DIR/coo/.gitconfig" ] && [ ! -e "$HOME/.gitconfig" ] && install_dotfile "$PURE_DIR/coo/.gitconfig" "$HOME/.gitconfig" 644

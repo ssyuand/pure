@@ -1,0 +1,213 @@
+#!/usr/bin/env bash
+# chief-core — Foreground supervisor for the isolated Chief of Staff tmux server.
+# Runs Chief inside a dedicated tmux socket (`tmux -L chief`) completely isolated
+# from the normal workspace tmux server so killing tabs, sessions, or even
+# `tmux kill-server` on the default server can NEVER kill Chief.
+#
+# Designed to run under systemd --user (`chief-core.service`, Restart=always).
+# If the isolated server or Chief pane ever dies unexpectedly, chief-core logs
+# the failure and exits non-zero so systemd resurrects it automatically.
+
+set -uo pipefail
+
+export PATH="$HOME/.local/bin:$HOME/.config/debian:/usr/local/bin:/usr/bin:/bin:${PATH:-}"
+
+SOCK="${CHIEF_CORE_SOCKET:-chief}"
+SESS="${CHIEF_CORE_SESSION:-chief}"
+TMUX_CONF="${CHIEF_CORE_TMUX_CONF:-$HOME/.config/debian/chief-tmux.conf}"
+WORK_DIR="${CHIEF_CORE_WORKDIR:-$HOME/hermes}"
+POLL_INTERVAL="${CHIEF_CORE_POLL_INTERVAL:-2}"
+CUSTOM_CMD=""
+ERR_LOG="${CHIEF_CORE_ERROR_LOG:-$HOME/.local/state/tmux-ai/errors.log}"
+
+usage() {
+  cat <<'EOF'
+Usage: chief-core [OPTIONS]
+  --socket NAME       Isolated tmux socket name (default: chief)
+  --session NAME      Isolated tmux session name (default: chief)
+  --tmux-conf PATH    tmux config path (default: ~/.config/debian/chief-tmux.conf)
+  --workdir DIR       Working directory for Chief pane (default: ~/hermes or ~)
+  --cmd COMMAND       Override pane command (for isolated selftests)
+  -h, --help          Show this help
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --socket)
+      [[ $# -ge 2 ]] || { echo "[chief-core] --socket requires a value" >&2; exit 2; }
+      SOCK="$2"
+      shift 2
+      ;;
+    --socket=*)
+      SOCK="${1#*=}"
+      shift
+      ;;
+    --session)
+      [[ $# -ge 2 ]] || { echo "[chief-core] --session requires a value" >&2; exit 2; }
+      SESS="$2"
+      shift 2
+      ;;
+    --session=*)
+      SESS="${1#*=}"
+      shift
+      ;;
+    --tmux-conf)
+      [[ $# -ge 2 ]] || { echo "[chief-core] --tmux-conf requires a value" >&2; exit 2; }
+      TMUX_CONF="$2"
+      shift 2
+      ;;
+    --tmux-conf=*)
+      TMUX_CONF="${1#*=}"
+      shift
+      ;;
+    --workdir)
+      [[ $# -ge 2 ]] || { echo "[chief-core] --workdir requires a value" >&2; exit 2; }
+      WORK_DIR="$2"
+      shift 2
+      ;;
+    --workdir=*)
+      WORK_DIR="${1#*=}"
+      shift
+      ;;
+    --cmd)
+      [[ $# -ge 2 ]] || { echo "[chief-core] --cmd requires a value" >&2; exit 2; }
+      CUSTOM_CMD="$2"
+      shift 2
+      ;;
+    --cmd=*)
+      CUSTOM_CMD="${1#*=}"
+      shift
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    *)
+      echo "[chief-core] Unknown option: $1" >&2
+      usage >&2
+      exit 2
+      ;;
+  esac
+done
+
+[[ -n "$SOCK" ]] || { echo "[chief-core] --socket cannot be empty" >&2; exit 2; }
+[[ -n "$SESS" ]] || { echo "[chief-core] --session cannot be empty" >&2; exit 2; }
+[[ -d "$WORK_DIR" ]] || WORK_DIR="$HOME"
+
+log_info() {
+  printf '%s [chief-core] %s\n' "$(date -u +'%Y-%m-%dT%H:%M:%SZ')" "$*"
+}
+
+log_death() {
+  local msg="$*"
+  local ts
+  ts="$(date -u +'%Y-%m-%dT%H:%M:%SZ')"
+  printf '%s [chief-core] ERROR: %s\n' "$ts" "$msg" >&2
+  # Log unexpected production deaths to errors.log (skip custom test sockets)
+  if [[ "$SOCK" == "chief" ]]; then
+    mkdir -p -m 700 "$(dirname "$ERR_LOG")" 2>/dev/null || true
+    (
+      umask 077
+      printf '%s [chief-core] %s\n' "$ts" "$msg" >> "$ERR_LOG"
+      chmod 600 "$ERR_LOG" 2>/dev/null || true
+    ) 2>/dev/null || true
+  fi
+}
+
+# Never inherit an outer tmux client environment
+unset TMUX TMUX_PANE
+
+if ! command -v tmux >/dev/null 2>&1; then
+  log_death "tmux binary not found in PATH=$PATH"
+  exit 1
+fi
+
+TMUX_CONF_ARGS=()
+if [[ -f "$TMUX_CONF" ]]; then
+  TMUX_CONF_ARGS=(-f "$TMUX_CONF")
+else
+  log_info "warning: tmux config not found at $TMUX_CONF; using /dev/null"
+  TMUX_CONF_ARGS=(-f /dev/null)
+fi
+
+build_launch_cmd() {
+  if [[ -n "$CUSTOM_CMD" ]]; then
+    printf 'env -u TMUX -u TMUX_PANE DISABLE_AUTO_TMUX=1 bash -c %q' "$CUSTOM_CMD"
+    return 0
+  fi
+  local guard="$HOME/.config/debian/chief-guard"
+  if [[ -x "$guard" ]]; then
+    printf 'env -u TMUX -u TMUX_PANE DISABLE_AUTO_TMUX=1 %q --continue' "$guard"
+    return 0
+  fi
+  log_death "chief-guard not found or not executable at $guard"
+  return 1
+}
+
+LAUNCH_CMD="$(build_launch_cmd)" || exit 1
+
+if tmux -L "$SOCK" has-session -t "=$SESS" 2>/dev/null; then
+  if [[ -f "$TMUX_CONF" ]]; then
+    tmux -L "$SOCK" source-file "$TMUX_CONF" 2>/dev/null || true
+  fi
+  log_info "adopted existing isolated session (socket=$SOCK session=$SESS)"
+else
+  if ! tmux -L "$SOCK" "${TMUX_CONF_ARGS[@]}" new-session -d -s "$SESS" -n "chief" -c "$WORK_DIR" "$LAUNCH_CMD"; then
+    log_death "failed to create isolated session (socket=$SOCK session=$SESS)"
+    exit 1
+  fi
+  if [[ -f "$TMUX_CONF" ]]; then
+    tmux -L "$SOCK" source-file "$TMUX_CONF" 2>/dev/null || true
+  fi
+fi
+
+# Enforce remain-on-exit off so dead panes immediately terminate the session
+tmux -L "$SOCK" set-option -g remain-on-exit off 2>/dev/null || true
+tmux -L "$SOCK" set-option -t "=$SESS" remain-on-exit off 2>/dev/null || true
+
+init_pane="$(tmux -L "$SOCK" list-panes -t "=$SESS" -F '#{pane_id}|#{pane_pid}' 2>/dev/null | head -n 1 || true)"
+log_info "supervising isolated Chief (socket=$SOCK session=$SESS pane=${init_pane:-unknown})"
+
+STOP_REQUESTED=0
+SLEEP_PID=""
+
+on_stop() {
+  STOP_REQUESTED=1
+  if [[ -n "${SLEEP_PID:-}" ]]; then
+    kill "$SLEEP_PID" 2>/dev/null || true
+  fi
+}
+
+trap on_stop TERM INT
+
+while true; do
+  if [[ "$STOP_REQUESTED" -eq 1 ]]; then
+    log_info "received stop signal; exiting cleanly (socket=$SOCK session=$SESS)"
+    exit 0
+  fi
+
+  if ! tmux -L "$SOCK" has-session -t "=$SESS" 2>/dev/null; then
+    log_death "isolated tmux server or session died unexpectedly (socket=$SOCK session=$SESS)"
+    exit 1
+  fi
+
+  pane_info="$(tmux -L "$SOCK" list-panes -t "=$SESS" -F '#{pane_pid}|#{pane_dead}' 2>/dev/null | head -n 1 || true)"
+  pane_pid="${pane_info%%|*}"
+  pane_dead="${pane_info#*|}"
+
+  if [[ -z "$pane_pid" || ! "$pane_pid" =~ ^[0-9]+$ || "$pane_dead" == "1" ]]; then
+    log_death "isolated Chief pane dead or missing (socket=$SOCK session=$SESS pane_info=${pane_info:-empty})"
+    exit 1
+  fi
+
+  if ! kill -0 "$pane_pid" 2>/dev/null; then
+    log_death "isolated Chief pane PID $pane_pid is no longer alive (socket=$SOCK session=$SESS)"
+    exit 1
+  fi
+
+  sleep "$POLL_INTERVAL" &
+  SLEEP_PID=$!
+  wait "$SLEEP_PID" 2>/dev/null || true
+  SLEEP_PID=""
+done

@@ -20,7 +20,7 @@ trap '__tmux_hub_log_err "$?" "$LINENO" "$BASH_COMMAND"' ERR
 #   --status <dir>          Ultra-fast top-right context (git + silent alerts)
 #   --workspace [--login|--popup] [--cmd-file=PATH]
 #                           Alt+s AI Hub: 28/72 live preview + pure nvim nav
-#   --chief-popup           Alt+a Floating Chief of Staff (linked session)
+#   --chief-popup           Alt+a Floating Chief of Staff (isolated tmux -L chief)
 #   --memory                Chief Tasks, Handoff & Permanent Memory
 #   --usage [days]          Event-driven tmux usage & friction summary
 #   --fleet / --fleet-remote  Local & 5-host read-only fleet health check
@@ -68,7 +68,7 @@ has_session() {
 
 toast_msg() {
   local msg="$1" ms="${2:-3200}" tone="${3:-info}"
-  ("$HOME/.config/debian/tmux-ai-engine.py" toast --tone "$tone" "$msg" "$ms" &>/dev/null &) || true
+  (env -u TMUX "$HOME/.config/debian/tmux-ai-engine.py" toast --tone "$tone" "$msg" "$ms" &>/dev/null &) || true
 }
 
 next_auto_name() {
@@ -1238,71 +1238,86 @@ cmd_workspace() {
   done
 }
 
-ensure_assistant_session() {
-  local dir="$HOME/hermes"
-  [[ -d "$dir" ]] || dir="$HOME"
-  if ! has_session "assistant"; then
-    local guard="$HOME/.config/debian/chief-guard"
-    if [[ -x "$guard" ]]; then
-      tmux new-session -d -s "assistant" -c "$dir" -n "chief" "bash -lc $(printf '%q' "$guard")"
-    else
-      local boot_prompt="Read ~/.config/debian/assistant-brief.md, ~/.local/state/assistant/MEMORY.md, ~/.local/state/assistant/TASKS.md, ~/.local/state/assistant/HANDOFF.md, and ~/hermes/AGENTS.md, then run ~/.config/debian/tmux-ai-engine.py json. Greet me concisely in Traditional Chinese with 1-line status of each active worker/agent and top pending items from TASKS.md. Stay ready to orchestrate."
-      local boot_cmd
-      printf -v boot_cmd 'if command -v agy-safe >/dev/null 2>&1; then agy-safe --managed -i %q; elif command -v agy >/dev/null 2>&1; then agy --dangerously-skip-permissions -i %q; fi; exec bash -l' "$boot_prompt" "$boot_prompt"
-      tmux new-session -d -s "assistant" -c "$dir" -n "chief" "bash -lc $(printf '%q' "$boot_cmd")"
-    fi
-  fi
+CHIEF_TMUX_SOCKET="${CHIEF_TMUX_SOCKET:-chief}"
+CHIEF_TMUX_SESSION="${CHIEF_TMUX_SESSION:-chief}"
+
+has_chief_session() {
+  env -u TMUX tmux -L "$CHIEF_TMUX_SOCKET" has-session -t "=$CHIEF_TMUX_SESSION" 2>/dev/null
 }
 
-cmd_assistant() {
-  local cur_s="" cur_w="" win_cnt=""
-  if [[ -n "${TMUX:-}" ]]; then
-    cur_s="$(tmux display-message -p '#S' 2>/dev/null || true)"
-    cur_w="$(tmux display-message -p '#I' 2>/dev/null || true)"
-    win_cnt="$(tmux display-message -p '#{session_windows}' 2>/dev/null || echo 1)"
-  fi
-  if [[ "$cur_s" == "assistant" ]]; then
-    if [[ "$cur_w" != "1" ]]; then
-      tmux select-window -t "=assistant:1" 2>/dev/null || true
-      ("$HOME/.config/debian/tmux-ai-engine.py" chief-read &>/dev/null &) || true
-      toast_msg "✦ Chief of Staff" 1600
-      return 0
-    fi
-    ("$HOME/.config/debian/tmux-ai-engine.py" chief-read &>/dev/null &) || true
-    if [[ "${win_cnt:-1}" -gt 1 ]]; then
-      tmux last-window 2>/dev/null || tmux switch-client -l 2>/dev/null || toast_msg "✦ Already in Chief" 2500
-    else
-      tmux switch-client -l 2>/dev/null || toast_msg "✦ Already in Chief" 2500
-    fi
+ensure_chief_server() {
+  if has_chief_session; then
     return 0
   fi
 
-  ensure_assistant_session
-  tmux switch-client -t "=assistant"
-  tmux select-window -t "=assistant:1" 2>/dev/null || true
-  ("$HOME/.config/debian/tmux-ai-engine.py" chief-read &>/dev/null &) || true
-  toast_msg "✦ switched -> Chief" 1600
+  # Prefer systemd --user supervisor for the default isolated Chief socket
+  if [[ "$CHIEF_TMUX_SOCKET" == "chief" ]] && command -v systemctl >/dev/null 2>&1; then
+    if systemctl --user cat chief-core.service >/dev/null 2>&1; then
+      systemctl --user start chief-core.service >/dev/null 2>&1 || true
+      local _i
+      for _i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+        has_chief_session && return 0
+        sleep 0.2
+      done
+    fi
+  fi
+
+  # Direct fallback if systemd --user is unavailable or did not start in time
+  local dir="$HOME/hermes"
+  [[ -d "$dir" ]] || dir="$HOME"
+  local conf="$HOME/.config/debian/chief-tmux.conf"
+  local guard="$HOME/.config/debian/chief-guard"
+  local -a tmux_f_args=()
+  [[ -f "$conf" ]] && tmux_f_args=(-f "$conf")
+
+  if [[ -x "$guard" ]]; then
+    env -u TMUX -u TMUX_PANE tmux -L "$CHIEF_TMUX_SOCKET" "${tmux_f_args[@]}" new-session -d -s "$CHIEF_TMUX_SESSION" -n "chief" -c "$dir" \
+      "env -u TMUX -u TMUX_PANE DISABLE_AUTO_TMUX=1 $(printf '%q' "$guard") --continue"
+  else
+    local boot_prompt="Read ~/.config/debian/assistant-brief.md, ~/.local/state/assistant/MEMORY.md, ~/.local/state/assistant/TASKS.md, ~/.local/state/assistant/HANDOFF.md, and ~/hermes/AGENTS.md, then run ~/.config/debian/tmux-ai-engine.py json. Greet me concisely in Traditional Chinese with 1-line status of each active worker/agent and top pending items from TASKS.md. Stay ready to orchestrate."
+    local boot_cmd
+    printf -v boot_cmd 'if command -v agy-safe >/dev/null 2>&1; then agy-safe --managed --continue || agy-safe --managed -i %q; elif command -v agy >/dev/null 2>&1; then agy --dangerously-skip-permissions --continue || agy --dangerously-skip-permissions -i %q; fi; exec bash -l' "$boot_prompt" "$boot_prompt"
+    env -u TMUX -u TMUX_PANE tmux -L "$CHIEF_TMUX_SOCKET" "${tmux_f_args[@]}" new-session -d -s "$CHIEF_TMUX_SESSION" -n "chief" -c "$dir" \
+      "env -u TMUX -u TMUX_PANE DISABLE_AUTO_TMUX=1 bash -lc $(printf '%q' "$boot_cmd")"
+  fi
+  if [[ -f "$conf" ]]; then
+    env -u TMUX tmux -L "$CHIEF_TMUX_SOCKET" source-file "$conf" 2>/dev/null || true
+  fi
+  env -u TMUX tmux -L "$CHIEF_TMUX_SOCKET" set-option -g remain-on-exit off 2>/dev/null || true
+  env -u TMUX tmux -L "$CHIEF_TMUX_SOCKET" set-option -t "=$CHIEF_TMUX_SESSION" remain-on-exit off 2>/dev/null || true
+}
+
+ensure_assistant_session() {
+  ensure_chief_server
+}
+
+cmd_assistant() {
+  (env -u TMUX "$HOME/.config/debian/tmux-ai-engine.py" chief-read &>/dev/null &) || true
+  if [[ "${TMUX:-}" == *"/${CHIEF_TMUX_SOCKET},"* ]]; then
+    toast_msg "✦ Already in isolated Chief" 2500
+    return 0
+  fi
+  if [[ -n "${TMUX:-}" ]]; then
+    local self
+    self="$(realpath "$0" 2>/dev/null || printf '%s' "$0")"
+    tmux display-popup -EE -w 86% -h 84% -T " ✦ Chief of Staff (Alt+a detach) " "$self --chief-popup"
+    return 0
+  fi
+  cmd_assistant_boot
 }
 
 cmd_assistant_boot() {
-  ensure_assistant_session
+  (env -u TMUX "$HOME/.config/debian/tmux-ai-engine.py" chief-read &>/dev/null &) || true
+  ensure_chief_server
   clear
-  exec tmux attach-session -t "=assistant" \; select-window -t "=assistant:1"
+  exec env -u TMUX -u TMUX_PANE tmux -L "$CHIEF_TMUX_SOCKET" attach-session -t "=$CHIEF_TMUX_SESSION"
 }
 
 cmd_chief_popup() {
-  ("$HOME/.config/debian/tmux-ai-engine.py" track chief_popup &>/dev/null &) || true
-  ("$HOME/.config/debian/tmux-ai-engine.py" chief-read &>/dev/null &) || true
-  ensure_assistant_session
-  if ! has_session "chief-popup"; then
-    tmux new-session -d -t "=assistant" -s "chief-popup"
-  fi
-  tmux set-option -t "=chief-popup:" status off
-  tmux set-option -t "=chief-popup:" prefix None
-  tmux set-option -t "=chief-popup:" prefix2 None
-  tmux set-option -t "=chief-popup:" key-table chief-popup
-  tmux select-window -t "=chief-popup:1" 2>/dev/null || true
-  exec env -u TMUX tmux attach-session -t "=chief-popup" \; set-option -t "=chief-popup:" key-table chief-popup \; set-option -t "=chief-popup:" destroy-unattached on \; select-window -t "=chief-popup:1"
+  (env -u TMUX "$HOME/.config/debian/tmux-ai-engine.py" track chief_popup &>/dev/null &) || true
+  (env -u TMUX "$HOME/.config/debian/tmux-ai-engine.py" chief-read &>/dev/null &) || true
+  ensure_chief_server
+  exec env -u TMUX -u TMUX_PANE tmux -L "$CHIEF_TMUX_SOCKET" attach-session -t "=$CHIEF_TMUX_SESSION"
 }
 
 cmd_init_projects() {
@@ -1542,6 +1557,8 @@ doctor_fix() {
   chmod +x "$HOME/.config/debian/tmux-hub" \
     "$HOME/.config/debian/tmux-ai-engine.py" \
     "$HOME/.config/debian/tmux-mcp.py" \
+    "$HOME/.config/debian/chief-core" \
+    "$HOME/.local/bin/chief" \
     "$HOME/.local/bin/chief-watch" 2>/dev/null || true
   if command -v tmux >/dev/null 2>&1 && tmux info >/dev/null 2>&1; then
     tmux source-file "$HOME/.tmux.conf" >/dev/null 2>&1 || true
@@ -1653,7 +1670,7 @@ if rc_srv == 0:
 
     orange_hex = "#" + "fab387"
     orange_hits = []
-    for fname in ("tmux.conf", "tmux-ai-engine.py", "tmux-hub"):
+    for fname in ("tmux.conf", "chief-tmux.conf", "tmux-ai-engine.py", "tmux-hub"):
         fpath = os.path.join(home, ".config/debian", fname)
         try:
             with open(fpath, "r", encoding="utf-8", errors="ignore") as f:
@@ -1759,6 +1776,43 @@ results.append((
     f"{len(rule_targets)}/{len(rule_targets)} linked to ~/pure" if not bad_rules else f"drift: {', '.join(bad_rules)}",
 ))
 
+# 7. Isolated Chief of Staff supervisor & locked tmux config
+chief_conf = os.path.join(home, ".config/debian/chief-tmux.conf")
+results.append((
+    "Chief",
+    "PASS" if os.path.isfile(chief_conf) else "FAIL",
+    "chief-tmux.conf",
+    "present" if os.path.isfile(chief_conf) else "missing",
+))
+chief_core = os.path.join(home, ".config/debian/chief-core")
+if os.access(chief_core, os.X_OK):
+    rc_cc, out_cc = run_out(["bash", "-n", chief_core])
+    results.append(("Chief", "PASS" if rc_cc == 0 else "FAIL", "chief-core", "executable + bash -n ok" if rc_cc == 0 else out_cc[:42]))
+else:
+    results.append(("Chief", "FAIL", "chief-core", "missing or not executable"))
+
+chief_unit = os.path.join(home, ".config/systemd/user/chief-core.service")
+if not os.path.isfile(chief_unit):
+    results.append(("Chief", "FAIL", "chief-core.service", "unit file missing"))
+elif shutil.which("systemctl"):
+    rc_en, out_en = run_out(["systemctl", "--user", "is-enabled", "chief-core.service"])
+    if rc_en == 0 and out_en.strip() == "enabled":
+        results.append(("Chief", "PASS", "chief-core.service", "enabled"))
+    elif "Failed to connect to bus" in out_en or "System has not been booted" in out_en:
+        results.append(("Chief", "WARN", "chief-core.service", "unit present (no user dbus)"))
+    else:
+        results.append(("Chief", "FAIL", "chief-core.service", f"not enabled ({out_en.strip() or f'rc={rc_en}'})"))
+else:
+    results.append(("Chief", "WARN", "chief-core.service", "unit present (no systemctl)"))
+
+chief_bin = os.path.join(home, ".local/bin/chief")
+results.append((
+    "Chief",
+    "PASS" if os.access(chief_bin, os.X_OK) else "WARN",
+    "chief launcher",
+    "executable" if os.access(chief_bin, os.X_OK) else "missing +x",
+))
+
 fails = sum(1 for _, lv, _, _ in results if lv == "FAIL")
 warns = sum(1 for _, lv, _, _ in results if lv == "WARN")
 passes = sum(1 for _, lv, _, _ in results if lv == "PASS")
@@ -1846,38 +1900,77 @@ for u in http_ordered + file_ordered:
 '
 }
 
+_build_tmux_cmd() {
+  local sock="${1:-}"
+  _TMUX_CMD=(tmux)
+  if [[ -n "$sock" && "$sock" != "#{"* ]]; then
+    if [[ "$sock" == */* ]]; then
+      _TMUX_CMD=(env -u TMUX tmux -S "$sock")
+    else
+      _TMUX_CMD=(env -u TMUX tmux -L "$sock")
+    fi
+  fi
+}
+
 copy_url_to_clipboard() {
-  local url="$1" client_tty="${2:-}"
+  local url="$1" client_tty="${2:-}" sock="${3:-}"
   [[ -n "$url" ]] || return 1
+  local -a _TMUX_CMD=(tmux)
+  _build_tmux_cmd "$sock"
   if [[ -n "$client_tty" ]]; then
-    printf '%s' "$url" | tmux load-buffer -w -t "$client_tty" - 2>/dev/null \
-      || printf '%s' "$url" | tmux load-buffer -w - 2>/dev/null \
-      || printf '%s' "$url" | tmux load-buffer - 2>/dev/null
+    printf '%s' "$url" | "${_TMUX_CMD[@]}" load-buffer -w -t "$client_tty" - 2>/dev/null \
+      || printf '%s' "$url" | "${_TMUX_CMD[@]}" load-buffer -w - 2>/dev/null \
+      || printf '%s' "$url" | "${_TMUX_CMD[@]}" load-buffer - 2>/dev/null
   else
-    printf '%s' "$url" | tmux load-buffer -w - 2>/dev/null \
-      || printf '%s' "$url" | tmux load-buffer - 2>/dev/null
+    printf '%s' "$url" | "${_TMUX_CMD[@]}" load-buffer -w - 2>/dev/null \
+      || printf '%s' "$url" | "${_TMUX_CMD[@]}" load-buffer - 2>/dev/null
   fi
   local short_url="${url#https://}"
   short_url="${short_url#http://}"
   if (( ${#short_url} > 46 )); then
     short_url="${short_url:0:45}…"
   fi
+  if [[ -n "$sock" && "$sock" != "#{"* ]]; then
+    "${_TMUX_CMD[@]}" display-message -d 3200 "✦ Copied URL: ${short_url}" 2>/dev/null || true
+  fi
   toast_msg "✦ Copied URL: ${short_url}" 3200 done
 }
 
 cmd_urls_copy_latest() {
+  local sock=""
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      -L|-S|--socket)
+        sock="${2:-}"
+        shift 2
+        ;;
+      --socket=*)
+        sock="${1#*=}"
+        shift
+        ;;
+      *)
+        break
+        ;;
+    esac
+  done
   local pane_id="${1:-}" client_tty="${2:-}"
-  [[ -z "$pane_id" || "$pane_id" == "#{"* ]] && pane_id="$(tmux display-message -p '#{pane_id}' 2>/dev/null || true)"
-  [[ -z "$client_tty" || "$client_tty" == "#{"* ]] && client_tty="$(tmux display-message -p '#{client_tty}' 2>/dev/null || true)"
+  [[ -z "$sock" && -n "${3:-}" ]] && sock="$3"
+  local -a _TMUX_CMD=(tmux)
+  _build_tmux_cmd "$sock"
+  [[ -z "$pane_id" || "$pane_id" == "#{"* ]] && pane_id="$("${_TMUX_CMD[@]}" display-message -p '#{pane_id}' 2>/dev/null || true)"
+  [[ -z "$client_tty" || "$client_tty" == "#{"* ]] && client_tty="$("${_TMUX_CMD[@]}" display-message -p '#{client_tty}' 2>/dev/null || true)"
   [[ -n "$pane_id" ]] || return 0
   local urls first
-  urls="$(tmux capture-pane -J -p -t "$pane_id" -S -2000 2>/dev/null | cmd_extract_urls_stdin || true)"
+  urls="$("${_TMUX_CMD[@]}" capture-pane -J -p -t "$pane_id" -S -2000 2>/dev/null | cmd_extract_urls_stdin || true)"
   first="$(printf '%s\n' "$urls" | head -n 1)"
   if [[ -z "$first" ]]; then
+    if [[ -n "$sock" && "$sock" != "#{"* ]]; then
+      "${_TMUX_CMD[@]}" display-message -d 2200 "✦ No URL found in pane" 2>/dev/null || true
+    fi
     toast_msg "✦ No URL found in pane" 2200 info
     return 0
   fi
-  copy_url_to_clipboard "$first" "$client_tty"
+  copy_url_to_clipboard "$first" "$client_tty" "$sock"
 }
 
 cmd_urls_pick() {
@@ -2074,7 +2167,7 @@ case "${1:-}" in
     ;;
   --urls-copy-latest)
     shift
-    cmd_urls_copy_latest "${1:-}" "${2:-}"
+    cmd_urls_copy_latest "$@"
     exit 0
     ;;
   --urls-extract)
