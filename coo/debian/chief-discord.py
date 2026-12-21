@@ -275,9 +275,9 @@ def encode_reaction_for_url(resolved_emoji):
 
 TYPING_KEEPALIVE_INITIAL_DELAY_S = 0.2
 TYPING_KEEPALIVE_INTERVAL_S = 7.0
-TYPING_KEEPALIVE_MAX_S = 180.0
+TYPING_KEEPALIVE_MAX_S = 25.0
 QUIET_WRAPUP_MESSAGES = frozenset({
-    "好", "好的", "可以", "很棒", "很好", "ok", "OK", "收到", "了解",
+    "好", "好的", "可以", "對", "很棒", "很好", "ok", "OK", "收到", "了解",
     "就這樣吧", "就這樣", "沒事", "沒事了", "算了", "停", "停下來", "效果我很滿意",
 })
 _QUIET_WRAPUP_LOWER = frozenset(s.lower() for s in QUIET_WRAPUP_MESSAGES)
@@ -1978,7 +1978,7 @@ def signal_reply_cleanup(cfg, request_fn=None, now_mono=None, sleep_fn=None):
 
 
 class TypingKeepalive:
-    """Single lightweight background typing-keepalive loop (0.2s initial delay, every 7s, hard 180s ceiling)."""
+    """Single lightweight background typing-keepalive loop (0.2s initial delay, every 7s, hard 25s ceiling)."""
 
     def __init__(
         self,
@@ -9155,7 +9155,7 @@ def cmd_selftest():
             initial_delay_s=0.0,
             typing_fn=lambda c: wrap_ticks.append(1),
         )
-        for idx_w, w_msg in enumerate(("就這樣吧", "停", "很好"), start=1):
+        for idx_w, w_msg in enumerate(("就這樣吧", "停", "很好", "對"), start=1):
             mid_w = str(96100 + idx_w)
             r_wrap = process_gateway_message({
                 "id": mid_w,
@@ -9168,7 +9168,7 @@ def cmd_selftest():
                 typing_keepalive=wrap_ka)
             assert r_wrap["action"] == "enqueued_inbox" and r_wrap["quiet_wrapup"] is True
         time.sleep(0.08)
-        assert wrap_seen == ["96101", "96102", "96103"]
+        assert wrap_seen == ["96101", "96102", "96103", "96104"]
         assert len(wrap_ticks) == 0 and not wrap_ka.active, wrap_ticks
 
         # 26. Multi-emoji / mood / custom react CLI subcommand + typing/seen cleanup (positive + negative)
@@ -9464,9 +9464,9 @@ def cmd_selftest():
         assert extract_transcript_live_snapshot(single_big_path, tail_bytes=50) == {"activity": "", "checklist": [], "raw_hash": ""}
 
         # 28f Positive + Negative: is_quiet_wrapup_message handles trailing punctuation + case, rejects questions
-        for ok_wrap in ("很好！", "就這樣吧。", "ok!", "Ok", "好~", "收到。"):
+        for ok_wrap in ("很好！", "就這樣吧。", "ok!", "Ok", "好~", "收到。", "對", "對。"):
             assert is_quiet_wrapup_message(ok_wrap) is True, ok_wrap
-        for not_wrap in ("好？", "ok?", "可以嗎", "好不好?"):
+        for not_wrap in ("好？", "ok?", "可以嗎", "好不好?", "對？"):
             assert is_quiet_wrapup_message(not_wrap) is False, not_wrap
 
         # 28g Defensive: build_usage_embed skips None remaining_fraction & lookup_dynamic_modal rejects corrupt stored spec
@@ -9601,7 +9601,7 @@ def cmd_selftest():
 
         # 30. Context-matched seen reactions (🎧/🖼️/💭), per-emoji pending-seen auto-clear, and long-wait typing keepalive
         assert TYPING_KEEPALIVE_INTERVAL_S == 7.0 and TYPING_KEEPALIVE_INTERVAL_S < 8.0
-        assert TYPING_KEEPALIVE_MAX_S == 180.0 and PENDING_SEEN_MAX_ITEMS == 12
+        assert TYPING_KEEPALIVE_MAX_S == 25.0 and PENDING_SEEN_MAX_ITEMS == 12
         assert select_seen_emoji({"audio": ["a.ogg"]}) == "🎧"
         assert select_seen_emoji({"images": ["p.png"]}) == "🖼️"
         assert select_seen_emoji({"audio": ["a.ogg"], "images": ["p.png"]}) == "🎧"
