@@ -135,6 +135,41 @@ PRESENCE_STATUS_MAP = {
     "warn": ("idle", "需注意｜有異常"),
     "done": ("online", PRESENCE_DEFAULT_TEXT),
 }
+CHAT_STATE_VERSION = 1
+CHAT_STATE_HISTORY_MAX = 32
+CHAT_STATE_REASON_MAX_LEN = 160
+CHAT_STATES = ("IDLE", "RECEIVED", "WORKING", "NEED_INPUT", "WARN", "DONE")
+CHAT_STATE_TRANSITIONS = {
+    "IDLE": frozenset({"RECEIVED", "WORKING", "WARN"}),
+    "RECEIVED": frozenset({"WORKING", "NEED_INPUT", "WARN", "IDLE"}),
+    "WORKING": frozenset({"WORKING", "NEED_INPUT", "WARN", "DONE", "IDLE"}),
+    "NEED_INPUT": frozenset({"NEED_INPUT", "WORKING", "WARN", "DONE", "IDLE"}),
+    "WARN": frozenset({"WARN", "WORKING", "NEED_INPUT", "DONE", "IDLE"}),
+    "DONE": frozenset({"IDLE", "RECEIVED"}),
+}
+CHAT_STATE_EVENTS = {
+    "idle": "IDLE",
+    "reset": "IDLE",
+    "settle": "IDLE",
+    "receive": "RECEIVED",
+    "received": "RECEIVED",
+    "work": "WORKING",
+    "working": "WORKING",
+    "start": "WORKING",
+    "resume": "WORKING",
+    "need_input": "NEED_INPUT",
+    "input": "NEED_INPUT",
+    "blocked": "NEED_INPUT",
+    "warn": "WARN",
+    "error": "WARN",
+    "done": "DONE",
+    "finish": "DONE",
+}
+PRESENCE_TO_CHAT_STATE = {
+    "working": "WORKING",
+    "warn": "WARN",
+    "done": "IDLE",
+}
 CUSTOM_EMOJI_TOKEN_RE = re.compile(r"^(?:<a?:)?([A-Za-z0-9_]+):(\d+)>?$")
 REACTION_MOODS = {
     "ack": ("🫡", "👀", "🤝", "👌", "👍"),
@@ -537,6 +572,7 @@ def load_config(data_dir=None, meta_file=None, env_file=None, webhook_file=None,
         "health_file": health_file,
         "pending_seen_file": os.path.join(d_dir, "pending-seen.json"),
         "presence_file": os.path.join(d_dir, "presence.json"),
+        "state_snapshot_file": os.path.join(d_dir, "state-snapshot.json"),
         "typing_stop_file": os.path.join(d_dir, "typing-stop.ts"),
         "dynamic_modals_file": os.path.join(d_dir, "dynamic-modals.json"),
         "progress_cards_file": os.path.join(d_dir, "progress-cards.json"),
@@ -1868,6 +1904,230 @@ def _presence_path(cfg):
     return cfg.get("presence_file") or os.path.join(cfg["data_dir"], "presence.json")
 
 
+def _state_snapshot_path(cfg):
+    return cfg.get("state_snapshot_file") or os.path.join(cfg["data_dir"], "state-snapshot.json")
+
+
+def _sanitize_chat_state_reason(reason):
+    if reason is None:
+        return ""
+    clean = redact_secrets(str(reason))
+    return re.sub(r"\s+", " ", clean).strip()[:CHAT_STATE_REASON_MAX_LEN]
+
+
+def _sanitize_chat_state_message_id(message_id):
+    if message_id is None:
+        return ""
+    clean = redact_secrets(str(message_id))
+    return re.sub(r"\s+", "", clean).strip()[:64]
+
+
+def _default_state_snapshot():
+    return {
+        "version": CHAT_STATE_VERSION,
+        "state": "IDLE",
+        "prev_state": "",
+        "reason": "",
+        "ts": 0.0,
+        "seq": 0,
+        "message_id": "",
+        "history": [],
+    }
+
+
+def _safe_snapshot_seq(val):
+    if isinstance(val, bool) or not isinstance(val, int) or val < 0:
+        return 0
+    return val
+
+
+def _safe_snapshot_ts(val):
+    if isinstance(val, bool):
+        return 0.0
+    try:
+        num = float(val)
+    except (TypeError, ValueError):
+        return 0.0
+    if num != num or num < 0.0:
+        return 0.0
+    return round(num, 3)
+
+
+def _normalize_snapshot_history(raw_hist, max_history=CHAT_STATE_HISTORY_MAX):
+    if not isinstance(raw_hist, list):
+        return []
+    cap = max(1, int(max_history))
+    cleaned = []
+    for item in raw_hist:
+        if not isinstance(item, dict):
+            continue
+        frm = str(item.get("from") or "").strip().upper()
+        to = str(item.get("to") or "").strip().upper()
+        if frm not in CHAT_STATES or to not in CHAT_STATES:
+            continue
+        cleaned.append({
+            "seq": _safe_snapshot_seq(item.get("seq")),
+            "from": frm,
+            "to": to,
+            "reason": _sanitize_chat_state_reason(item.get("reason")),
+            "ts": _safe_snapshot_ts(item.get("ts")),
+            "message_id": _sanitize_chat_state_message_id(item.get("message_id")),
+        })
+    return cleaned[-cap:]
+
+
+def _resolve_chat_target_state(event_or_state):
+    if not isinstance(event_or_state, str):
+        raise ValueError(f"invalid chat state/event type: {type(event_or_state).__name__}")
+    raw = event_or_state.strip()
+    if not raw:
+        raise ValueError("empty chat state/event")
+    upper = raw.upper()
+    if upper in CHAT_STATES:
+        return upper
+    lower = raw.lower()
+    if lower in CHAT_STATE_EVENTS:
+        return CHAT_STATE_EVENTS[lower]
+    raise ValueError(f"unknown chat state or event '{event_or_state}'")
+
+
+def transition_chat_state(cur, event_or_state, reason="", ts=None, *, message_id=None, max_history=CHAT_STATE_HISTORY_MAX):
+    """Pure strict state transition; raises ValueError on invalid current state, target, or edge."""
+    if cur is None:
+        base = _default_state_snapshot()
+    elif isinstance(cur, dict):
+        cur_state = str(cur.get("state") or "").strip().upper()
+        if cur_state not in CHAT_STATES:
+            raise ValueError(f"invalid current chat state '{cur.get('state')}'")
+        cur_prev = str(cur.get("prev_state") or "").strip().upper()
+        if cur_prev not in CHAT_STATES:
+            cur_prev = ""
+        base = {
+            "version": CHAT_STATE_VERSION,
+            "state": cur_state,
+            "prev_state": cur_prev,
+            "reason": _sanitize_chat_state_reason(cur.get("reason")),
+            "ts": _safe_snapshot_ts(cur.get("ts")),
+            "seq": _safe_snapshot_seq(cur.get("seq")),
+            "message_id": _sanitize_chat_state_message_id(cur.get("message_id")),
+            "history": _normalize_snapshot_history(cur.get("history"), max_history=max_history),
+        }
+    else:
+        raise ValueError(f"invalid current chat snapshot type: {type(cur).__name__}")
+
+    target_state = _resolve_chat_target_state(event_or_state)
+    allowed = CHAT_STATE_TRANSITIONS[base["state"]]
+    if target_state not in allowed:
+        raise ValueError(f"invalid chat state transition: {base['state']} -> {target_state}")
+
+    next_seq = base["seq"] + 1
+    next_ts = _safe_snapshot_ts(time.time() if ts is None else ts)
+    next_reason = _sanitize_chat_state_reason(reason)
+    if message_id is None:
+        next_mid = "" if target_state == "IDLE" else base["message_id"]
+    else:
+        next_mid = _sanitize_chat_state_message_id(message_id)
+
+    cap = max(1, int(max_history))
+    entry = {
+        "seq": next_seq,
+        "from": base["state"],
+        "to": target_state,
+        "reason": next_reason,
+        "ts": next_ts,
+        "message_id": next_mid,
+    }
+    next_history = (base["history"] + [entry])[-cap:]
+    return {
+        "version": CHAT_STATE_VERSION,
+        "state": target_state,
+        "prev_state": base["state"],
+        "reason": next_reason,
+        "ts": next_ts,
+        "seq": next_seq,
+        "message_id": next_mid,
+        "history": next_history,
+    }
+
+
+def read_state_snapshot(cfg):
+    """Read state-snapshot.json with safe fallback to clean IDLE snapshot when missing or corrupt."""
+    sfile = _state_snapshot_path(cfg)
+    if not sfile or not os.path.isfile(sfile):
+        return _default_state_snapshot()
+    try:
+        obj = json.loads(open(sfile, "r", encoding="utf-8").read())
+        if not isinstance(obj, dict):
+            return _default_state_snapshot()
+        raw_state = str(obj.get("state") or "").strip().upper()
+        if raw_state not in CHAT_STATES:
+            return _default_state_snapshot()
+        raw_prev = str(obj.get("prev_state") or "").strip().upper()
+        if raw_prev not in CHAT_STATES:
+            raw_prev = ""
+        return {
+            "version": CHAT_STATE_VERSION,
+            "state": raw_state,
+            "prev_state": raw_prev,
+            "reason": _sanitize_chat_state_reason(obj.get("reason")),
+            "ts": _safe_snapshot_ts(obj.get("ts")),
+            "seq": _safe_snapshot_seq(obj.get("seq")),
+            "message_id": _sanitize_chat_state_message_id(obj.get("message_id")),
+            "history": _normalize_snapshot_history(obj.get("history")),
+        }
+    except Exception:
+        return _default_state_snapshot()
+
+
+def _write_state_snapshot_unlocked(cfg, snap):
+    atomic_write_private(
+        _state_snapshot_path(cfg),
+        (json.dumps(snap, ensure_ascii=False) + "\n").encode("utf-8"),
+        mode=0o600,
+    )
+    return snap
+
+
+def apply_chat_state_transition(cfg, event_or_state, reason="", ts=None, *, message_id=None):
+    """Atomically load, transition, and persist state-snapshot.json (0600) under lock."""
+    sfile = _state_snapshot_path(cfg)
+    with _locked_registry(sfile):
+        cur = read_state_snapshot(cfg)
+        nxt = transition_chat_state(cur, event_or_state, reason=reason, ts=ts, message_id=message_id)
+        return _write_state_snapshot_unlocked(cfg, nxt)
+
+
+def _sync_snapshot_for_presence_key(cfg, status_key, *, reason="", now=None, message_id=None):
+    """Persist chat state snapshot matching presence key (working|warn|done), settling DONE -> IDLE."""
+    key = str(status_key or "").strip().lower()
+    if key not in PRESENCE_TO_CHAT_STATE:
+        allowed = "|".join(PRESENCE_TO_CHAT_STATE.keys())
+        raise ValueError(f"invalid presence status '{status_key}' (expected {allowed})")
+    now_ts = _safe_snapshot_ts(time.time() if now is None else now)
+    why = reason or f"presence:{key}"
+    sfile = _state_snapshot_path(cfg)
+    with _locked_registry(sfile):
+        cur = read_state_snapshot(cfg)
+        cur_state = cur["state"]
+        if key == "done":
+            if cur_state in ("WORKING", "NEED_INPUT", "WARN"):
+                mid_val = message_id if message_id is not None else cur["message_id"]
+                mid_snap = transition_chat_state(cur, "DONE", reason=why, ts=now_ts, message_id=mid_val)
+                nxt = transition_chat_state(mid_snap, "IDLE", reason="settled", ts=now_ts, message_id="")
+                return _write_state_snapshot_unlocked(cfg, nxt)
+            if cur_state in ("RECEIVED", "DONE"):
+                nxt = transition_chat_state(cur, "IDLE", reason=why, ts=now_ts, message_id="")
+                return _write_state_snapshot_unlocked(cfg, nxt)
+            if not os.path.isfile(sfile):
+                return _write_state_snapshot_unlocked(cfg, cur)
+            return cur
+        target = PRESENCE_TO_CHAT_STATE[key]
+        if cur_state == "DONE":
+            cur = transition_chat_state(cur, "IDLE", reason="settled", ts=now_ts, message_id="")
+        nxt = transition_chat_state(cur, target, reason=why, ts=now_ts, message_id=message_id)
+        return _write_state_snapshot_unlocked(cfg, nxt)
+
+
 def _presence_file_stat_key(cfg):
     pfile = _presence_path(cfg)
     if not pfile:
@@ -1898,8 +2158,8 @@ def build_presence_payload(text=PRESENCE_DEFAULT_TEXT, status="online"):
     }
 
 
-def write_presence_state(cfg, status_key, *, now=None):
-    """Atomically write presence.json (0600) for working|warn|done."""
+def write_presence_state(cfg, status_key, *, now=None, reason="", message_id=None):
+    """Atomically write presence.json (0600) and state-snapshot.json (0600) for working|warn|done."""
     key = str(status_key or "").strip().lower()
     if key not in PRESENCE_STATUS_MAP:
         allowed = "|".join(PRESENCE_STATUS_MAP.keys())
@@ -1917,6 +2177,7 @@ def write_presence_state(cfg, status_key, *, now=None):
         (json.dumps(state, ensure_ascii=False) + "\n").encode("utf-8"),
         mode=0o600,
     )
+    _sync_snapshot_for_presence_key(cfg, key, reason=reason or f"presence:{key}", now=now_ts, message_id=message_id)
     return state
 
 
@@ -1954,6 +2215,12 @@ def read_presence_state(cfg):
 def sync_presence_if_changed(cfg, ws, last_sig=None):
     """Send Gateway OP 3 presence update when presence.json state differs from last_sig."""
     st = read_presence_state(cfg)
+    st_key = st.get("state")
+    if st_key in PRESENCE_TO_CHAT_STATE and st["ts"] > 0.0:
+        cur_snap = read_state_snapshot(cfg)
+        target_state = PRESENCE_TO_CHAT_STATE[st_key]
+        if st["ts"] > cur_snap["ts"] and cur_snap["state"] != target_state:
+            _sync_snapshot_for_presence_key(cfg, st_key, reason="presence:sync", now=st["ts"])
     sig = (st["discord_status"], st["text"])
     if sig == last_sig:
         return last_sig, False
@@ -2109,14 +2376,25 @@ def update_pending_seen_status(cfg, status, request_fn=None, sleep_fn=None, now=
         allowed = "|".join(SEEN_STATUS_MAP.keys())
         raise ValueError(f"invalid status '{status}' (expected {allowed})")
     if status_key == "done":
+        last_mid = ""
+        pfile = _pending_seen_path(cfg)
+        now_ts = float(now if now is not None else time.time())
+        if os.path.isfile(pfile):
+            try:
+                obj = json.loads(open(pfile, "r", encoding="utf-8").read())
+                peek_items = _extract_pending_seen_items(obj, now_ts)
+                if peek_items:
+                    last_mid = peek_items[-1]["id"]
+            except Exception:
+                last_mid = ""
         cleared = clear_pending_seen(
             cfg,
             request_fn=request_fn,
             sleep_fn=sleep_fn,
-            now=now,
+            now=now_ts,
             replace_thinking=True,
         )
-        pres = write_presence_state(cfg, status_key, now=now)
+        pres = write_presence_state(cfg, status_key, now=now_ts, reason="status:done", message_id=last_mid)
         return {"ok": True, "status": status_key, "emoji": target_em, "updated": cleared, "presence": pres["text"]}
 
     pfile = _pending_seen_path(cfg)
@@ -2182,7 +2460,8 @@ def update_pending_seen_status(cfg, status, request_fn=None, sleep_fn=None, now=
                     )
                 except OSError:
                     pass
-    pres = write_presence_state(cfg, status_key, now=now_ts)
+    last_mid = targets[-1]["id"] if targets else (pending_items[-1]["id"] if pending_items else "")
+    pres = write_presence_state(cfg, status_key, now=now_ts, reason=f"status:{status_key}", message_id=last_mid)
     return {"ok": True, "status": status_key, "emoji": target_em, "updated": len(swapped), "presence": pres["text"]}
 
 
@@ -7153,6 +7432,36 @@ def cmd_status(args, cfg, *, request_fn=None, sleep_fn=None):
     return 0
 
 
+def cmd_state(args, cfg):
+    """Inspect current chat state machine snapshot and recent transitions."""
+    as_json = False
+    for arg in args:
+        if arg == "--json":
+            as_json = True
+        else:
+            print(f"Error: unknown state flag '{arg}' (expected [--json])", file=sys.stderr)
+            return 1
+    snap = read_state_snapshot(cfg)
+    if as_json:
+        print(json.dumps(snap, ensure_ascii=False))
+    else:
+        prev_s = snap["prev_state"] or "-"
+        mid_s = snap["message_id"] or "-"
+        why_s = snap["reason"] or "-"
+        print(
+            f"state={snap['state']} prev={prev_s} seq={snap['seq']} "
+            f"msg={mid_s} ts={snap['ts']} reason={why_s}"
+        )
+        for ent in snap["history"][-8:]:
+            e_mid = ent.get("message_id") or "-"
+            e_why = ent.get("reason") or "-"
+            print(
+                f"  #{ent['seq']} {ent['from']} -> {ent['to']} ({e_why}) "
+                f"msg={e_mid} ts={ent['ts']}"
+            )
+    return 0
+
+
 def cmd_typing_stop(args, cfg):
     """Stop active typing keepalive and clear any pending receipt (e.g. intentional silence)."""
     ensure_data_dirs(cfg)
@@ -7744,6 +8053,7 @@ def cmd_selftest():
             "health_file": os.path.join(td, "health.json"),
             "pending_seen_file": os.path.join(td, "pending-seen.json"),
             "presence_file": os.path.join(td, "presence.json"),
+            "state_snapshot_file": os.path.join(td, "state-snapshot.json"),
             "typing_stop_file": os.path.join(td, "typing-stop.ts"),
             "dynamic_modals_file": os.path.join(td, "dynamic-modals.json"),
             "progress_cards_file": os.path.join(td, "progress-cards.json"),
@@ -10532,6 +10842,164 @@ def cmd_selftest():
         assert (os.stat(inb_rot).st_mode & 0o777) == 0o600 and (os.stat(f"{inb_rot}.1").st_mode & 0o777) == 0o600
         assert get_inbox_stats(inb_rot, cur_rot)["unread_count"] == 0
 
+        # 34. Chat state machine with strict transitions, atomic 0600 snapshot, ring buffer & CLI
+        sm_dir = os.path.join(td, "state-machine")
+        os.makedirs(sm_dir, mode=0o700, exist_ok=True)
+        sm_cfg = dict(cfg)
+        sm_cfg.update({
+            "data_dir": sm_dir,
+            "pending_seen_file": os.path.join(sm_dir, "pending-seen.json"),
+            "presence_file": os.path.join(sm_dir, "presence.json"),
+            "state_snapshot_file": os.path.join(sm_dir, "state-snapshot.json"),
+        })
+        # Missing snapshot falls back safely to clean IDLE
+        sm0 = read_state_snapshot(sm_cfg)
+        assert sm0["version"] == CHAT_STATE_VERSION and sm0["state"] == "IDLE"
+        assert sm0["prev_state"] == "" and sm0["seq"] == 0 and sm0["history"] == []
+
+        # Positive: pure transitions IDLE -> RECEIVED -> WORKING -> DONE -> IDLE (without mutating input)
+        s1 = transition_chat_state(sm0, "RECEIVED", reason="inbound", ts=100.0, message_id="42001")
+        assert sm0["state"] == "IDLE" and sm0["seq"] == 0 and sm0["history"] == []
+        assert s1["state"] == "RECEIVED" and s1["prev_state"] == "IDLE" and s1["seq"] == 1 and s1["message_id"] == "42001"
+        s2 = transition_chat_state(s1, "WORKING", reason="dispatch", ts=101.0)
+        assert s2["state"] == "WORKING" and s2["prev_state"] == "RECEIVED" and s2["seq"] == 2 and s2["message_id"] == "42001"
+        s3 = transition_chat_state(s2, "DONE", reason="replied", ts=102.0)
+        assert s3["state"] == "DONE" and s3["prev_state"] == "WORKING" and s3["seq"] == 3 and s3["message_id"] == "42001"
+        s4 = transition_chat_state(s3, "IDLE", reason="settled", ts=103.0)
+        assert s4["state"] == "IDLE" and s4["prev_state"] == "DONE" and s4["seq"] == 4 and s4["message_id"] == ""
+        assert [h["to"] for h in s4["history"]] == ["RECEIVED", "WORKING", "DONE", "IDLE"]
+        # Positive: DONE -> RECEIVED directly allowed
+        s4r = transition_chat_state(s3, "received", reason="followup", ts=104.0, message_id="42002")
+        assert s4r["state"] == "RECEIVED" and s4r["seq"] == 4 and s4r["message_id"] == "42002"
+        # Positive: WORKING -> WARN -> WORKING and WORKING -> NEED_INPUT -> WORKING
+        sw1 = transition_chat_state(s2, "warn", reason="rate_limit", ts=105.0)
+        assert sw1["state"] == "WARN" and sw1["prev_state"] == "WORKING"
+        sw2 = transition_chat_state(sw1, "resume", reason="retried", ts=106.0)
+        assert sw2["state"] == "WORKING" and sw2["prev_state"] == "WARN"
+        sn1 = transition_chat_state(sw2, "blocked", reason="await_owner", ts=107.0)
+        assert sn1["state"] == "NEED_INPUT" and sn1["prev_state"] == "WORKING"
+        sn2 = transition_chat_state(sn1, "start", reason="owner_replied", ts=108.0)
+        assert sn2["state"] == "WORKING" and sn2["prev_state"] == "NEED_INPUT"
+
+        # Positive: bounded history ring buffer cap + monotonic seq
+        s_ring = transition_chat_state(None, "WORKING", reason="ring-0", ts=200.0)
+        total_steps = CHAT_STATE_HISTORY_MAX + 9
+        for i_step in range(1, total_steps):
+            nxt_st = "WARN" if (i_step % 2 == 1) else "WORKING"
+            s_ring = transition_chat_state(s_ring, nxt_st, reason=f"ring-{i_step}", ts=200.0 + i_step)
+        assert s_ring["seq"] == total_steps
+        assert len(s_ring["history"]) == CHAT_STATE_HISTORY_MAX
+        assert s_ring["history"][0]["seq"] == total_steps - CHAT_STATE_HISTORY_MAX + 1
+        assert s_ring["history"][-1]["seq"] == total_steps
+
+        # Positive: atomic snapshot file wiring (0600), update_pending_seen_status, sync_presence_if_changed
+        sm_req = lambda m, u, t, timeout=5.0: True
+        save_pending_seen(sm_cfg, "55001", emoji=SEEN_EMOJI_THINKING)
+        update_pending_seen_status(sm_cfg, "working", request_fn=sm_req, now=300.0)
+        assert (os.stat(sm_cfg["state_snapshot_file"]).st_mode & 0o777) == 0o600
+        sp_w = read_state_snapshot(sm_cfg)
+        assert sp_w["state"] == "WORKING" and sp_w["seq"] == 1 and sp_w["message_id"] == "55001"
+        # sync_presence_if_changed does not double-bump seq when presence ts matches snapshot ts
+        sm_ws = _FakePresenceWS()
+        sm_sig1, sm_sent1 = sync_presence_if_changed(sm_cfg, sm_ws, None)
+        assert sm_sent1 is True and read_state_snapshot(sm_cfg)["seq"] == 1
+        # External newer presence.json reconciles snapshot safely
+        atomic_write_private(
+            sm_cfg["presence_file"],
+            json.dumps({"state": "warn", "discord_status": "idle", "text": "需注意｜有異常", "ts": 310.0}).encode("utf-8"),
+            mode=0o600,
+        )
+        sm_sig2, sm_sent2 = sync_presence_if_changed(sm_cfg, sm_ws, sm_sig1)
+        assert sm_sent2 is True and read_state_snapshot(sm_cfg)["state"] == "WARN"
+        assert read_state_snapshot(sm_cfg)["seq"] == 2
+        # Older presence.json must not clobber a newer NEED_INPUT snapshot
+        apply_chat_state_transition(sm_cfg, "NEED_INPUT", reason="approval", ts=320.0, message_id="55001")
+        sync_presence_if_changed(sm_cfg, sm_ws, sm_sig2)
+        assert read_state_snapshot(sm_cfg)["state"] == "NEED_INPUT" and read_state_snapshot(sm_cfg)["seq"] == 3
+        # done transitions NEED_INPUT -> DONE -> IDLE cleanly
+        update_pending_seen_status(sm_cfg, "done", request_fn=sm_req, now=330.0)
+        sp_done = read_state_snapshot(sm_cfg)
+        assert sp_done["state"] == "IDLE" and sp_done["prev_state"] == "DONE" and sp_done["seq"] == 5
+        assert [h["to"] for h in sp_done["history"][-2:]] == ["DONE", "IDLE"]
+
+        # Positive: CLI inspection helper `state` and `state --json`
+        out_json = io.StringIO()
+        with contextlib.redirect_stdout(out_json):
+            assert cmd_state(["--json"], sm_cfg) == 0
+        cli_snap = json.loads(out_json.getvalue())
+        assert cli_snap["state"] == "IDLE" and cli_snap["seq"] == 5 and len(cli_snap["history"]) == 5
+        out_txt = io.StringIO()
+        with contextlib.redirect_stdout(out_txt):
+            assert cmd_state([], sm_cfg) == 0
+        txt_val = out_txt.getvalue()
+        assert "state=IDLE" in txt_val and "DONE -> IDLE" in txt_val
+        assert cmd_state(["--bogus"], sm_cfg) != 0
+
+        # Negative: invalid transitions, unknown events, invalid cur rejected with ValueError
+        for bad_cur, bad_evt in (
+            (sm0, "DONE"),
+            (sm0, "NEED_INPUT"),
+            (sm0, "IDLE"),
+            (s1, "DONE"),
+            (s3, "WORKING"),
+            (s3, "WARN"),
+            (s3, "NEED_INPUT"),
+            (s3, "DONE"),
+            (sm0, "BOGUS"),
+            (sm0, ""),
+            (sm0, None),
+            ("not-a-dict", "WORKING"),
+            ({"state": "INVALID"}, "WORKING"),
+        ):
+            try:
+                transition_chat_state(bad_cur, bad_evt, ts=400.0)
+                raise AssertionError(f"expected ValueError for {bad_cur!r} -> {bad_evt!r}")
+            except ValueError:
+                pass
+
+        # Negative: corrupt JSON, non-dict, invalid state, invalid history fall back cleanly to IDLE
+        for bad_blob in (
+            b"{broken-json",
+            b'["not-a-dict"]',
+            json.dumps({"state": "BOGUS", "seq": 99}).encode("utf-8"),
+        ):
+            atomic_write_private(sm_cfg["state_snapshot_file"], bad_blob, mode=0o600)
+            fb = read_state_snapshot(sm_cfg)
+            assert fb["state"] == "IDLE" and fb["seq"] == 0 and fb["history"] == [], fb
+        atomic_write_private(
+            sm_cfg["state_snapshot_file"],
+            json.dumps({
+                "state": "WORKING",
+                "prev_state": "BAD",
+                "seq": True,
+                "ts": -5,
+                "history": [{"from": "BOGUS", "to": "WORKING"}, "bad"],
+            }).encode("utf-8"),
+            mode=0o600,
+        )
+        fb_partial = read_state_snapshot(sm_cfg)
+        assert fb_partial["state"] == "WORKING" and fb_partial["prev_state"] == "" and fb_partial["seq"] == 0
+        assert fb_partial["ts"] == 0.0 and fb_partial["history"] == []
+
+        # Negative: zero secret leaks in snapshot reason/message_id/history/CLI output
+        fake_sm_sec = "SM_SECRET_TOKEN_XYZ_9876543210"
+        register_secret(fake_sm_sec)
+        atomic_write_private(sm_cfg["state_snapshot_file"], b"{reset", mode=0o600)
+        sec_snap = apply_chat_state_transition(
+            sm_cfg,
+            "WORKING",
+            reason=f"err token={fake_sm_sec}",
+            ts=500.0,
+            message_id=fake_sm_sec,
+        )
+        raw_sm_file = open(sm_cfg["state_snapshot_file"], encoding="utf-8").read()
+        out_sec = io.StringIO()
+        with contextlib.redirect_stdout(out_sec):
+            assert cmd_state(["--json"], sm_cfg) == 0
+        assert fake_sm_sec not in json.dumps(sec_snap)
+        assert fake_sm_sec not in raw_sm_file
+        assert fake_sm_sec not in out_sec.getvalue()
+
     print(json.dumps({
         "ok": True,
         "selftest": "PASS",
@@ -10569,6 +11037,7 @@ def cmd_selftest():
             "context_matched_seen_reactions_per_emoji_cleanup_and_long_wait_typing_keepalive",
             "discord_https_keepalive_pool_reuse_stale_retry_and_no_4xx_5xx_retry",
             "health_timers_isolated_chief_tabs_and_safe_retention_rotation_caps",
+            "chat_state_machine_atomic_snapshot_and_cli",
         ],
     }, ensure_ascii=False))
     return 0
@@ -10582,7 +11051,7 @@ def main():
             "edit <msg_id> [TEXT | --stdin] [--embed-title T] [--embed-desc D] [--embed-color HEX] [--field 'name|val[|inline]'] [--clear-fields] [--button ...] [--select ...] [--modal-json JSON] [--clear-components] | "
             "progress <start|update> --key K [--model NAME] [--no-sticky | --sticky] [--watch-pane T] [--watch-file PATH] [--field 'name|val[|inline]'] [--clear-fields] ... | "
             "panel | speak [--engine auto|gemini|edge] [--gemini-voice V] [--style S] [--voice V] [--rate R] [--pitch P] [--also-text] [--stdin | TEXT] | "
-            "react <message_id> <e1> [e2 ...] | status <working|warn|done> | emojis [list|sync] | typing-stop | health [--json] | history [N] [--json] | sync [N] | install-token --stdin | install-gemini-key --stdin [--voice V] | daemon | --selftest>",
+            "react <message_id> <e1> [e2 ...] | status <working|warn|done> | state [--json] | emojis [list|sync] | typing-stop | health [--json] | history [N] [--json] | sync [N] | install-token --stdin | install-gemini-key --stdin [--voice V] | daemon | --selftest>",
             file=sys.stderr,
         )
         return 1
@@ -10606,6 +11075,8 @@ def main():
         return cmd_react(args[1:], cfg)
     if sub == "status":
         return cmd_status(args[1:], cfg)
+    if sub == "state":
+        return cmd_state(args[1:], cfg)
     if sub == "emojis":
         return cmd_emojis(args[1:], cfg)
     if sub == "typing-stop":
