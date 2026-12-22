@@ -20,6 +20,7 @@ Syntax checks, the full unified `pure test --ci` self-test suite, and a public-h
 |---|---|---|
 | Unified control-plane test suite (positive + negative, hermetic CI) | **9 / 9 gates PASS** | `python3 coo/bin/pure test --ci` |
 | Discord bridge self-test suite (offline, positive + negative cases, incl. #39 `reconciler_control_loop_drift_healing`) | **39 / 39 PASS** | `python3 coo/debian/chief-discord.py --selftest` |
+| Rust FSM v2 core (`pure-fsm`, edition 2024, zero external deps) | **20 / 20 unit + 1 / 1 `compile_fail` doctest PASS · 797 KB release binary** | `cargo test --manifest-path coo/rust/pure-fsm/Cargo.toml` |
 | Cross-harness rule SSOT (Antigravity · Claude Code ×2 · Codex) | **4 / 4 linked, 0 drift** | `coo/debian/sync-agent-rules.sh --check` |
 | Real-time progress watcher | **1.5 s poll / 2.0 s min PATCH interval**, zero LLM calls | `PROGRESS_WATCH_POLL_S`, `PROGRESS_WATCH_MIN_PATCH_S` |
 | Event bus wakeup polling | **0.2 s default** (`wait-event --interval 0.2`) | `tmux-ai-engine.py` |
@@ -170,6 +171,23 @@ stateDiagram-v2
 ```bash
 python3 ~/.config/debian/chief-discord.py state [--json|--mermaid]
 python3 ~/.config/debian/chief-discord.py status <working|warn|done> [--reason TEXT]
+```
+
+### Rust FSM v2 Core (`coo/rust/pure-fsm/`)
+
+A standalone Rust port (`edition = "2024"`, zero external dependencies; `Cargo.lock` contains only `pure-fsm 0.1.0`) that promotes the FSM v2 invariants from runtime checks to compile-time guarantees.
+
+- **Zero-cost Typestate Pattern**: `Machine<S>` encodes the current state via `PhantomData<S>` and zero-sized markers (`Idle`, `Received`, `Working`, `NeedInput`, `Warn`, `Done`). `size_of::<Machine<Idle>>() == size_of::<ChatSnapshot>()` (zero runtime memory overhead), and illegal jumps such as `Machine::<Idle>::new().finish(...)` are rejected at compile time with `E0599`.
+- **RAII `TaskGuard`**: On early return or panic unwind, `Drop` automatically invokes `finish_task(..., ChatState::Warn, "task_dropped")`, guaranteeing zero leaked `active_tasks`.
+- **Parity & verification**: `20 / 20` unit tests + `1 / 1` `compile_fail,E0599` doctest passing; release binary is **797 KB** (`815,848 bytes`, 0 errors, 0 warnings); `pure-fsm mermaid` matches `chief-discord.py state --mermaid` byte-for-byte.
+
+```bash
+cd coo/rust/pure-fsm
+cargo test                      # 20/20 unit + 1/1 compile_fail,E0599 doctest
+cargo build --release           # 797 KB (815,848 bytes) zero-dep binary
+./target/release/pure-fsm verify   # ok=true states=6 edges=24 interleavings=39
+./target/release/pure-fsm demo     # replay_match=true events=5
+./target/release/pure-fsm mermaid  # byte-for-byte match with chief-discord.py
 ```
 
 ---

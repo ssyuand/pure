@@ -18,6 +18,7 @@
 |---|---|---|
 | 統一控制平面測試套件（正反向案例，封閉式 CI） | **9 / 9 gates PASS** | `python3 coo/bin/pure test --ci` |
 | Discord 橋接層自測套件（離線、正反向案例，含 #39 `reconciler_control_loop_drift_healing`） | **39 / 39 PASS** | `python3 coo/debian/chief-discord.py --selftest` |
+| Rust FSM v2 核心（`pure-fsm`，edition 2024，零外部相依） | **20 / 20 單元測試 + 1 / 1 `compile_fail` 文件測試 PASS · 797 KB release 執行檔** | `cargo test --manifest-path coo/rust/pure-fsm/Cargo.toml` |
 | 跨 CLI 規則 SSOT（Antigravity · Claude Code ×2 · Codex） | **4 / 4 已連結，0 飄移** | `coo/debian/sync-agent-rules.sh --check` |
 | 即時進度監看器 | **1.5 s 輪詢 / 最短 2.0 s PATCH 間隔**，零 LLM 呼叫 | `PROGRESS_WATCH_POLL_S`、`PROGRESS_WATCH_MIN_PATCH_S` |
 | 事件匯流排喚醒輪詢 | **預設 0.2 s**（`wait-event --interval 0.2`） | `tmux-ai-engine.py` |
@@ -168,6 +169,23 @@ stateDiagram-v2
 ```bash
 python3 ~/.config/debian/chief-discord.py state [--json|--mermaid]
 python3 ~/.config/debian/chief-discord.py status <working|warn|done> [--reason TEXT]
+```
+
+### Rust FSM v2 核心（`coo/rust/pure-fsm/`）
+
+獨立的 Rust 實作（`edition = "2024"`、零外部相依套件；`Cargo.lock` 僅含 `pure-fsm 0.1.0`），將 FSM v2 不變式從執行期檢查提升為編譯期保證。
+
+- **零成本 Typestate 模式**：`Machine<S>` 以 `PhantomData<S>` 與零大小標記型別（`Idle`、`Received`、`Working`、`NeedInput`、`Warn`、`Done`）編碼狀態，`size_of::<Machine<Idle>>() == size_of::<ChatSnapshot>()`（零額外記憶體開銷）；像 `Machine::<Idle>::new().finish(...)` 這類非法跳轉會在編譯期直接被 `E0599` 擋下。
+- **RAII `TaskGuard`**：提早返回或 panic 展開時，`Drop` 會自動呼叫 `finish_task(..., ChatState::Warn, "task_dropped")`，確保零洩漏的 `active_tasks`。
+- **對齊與實測**：`20 / 20` 單元測試 + `1 / 1` `compile_fail,E0599` 文件測試全過；release 執行檔僅 **797 KB**（`815,848 bytes`，0 error、0 warning）；`pure-fsm mermaid` 輸出與 `chief-discord.py state --mermaid` 位元組級完全一致。
+
+```bash
+cd coo/rust/pure-fsm
+cargo test                      # 20/20 unit + 1/1 compile_fail,E0599 doctest
+cargo build --release           # 797 KB (815,848 bytes) zero-dep binary
+./target/release/pure-fsm verify   # ok=true states=6 edges=24 interleavings=39
+./target/release/pure-fsm demo     # replay_match=true events=5
+./target/release/pure-fsm mermaid  # byte-for-byte match with chief-discord.py
 ```
 
 ---
