@@ -2965,7 +2965,7 @@ def _sync_snapshot_for_presence_key(cfg, status_key, *, reason="", now=None, mes
         allowed = "|".join(PRESENCE_TO_CHAT_STATE.keys())
         raise ValueError(f"invalid presence status '{status_key}' (expected {allowed})")
     now_ts = _safe_snapshot_ts(time.time() if now is None else now)
-    why = reason or f"presence:{key}"
+    why = _sanitize_chat_state_reason(reason) or f"presence:{key}"
     sfile = _state_snapshot_path(cfg)
     emitted = []
     with _locked_registry(sfile):
@@ -3059,7 +3059,8 @@ def write_presence_state(cfg, status_key, *, now=None, reason="", message_id=Non
         (json.dumps(state, ensure_ascii=False) + "\n").encode("utf-8"),
         mode=0o600,
     )
-    _sync_snapshot_for_presence_key(cfg, key, reason=reason or f"presence:{key}", now=now_ts, message_id=message_id)
+    clean_reason = _sanitize_chat_state_reason(reason)
+    _sync_snapshot_for_presence_key(cfg, key, reason=clean_reason or f"presence:{key}", now=now_ts, message_id=message_id)
     return state
 
 
@@ -3462,13 +3463,15 @@ def clear_pending_seen(cfg, request_fn=None, sleep_fn=None, now=None, replace_th
     return cleared
 
 
-def update_pending_seen_status(cfg, status, request_fn=None, sleep_fn=None, now=None):
+def update_pending_seen_status(cfg, status, request_fn=None, sleep_fn=None, now=None, reason=""):
     """Swap pending status reaction(s) in pending-seen.json between 💭, ⚙️, ⚠️, and 👌."""
     status_key = str(status or "").strip().lower()
     target_em = SEEN_STATUS_MAP.get(status_key)
     if not target_em:
         allowed = "|".join(SEEN_STATUS_MAP.keys())
         raise ValueError(f"invalid status '{status}' (expected {allowed})")
+    clean_reason = _sanitize_chat_state_reason(reason)
+    reason_val = clean_reason or f"status:{status_key}"
     if status_key == "done":
         last_mid = ""
         pfile = _pending_seen_path(cfg)
@@ -3488,7 +3491,7 @@ def update_pending_seen_status(cfg, status, request_fn=None, sleep_fn=None, now=
             now=now_ts,
             replace_thinking=True,
         )
-        pres = write_presence_state(cfg, status_key, now=now_ts, reason="status:done", message_id=last_mid)
+        pres = write_presence_state(cfg, status_key, now=now_ts, reason=reason_val, message_id=last_mid)
         return {"ok": True, "status": status_key, "emoji": target_em, "updated": cleared, "presence": pres["text"]}
 
     pfile = _pending_seen_path(cfg)
@@ -3555,7 +3558,7 @@ def update_pending_seen_status(cfg, status, request_fn=None, sleep_fn=None, now=
                 except OSError:
                     pass
     last_mid = targets[-1]["id"] if targets else (pending_items[-1]["id"] if pending_items else "")
-    pres = write_presence_state(cfg, status_key, now=now_ts, reason=f"status:{status_key}", message_id=last_mid)
+    pres = write_presence_state(cfg, status_key, now=now_ts, reason=reason_val, message_id=last_mid)
     return {"ok": True, "status": status_key, "emoji": target_em, "updated": len(swapped), "presence": pres["text"]}
 
 
@@ -8517,15 +8520,38 @@ def cmd_panel(args, cfg):
 
 def cmd_status(args, cfg, *, request_fn=None, sleep_fn=None):
     """Swap pending status reaction on active user message(s): working (⚙️), warn (⚠️), or done (👌)."""
-    if len(args) != 1:
-        print("Error: status requires <working|warn|done>", file=sys.stderr)
+    reason = ""
+    positional = []
+    i = 0
+    while i < len(args):
+        arg = str(args[i])
+        if arg == "--reason":
+            if i + 1 >= len(args):
+                print("Error: --reason requires a value", file=sys.stderr)
+                return 1
+            reason = args[i + 1]
+            i += 2
+        elif arg.startswith("-"):
+            print(f"Error: unknown status flag '{arg}' (expected [--reason TEXT])", file=sys.stderr)
+            return 1
+        else:
+            positional.append(arg)
+            i += 1
+    if len(positional) != 1:
+        print("Error: status requires <working|warn|done> [--reason TEXT]", file=sys.stderr)
         return 1
-    status_key = str(args[0] or "").strip().lower()
+    status_key = str(positional[0] or "").strip().lower()
     if status_key not in SEEN_STATUS_MAP:
         allowed = "|".join(SEEN_STATUS_MAP.keys())
-        print(f"Error: invalid status '{args[0]}' (expected {allowed})", file=sys.stderr)
+        print(f"Error: invalid status '{positional[0]}' (expected {allowed})", file=sys.stderr)
         return 1
-    res = update_pending_seen_status(cfg, status_key, request_fn=request_fn, sleep_fn=sleep_fn)
+    res = update_pending_seen_status(
+        cfg,
+        status_key,
+        request_fn=request_fn,
+        sleep_fn=sleep_fn,
+        reason=reason,
+    )
     print(json.dumps(res, ensure_ascii=False))
     return 0
 
@@ -11526,9 +11552,35 @@ def cmd_selftest():
             ("PUT", f"{SEEN_EMOJI_ENC}/@me"),
         ], st_warn_ops
 
-        # Negative 30a-status: invalid/missing status rejected non-zero and raises ValueError
+        # Positive 30a-status --reason: task label lands in snapshot + build_channel_topic (whitespace collapsed)
+        assert cmd_status(["working", "--reason", "  修\nwebtop\t監控  "], cfg, request_fn=st_w_req) == 0
+        snap_rsn = read_state_snapshot(cfg)
+        assert snap_rsn["state"] == "WORKING" and snap_rsn["reason"] == "修 webtop 監控", snap_rsn
+        topic_rsn = build_channel_topic(snap_rsn)
+        assert topic_rsn.startswith("施工中｜背景任務｜修 webtop 監控｜seq#"), topic_rsn
+        # Empty/whitespace --reason preserves default status:<key>
+        assert cmd_status(["working", "--reason", "   "], cfg, request_fn=st_w_req) == 0
+        assert read_state_snapshot(cfg)["reason"] == "status:working"
+        # Flag before status also works
+        assert cmd_status(["--reason", "查連線問題", "warn"], cfg, request_fn=st_warn_req) == 0
+        snap_warn_rsn = read_state_snapshot(cfg)
+        assert snap_warn_rsn["state"] == "WARN" and snap_warn_rsn["reason"] == "查連線問題", snap_warn_rsn
+        assert build_channel_topic(snap_warn_rsn).startswith("需注意｜有異常｜查連線問題｜seq#")
+        # Negative 30a-status --reason: secret redacted, missing value / unknown flag / extra arg rejected
+        st_secret = "STATUS_SECRET_XYZ_1234567890"
+        register_secret(st_secret)
+        assert cmd_status(["working", "--reason", f"key {st_secret}"], cfg, request_fn=st_w_req) == 0
+        snap_red = read_state_snapshot(cfg)
+        assert st_secret not in snap_red["reason"] and "[REDACTED]" in snap_red["reason"], snap_red
+        assert st_secret not in build_channel_topic(snap_red)
+        assert cmd_status(["done"], cfg, request_fn=st_warn_req) == 0
+        # Negative 30a-status: invalid/missing status or flags rejected non-zero and raises ValueError
         assert cmd_status([], cfg, request_fn=st_warn_req) != 0
         assert cmd_status(["bogus"], cfg, request_fn=st_warn_req) != 0
+        assert cmd_status(["working", "--reason"], cfg, request_fn=st_warn_req) != 0
+        assert cmd_status(["--reason"], cfg, request_fn=st_warn_req) != 0
+        assert cmd_status(["working", "--unknown"], cfg, request_fn=st_warn_req) != 0
+        assert cmd_status(["working", "extra"], cfg, request_fn=st_warn_req) != 0
         try:
             update_pending_seen_status(cfg, "bogus", request_fn=st_warn_req)
             raise AssertionError("expected ValueError for invalid status")
@@ -12644,7 +12696,7 @@ def main():
             "edit <msg_id> [TEXT | --stdin] [--embed-title T] [--embed-desc D] [--embed-color HEX] [--field 'name|val[|inline]'] [--clear-fields] [--button ...] [--select ...] [--modal-json JSON] [--clear-components] | "
             "progress <start|update> --key K [--model NAME] [--no-sticky | --sticky] [--watch-pane T] [--watch-file PATH] [--field 'name|val[|inline]'] [--clear-fields] ... | "
             "panel | speak [--engine auto|gemini|edge] [--gemini-voice V] [--style S] [--voice V] [--rate R] [--pitch P] [--also-text] [--stdin | TEXT] | "
-            "react <message_id> <e1> [e2 ...] | status <working|warn|done> | state [--json | --mermaid] | emojis [list|sync] | typing-stop | health [--json] | history [N] [--json] | sync [N] | install-token --stdin | install-gemini-key --stdin [--voice V] | daemon | --selftest>",
+            "react <message_id> <e1> [e2 ...] | status <working|warn|done> [--reason TEXT] | state [--json | --mermaid] | emojis [list|sync] | typing-stop | health [--json] | history [N] [--json] | sync [N] | install-token --stdin | install-gemini-key --stdin [--voice V] | daemon | --selftest>",
             file=sys.stderr,
         )
         return 1
