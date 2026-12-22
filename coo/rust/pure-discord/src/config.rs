@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 const DEFAULT_DATA_REL: &str = ".local/share/chief-discord";
 const DEFAULT_META_REL: &str = ".config/hermes/chief-discord.meta";
 const DEFAULT_ENV_REL: &str = ".config/hermes/chief-discord.env";
+const DEFAULT_DEBIAN_ENV_REL: &str = ".config/debian/chief-discord.env";
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct Config {
@@ -16,11 +17,12 @@ pub struct Config {
     pub state_events_file: PathBuf,
     pub presence_file: PathBuf,
     pub topic_state_file: PathBuf,
+    pub env_file: PathBuf,
+    pub fallback_env_file: Option<PathBuf>,
     pub channel_id: String,
 }
 
 impl Config {
-    #[cfg(test)]
     pub fn from_data_dir(data_dir: impl Into<PathBuf>) -> Self {
         Self::with_channel_id(data_dir, String::new())
     }
@@ -31,12 +33,15 @@ impl Config {
         let state_events_file = data_dir.join("state-events.jsonl");
         let presence_file = data_dir.join("presence.json");
         let topic_state_file = data_dir.join("topic-state.json");
+        let env_file = data_dir.join("chief-discord.env");
         Self {
             data_dir,
             state_snapshot_file,
             state_events_file,
             presence_file,
             topic_state_file,
+            env_file,
+            fallback_env_file: None,
             channel_id,
         }
     }
@@ -49,17 +54,41 @@ impl Config {
         let meta_path = non_empty_env("CHIEF_DISCORD_META")
             .map(PathBuf::from)
             .unwrap_or_else(|| home.join(DEFAULT_META_REL));
-        let env_path = non_empty_env("CHIEF_DISCORD_ENV")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| home.join(DEFAULT_ENV_REL));
 
-        Self::load_from_paths(&data_dir, &meta_path, &env_path)
+        let (env_path, fallback_env_path) = match non_empty_env("CHIEF_DISCORD_ENV") {
+            Some(explicit) => (PathBuf::from(explicit), None),
+            None => (
+                home.join(DEFAULT_ENV_REL),
+                Some(home.join(DEFAULT_DEBIAN_ENV_REL)),
+            ),
+        };
+
+        Self::load_from_paths_with_fallback(
+            &data_dir,
+            &meta_path,
+            &env_path,
+            fallback_env_path.as_deref(),
+        )
     }
 
     pub fn load_from_paths(data_dir: &Path, meta_path: &Path, env_path: &Path) -> Self {
+        Self::load_from_paths_with_fallback(data_dir, meta_path, env_path, None)
+    }
+
+    pub fn load_from_paths_with_fallback(
+        data_dir: &Path,
+        meta_path: &Path,
+        env_path: &Path,
+        fallback_env_path: Option<&Path>,
+    ) -> Self {
         // Extract only DISCORD_CHANNEL_ID; discard all other keys (tokens/secrets) immediately.
         let mut channel_id = String::new();
         if let Some(val) = read_kv_key(meta_path, "DISCORD_CHANNEL_ID") {
+            channel_id = val;
+        }
+        if let Some(fb) = fallback_env_path
+            && let Some(val) = read_kv_key(fb, "DISCORD_CHANNEL_ID")
+        {
             channel_id = val;
         }
         if let Some(val) = read_kv_key(env_path, "DISCORD_CHANNEL_ID") {
@@ -68,7 +97,11 @@ impl Config {
         if let Some(val) = non_empty_env("DISCORD_CHANNEL_ID") {
             channel_id = val;
         }
-        Self::with_channel_id(data_dir.to_path_buf(), channel_id)
+
+        let mut cfg = Self::with_channel_id(data_dir.to_path_buf(), channel_id);
+        cfg.env_file = env_path.to_path_buf();
+        cfg.fallback_env_file = fallback_env_path.map(Path::to_path_buf);
+        cfg
     }
 }
 
@@ -85,6 +118,7 @@ impl fmt::Debug for Config {
             .field("state_events_file", &self.state_events_file)
             .field("presence_file", &self.presence_file)
             .field("topic_state_file", &self.topic_state_file)
+            .field("env_file", &self.env_file)
             .field("channel_id", &ch)
             .finish()
     }
@@ -115,7 +149,7 @@ fn home_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
-fn non_empty_env(key: &str) -> Option<String> {
+pub(crate) fn non_empty_env(key: &str) -> Option<String> {
     env::var(key).ok().and_then(|v| {
         let trimmed = v.trim();
         if trimmed.is_empty() {
@@ -126,7 +160,8 @@ fn non_empty_env(key: &str) -> Option<String> {
     })
 }
 
-fn read_kv_key(path: &Path, target_key: &str) -> Option<String> {
+/// Reads a single `KEY=VALUE` entry from a dotenv-style file without caching any other keys.
+pub fn read_kv_key(path: &Path, target_key: &str) -> Option<String> {
     let raw = fs::read_to_string(path).ok()?;
     let mut found = None;
     for line in raw.lines() {
@@ -176,7 +211,12 @@ mod tests {
         let dir = temp_dir("paths");
         let meta = dir.join("chief-discord.meta");
         let env_file = dir.join("chief-discord.env");
-        let fake_tok = ["MTIzNDU2Nzg5MDEyMzQ1Njc4", "GhIjKl", "MnOpQrStUvWxYz0123456789"].join(".");
+        let fake_tok = [
+            "MTIzNDU2Nzg5MDEyMzQ1Njc4",
+            "GhIjKl",
+            "MnOpQrStUvWxYz0123456789",
+        ]
+        .join(".");
         let fake_channel = "999888777666555444";
 
         fs::write(
@@ -196,6 +236,7 @@ mod tests {
         assert_eq!(cfg.state_events_file, dir.join("state-events.jsonl"));
         assert_eq!(cfg.presence_file, dir.join("presence.json"));
         assert_eq!(cfg.topic_state_file, dir.join("topic-state.json"));
+        assert_eq!(cfg.env_file, env_file);
         assert_eq!(cfg.channel_id, fake_channel);
 
         let dbg = format!("{cfg:?}");

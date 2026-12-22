@@ -1,25 +1,57 @@
-mod config;
-mod json;
-mod store;
-
-use config::Config;
-use pure_fsm::{build_mermaid, verify_model};
+use pure_discord::config::Config;
+use pure_discord::discord::{
+    CHANNEL_TOPIC_MIN_INTERVAL_S, CurlTransport, MAX_CHUNK_CHARS, build_send_payload,
+    chunk_message, load_bot_token, resolve_reaction_token, send_message_chunks, send_reactions,
+    sync_channel_topic_if_due, validate_snowflake_id,
+};
+use pure_discord::store::{
+    apply_status, now_unix_secs, read_snapshot_or_default, reconcile_presence,
+};
+use pure_fsm::{build_mermaid, redact_secrets, verify_model};
 use std::env;
+use std::io::{self, Read};
 use std::process::ExitCode;
-use store::{apply_status, read_snapshot_or_default, reconcile_presence};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 fn print_usage() {
     eprintln!(
-        "usage:\n  pure-discord state [--json|--mermaid]\n  pure-discord status <working|warn|done> [--reason TEXT]\n  pure-discord reconcile\n  pure-discord verify"
+        "usage:\n  \
+         pure-discord state [--json|--mermaid]\n  \
+         pure-discord status <working|warn|done> [--reason TEXT]\n  \
+         pure-discord reconcile\n  \
+         pure-discord verify\n  \
+         pure-discord send [--reply-to ID] [--dry-run] (<TEXT...> | --stdin)\n  \
+         pure-discord react <MSG_ID> <EMOJI> [EMOJI...]\n  \
+         pure-discord topic [--dry-run] [--min-interval SECS]"
     );
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq)]
 enum Command {
-    State { as_json: bool, as_mermaid: bool },
-    Status { status_key: String, reason: String },
+    State {
+        as_json: bool,
+        as_mermaid: bool,
+    },
+    Status {
+        status_key: String,
+        reason: String,
+    },
     Reconcile,
     Verify,
+    Send {
+        reply_to: Option<String>,
+        use_stdin: bool,
+        dry_run: bool,
+        text: String,
+    },
+    React {
+        message_id: String,
+        emojis: Vec<String>,
+    },
+    Topic {
+        dry_run: bool,
+        min_interval_s: f64,
+    },
 }
 
 fn parse_args(args: &[String]) -> Result<Command, String> {
@@ -95,8 +127,116 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
             }
             Ok(Command::Verify)
         }
+        "send" => {
+            let mut reply_to: Option<String> = None;
+            let mut use_stdin = false;
+            let mut dry_run = false;
+            let mut positional: Vec<String> = Vec::new();
+            let mut i = 0;
+            while i < rest.len() {
+                let arg = rest[i].as_str();
+                if arg == "--reply-to" {
+                    let Some(val) = rest.get(i + 1) else {
+                        return Err("--reply-to requires a numeric message ID".to_string());
+                    };
+                    reply_to = Some(
+                        validate_snowflake_id(val)
+                            .map_err(|_| format!("invalid --reply-to '{val}' (expected numeric ID)"))?,
+                    );
+                    i += 2;
+                } else if let Some(val) = arg.strip_prefix("--reply-to=") {
+                    reply_to = Some(
+                        validate_snowflake_id(val)
+                            .map_err(|_| format!("invalid --reply-to '{val}' (expected numeric ID)"))?,
+                    );
+                    i += 1;
+                } else if arg == "--stdin" {
+                    use_stdin = true;
+                    i += 1;
+                } else if arg == "--dry-run" {
+                    dry_run = true;
+                    i += 1;
+                } else if arg == "--" {
+                    positional.extend(rest[i + 1..].iter().cloned());
+                    break;
+                } else if arg.starts_with('-') {
+                    return Err(format!(
+                        "unknown send flag '{arg}' (expected [--reply-to ID] [--dry-run] [--stdin])"
+                    ));
+                } else {
+                    positional.push(arg.to_string());
+                    i += 1;
+                }
+            }
+            if use_stdin && !positional.is_empty() {
+                return Err("--stdin and positional TEXT are mutually exclusive".to_string());
+            }
+            if !use_stdin && positional.is_empty() {
+                return Err("send requires <TEXT...> or --stdin".to_string());
+            }
+            Ok(Command::Send {
+                reply_to,
+                use_stdin,
+                dry_run,
+                text: positional.join(" "),
+            })
+        }
+        "react" => {
+            if rest.len() < 2 {
+                return Err("react requires <MSG_ID> <EMOJI> [EMOJI...]".to_string());
+            }
+            let message_id = validate_snowflake_id(&rest[0])
+                .map_err(|_| format!("invalid message_id '{}' (expected numeric ID)", rest[0]))?;
+            for raw in &rest[1..] {
+                resolve_reaction_token(raw, 0).map_err(|e| e.to_string())?;
+            }
+            Ok(Command::React {
+                message_id,
+                emojis: rest[1..].to_vec(),
+            })
+        }
+        "topic" => {
+            let mut dry_run = false;
+            let mut min_interval_s = CHANNEL_TOPIC_MIN_INTERVAL_S;
+            let mut i = 0;
+            while i < rest.len() {
+                let arg = rest[i].as_str();
+                if arg == "--dry-run" {
+                    dry_run = true;
+                    i += 1;
+                } else if arg == "--min-interval" {
+                    let Some(val) = rest.get(i + 1) else {
+                        return Err("--min-interval requires a non-negative number".to_string());
+                    };
+                    min_interval_s = parse_non_negative_f64(val, "--min-interval")?;
+                    i += 2;
+                } else if let Some(val) = arg.strip_prefix("--min-interval=") {
+                    min_interval_s = parse_non_negative_f64(val, "--min-interval")?;
+                    i += 1;
+                } else {
+                    return Err(format!(
+                        "unknown topic flag '{arg}' (expected [--dry-run] [--min-interval SECS])"
+                    ));
+                }
+            }
+            Ok(Command::Topic {
+                dry_run,
+                min_interval_s,
+            })
+        }
         other => Err(format!("unknown subcommand '{other}'")),
     }
+}
+
+fn parse_non_negative_f64(raw: &str, flag: &str) -> Result<f64, String> {
+    let val: f64 = raw
+        .trim()
+        .parse()
+        .map_err(|_| format!("invalid value '{raw}' for {flag}"))?;
+    if !val.is_finite() || val < 0.0 {
+        return Err(format!("{flag} must be a finite non-negative number"));
+    }
+    Ok(val)
 }
 
 fn format_state_human(snap: &pure_fsm::ChatSnapshot) -> String {
@@ -140,6 +280,12 @@ fn format_state_human(snap: &pure_fsm::ChatSnapshot) -> String {
         ));
     }
     out
+}
+
+fn mood_seed_from_clock() -> usize {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| (d.as_nanos() as usize) ^ (std::process::id() as usize))
 }
 
 fn main() -> ExitCode {
@@ -210,6 +356,123 @@ fn main() -> ExitCode {
                 ExitCode::from(1)
             }
         },
+        Command::Send {
+            reply_to,
+            use_stdin,
+            dry_run,
+            text,
+        } => {
+            let message_text = if use_stdin {
+                let mut buf = String::new();
+                if let Err(err) = io::stdin().read_to_string(&mut buf) {
+                    eprintln!("error: failed reading stdin: {err}");
+                    return ExitCode::from(1);
+                }
+                buf
+            } else {
+                text
+            };
+
+            if dry_run {
+                let redacted = redact_secrets(&message_text);
+                let chunks = chunk_message(&redacted, MAX_CHUNK_CHARS);
+                if chunks.is_empty() {
+                    eprintln!("error: message content is empty");
+                    return ExitCode::from(1);
+                }
+                let mut payloads = Vec::with_capacity(chunks.len());
+                for (idx, chunk) in chunks.iter().enumerate() {
+                    let r = if idx == 0 { reply_to.as_deref() } else { None };
+                    match build_send_payload(chunk, r) {
+                        Ok(p) => payloads.push(p),
+                        Err(err) => {
+                            eprintln!("error: {err}");
+                            return ExitCode::from(1);
+                        }
+                    }
+                }
+                println!(
+                    "{{\"ok\":true,\"dry_run\":true,\"chunks\":{},\"payloads\":[{}]}}",
+                    payloads.len(),
+                    payloads.join(",")
+                );
+                return ExitCode::SUCCESS;
+            }
+
+            let Some(token) = load_bot_token(&cfg) else {
+                eprintln!("error: DISCORD_BOT_TOKEN not configured");
+                return ExitCode::from(1);
+            };
+            let transport = CurlTransport::new();
+            match send_message_chunks(
+                &cfg,
+                &token,
+                &transport,
+                &message_text,
+                reply_to.as_deref(),
+                now_unix_secs(),
+            ) {
+                Ok(res) => {
+                    println!("{}", res.to_json());
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    ExitCode::from(1)
+                }
+            }
+        }
+        Command::React { message_id, emojis } => {
+            let Some(token) = load_bot_token(&cfg) else {
+                eprintln!("error: DISCORD_BOT_TOKEN not configured");
+                return ExitCode::from(1);
+            };
+            let transport = CurlTransport::new();
+            match send_reactions(
+                &cfg,
+                &token,
+                &transport,
+                &message_id,
+                &emojis,
+                mood_seed_from_clock(),
+            ) {
+                Ok(res) => {
+                    println!("{}", res.to_json());
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    ExitCode::from(1)
+                }
+            }
+        }
+        Command::Topic {
+            dry_run,
+            min_interval_s,
+        } => {
+            let snap = read_snapshot_or_default(&cfg.state_snapshot_file);
+            let token = if dry_run {
+                None
+            } else {
+                load_bot_token(&cfg)
+            };
+            let transport = CurlTransport::new();
+            let outcome = sync_channel_topic_if_due(
+                &cfg,
+                &snap,
+                token.as_ref(),
+                &transport,
+                now_unix_secs(),
+                min_interval_s,
+                dry_run,
+            );
+            println!("{}", outcome.to_json());
+            if outcome.error.is_none() {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(1)
+            }
+        }
     }
 }
 
@@ -260,6 +523,46 @@ mod tests {
         );
         assert_eq!(parse_args(&s(&["reconcile"])).unwrap(), Command::Reconcile);
         assert_eq!(parse_args(&s(&["verify"])).unwrap(), Command::Verify);
+
+        assert_eq!(
+            parse_args(&s(&["send", "--reply-to", "12345", "hello", "world"])).unwrap(),
+            Command::Send {
+                reply_to: Some("12345".to_string()),
+                use_stdin: false,
+                dry_run: false,
+                text: "hello world".to_string(),
+            }
+        );
+        assert_eq!(
+            parse_args(&s(&["send", "--reply-to=999", "--stdin", "--dry-run"])).unwrap(),
+            Command::Send {
+                reply_to: Some("999".to_string()),
+                use_stdin: true,
+                dry_run: true,
+                text: String::new(),
+            }
+        );
+        assert_eq!(
+            parse_args(&s(&["react", "987654321", "👌", "mood:win"])).unwrap(),
+            Command::React {
+                message_id: "987654321".to_string(),
+                emojis: s(&["👌", "mood:win"]),
+            }
+        );
+        assert_eq!(
+            parse_args(&s(&["topic"])).unwrap(),
+            Command::Topic {
+                dry_run: false,
+                min_interval_s: CHANNEL_TOPIC_MIN_INTERVAL_S,
+            }
+        );
+        assert_eq!(
+            parse_args(&s(&["topic", "--dry-run", "--min-interval", "60"])).unwrap(),
+            Command::Topic {
+                dry_run: true,
+                min_interval_s: 60.0,
+            }
+        );
     }
 
     #[test]
@@ -276,6 +579,20 @@ mod tests {
             s(&["status", "working", "warn"]),
             s(&["reconcile", "--extra"]),
             s(&["verify", "extra"]),
+            s(&["send"]),
+            s(&["send", "--reply-to"]),
+            s(&["send", "--reply-to", "not-numeric", "hi"]),
+            s(&["send", "--stdin", "extra text"]),
+            s(&["send", "--unknown", "hi"]),
+            s(&["react"]),
+            s(&["react", "12345"]),
+            s(&["react", "abc", "👌"]),
+            s(&["react", "12345", "plain_ascii"]),
+            s(&["react", "12345", "mood:unknown"]),
+            s(&["topic", "--min-interval"]),
+            s(&["topic", "--min-interval", "-5"]),
+            s(&["topic", "--min-interval", "nan"]),
+            s(&["topic", "--bogus"]),
         ] {
             assert!(
                 parse_args(&bad).is_err(),

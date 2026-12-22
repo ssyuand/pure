@@ -2,7 +2,7 @@
 name = "pure-discord"
 version = "0.1.0"
 edition = "2024"
-description = "Zero-dependency Rust Discord bridge CLI core (Slice 1: config, atomic store, reconciler)"
+description = "Zero-dependency Rust Discord bridge CLI core (config, flock atomic store, REST client, RFC 6455 WS codec)"
 license = "MIT"
 
 [dependencies]

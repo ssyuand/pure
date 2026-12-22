@@ -3,6 +3,7 @@
 
 use crate::config::Config;
 use crate::json::{self, JsonValue, push_json_f64, push_json_str, safe_ts};
+use crate::lock::FileLock;
 use pure_fsm::{
     CHAT_STATE_ACTIVE_TASKS_MAX, CHAT_STATE_HISTORY_MAX, CHAT_STATE_SEEN_EVENT_IDS_MAX,
     CHAT_STATE_VERSION, ChatSnapshot, ChatState, FsmError, HistoryEntry, TaskEntry,
@@ -28,6 +29,34 @@ pub const PRESENCE_ALLOWED_DISCORD_STATUSES: [&str; 4] = ["online", "idle", "dnd
 pub const STATE_EVENTS_KEEP_LINES: usize = 1000;
 pub const STATE_EVENTS_ROTATE_LINES: usize = 2000;
 pub const STATE_EVENTS_ROTATE_BYTES: u64 = 512 * 1024;
+pub const TOPIC_STATE_MAX_LEN: usize = 1024;
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TopicState {
+    pub topic: String,
+    pub ts: f64,
+}
+
+impl Default for TopicState {
+    fn default() -> Self {
+        Self {
+            topic: String::new(),
+            ts: 0.0,
+        }
+    }
+}
+
+impl TopicState {
+    pub fn to_json(&self) -> String {
+        let mut out = String::with_capacity(self.topic.len() + 48);
+        out.push_str("{\"topic\":");
+        push_json_str(&mut out, &self.topic);
+        out.push_str(",\"ts\":");
+        push_json_f64(&mut out, self.ts);
+        out.push('}');
+        out
+    }
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct PresenceState {
@@ -49,6 +78,16 @@ impl Default for PresenceState {
 }
 
 impl PresenceState {
+    pub fn from_chat_state(state: ChatState, ts: f64) -> Self {
+        let (key, discord_status, text) = presence_spec_for_state(state);
+        Self {
+            state: key.to_string(),
+            discord_status: discord_status.to_string(),
+            text: text.to_string(),
+            ts: safe_ts(ts),
+        }
+    }
+
     pub fn to_json(&self) -> String {
         let mut out = String::with_capacity(128);
         out.push_str("{\"state\":");
@@ -142,13 +181,13 @@ pub fn presence_spec_for_state(state: ChatState) -> (&'static str, &'static str,
     }
 }
 
-fn now_unix_secs() -> f64 {
+pub fn now_unix_secs() -> f64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0.0, |d| safe_ts(d.as_secs_f64()))
 }
 
-fn collapse_whitespace_truncate(raw: &str, max_chars: usize) -> String {
+pub fn collapse_whitespace_truncate(raw: &str, max_chars: usize) -> String {
     let mut out = String::with_capacity(raw.len());
     let mut in_ws = false;
     for ch in raw.chars() {
@@ -369,9 +408,53 @@ pub fn read_snapshot_or_default(path: &Path) -> ChatSnapshot {
     }
 }
 
-/// Atomically persists a snapshot using `pure_fsm::write_snapshot_atomic` (`0600`).
+/// Atomically persists a snapshot using `pure_fsm::write_snapshot_atomic` (`0600`)
+/// serialized across processes with `FileLock`.
 pub fn save_snapshot_atomic(path: &Path, snap: &ChatSnapshot) -> Result<(), FsmError> {
+    let _lock = FileLock::acquire(path)?;
     write_snapshot_atomic(path, snap)
+}
+
+/// Reads `topic-state.json` safely, falling back to an empty `TopicState` if missing or corrupt.
+pub fn read_topic_state(path: &Path) -> TopicState {
+    let Ok(raw) = fs::read_to_string(path) else {
+        return TopicState::default();
+    };
+    let Ok(parsed) = json::parse(&raw) else {
+        return TopicState::default();
+    };
+    let Some(map) = parsed.as_object() else {
+        return TopicState::default();
+    };
+    let topic = map
+        .get("topic")
+        .and_then(JsonValue::as_str)
+        .map(|s| collapse_whitespace_truncate(s, TOPIC_STATE_MAX_LEN))
+        .unwrap_or_default();
+    let ts = map
+        .get("ts")
+        .and_then(JsonValue::as_f64)
+        .map(safe_ts)
+        .unwrap_or(0.0);
+    TopicState { topic, ts }
+}
+
+/// Persists `topic-state.json` atomically (`0600`); caller must already hold `FileLock::acquire(path)`.
+pub fn write_topic_state_unlocked(path: &Path, topic: &str, ts: f64) -> Result<TopicState, FsmError> {
+    let state = TopicState {
+        topic: collapse_whitespace_truncate(topic, TOPIC_STATE_MAX_LEN),
+        ts: safe_ts(ts),
+    };
+    let mut payload = state.to_json();
+    payload.push('\n');
+    write_atomic_private(path, payload.as_bytes())?;
+    Ok(state)
+}
+
+/// Persists `topic-state.json` atomically (`0600`) under an exclusive `FileLock`.
+pub fn write_topic_state(path: &Path, topic: &str, ts: f64) -> Result<TopicState, FsmError> {
+    let _lock = FileLock::acquire(path)?;
+    write_topic_state_unlocked(path, topic, ts)
 }
 
 fn ensure_private_parent(path: &Path) -> Result<(), FsmError> {
@@ -428,6 +511,17 @@ pub fn append_event_jsonl(path: &Path, event: &TransitionEvent) -> Result<(), Fs
 }
 
 pub fn append_event_jsonl_bounded(
+    path: &Path,
+    event: &TransitionEvent,
+    keep_lines: usize,
+    trigger_lines: usize,
+    trigger_bytes: u64,
+) -> Result<(), FsmError> {
+    let _lock = FileLock::acquire(path)?;
+    append_event_jsonl_bounded_unlocked(path, event, keep_lines, trigger_lines, trigger_bytes)
+}
+
+fn append_event_jsonl_bounded_unlocked(
     path: &Path,
     event: &TransitionEvent,
     keep_lines: usize,
@@ -496,10 +590,15 @@ fn try_read_valid_presence(path: &Path) -> Option<PresenceState> {
     })
 }
 
-fn write_presence_atomic(path: &Path, presence: &PresenceState) -> Result<(), FsmError> {
+fn write_presence_atomic_unlocked(path: &Path, presence: &PresenceState) -> Result<(), FsmError> {
     let mut payload = presence.to_json();
     payload.push('\n');
     write_atomic_private(path, payload.as_bytes())
+}
+
+fn write_presence_atomic(path: &Path, presence: &PresenceState) -> Result<(), FsmError> {
+    let _lock = FileLock::acquire(path)?;
+    write_presence_atomic_unlocked(path, presence)
 }
 
 /// Pure Kubernetes-style `Observe -> Diff -> Act` reconciler aligning `presence.json`
@@ -508,6 +607,7 @@ pub fn reconcile_presence(
     snap: &ChatSnapshot,
     presence_path: &Path,
 ) -> Result<ReconcileResult, FsmError> {
+    let _lock = FileLock::acquire(presence_path)?;
     let (desired_key, desired_status, desired_text) = presence_spec_for_state(snap.state);
     let actual_opt = try_read_valid_presence(presence_path);
 
@@ -538,7 +638,7 @@ pub fn reconcile_presence(
         text: desired_text.to_string(),
         ts: safe_ts(snap.ts),
     };
-    write_presence_atomic(presence_path, &healed_presence)?;
+    write_presence_atomic_unlocked(presence_path, &healed_presence)?;
 
     Ok(ReconcileResult {
         healed: true,
@@ -548,6 +648,76 @@ pub fn reconcile_presence(
         actual_status,
         actual_text,
     })
+}
+
+/// Auto-settles `WORKING` or `RECEIVED` back to `IDLE` after an outbound Discord send,
+/// ONLY when `active_tasks` is empty. Preserves `WARN`, `NEED_INPUT`, `IDLE`, and active tasks.
+pub fn settle_state_on_send(cfg: &Config) -> Result<bool, FsmError> {
+    settle_state_on_send_at(cfg, now_unix_secs())
+}
+
+pub fn settle_state_on_send_at(cfg: &Config, now_ts: f64) -> Result<bool, FsmError> {
+    let clean_ts = safe_ts(now_ts);
+    {
+        let _snap_lock = FileLock::acquire(&cfg.state_snapshot_file)?;
+        let snap = read_snapshot_or_default(&cfg.state_snapshot_file);
+        if !snap.active_tasks.is_empty() {
+            return Ok(false);
+        }
+        match snap.state {
+            ChatState::Working => {
+                let (mid_snap, evt1, _) = compute_transition(
+                    &snap,
+                    ChatState::Done,
+                    "presence:done",
+                    clean_ts,
+                    None,
+                    "",
+                )?;
+                let (idle_snap, evt2, _) = compute_transition(
+                    &mid_snap,
+                    ChatState::Idle,
+                    "settled",
+                    clean_ts,
+                    Some(""),
+                    "",
+                )?;
+                write_snapshot_atomic(&cfg.state_snapshot_file, &idle_snap)?;
+                if let Some(e) = evt1 {
+                    append_event_jsonl(&cfg.state_events_file, &e)?;
+                }
+                if let Some(e) = evt2 {
+                    append_event_jsonl(&cfg.state_events_file, &e)?;
+                }
+            }
+            ChatState::Received => {
+                let (idle_snap, evt1, _) = compute_transition(
+                    &snap,
+                    ChatState::Idle,
+                    "presence:done",
+                    clean_ts,
+                    Some(""),
+                    "",
+                )?;
+                write_snapshot_atomic(&cfg.state_snapshot_file, &idle_snap)?;
+                if let Some(e) = evt1 {
+                    append_event_jsonl(&cfg.state_events_file, &e)?;
+                }
+            }
+            ChatState::Idle | ChatState::Done | ChatState::Warn | ChatState::NeedInput => {
+                return Ok(false);
+            }
+        }
+    }
+
+    let presence = PresenceState {
+        state: "done".to_string(),
+        discord_status: "online".to_string(),
+        text: PRESENCE_DEFAULT_TEXT.to_string(),
+        ts: clean_ts,
+    };
+    write_presence_atomic(&cfg.presence_file, &presence)?;
+    Ok(true)
 }
 
 /// Applies `status <working|warn|done> [--reason TEXT]` atomically to snapshot (`0600`),
@@ -574,71 +744,81 @@ pub fn apply_status_at(
         clean_reason
     };
 
-    let mut cur = read_snapshot_or_default(&cfg.state_snapshot_file);
-    let mut emitted: Vec<TransitionEvent> = Vec::with_capacity(2);
-    let mut write_snap = true;
+    let (final_state, final_seq, events_appended) = {
+        let _snap_lock = FileLock::acquire(&cfg.state_snapshot_file)?;
+        let mut cur = read_snapshot_or_default(&cfg.state_snapshot_file);
+        let mut emitted: Vec<TransitionEvent> = Vec::with_capacity(2);
+        let mut write_snap = true;
 
-    if key == "done" {
-        match cur.state {
-            ChatState::Working | ChatState::NeedInput | ChatState::Warn => {
-                let (mid_snap, evt1, _) =
-                    compute_transition(&cur, ChatState::Done, &reason_val, clean_ts, None, "")?;
-                if let Some(e) = evt1 {
-                    emitted.push(e);
+        if key == "done" {
+            match cur.state {
+                ChatState::Working | ChatState::NeedInput | ChatState::Warn => {
+                    let (mid_snap, evt1, _) =
+                        compute_transition(&cur, ChatState::Done, &reason_val, clean_ts, None, "")?;
+                    if let Some(e) = evt1 {
+                        emitted.push(e);
+                    }
+                    let (idle_snap, evt2, _) = compute_transition(
+                        &mid_snap,
+                        ChatState::Idle,
+                        "settled",
+                        clean_ts,
+                        Some(""),
+                        "",
+                    )?;
+                    if let Some(e) = evt2 {
+                        emitted.push(e);
+                    }
+                    cur = idle_snap;
                 }
-                let (idle_snap, evt2, _) = compute_transition(
-                    &mid_snap,
-                    ChatState::Idle,
-                    "settled",
-                    clean_ts,
-                    Some(""),
-                    "",
-                )?;
-                if let Some(e) = evt2 {
-                    emitted.push(e);
+                ChatState::Received | ChatState::Done => {
+                    let (idle_snap, evt, _) = compute_transition(
+                        &cur,
+                        ChatState::Idle,
+                        &reason_val,
+                        clean_ts,
+                        Some(""),
+                        "",
+                    )?;
+                    if let Some(e) = evt {
+                        emitted.push(e);
+                    }
+                    cur = idle_snap;
                 }
-                cur = idle_snap;
-            }
-            ChatState::Received | ChatState::Done => {
-                let (idle_snap, evt, _) =
-                    compute_transition(&cur, ChatState::Idle, &reason_val, clean_ts, Some(""), "")?;
-                if let Some(e) = evt {
-                    emitted.push(e);
+                ChatState::Idle => {
+                    write_snap = !cfg.state_snapshot_file.is_file();
                 }
-                cur = idle_snap;
             }
-            ChatState::Idle => {
-                write_snap = !cfg.state_snapshot_file.is_file();
-            }
-        }
-    } else {
-        let target = if key == "working" {
-            ChatState::Working
         } else {
-            ChatState::Warn
-        };
-        if cur.state == ChatState::Done {
-            let (settled, evt_settle, _) =
-                compute_transition(&cur, ChatState::Idle, "settled", clean_ts, Some(""), "")?;
-            if let Some(e) = evt_settle {
+            let target = if key == "working" {
+                ChatState::Working
+            } else {
+                ChatState::Warn
+            };
+            if cur.state == ChatState::Done {
+                let (settled, evt_settle, _) =
+                    compute_transition(&cur, ChatState::Idle, "settled", clean_ts, Some(""), "")?;
+                if let Some(e) = evt_settle {
+                    emitted.push(e);
+                }
+                cur = settled;
+            }
+            let (nxt, evt, _) = compute_transition(&cur, target, &reason_val, clean_ts, None, "")?;
+            if let Some(e) = evt {
                 emitted.push(e);
             }
-            cur = settled;
+            cur = nxt;
         }
-        let (nxt, evt, _) = compute_transition(&cur, target, &reason_val, clean_ts, None, "")?;
-        if let Some(e) = evt {
-            emitted.push(e);
-        }
-        cur = nxt;
-    }
 
-    // Persist SSOT snapshot + event log before updating derived presence.json projection.
-    if write_snap {
-        save_snapshot_atomic(&cfg.state_snapshot_file, &cur)?;
-    }
-    for evt in &emitted {
-        append_event_jsonl(&cfg.state_events_file, evt)?;
-    }
+        // Persist SSOT snapshot + event log before updating derived presence.json projection.
+        if write_snap {
+            write_snapshot_atomic(&cfg.state_snapshot_file, &cur)?;
+        }
+        for evt in &emitted {
+            append_event_jsonl(&cfg.state_events_file, evt)?;
+        }
+        (cur.state, cur.seq, emitted.len())
+    };
 
     let presence = PresenceState {
         state: key.clone(),
@@ -651,10 +831,10 @@ pub fn apply_status_at(
     Ok(StatusResult {
         ok: true,
         status: key,
-        state: cur.state,
-        seq: cur.seq,
+        state: final_state,
+        seq: final_seq,
         presence: presence_text.to_string(),
-        events_appended: emitted.len(),
+        events_appended,
     })
 }
 
@@ -918,6 +1098,102 @@ mod tests {
         let lines: Vec<&str> = raw.lines().collect();
         assert!(lines.len() <= 5, "expected bounded lines, got {}", lines.len());
         assert!(lines.last().unwrap().contains("\"seq\":10"));
+
+        let _ = fs::remove_dir_all(&cfg.data_dir);
+    }
+
+    #[test]
+    fn settle_state_on_send_settles_working_and_received_only_when_active_tasks_empty() {
+        let cfg = temp_cfg("settle");
+
+        // Positive 1: WORKING with empty active_tasks -> settles to IDLE + updates presence.json.
+        apply_status_at(&cfg, "working", "quick reply", 100.0).unwrap();
+        assert!(settle_state_on_send_at(&cfg, 105.0).unwrap());
+        let snap1 = read_snapshot_or_default(&cfg.state_snapshot_file);
+        assert_eq!(snap1.state, ChatState::Idle);
+        assert_eq!(snap1.prev_state, Some(ChatState::Done));
+        let pres1 = try_read_valid_presence(&cfg.presence_file).unwrap();
+        assert_eq!(pres1.state, "done");
+        assert_eq!(pres1.text, PRESENCE_DEFAULT_TEXT);
+
+        // Positive 2: RECEIVED with empty active_tasks -> settles directly to IDLE.
+        let recv_snap = ChatSnapshot {
+            state: ChatState::Received,
+            prev_state: Some(ChatState::Idle),
+            reason: "incoming".to_string(),
+            ts: 200.0,
+            seq: 5,
+            message_id: "999".to_string(),
+            ..ChatSnapshot::default()
+        };
+        save_snapshot_atomic(&cfg.state_snapshot_file, &recv_snap).unwrap();
+        assert!(settle_state_on_send_at(&cfg, 205.0).unwrap());
+        let snap2 = read_snapshot_or_default(&cfg.state_snapshot_file);
+        assert_eq!(snap2.state, ChatState::Idle);
+        assert_eq!(snap2.prev_state, Some(ChatState::Received));
+
+        // Negative 1: WORKING with non-empty active_tasks MUST NOT settle.
+        let mut active_tasks = BTreeMap::new();
+        active_tasks.insert(
+            "build-job".to_string(),
+            TaskEntry {
+                state: ChatState::Working,
+                reason: "cargo build".to_string(),
+                ts: 300.0,
+                message_id: String::new(),
+            },
+        );
+        let busy_snap = ChatSnapshot {
+            state: ChatState::Working,
+            prev_state: Some(ChatState::Idle),
+            reason: "cargo build".to_string(),
+            ts: 300.0,
+            seq: 7,
+            active_tasks,
+            ..ChatSnapshot::default()
+        };
+        save_snapshot_atomic(&cfg.state_snapshot_file, &busy_snap).unwrap();
+        assert!(!settle_state_on_send_at(&cfg, 305.0).unwrap());
+        assert_eq!(
+            read_snapshot_or_default(&cfg.state_snapshot_file).state,
+            ChatState::Working
+        );
+
+        // Negative 2: WARN and NEED_INPUT MUST NOT auto-settle.
+        for preserved in [ChatState::Warn, ChatState::NeedInput, ChatState::Idle] {
+            let st_snap = ChatSnapshot {
+                state: preserved,
+                ts: 400.0,
+                seq: 10,
+                ..ChatSnapshot::default()
+            };
+            save_snapshot_atomic(&cfg.state_snapshot_file, &st_snap).unwrap();
+            assert!(
+                !settle_state_on_send_at(&cfg, 405.0).unwrap(),
+                "state {preserved} must not auto-settle on send"
+            );
+            assert_eq!(
+                read_snapshot_or_default(&cfg.state_snapshot_file).state,
+                preserved
+            );
+        }
+
+        let _ = fs::remove_dir_all(&cfg.data_dir);
+    }
+
+    #[test]
+    fn topic_state_writes_0600_and_handles_missing_or_corrupt_files() {
+        let cfg = temp_cfg("topic-state");
+        assert_eq!(read_topic_state(&cfg.topic_state_file), TopicState::default());
+
+        let saved = write_topic_state(&cfg.topic_state_file, "施工中｜背景任務\n多行", 1234.5678).unwrap();
+        assert_eq!(saved.topic, "施工中｜背景任務 多行");
+        assert_eq!(saved.ts, 1234.568);
+        assert_mode_0600(&cfg.topic_state_file);
+        assert_eq!(read_topic_state(&cfg.topic_state_file), saved);
+
+        fs::write(&cfg.topic_state_file, b"{corrupt").unwrap();
+        assert_eq!(read_topic_state(&cfg.topic_state_file), TopicState::default());
 
         let _ = fs::remove_dir_all(&cfg.data_dir);
     }
