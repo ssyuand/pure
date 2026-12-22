@@ -1,0 +1,55 @@
+#!/usr/bin/env bash
+# pure-sync: safely fast-forward ~/pure from origin/main when clean, then refresh dotfiles.
+# Bash 3.2 compatible for macOS /bin/bash.
+
+set -euo pipefail
+
+PURE_DIR="${PURE_DIR:-$HOME/pure}"
+
+log() {
+  printf '%s [pure-sync] %s\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$*"
+}
+
+if ! git -C "$PURE_DIR" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+  log "skip: not a git repository ($PURE_DIR)"
+  exit 0
+fi
+
+cd "$PURE_DIR"
+
+if [ -n "$(git status --porcelain)" ]; then
+  log "skip: working tree is dirty ($PURE_DIR)"
+  exit 0
+fi
+
+if ! git fetch --quiet origin main; then
+  log "skip: git fetch origin main failed"
+  exit 0
+fi
+
+local_sha="$(git rev-parse HEAD 2>/dev/null || true)"
+remote_sha="$(git rev-parse origin/main 2>/dev/null || true)"
+
+if [ -z "$local_sha" ] || [ -z "$remote_sha" ]; then
+  log "skip: unable to resolve HEAD or origin/main"
+  exit 0
+fi
+
+if [ "$local_sha" = "$remote_sha" ]; then
+  exit 0
+fi
+
+if ! git merge-base --is-ancestor "$local_sha" "$remote_sha"; then
+  log "skip: branch diverged from origin/main (HEAD=$local_sha origin/main=$remote_sha)"
+  exit 0
+fi
+
+git merge --ff-only origin/main
+
+if [ -x ./launch.sh ]; then
+  ./launch.sh --dotfiles
+else
+  log "warn: ./launch.sh not found or not executable; skipped --dotfiles"
+fi
+
+log "synced: ${local_sha:0:7} -> ${remote_sha:0:7}"
