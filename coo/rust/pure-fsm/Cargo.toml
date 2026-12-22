@@ -1,0 +1,8 @@
+[package]
+name = "pure-fsm"
+version = "0.1.0"
+edition = "2024"
+description = "Zero-dependency Rust FSM v2 core, bounded model checker, and Mermaid exporter"
+license = "MIT"
+
+[dependencies]

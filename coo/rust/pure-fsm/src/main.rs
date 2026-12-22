@@ -1,0 +1,129 @@
+use pure_fsm::{
+    ChatSnapshot, ChatState, build_mermaid, finish_task, replay_events, start_task, verify_model,
+};
+use std::env;
+use std::process::ExitCode;
+
+fn print_usage() {
+    eprintln!("usage: pure-fsm <verify|mermaid|demo>");
+}
+
+fn run_demo() -> Result<(), Box<dyn std::error::Error>> {
+    let mut snap = ChatSnapshot::default();
+    let mut events = Vec::new();
+
+    let steps: Vec<(String, ChatSnapshot, Vec<_>)> = {
+        let mut out = Vec::new();
+        let (s1, e1) = start_task(
+            &snap,
+            "deploy",
+            ChatState::Working,
+            &format!("deploying release token={} {}.{}", "Bearer", "eyJhbGciOiJIUzI1NiJ9", "DEMO_SECRET"),
+            1000.0,
+            Some("msg-1"),
+            "demo-1",
+        )?;
+        snap = s1.clone();
+        events.extend(e1.iter().cloned());
+        out.push(("start deploy (WORKING)".to_string(), s1, e1));
+
+        let (s2, e2) = start_task(
+            &snap,
+            "audit",
+            ChatState::Warn,
+            &format!("latency spike key={}", ["sk", "proj", "DEMO_SECRET_0123456789abcdef"].join("-")),
+            1001.25,
+            Some("msg-2"),
+            "demo-2",
+        )?;
+        snap = s2.clone();
+        events.extend(e2.iter().cloned());
+        out.push(("start audit (WARN)".to_string(), s2, e2));
+
+        let (s3, e3) = finish_task(
+            &snap,
+            "audit",
+            ChatState::Done,
+            "latency stabilized",
+            1002.5,
+            Some("msg-3"),
+            "demo-3",
+        )?;
+        snap = s3.clone();
+        events.extend(e3.iter().cloned());
+        out.push(("finish audit (DONE, deploy still active)".to_string(), s3, e3));
+
+        let (s4, e4) = finish_task(
+            &snap,
+            "deploy",
+            ChatState::Done,
+            "release live",
+            1004.0,
+            Some("msg-4"),
+            "demo-4",
+        )?;
+        snap = s4.clone();
+        events.extend(e4.iter().cloned());
+        out.push(("finish deploy (DONE -> IDLE settle)".to_string(), s4, e4));
+        out
+    };
+
+    for (label, state_snap, emitted) in steps {
+        println!(
+            "{label}: state={} active_tasks={} emitted={}",
+            state_snap.state,
+            state_snap.active_tasks.len(),
+            emitted.len()
+        );
+    }
+
+    let replayed = replay_events(&events)?;
+    if replayed != snap {
+        return Err("replay verification mismatch".into());
+    }
+    println!("replay_match=true events={}", events.len());
+    println!("{}", snap.to_json());
+    Ok(())
+}
+
+fn main() -> ExitCode {
+    let args: Vec<String> = env::args().skip(1).collect();
+    if args.len() != 1 {
+        print_usage();
+        return ExitCode::from(1);
+    }
+
+    match args[0].as_str() {
+        "verify" => match verify_model() {
+            Ok(report) => {
+                println!(
+                    "ok={} states={} edges={} interleavings={}",
+                    report.ok,
+                    report.states_checked,
+                    report.edges_checked,
+                    report.interleavings_checked
+                );
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("verify failed: {err}");
+                ExitCode::from(1)
+            }
+        },
+        "mermaid" => {
+            print!("{}", build_mermaid());
+            ExitCode::SUCCESS
+        }
+        "demo" => match run_demo() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("demo failed: {err}");
+                ExitCode::from(1)
+            }
+        },
+        _ => {
+            print_usage();
+            ExitCode::from(1)
+        }
+    }
+}
