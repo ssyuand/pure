@@ -1,0 +1,240 @@
+# pure
+
+[English](README.md) | **繁體中文**
+
+[![CI](https://img.shields.io/github/actions/workflow/status/ssyuand/pure/ci.yml?branch=main&style=flat-square&label=CI&labelColor=1e1e2e&color=94e2d5)](https://github.com/ssyuand/pure/actions/workflows/ci.yml) ![Runtime deps: zero (stdlib)](https://img.shields.io/badge/Runtime%20Deps-zero%20%C2%B7%20stdlib-89dceb?style=flat-square&labelColor=1e1e2e) ![Cross-CLI SSOT: 4/4 harnesses](https://img.shields.io/badge/Cross--CLI%20SSOT-4%2F4%20harnesses-89b4fa?style=flat-square&labelColor=1e1e2e) ![Python 3.12+](https://img.shields.io/badge/Python-3.12%2B-cba6f7?style=flat-square&labelColor=1e1e2e) ![Platform: Linux · tmux](https://img.shields.io/badge/Platform-Linux%20%C2%B7%20tmux-b4befe?style=flat-square&labelColor=1e1e2e) [![License: MIT](https://img.shields.io/badge/License-MIT-b4befe?style=flat-square&labelColor=1e1e2e)](LICENSE)
+
+**極簡（Suckless）多 Agent 工程基礎設施** — 跨 CLI 規則單一真理來源（SSOT）、純 Python 標準庫 Discord 指揮中心，以及 tmux 原生執行環境，讓 Antigravity、Claude Code 與 Codex Agent 隨時隨地可觀測、可操控、可驗證。
+
+不依賴 Agent 框架、不架設訊息佇列、不啟動資料庫伺服器：約 15.8k 行 Python 標準庫、Bash 與 Unix 原生元件（`tmux`、JSONL、`fcntl.flock`、systemd user units）。
+
+---
+
+## 實測驗證數據
+
+每次 push 與 Pull Request 都會透過 [GitHub Actions](.github/workflows/ci.yml) 自動執行語法檢查、完整 `pure test --ci` 自測套件，以及公開倉庫衛生掃描（零私有 IP、零憑證格式字串）。
+
+| 指標 | 數值 | 重現方式 |
+|---|---|---|
+| 統一控制平面測試套件（正反向案例，封閉式 CI） | **9 / 9 gates PASS** | `python3 coo/bin/pure test --ci` |
+| Discord 橋接層自測套件（離線、正反向案例，含 #39 `reconciler_control_loop_drift_healing`） | **39 / 39 PASS** | `python3 coo/debian/chief-discord.py --selftest` |
+| 跨 CLI 規則 SSOT（Antigravity · Claude Code ×2 · Codex） | **4 / 4 已連結，0 飄移** | `coo/debian/sync-agent-rules.sh --check` |
+| 即時進度監看器 | **1.5 s 輪詢 / 最短 2.0 s PATCH 間隔**，零 LLM 呼叫 | `PROGRESS_WATCH_POLL_S`、`PROGRESS_WATCH_MIN_PATCH_S` |
+| 事件匯流排喚醒輪詢 | **預設 0.2 s**（`wait-event --interval 0.2`） | `tmux-ai-engine.py` |
+| Gateway 存活偵測 | 連續漏接 **2 次 heartbeat ACK** 即判定為殭屍連線 | `HeartbeatTracker` |
+| 併發安全 | 透過 **`fcntl.flock`** 實作跨行程登錄表鎖定 | `chief-discord.py` registry lock |
+| 第三方執行期相依套件 | **0**（僅使用標準庫，手刻 RFC 6455 WebSocket） | `grep -hE '^(import\|from) ' coo/debian/*.py` |
+
+---
+
+## Pure v2 控制平面（`pure` CLI）
+
+Pure v2 將健康監控、線上上下文備份、離峰自動壓縮、模型版本追蹤與完整驗證整合在單一零相依 CLI（`coo/bin/pure`）背後。完整拓撲圖、狀態與安全契約及故障復原矩陣請參閱 [**docs/ARCHITECTURE.md**](docs/ARCHITECTURE.md)。
+
+| 指令 | 說明 |
+|---|---|
+| `pure status [--json] [--quota]` | 單畫面總覽 Chief PID/OOM、Discord Gateway、備份時效與完整性、模型基準與主機健康狀態。 |
+| `pure doctor [--fix]` | 一致性檢查關卡：`tmux-hub --doctor`、`sync-agent-rules.sh --check`、`chief-discord health` 與 `patrol-check`。 |
+| `pure test [--fast] [--ci]` | 依序執行 `py_compile`、`bash -n`、`agy-safe`、`agy-model-watch`、`chief-context-backup`、`chief-auto-compact`、`chief-discord.py`、`pure --selftest` 與 `hygiene-check.sh`。 |
+| `pure chief <attach\|status\|logs\|backup\|restore\|compact\|restart>` | 管理隔離的 PID 1 `chief-core.service`（`tmux -L chief`）、線上 SQLite 快照、安全離峰 `/compact` 與需 `--yes` 保護的重啟。 |
+| `pure models <status\|check\|list>` | 追蹤 Antigravity 模型清單與官方發布差異，零雜訊回報。 |
+| `pure logs [--tail N] [--rotate] [--clear-stale]` | 檢視並限制 `~/.local/state/tmux-ai/errors.log` 大小與輪替。 |
+
+---
+
+## 系統架構
+
+```mermaid
+flowchart TD
+    owner(["Owner on Discord (mobile / desktop)"])
+
+    subgraph bridge["chief-discord.py — pure-stdlib Discord bridge"]
+        direction LR
+        gw["Gateway WebSocket (RFC 6455, heartbeat, zombie detection)"]
+        watch["Sticky progress cards (1.5 s poll / 2.0 s PATCH, 429-aware)"]
+        ui["Buttons, selects, modals, zero-LLM commands"]
+        gw ~~~ watch ~~~ ui
+    end
+
+    subgraph bus["tmux-ai-engine.py — zero-daemon event bus"]
+        direction LR
+        inbox["JSONL inbox + (inode, offset) cursors"]
+        state["Agent state detection + toasts"]
+        patrol["Fleet patrol (systemd timers)"]
+        inbox ~~~ state ~~~ patrol
+    end
+
+    subgraph runtime["Tiered hybrid multi-agent runtime"]
+        direction LR
+        chief["Chief agent (auto-resume via chief-guard)"]
+        subs["Native subagents (fast, parallel)"]
+        workers["Persistent tmux workers (agy / claude / codex)"]
+        chief ~~~ subs ~~~ workers
+    end
+
+    subgraph rules["Rules SSOT — sync-agent-rules.sh --check"]
+        direction LR
+        master["AGENTS.md (this repo)"]
+        harness["Antigravity · Claude Code · Codex"]
+        master -->|"symlink"| harness
+    end
+
+    owner <==>|"text, voice, reactions, live cards"| bridge
+    bridge <==>|"inbox enqueue / chief events"| bus
+    bus <==>|"dispatch / report / verify"| runtime
+    rules ==>|"one rulebook for every harness"| runtime
+```
+
+| 元件 | 職責 |
+|---|---|
+| [`chief-discord.py`](coo/debian/chief-discord.py) | 以 `ssl`/`socket`/`urllib` 實作的 Discord Gateway + REST v10 客戶端。支援雙向文字、圖片、文件與語音訊息（Gemini / Edge TTS）、原生按鈕、下拉選單與動態 Modal、原地更新的置底即時進度卡、零 LLM 診斷，以及日誌／錯誤／除錯 Embed 的 Token 與 API Key 自動遮蔽。 |
+| [`tmux-ai-engine.py`](coo/debian/tmux-ai-engine.py) | 零背景常駐 Agent 引擎：逐 pane 偵測 `waiting / working / done / idle` 狀態，提供 Chief、worker 與 Discord 之間基於游標的 JSONL 事件匯流排，內建 `dispatch` / `verify` / `report` / `fleet` / `usage` 子指令與 systemd timer 巡檢。 |
+| [`tmux-mcp.py`](coo/debian/tmux-mcp.py) | 零相依 MCP stdio 伺服器，對外提供 tmux 控制能力（capture、send、dispatch、verify、fleet），並具備受保護 pane 防呆機制。 |
+| [`tmux-hub`](coo/debian/tmux-hub) | 即時 `fzf --listen` 專案／視窗導覽器，以及 `--doctor --check` 健康稽核（同步飄移、規則 SSOT、外掛、備份）。 |
+| [`chief-guard`](coo/debian/chief-guard) | 單實例守護行程，在異常退出後自動接續 Chief 對話。 |
+| [`sync-agent-rules.sh`](coo/debian/sync-agent-rules.sh) | 將單一權威 `AGENTS.md` symlink 至各家 CLI harness，並以 `--check` 證明零飄移。 |
+| [`AGENTS.md`](coo/gemini/plugins/syuan-core/rules/AGENTS.md) | 所有 Agent 共用的全域工程規範：分層派工、正反向驗證、git-first 部署與雙層語言分離。 |
+
+---
+
+## 工程設計深潛與權衡
+
+### 為什麼選擇純標準庫 Python + Unix 原生元件，而非 Agent 框架
+各家 Agent harness 本身已具備規劃、工具呼叫與模型路由能力，真正欠缺的是**外圍耐久管線**：人類可直達的控制通道、當機安全的事件日誌，以及跨廠商共用的單一規則書。既然是管線問題，就用管線解法處理 — `tmux` pane 作為行程隔離、append-only JSONL 作為匯流排、`fcntl.flock` 作為鎖管理器、systemd user timer 作為排程器。結果是零相依飄移、單檔部署，任何故障都能直接用 `tail`、`jq` 與 `tmux capture-pane` 排查。
+
+### HTTP 429 節流與退避重試
+Discord 限流採逐路由（per-route）且易有突發限制（尤其 reaction 最嚴格）。REST 層會解析 `Retry-After`、`X-RateLimit-Reset-After` 與 JSON 本體的 `retry_after` 欄位，拋出攜帶等待秒數的型別化例外，由呼叫端退避而非硬打。多重 reaction 傳送會主動 pacing，進度監看器本身也以 ≥ 2.0 s 的 PATCH 間隔確保不超過編輯配額。
+
+### TOCTOU 安全的置底進度卡滑動（No-Clobber 不變式）
+進度卡會原地編輯並在必要時重發，以維持在頻道最底部（"sticky glide"）。監看執行緒與 Agent 的 `done`/`failed` 狀態轉換可能發生競態。所有對卡片登錄表的讀改寫皆在獨佔 `flock` 下執行，且監看器在**每次 POST/PATCH 前都會重新讀取磁碟狀態** — 若卡片在中途已進入終態，直接中止 PATCH，絕不把已完成的卡片「復活」成舊的 `working` 狀態。套件中設有專門的負向自測，強制重現此競態並斷言發出零次 PATCH。
+
+### 零 LLM 遙測
+健康狀態、分頁狀態、配額用量與即時進度全部在本地回答 — `!usage`、`!health`、`!tabs`、`!ping` 從不呼叫模型。進度監看器直接尾隨 tmux pane 與 Agent transcript JSONL（UTF-8 安全的 seek），擷取最新步驟並以 1.5 s / 2.0 s 節奏更新至卡片。可觀測性零 Token 成本，即使模型配額耗盡仍可正常運作。
+
+### 當機安全的事件匯流排
+讀取端會持久化 `(inode, offset)` 游標，重啟後可精準從中斷處接續，透過 inode 變化偵測 log rotation，確保訊息不遺漏、不重複處理。
+
+### 一份規則書，多套 Harness 共用
+`AGENTS.md` 是唯一正本。Antigravity、Claude Code（`~/.claude/CLAUDE.md`、`~/CLAUDE.md`）與 Codex（`~/.codex/AGENTS.md`）皆透過 symlink 指向它；只要有任何飄移或存在重複的 `~/.gemini/GEMINI.md`，`--check` 就會失敗。機器本機的 `*.local.md` 疊加層（已由 git 忽略）用來承載個人或業務專屬脈絡，不會進入公開倉庫；懸空的疊加層連結也會被視為飄移回報。
+
+---
+
+## Discord 橋接層 FSM v2、快照與模型檢查器
+
+`chief-discord.py` 以嚴格的有限狀態機（`CHAT_STATE_VERSION = 2`）建立對話與任務生命週期模型，背後搭配原子持久化、冪等重放、窮舉式標準庫模型檢查器與自我修復 Reconciler。這組機制確保**中斷的任務、突發重啟與重複重試，最終都會收斂回完全一致的狀態**，不會卡死、不會寫壞檔案，也不會遺失進行中的任務追蹤。
+
+| 機制 | 作用 | 為什麼重要 |
+|---|---|---|
+| **有限狀態機（FSM v2）** | 以 6 個合法狀態（`IDLE`、`RECEIVED`、`WORKING`、`NEED_INPUT`、`WARN`、`DONE`）與 24 條明確轉移邊取代容易出錯的布林組合。 | 非法轉移會立即拋出 `ValueError`，從根本消除不可能的執行期狀態。 |
+| **原子快照**（`state-snapshot.json`，`0600`） | 以 write + rename 原子寫入當機安全的存檔點，並同步追蹤 `active_tasks`（上限 32）。 | 突發 kill 或斷電絕不會留下寫到一半的毀損檔案；重啟後直接載入最後有效快照並乾淨接續。 |
+| **冪等性**（`f(f(x)) = f(x)`） | 每個事件皆可攜帶唯一 `event_id`，記錄於 `seen_event_ids`（上限 128）。 | 同一事件無論重放幾次，對重複項目皆為嚴格 no-op — 狀態與 `seq` 完全一致。 |
+| **Append-Only 事件日誌與重放**（`state-events.jsonl`，`0600`） | 具容量上限的輪替事件日誌，搭配純函式 `replay_state_events()`。 | 可從頭確定性重建狀態，方便稽核、除錯與災難復原。 |
+| **窮舉模型檢查器**（`verify_chat_state_model()`） | 針對真實轉移表執行的輕量 TLA+ 風格 BFS 檢查器。 | *證明* 所有 6 個狀態都可從 `IDLE` 到達、全數可回到 `IDLE`（無死鎖）、所有 24 條邊皆具確定性與冪等性，且全部 39 種雙任務併發交錯絕不會在尚有任務執行時提前落入 `IDLE`。 |
+| **自我修復 Reconciler**（`reconcile_chief_state()`） | 受 Kubernetes 啟發的 `Observe -> Diff -> Act` 控制迴圈，每 30 秒執行一次。 | 偵測 `presence.json` 的飄移或損毀，並原子修復至與 `state-snapshot.json`（SSOT）一致，由自測 #39（`reconciler_control_loop_drift_healing`）驗證。 |
+
+其他維運防護：
+- **防卡死與併發衛生**：`settle_state_on_send` 避免覆蓋仍在執行中的併發任務；30 分鐘過期 `WORKING` watchdog 會將 `working_timeout` 轉為 `WARN`；`on_transition` 監聽器嚴格在狀態鎖外執行，避免慢速副作用阻塞狀態轉換。
+- **Discord Presence 與 Topic 同步**：驅動 Bot Presence（`OP 2 Identify` + `OP 3` `Watching`）與具冷卻節流的 `#chief` 頻道主題同步（`seq#`、CST `HH:MM`、`PREV->STATE`、機密自動遮蔽）。
+
+```mermaid
+stateDiagram-v2
+    [*] --> IDLE
+    IDLE --> RECEIVED
+    IDLE --> WARN
+    IDLE --> WORKING
+    RECEIVED --> IDLE
+    RECEIVED --> NEED_INPUT
+    RECEIVED --> WARN
+    RECEIVED --> WORKING
+    WORKING --> DONE
+    WORKING --> IDLE
+    WORKING --> NEED_INPUT
+    WORKING --> WARN
+    WORKING --> WORKING
+    NEED_INPUT --> DONE
+    NEED_INPUT --> IDLE
+    NEED_INPUT --> NEED_INPUT
+    NEED_INPUT --> WARN
+    NEED_INPUT --> WORKING
+    WARN --> DONE
+    WARN --> IDLE
+    WARN --> NEED_INPUT
+    WARN --> WARN
+    WARN --> WORKING
+    DONE --> IDLE
+    DONE --> RECEIVED
+```
+
+```bash
+python3 ~/.config/debian/chief-discord.py state [--json|--mermaid]
+python3 ~/.config/debian/chief-discord.py status <working|warn|done> [--reason TEXT]
+```
+
+---
+
+## 倉庫目錄結構
+
+```text
+pure/
+├── launch.sh                      # 一鍵建置腳本（工具鏈、系統調校、dotfiles、Agent 套件）
+├── docs/ARCHITECTURE.md           # Pure v2 拓撲、控制平面、安全與故障復原規格
+├── pkg.txt                        # CLI / 開發工具鏈套件清單
+└── coo/
+    ├── debian/                    # Agent harness + tmux 工作台（部署至 ~/.config/debian）
+    │   ├── chief-discord.py       # Discord 指揮中心（含 --selftest）
+    │   ├── tmux-ai-engine.py      # Agent 狀態引擎 + JSONL 事件匯流排
+    │   ├── tmux-mcp.py            # tmux 控制用 MCP stdio 伺服器
+    │   ├── tmux-hub               # 導覽器 + --doctor 健康稽核
+    │   ├── chief-core             # 隔離的 -L chief PID 1 守護行程 + 自動武裝 hook
+    │   ├── chief-guard            # Chief 自動接續守護行程
+    │   ├── chief-auto-compact     # 安全離峰閒置壓縮（含 --selftest）
+    │   ├── agy-model-watch        # 每日模型／發布基準雷達（含 --selftest）
+    │   ├── agy-safe               # 配額與備用金鑰封裝器（含 --selftest）
+    │   ├── sync-agent-rules.sh    # 規則 SSOT 同步／--check
+    │   └── *.service, *.timer     # systemd user/system units（bridge、patrol、backup、compact）
+    ├── gemini/plugins/syuan-core/ # 以 Antigravity 外掛形式封裝的全域 Agent 規則（AGENTS.md）
+    ├── bin/
+    │   ├── pure                   # 統一 Pure v2 控制平面 CLI
+    │   ├── chief                  # 工作區入口啟動器（assistant:1）
+    │   ├── chief-context-backup   # 線上 SQLite + brain + assistant 備份／還原
+    │   └── chief-watch            # 阻塞式 wait-for-event 輔助腳本
+    ├── windows/                   # Windows 11 終端機建置腳本（Alacritty + AltSnap）
+    └── custom/, alacritty.toml …  # 編輯器、終端機與字型設定
+```
+
+## 快速開始
+
+```bash
+git clone https://github.com/ssyuand/pure.git ~/pure && cd ~/pure
+
+./launch.sh --dotfiles   # 僅安裝 Agent 套件 + tmux 工作台 + 規則 SSOT（免 sudo）
+./launch.sh              # 完整 Ubuntu 24.04/26.04 建置：工具鏈 + SSD/IO/CPU 調校 + dotfiles
+./launch.sh --desktop    # 額外安裝：alacritty、fcitx5、字型、NvChad
+
+# 驗證
+~/.config/debian/sync-agent-rules.sh --check       # RULES_CHECK_OK linked=4/4
+python3 ~/.config/debian/chief-discord.py --selftest
+~/.config/debian/tmux-hub --doctor --check         # SUMMARY ... fail=0
+```
+
+機密（Discord bot token、TTS 金鑰）透過 `chief-discord.py install-token --stdin` / `install-gemini-key --stdin` 寫入倉庫外的 `0600` 檔案。`fleet --remote` 使用的機器專屬主機清單放在 `~/.config/pure/fleet-hosts.tsv`（永不進 git）。執行 `./launch.sh --pack-memory` 可建立本機 Agent 記憶與主機設定的 `0600` 備份，方便換機遷移。
+
+工作台快捷鍵：`Alt+s` 即時專案／視窗總覽 · `Alt+a` 浮動 Chief 視窗 · `Alt+1..9` 切換至指定視窗。
+
+### Windows 11 終端機建置
+
+冪等、免 UAC：無邊框 Catppuccin Alacritty 直連 SSH、Cascadia Mono 字型，並將 AltSnap 改綁至 `Win` 鍵，避免與 tmux 的 `Alt` 快捷鍵衝突。
+
+```powershell
+# 遠端單行安裝（請先設定 SSH 目標，否則會互動詢問）
+$env:PURE_SSH_HOST = "<host-or-ssh-alias>"; irm https://raw.githubusercontent.com/ssyuand/pure/main/coo/windows/setup.ps1 | iex
+
+# 從本地 clone 執行
+powershell -NoProfile -ExecutionPolicy Bypass -File .\coo\windows\setup.ps1 -SshHost <host> -SshUser <user> [-FullDecorations]
+```
+
+SSH 目標會在開始任何安裝前通過驗證（拒絕 option-injection 與會破壞 TOML 的字元）並完成解析。
+
+## 授權條款
+
+[MIT](LICENSE) © 2026 syuan
