@@ -127,6 +127,14 @@ SEEN_STATUS_MAP = {
     "warn": SEEN_EMOJI_WARN,
     "done": SEEN_EMOJI_TEXT,
 }
+PRESENCE_DEFAULT_TEXT = "待命中｜全系統正常"
+PRESENCE_TEXT_MAX_LEN = 128
+PRESENCE_ALLOWED_DISCORD_STATUSES = ("online", "idle", "dnd", "invisible")
+PRESENCE_STATUS_MAP = {
+    "working": ("online", "施工中｜背景任務"),
+    "warn": ("idle", "需注意｜有異常"),
+    "done": ("online", PRESENCE_DEFAULT_TEXT),
+}
 CUSTOM_EMOJI_TOKEN_RE = re.compile(r"^(?:<a?:)?([A-Za-z0-9_]+):(\d+)>?$")
 REACTION_MOODS = {
     "ack": ("🫡", "👀", "🤝", "👌", "👍"),
@@ -528,6 +536,7 @@ def load_config(data_dir=None, meta_file=None, env_file=None, webhook_file=None,
         "inbox_cursor": inbox_cursor,
         "health_file": health_file,
         "pending_seen_file": os.path.join(d_dir, "pending-seen.json"),
+        "presence_file": os.path.join(d_dir, "presence.json"),
         "typing_stop_file": os.path.join(d_dir, "typing-stop.ts"),
         "dynamic_modals_file": os.path.join(d_dir, "dynamic-modals.json"),
         "progress_cards_file": os.path.join(d_dir, "progress-cards.json"),
@@ -1855,6 +1864,103 @@ def _pending_seen_path(cfg):
     return cfg.get("pending_seen_file") or os.path.join(cfg["data_dir"], "pending-seen.json")
 
 
+def _presence_path(cfg):
+    return cfg.get("presence_file") or os.path.join(cfg["data_dir"], "presence.json")
+
+
+def _presence_file_stat_key(cfg):
+    pfile = _presence_path(cfg)
+    if not pfile:
+        return None
+    try:
+        st = os.stat(pfile)
+        return (st.st_ino, st.st_mtime_ns, st.st_size)
+    except OSError:
+        return None
+
+
+def build_presence_payload(text=PRESENCE_DEFAULT_TEXT, status="online"):
+    """Build Discord Gateway OP 3 Presence Update payload with Custom Status (type 4)."""
+    clean_text = re.sub(r"\s+", " ", str(text or "")).strip()[:PRESENCE_TEXT_MAX_LEN]
+    if not clean_text:
+        clean_text = PRESENCE_DEFAULT_TEXT
+    clean_status = str(status or "online").strip().lower()
+    if clean_status not in PRESENCE_ALLOWED_DISCORD_STATUSES:
+        clean_status = "online"
+    return {
+        "op": 3,
+        "d": {
+            "since": None,
+            "activities": [{"name": "Custom Status", "type": 4, "state": clean_text}],
+            "status": clean_status,
+            "afk": False,
+        },
+    }
+
+
+def write_presence_state(cfg, status_key, *, now=None):
+    """Atomically write presence.json (0600) for working|warn|done."""
+    key = str(status_key or "").strip().lower()
+    if key not in PRESENCE_STATUS_MAP:
+        allowed = "|".join(PRESENCE_STATUS_MAP.keys())
+        raise ValueError(f"invalid status '{status_key}' (expected {allowed})")
+    discord_status, text = PRESENCE_STATUS_MAP[key]
+    now_ts = float(now if now is not None else time.time())
+    state = {
+        "state": key,
+        "discord_status": discord_status,
+        "text": text,
+        "ts": round(now_ts, 3),
+    }
+    atomic_write_private(
+        _presence_path(cfg),
+        (json.dumps(state, ensure_ascii=False) + "\n").encode("utf-8"),
+        mode=0o600,
+    )
+    return state
+
+
+def read_presence_state(cfg):
+    """Read presence.json with safe fallback to idle default when missing or corrupt."""
+    pfile = _presence_path(cfg)
+    default_state = {
+        "state": "done",
+        "discord_status": "online",
+        "text": PRESENCE_DEFAULT_TEXT,
+        "ts": 0.0,
+    }
+    if not pfile or not os.path.isfile(pfile):
+        return default_state
+    try:
+        obj = json.loads(open(pfile, "r", encoding="utf-8").read())
+        if not isinstance(obj, dict):
+            return default_state
+        raw_status = str(obj.get("discord_status") or "online").strip().lower()
+        if raw_status not in PRESENCE_ALLOWED_DISCORD_STATUSES:
+            raw_status = "online"
+        raw_text = re.sub(r"\s+", " ", str(obj.get("text") or "")).strip()[:PRESENCE_TEXT_MAX_LEN]
+        if not raw_text:
+            return default_state
+        return {
+            "state": str(obj.get("state") or "done").strip().lower(),
+            "discord_status": raw_status,
+            "text": raw_text,
+            "ts": float(obj.get("ts") or 0.0),
+        }
+    except Exception:
+        return default_state
+
+
+def sync_presence_if_changed(cfg, ws, last_sig=None):
+    """Send Gateway OP 3 presence update when presence.json state differs from last_sig."""
+    st = read_presence_state(cfg)
+    sig = (st["discord_status"], st["text"])
+    if sig == last_sig:
+        return last_sig, False
+    ws.send_json(build_presence_payload(st["text"], st["discord_status"]))
+    return sig, True
+
+
 def _typing_stop_path(cfg):
     return cfg.get("typing_stop_file") or os.path.join(cfg["data_dir"], "typing-stop.ts")
 
@@ -2010,7 +2116,8 @@ def update_pending_seen_status(cfg, status, request_fn=None, sleep_fn=None, now=
             now=now,
             replace_thinking=True,
         )
-        return {"ok": True, "status": status_key, "emoji": target_em, "updated": cleared}
+        pres = write_presence_state(cfg, status_key, now=now)
+        return {"ok": True, "status": status_key, "emoji": target_em, "updated": cleared, "presence": pres["text"]}
 
     pfile = _pending_seen_path(cfg)
     now_ts = float(now if now is not None else time.time())
@@ -2075,7 +2182,8 @@ def update_pending_seen_status(cfg, status, request_fn=None, sleep_fn=None, now=
                     )
                 except OSError:
                     pass
-    return {"ok": True, "status": status_key, "emoji": target_em, "updated": len(swapped)}
+    pres = write_presence_state(cfg, status_key, now=now_ts)
+    return {"ok": True, "status": status_key, "emoji": target_em, "updated": len(swapped), "presence": pres["text"]}
 
 
 def write_typing_stop_signal(cfg, now_mono=None):
@@ -7387,6 +7495,8 @@ def cmd_daemon(cfg):
             ws.connect()
 
             next_hb = None
+            last_presence_sig = None
+            last_presence_stat = object()
             hb.reset_connection()
 
             while not stop_flag["stop"] and not ws.closed:
@@ -7394,6 +7504,16 @@ def cmd_daemon(cfg):
                 if now >= next_maint_mono:
                     _run_maint()
                     next_maint_mono = now + MAINTENANCE_INTERVAL_S
+                if runtime_state["state"] == "READY":
+                    cur_pstat = _presence_file_stat_key(cfg)
+                    if cur_pstat != last_presence_stat:
+                        try:
+                            last_presence_sig, p_sent = sync_presence_if_changed(cfg, ws, last_presence_sig)
+                            last_presence_stat = cur_pstat
+                            if p_sent:
+                                log_info(f"presence updated: status={last_presence_sig[0]} text={last_presence_sig[1]}")
+                        except Exception as p_exc:
+                            log_info(f"presence sync error: {redact_secrets(p_exc)}")
                 if next_hb is not None and now >= next_hb:
                     if not hb.on_send(now_mono=now, now_ts=time.time()):
                         _flush_health()
@@ -7483,6 +7603,13 @@ def cmd_daemon(cfg):
                         runtime_state["bot_user_id"] = str(bot_obj.get("id") or "")
                         runtime_state["state"] = "READY"
                         runtime_state["last_error"] = ""
+                        try:
+                            last_presence_sig, p_sent = sync_presence_if_changed(cfg, ws, None)
+                            last_presence_stat = _presence_file_stat_key(cfg)
+                            if p_sent:
+                                log_info(f"presence initialized: status={last_presence_sig[0]} text={last_presence_sig[1]}")
+                        except Exception as p_exc:
+                            log_info(f"presence init error: {redact_secrets(p_exc)}")
                         _flush_health()
                         log_info(f"READY as {bot_u} (intents={GATEWAY_INTENTS})")
                     elif ev == "RESUMED":
@@ -7614,6 +7741,7 @@ def cmd_selftest():
             "inbox_cursor": os.path.join(td, "inbox.cursor"),
             "health_file": os.path.join(td, "health.json"),
             "pending_seen_file": os.path.join(td, "pending-seen.json"),
+            "presence_file": os.path.join(td, "presence.json"),
             "typing_stop_file": os.path.join(td, "typing-stop.ts"),
             "dynamic_modals_file": os.path.join(td, "dynamic-modals.json"),
             "progress_cards_file": os.path.join(td, "progress-cards.json"),
@@ -9940,6 +10068,54 @@ def cmd_selftest():
             raise AssertionError("expected ValueError for invalid status")
         except ValueError:
             pass
+
+        # Positive + negative 30a-presence: presence.json sync + OP 3 payload + fallback on missing/corrupt
+        class _FakePresenceWS:
+            def __init__(self):
+                self.sent = []
+            def send_json(self, obj):
+                self.sent.append(obj)
+
+        pws = _FakePresenceWS()
+        if os.path.exists(cfg["presence_file"]):
+            os.unlink(cfg["presence_file"])
+        # Missing presence.json defaults to idle text
+        sig_init, sent_init = sync_presence_if_changed(cfg, pws, None)
+        assert sent_init is True and sig_init == ("online", PRESENCE_DEFAULT_TEXT)
+        assert pws.sent[-1]["op"] == 3 and pws.sent[-1]["d"]["activities"][0]["type"] == 4
+        assert pws.sent[-1]["d"]["activities"][0]["state"] == PRESENCE_DEFAULT_TEXT
+        # Unchanged sig does not re-send
+        assert sync_presence_if_changed(cfg, pws, sig_init) == (sig_init, False)
+        # working / warn / done update presence.json & trigger OP 3
+        save_pending_seen(cfg, "99015", emoji=SEEN_EMOJI_THINKING)
+        r_pw = update_pending_seen_status(cfg, "working", request_fn=st_w_req)
+        assert r_pw["presence"] == "施工中｜背景任務"
+        assert (os.stat(cfg["presence_file"]).st_mode & 0o777) == 0o600
+        sig_w, sent_w = sync_presence_if_changed(cfg, pws, sig_init)
+        assert sent_w is True and sig_w == ("online", "施工中｜背景任務")
+        r_pwarn = update_pending_seen_status(cfg, "warn", request_fn=st_warn_req)
+        assert r_pwarn["presence"] == "需注意｜有異常"
+        sig_warn, sent_warn = sync_presence_if_changed(cfg, pws, sig_w)
+        assert sent_warn is True and sig_warn == ("idle", "需注意｜有異常")
+        r_pd = update_pending_seen_status(cfg, "done", request_fn=st_warn_req)
+        assert r_pd["presence"] == PRESENCE_DEFAULT_TEXT
+        sig_d, sent_d = sync_presence_if_changed(cfg, pws, sig_warn)
+        assert sent_d is True and sig_d == ("online", PRESENCE_DEFAULT_TEXT)
+        # Negative: corrupt JSON, non-dict, empty text, invalid discord status, invalid write_presence_state
+        atomic_write_private(cfg["presence_file"], b"{broken", mode=0o600)
+        assert read_presence_state(cfg)["text"] == PRESENCE_DEFAULT_TEXT
+        atomic_write_private(cfg["presence_file"], b'["not-dict"]', mode=0o600)
+        assert read_presence_state(cfg)["text"] == PRESENCE_DEFAULT_TEXT
+        atomic_write_private(cfg["presence_file"], json.dumps({"discord_status": "bogus", "text": "  "}).encode("utf-8"), mode=0o600)
+        assert read_presence_state(cfg)["text"] == PRESENCE_DEFAULT_TEXT
+        assert build_presence_payload("line1\n" + "x" * 200, "bogus")["d"]["status"] == "online"
+        assert len(build_presence_payload("line1\n" + "x" * 200, "bogus")["d"]["activities"][0]["state"]) == PRESENCE_TEXT_MAX_LEN
+        try:
+            write_presence_state(cfg, "invalid")
+            raise AssertionError("expected ValueError for invalid presence status")
+        except ValueError:
+            pass
+        os.unlink(cfg["presence_file"])
 
         # Positive 30b: legacy pending-seen.json without emoji defaults cleanly to clearing 👌
         atomic_write_private(
