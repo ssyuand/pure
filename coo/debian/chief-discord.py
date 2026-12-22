@@ -135,6 +135,16 @@ PRESENCE_STATUS_MAP = {
     "warn": ("idle", "需注意｜有異常"),
     "done": ("online", PRESENCE_DEFAULT_TEXT),
 }
+CHANNEL_TOPIC_MAX_LEN = 1024
+CHANNEL_TOPIC_MIN_INTERVAL_S = 300.0
+CHANNEL_TOPIC_MAP = {
+    "IDLE": "待命中｜全系統正常",
+    "DONE": "待命中｜全系統正常",
+    "RECEIVED": "已收到｜處理中",
+    "WORKING": "施工中｜背景任務",
+    "NEED_INPUT": "等待回覆｜需你拍板",
+    "WARN": "需注意｜有異常",
+}
 CHAT_STATE_VERSION = 1
 CHAT_STATE_HISTORY_MAX = 32
 CHAT_STATE_REASON_MAX_LEN = 160
@@ -573,6 +583,7 @@ def load_config(data_dir=None, meta_file=None, env_file=None, webhook_file=None,
         "pending_seen_file": os.path.join(d_dir, "pending-seen.json"),
         "presence_file": os.path.join(d_dir, "presence.json"),
         "state_snapshot_file": os.path.join(d_dir, "state-snapshot.json"),
+        "topic_state_file": os.path.join(d_dir, "topic-state.json"),
         "typing_stop_file": os.path.join(d_dir, "typing-stop.ts"),
         "dynamic_modals_file": os.path.join(d_dir, "dynamic-modals.json"),
         "progress_cards_file": os.path.join(d_dir, "progress-cards.json"),
@@ -2226,6 +2237,121 @@ def sync_presence_if_changed(cfg, ws, last_sig=None):
         return last_sig, False
     ws.send_json(build_presence_payload(st["text"], st["discord_status"]))
     return sig, True
+
+
+def _topic_state_path(cfg):
+    return cfg.get("topic_state_file") or os.path.join(cfg["data_dir"], "topic-state.json")
+
+
+def _state_snapshot_file_stat_key(cfg):
+    sfile = _state_snapshot_path(cfg)
+    if not sfile:
+        return None
+    try:
+        st = os.stat(sfile)
+        return (st.st_ino, st.st_mtime_ns, st.st_size)
+    except OSError:
+        return None
+
+
+def build_channel_topic(snapshot_state, reason=""):
+    """Pure formatter mapping chat state (+ optional reason) to concise single-line TC topic."""
+    raw_reason = reason
+    if isinstance(snapshot_state, dict):
+        state_key = str(snapshot_state.get("state") or "").strip().upper()
+        if not raw_reason:
+            snap_reason = str(snapshot_state.get("reason") or "").strip()
+            if snap_reason and not snap_reason.startswith("presence:") and snap_reason != "settled":
+                raw_reason = snap_reason
+    else:
+        state_key = str(snapshot_state or "").strip().upper()
+
+    base = CHANNEL_TOPIC_MAP.get(state_key, CHANNEL_TOPIC_MAP["IDLE"])
+    clean_reason = ""
+    if raw_reason:
+        clean_reason = re.sub(r"\s+", " ", redact_secrets(str(raw_reason))).strip()
+    topic = f"{base}｜{clean_reason}" if clean_reason else base
+    topic = re.sub(r"\s+", " ", redact_secrets(topic)).strip()
+    return topic[:CHANNEL_TOPIC_MAX_LEN]
+
+
+def _read_topic_state(cfg):
+    tfile = _topic_state_path(cfg)
+    default_state = {"topic": "", "ts": 0.0}
+    if not tfile or not os.path.isfile(tfile):
+        return default_state
+    try:
+        obj = json.loads(open(tfile, "r", encoding="utf-8").read())
+        if not isinstance(obj, dict):
+            return default_state
+        raw_topic = re.sub(r"\s+", " ", str(obj.get("topic") or "")).strip()[:CHANNEL_TOPIC_MAX_LEN]
+        return {
+            "topic": raw_topic,
+            "ts": _safe_snapshot_ts(obj.get("ts")),
+        }
+    except Exception:
+        return default_state
+
+
+def _write_topic_state(cfg, topic, ts):
+    state = {
+        "topic": re.sub(r"\s+", " ", str(topic or "")).strip()[:CHANNEL_TOPIC_MAX_LEN],
+        "ts": _safe_snapshot_ts(ts),
+    }
+    atomic_write_private(
+        _topic_state_path(cfg),
+        (json.dumps(state, ensure_ascii=False) + "\n").encode("utf-8"),
+        mode=0o600,
+    )
+    return state
+
+
+def sync_channel_topic_if_due(
+    cfg,
+    state_or_snapshot,
+    *,
+    now=None,
+    min_interval_s=CHANNEL_TOPIC_MIN_INTERVAL_S,
+    request_fn=None,
+):
+    """Rate-limited #chief channel topic sync driven by state-snapshot.json."""
+    topic = build_channel_topic(state_or_snapshot)
+    ch_id = str(cfg.get("channel_id") or "").strip()
+    token = str(cfg.get("token") or "").strip()
+    if not ch_id:
+        return {"synced": False, "skipped": "no_channel_id", "topic": topic}
+    if request_fn is None and not token:
+        return {"synced": False, "skipped": "no_token", "topic": topic}
+
+    now_ts = float(time.time() if now is None else now)
+    cooldown = max(0.0, float(min_interval_s))
+    tfile = _topic_state_path(cfg)
+    req_fn = request_fn or discord_patch_request
+    url = f"{DISCORD_API}/channels/{ch_id}"
+
+    with _locked_registry(tfile):
+        last = _read_topic_state(cfg)
+        if topic == last["topic"]:
+            return {"synced": False, "skipped": "unchanged", "topic": topic}
+        if last["ts"] > 0.0 and (now_ts - last["ts"]) < cooldown:
+            wait_s = round(cooldown - (now_ts - last["ts"]), 3)
+            return {"synced": False, "skipped": "cooldown", "topic": topic, "wait_s": wait_s}
+        try:
+            req_fn(url, token, {"topic": topic}, timeout=15)
+        except DiscordHTTPError as e:
+            msg = redact_secrets(str(e)[:160])
+            log_info(f"channel topic sync failed: HTTP {e.code} {msg}")
+            out = {"synced": False, "error": f"http_{e.code}", "code": e.code, "topic": topic}
+            if e.retry_after is not None:
+                out["retry_after"] = e.retry_after
+            return out
+        except Exception as e:
+            msg = redact_secrets(str(e)[:160])
+            log_info(f"channel topic sync failed: {msg}")
+            return {"synced": False, "error": msg, "topic": topic}
+
+        _write_topic_state(cfg, topic, now_ts)
+        return {"synced": True, "topic": topic, "ts": round(now_ts, 3)}
 
 
 def _typing_stop_path(cfg):
@@ -7806,6 +7932,8 @@ def cmd_daemon(cfg):
             next_hb = None
             last_presence_sig = None
             last_presence_stat = object()
+            last_snapshot_stat = object()
+            next_topic_due_mono = None
             hb.reset_connection()
 
             while not stop_flag["stop"] and not ws.closed:
@@ -7823,6 +7951,22 @@ def cmd_daemon(cfg):
                                 log_info(f"presence updated: status={last_presence_sig[0]} text={last_presence_sig[1]}")
                         except Exception as p_exc:
                             log_info(f"presence sync error: {redact_secrets(p_exc)}")
+                    cur_sstat = _state_snapshot_file_stat_key(cfg)
+                    if cur_sstat != last_snapshot_stat or (next_topic_due_mono is not None and now >= next_topic_due_mono):
+                        try:
+                            t_res = sync_channel_topic_if_due(cfg, read_state_snapshot(cfg))
+                            last_snapshot_stat = cur_sstat
+                            if t_res.get("synced"):
+                                next_topic_due_mono = None
+                                log_info(f"channel topic updated: {t_res['topic']}")
+                            elif t_res.get("skipped") == "cooldown":
+                                next_topic_due_mono = time.monotonic() + max(1.0, float(t_res.get("wait_s") or 60.0))
+                            else:
+                                next_topic_due_mono = None
+                        except Exception as t_exc:
+                            last_snapshot_stat = cur_sstat
+                            next_topic_due_mono = None
+                            log_info(f"channel topic sync error: {redact_secrets(t_exc)}")
                 if next_hb is not None and now >= next_hb:
                     if not hb.on_send(now_mono=now, now_ts=time.time()):
                         _flush_health()
@@ -7921,6 +8065,20 @@ def cmd_daemon(cfg):
                                 log_info(f"presence initialized: status={last_presence_sig[0]} text={last_presence_sig[1]}")
                         except Exception as p_exc:
                             log_info(f"presence init error: {redact_secrets(p_exc)}")
+                        try:
+                            t_res = sync_channel_topic_if_due(cfg, read_state_snapshot(cfg))
+                            last_snapshot_stat = _state_snapshot_file_stat_key(cfg)
+                            if t_res.get("synced"):
+                                next_topic_due_mono = None
+                                log_info(f"channel topic initialized: {t_res['topic']}")
+                            elif t_res.get("skipped") == "cooldown":
+                                next_topic_due_mono = time.monotonic() + max(1.0, float(t_res.get("wait_s") or 60.0))
+                            else:
+                                next_topic_due_mono = None
+                        except Exception as t_exc:
+                            last_snapshot_stat = _state_snapshot_file_stat_key(cfg)
+                            next_topic_due_mono = None
+                            log_info(f"channel topic init error: {redact_secrets(t_exc)}")
                         _flush_health()
                         log_info(f"READY as {bot_u} (intents={GATEWAY_INTENTS})")
                     elif ev == "RESUMED":
@@ -11000,6 +11158,99 @@ def cmd_selftest():
         assert fake_sm_sec not in raw_sm_file
         assert fake_sm_sec not in out_sec.getvalue()
 
+        # 35. Channel topic sync driven by state-snapshot.json with 5-min cooldown & error guards
+        tp_dir = os.path.join(td, "topic-sync")
+        os.makedirs(tp_dir, mode=0o700, exist_ok=True)
+        tp_cfg = dict(cfg)
+        tp_cfg.update({
+            "data_dir": tp_dir,
+            "channel_id": "9988776655",
+            "token": "FAKE_TOPIC_BOT_TOKEN_1234567890",
+            "topic_state_file": os.path.join(tp_dir, "topic-state.json"),
+            "state_snapshot_file": os.path.join(tp_dir, "state-snapshot.json"),
+        })
+        register_secret(tp_cfg["token"])
+
+        # Positive: pure formatter maps all CHAT_STATES cleanly, single-line, bounded to 1024 chars
+        expected_topics = {
+            "IDLE": "待命中｜全系統正常",
+            "DONE": "待命中｜全系統正常",
+            "RECEIVED": "已收到｜處理中",
+            "WORKING": "施工中｜背景任務",
+            "NEED_INPUT": "等待回覆｜需你拍板",
+            "WARN": "需注意｜有異常",
+        }
+        assert set(expected_topics.keys()) == set(CHAT_STATES)
+        for st_name, exp_txt in expected_topics.items():
+            assert build_channel_topic(st_name) == exp_txt
+            assert build_channel_topic({"state": st_name, "reason": "presence:working"}) == exp_txt
+        assert "\n" not in build_channel_topic("WORKING", reason="line1\nline2\tline3")
+        assert len(build_channel_topic("WORKING", reason="x" * 2000)) == CHANNEL_TOPIC_MAX_LEN
+        assert build_channel_topic("WORKING", reason="部署中") == "施工中｜背景任務｜部署中"
+        # Unknown state falls back safely to IDLE topic
+        assert build_channel_topic("UNKNOWN_STATE") == "待命中｜全系統正常"
+
+        # Negative: secret in reason is redacted
+        tp_secret = "TOPIC_SECRET_ABC_9876543210"
+        register_secret(tp_secret)
+        red_topic = build_channel_topic("WARN", reason=f"err token={tp_secret}")
+        assert tp_secret not in red_topic and "[REDACTED]" in red_topic
+        red_snap_topic = build_channel_topic({"state": "WARN", "reason": f"bearer {tp_secret}"})
+        assert tp_secret not in red_snap_topic and "[REDACTED]" in red_snap_topic
+
+        # Positive: first sync PATCHes /channels/{cid} with exact {"topic": ...} and persists 0600 state
+        tp_calls = []
+        def _fake_topic_patch(url, token, payload, timeout=15):
+            tp_calls.append((url, token, payload, timeout))
+            return 200, {"id": tp_cfg["channel_id"], "topic": payload["topic"]}
+
+        r_tp1 = sync_channel_topic_if_due(tp_cfg, {"state": "IDLE"}, now=1000.0, request_fn=_fake_topic_patch)
+        assert r_tp1["synced"] is True and r_tp1["topic"] == "待命中｜全系統正常"
+        assert len(tp_calls) == 1
+        assert tp_calls[0][0] == f"{DISCORD_API}/channels/9988776655"
+        assert tp_calls[0][2] == {"topic": "待命中｜全系統正常"}
+        assert (os.stat(tp_cfg["topic_state_file"]).st_mode & 0o777) == 0o600
+
+        # Positive: unchanged topic does not re-send even after cooldown elapsed
+        r_tp_same = sync_channel_topic_if_due(tp_cfg, {"state": "DONE"}, now=2000.0, request_fn=_fake_topic_patch)
+        assert r_tp_same["synced"] is False and r_tp_same["skipped"] == "unchanged"
+        assert len(tp_calls) == 1
+
+        # Negative: inside cooldown window changed topic is throttled (no HTTP call)
+        r_tp_cool = sync_channel_topic_if_due(tp_cfg, {"state": "WORKING"}, now=1100.0, request_fn=_fake_topic_patch)
+        assert r_tp_cool["synced"] is False and r_tp_cool["skipped"] == "cooldown"
+        assert r_tp_cool["wait_s"] == 200.0
+        assert len(tp_calls) == 1
+
+        # Positive: after cooldown elapsed changed topic sends again
+        r_tp2 = sync_channel_topic_if_due(tp_cfg, {"state": "WORKING"}, now=1300.0, request_fn=_fake_topic_patch)
+        assert r_tp2["synced"] is True and r_tp2["topic"] == "施工中｜背景任務"
+        assert len(tp_calls) == 2
+        assert tp_calls[1][2] == {"topic": "施工中｜背景任務"}
+
+        # Negative: HTTP 403 / 429 / network errors handled gracefully without raising or leaking token
+        def _fake_topic_403(url, token, payload, timeout=15):
+            raise DiscordHTTPError(403, f"HTTP 403: Missing Permissions {tp_cfg['token']}")
+
+        def _fake_topic_429(url, token, payload, timeout=15):
+            raise DiscordHTTPError(429, f"HTTP 429: rate limited {tp_cfg['token']}", retry_after=12.5)
+
+        def _fake_topic_net(url, token, payload, timeout=15):
+            raise OSError(f"connection reset {tp_cfg['token']}")
+
+        tp_err_log = io.StringIO()
+        with contextlib.redirect_stderr(tp_err_log):
+            r_403 = sync_channel_topic_if_due(tp_cfg, {"state": "WARN"}, now=1700.0, request_fn=_fake_topic_403)
+            r_429 = sync_channel_topic_if_due(tp_cfg, {"state": "WARN"}, now=1701.0, request_fn=_fake_topic_429)
+            r_net = sync_channel_topic_if_due(tp_cfg, {"state": "WARN"}, now=1702.0, request_fn=_fake_topic_net)
+        assert r_403["synced"] is False and r_403["code"] == 403 and r_403["error"] == "http_403"
+        assert r_429["synced"] is False and r_429["code"] == 429 and r_429["retry_after"] == 12.5
+        assert r_net["synced"] is False and "error" in r_net
+        assert tp_cfg["token"] not in tp_err_log.getvalue()
+        assert tp_cfg["token"] not in json.dumps([r_403, r_429, r_net])
+        # Persisted topic-state.json remains untouched after failed PATCH
+        assert _read_topic_state(tp_cfg)["topic"] == "施工中｜背景任務"
+
     print(json.dumps({
         "ok": True,
         "selftest": "PASS",
@@ -11038,6 +11289,7 @@ def cmd_selftest():
             "discord_https_keepalive_pool_reuse_stale_retry_and_no_4xx_5xx_retry",
             "health_timers_isolated_chief_tabs_and_safe_retention_rotation_caps",
             "chat_state_machine_atomic_snapshot_and_cli",
+            "channel_topic_sync_and_rate_limit_guard",
         ],
     }, ensure_ascii=False))
     return 0
