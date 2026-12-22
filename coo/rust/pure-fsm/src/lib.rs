@@ -25,6 +25,8 @@ use std::fs::DirBuilder;
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 
+pub mod typestate;
+
 pub const CHAT_STATE_VERSION: u32 = 2;
 pub const CHAT_STATE_HISTORY_MAX: usize = 32;
 pub const CHAT_STATE_ACTIVE_TASKS_MAX: usize = 32;
