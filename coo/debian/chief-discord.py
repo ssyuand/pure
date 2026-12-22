@@ -153,9 +153,16 @@ CHANNEL_TOPIC_MAP = {
     "NEED_INPUT": "等待回覆｜需你拍板",
     "WARN": "需注意｜有異常",
 }
-CHAT_STATE_VERSION = 1
+CHAT_STATE_VERSION = 2
 CHAT_STATE_HISTORY_MAX = 32
+CHAT_STATE_ACTIVE_TASKS_MAX = 32
+CHAT_STATE_SEEN_EVENT_IDS_MAX = 128
+CHAT_STATE_TASK_ID_MAX_LEN = 64
+CHAT_STATE_EVENT_ID_MAX_LEN = 96
 CHAT_STATE_REASON_MAX_LEN = 160
+STATE_EVENTS_KEEP_LINES = 1000
+STATE_EVENTS_ROTATE_LINES = 2000
+STATE_EVENTS_ROTATE_BYTES = 512 * 1024
 CHAT_STATES = ("IDLE", "RECEIVED", "WORKING", "NEED_INPUT", "WARN", "DONE")
 CHAT_STATE_TRANSITIONS = {
     "IDLE": frozenset({"RECEIVED", "WORKING", "WARN"}),
@@ -591,6 +598,7 @@ def load_config(data_dir=None, meta_file=None, env_file=None, webhook_file=None,
         "pending_seen_file": os.path.join(d_dir, "pending-seen.json"),
         "presence_file": os.path.join(d_dir, "presence.json"),
         "state_snapshot_file": os.path.join(d_dir, "state-snapshot.json"),
+        "state_events_file": os.path.join(d_dir, "state-events.jsonl"),
         "topic_state_file": os.path.join(d_dir, "topic-state.json"),
         "typing_stop_file": os.path.join(d_dir, "typing-stop.ts"),
         "dynamic_modals_file": os.path.join(d_dir, "dynamic-modals.json"),
@@ -1927,6 +1935,10 @@ def _state_snapshot_path(cfg):
     return cfg.get("state_snapshot_file") or os.path.join(cfg["data_dir"], "state-snapshot.json")
 
 
+def _state_events_path(cfg):
+    return cfg.get("state_events_file") or os.path.join(cfg["data_dir"], "state-events.jsonl")
+
+
 def _sanitize_chat_state_reason(reason):
     if reason is None:
         return ""
@@ -1941,6 +1953,28 @@ def _sanitize_chat_state_message_id(message_id):
     return re.sub(r"\s+", "", clean).strip()[:64]
 
 
+def _sanitize_chat_state_task_id(task_id):
+    if task_id is None:
+        return ""
+    clean = redact_secrets(str(task_id))
+    return re.sub(r"\s+", "_", clean).strip()[:CHAT_STATE_TASK_ID_MAX_LEN]
+
+
+def _sanitize_chat_state_event_id(event_id):
+    if event_id is None:
+        return ""
+    clean = redact_secrets(str(event_id))
+    return re.sub(r"\s+", "", clean).strip()[:CHAT_STATE_EVENT_ID_MAX_LEN]
+
+
+def _derived_settle_event_id(event_id):
+    eid = _sanitize_chat_state_event_id(event_id)
+    if not eid:
+        return ""
+    suffix = ":settle"
+    return f"{eid[:CHAT_STATE_EVENT_ID_MAX_LEN - len(suffix)]}{suffix}"
+
+
 def _default_state_snapshot():
     return {
         "version": CHAT_STATE_VERSION,
@@ -1951,6 +1985,8 @@ def _default_state_snapshot():
         "seq": 0,
         "message_id": "",
         "history": [],
+        "active_tasks": {},
+        "seen_event_ids": [],
     }
 
 
@@ -1995,6 +2031,73 @@ def _normalize_snapshot_history(raw_hist, max_history=CHAT_STATE_HISTORY_MAX):
     return cleaned[-cap:]
 
 
+def _normalize_active_tasks(raw_tasks, max_tasks=CHAT_STATE_ACTIVE_TASKS_MAX):
+    if not isinstance(raw_tasks, dict):
+        return {}
+    cap = max(1, int(max_tasks))
+    cleaned = {}
+    for raw_tid, raw_meta in raw_tasks.items():
+        tid = _sanitize_chat_state_task_id(raw_tid)
+        if not tid or not isinstance(raw_meta, dict):
+            continue
+        st = str(raw_meta.get("state") or "WORKING").strip().upper()
+        if st not in CHAT_STATES:
+            continue
+        cleaned[tid] = {
+            "state": st,
+            "reason": _sanitize_chat_state_reason(raw_meta.get("reason")),
+            "ts": _safe_snapshot_ts(raw_meta.get("ts")),
+            "message_id": _sanitize_chat_state_message_id(raw_meta.get("message_id")),
+        }
+    if len(cleaned) > cap:
+        keep_keys = sorted(cleaned.keys(), key=lambda k: (cleaned[k]["ts"], k))[-cap:]
+        cleaned = {k: cleaned[k] for k in keep_keys}
+    return cleaned
+
+
+def _normalize_seen_event_ids(raw_ids, max_seen=CHAT_STATE_SEEN_EVENT_IDS_MAX):
+    if not isinstance(raw_ids, list):
+        return []
+    cap = max(1, int(max_seen))
+    seen = set()
+    cleaned = []
+    for item in raw_ids:
+        if not isinstance(item, str):
+            continue
+        eid = _sanitize_chat_state_event_id(item)
+        if not eid or eid in seen:
+            continue
+        seen.add(eid)
+        cleaned.append(eid)
+    return cleaned[-cap:]
+
+
+def _derive_global_state_from_tasks(active_tasks):
+    """Derive global chat state priority from active_tasks: WARN > NEED_INPUT > WORKING > RECEIVED."""
+    if not isinstance(active_tasks, dict) or not active_tasks:
+        return None
+    states = {str(meta.get("state") or "").upper() for meta in active_tasks.values() if isinstance(meta, dict)}
+    for candidate in ("WARN", "NEED_INPUT", "WORKING", "RECEIVED"):
+        if candidate in states:
+            return candidate
+    return None
+
+
+def _copy_state_snapshot(snap):
+    return {
+        "version": CHAT_STATE_VERSION,
+        "state": snap["state"],
+        "prev_state": snap["prev_state"],
+        "reason": snap["reason"],
+        "ts": snap["ts"],
+        "seq": snap["seq"],
+        "message_id": snap["message_id"],
+        "history": [dict(h) for h in snap.get("history", [])],
+        "active_tasks": {k: dict(v) for k, v in snap.get("active_tasks", {}).items()},
+        "seen_event_ids": list(snap.get("seen_event_ids", [])),
+    }
+
+
 def _resolve_chat_target_state(event_or_state):
     if not isinstance(event_or_state, str):
         raise ValueError(f"invalid chat state/event type: {type(event_or_state).__name__}")
@@ -2010,29 +2113,63 @@ def _resolve_chat_target_state(event_or_state):
     raise ValueError(f"unknown chat state or event '{event_or_state}'")
 
 
-def transition_chat_state(cur, event_or_state, reason="", ts=None, *, message_id=None, max_history=CHAT_STATE_HISTORY_MAX):
-    """Pure strict state transition; raises ValueError on invalid current state, target, or edge."""
+def _normalize_current_snapshot(
+    cur,
+    *,
+    max_history=CHAT_STATE_HISTORY_MAX,
+    max_tasks=CHAT_STATE_ACTIVE_TASKS_MAX,
+    max_seen=CHAT_STATE_SEEN_EVENT_IDS_MAX,
+):
     if cur is None:
-        base = _default_state_snapshot()
-    elif isinstance(cur, dict):
-        cur_state = str(cur.get("state") or "").strip().upper()
-        if cur_state not in CHAT_STATES:
-            raise ValueError(f"invalid current chat state '{cur.get('state')}'")
-        cur_prev = str(cur.get("prev_state") or "").strip().upper()
-        if cur_prev not in CHAT_STATES:
-            cur_prev = ""
-        base = {
-            "version": CHAT_STATE_VERSION,
-            "state": cur_state,
-            "prev_state": cur_prev,
-            "reason": _sanitize_chat_state_reason(cur.get("reason")),
-            "ts": _safe_snapshot_ts(cur.get("ts")),
-            "seq": _safe_snapshot_seq(cur.get("seq")),
-            "message_id": _sanitize_chat_state_message_id(cur.get("message_id")),
-            "history": _normalize_snapshot_history(cur.get("history"), max_history=max_history),
-        }
-    else:
+        return _default_state_snapshot()
+    if not isinstance(cur, dict):
         raise ValueError(f"invalid current chat snapshot type: {type(cur).__name__}")
+    cur_state = str(cur.get("state") or "").strip().upper()
+    if cur_state not in CHAT_STATES:
+        raise ValueError(f"invalid current chat state '{cur.get('state')}'")
+    cur_prev = str(cur.get("prev_state") or "").strip().upper()
+    if cur_prev not in CHAT_STATES:
+        cur_prev = ""
+    return {
+        "version": CHAT_STATE_VERSION,
+        "state": cur_state,
+        "prev_state": cur_prev,
+        "reason": _sanitize_chat_state_reason(cur.get("reason")),
+        "ts": _safe_snapshot_ts(cur.get("ts")),
+        "seq": _safe_snapshot_seq(cur.get("seq")),
+        "message_id": _sanitize_chat_state_message_id(cur.get("message_id")),
+        "history": _normalize_snapshot_history(cur.get("history"), max_history=max_history),
+        "active_tasks": _normalize_active_tasks(cur.get("active_tasks"), max_tasks=max_tasks),
+        "seen_event_ids": _normalize_seen_event_ids(cur.get("seen_event_ids"), max_seen=max_seen),
+    }
+
+
+def compute_chat_transition(
+    cur,
+    event_or_state,
+    reason="",
+    ts=None,
+    *,
+    message_id=None,
+    event_id="",
+    task_op="",
+    task_id="",
+    task_state="",
+    active_tasks_override=None,
+    max_history=CHAT_STATE_HISTORY_MAX,
+    max_tasks=CHAT_STATE_ACTIVE_TASKS_MAX,
+    max_seen=CHAT_STATE_SEEN_EVENT_IDS_MAX,
+):
+    """Pure strict transition returning (next_snapshot, event_dict_or_none, changed_bool)."""
+    base = _normalize_current_snapshot(
+        cur,
+        max_history=max_history,
+        max_tasks=max_tasks,
+        max_seen=max_seen,
+    )
+    eid = _sanitize_chat_state_event_id(event_id)
+    if eid and eid in base["seen_event_ids"]:
+        return _copy_state_snapshot(base), None, False
 
     target_state = _resolve_chat_target_state(event_or_state)
     allowed = CHAT_STATE_TRANSITIONS[base["state"]]
@@ -2047,6 +2184,23 @@ def transition_chat_state(cur, event_or_state, reason="", ts=None, *, message_id
     else:
         next_mid = _sanitize_chat_state_message_id(message_id)
 
+    clean_task_op = str(task_op or "").strip().lower()
+    if clean_task_op not in ("", "start", "finish"):
+        clean_task_op = ""
+    clean_task_id = _sanitize_chat_state_task_id(task_id) if clean_task_op else ""
+    clean_task_state = str(task_state or "").strip().upper() if clean_task_op else ""
+    if clean_task_state and clean_task_state not in CHAT_STATES:
+        clean_task_state = ""
+
+    raw_tasks = base["active_tasks"] if active_tasks_override is None else active_tasks_override
+    next_tasks = _normalize_active_tasks(raw_tasks, max_tasks=max_tasks)
+    seen_cap = max(1, int(max_seen))
+    next_seen = list(base["seen_event_ids"])
+    if eid:
+        next_seen.append(eid)
+        if len(next_seen) > seen_cap:
+            next_seen = next_seen[-seen_cap:]
+
     cap = max(1, int(max_history))
     entry = {
         "seq": next_seq,
@@ -2057,7 +2211,7 @@ def transition_chat_state(cur, event_or_state, reason="", ts=None, *, message_id
         "message_id": next_mid,
     }
     next_history = (base["history"] + [entry])[-cap:]
-    return {
+    next_snap = {
         "version": CHAT_STATE_VERSION,
         "state": target_state,
         "prev_state": base["state"],
@@ -2066,11 +2220,50 @@ def transition_chat_state(cur, event_or_state, reason="", ts=None, *, message_id
         "seq": next_seq,
         "message_id": next_mid,
         "history": next_history,
+        "active_tasks": next_tasks,
+        "seen_event_ids": next_seen,
     }
+    event_dict = {
+        "version": CHAT_STATE_VERSION,
+        "seq": next_seq,
+        "event_id": eid,
+        "from": base["state"],
+        "to": target_state,
+        "reason": next_reason,
+        "ts": next_ts,
+        "message_id": next_mid,
+        "task_op": clean_task_op,
+        "task_id": clean_task_id,
+        "task_state": clean_task_state,
+    }
+    return next_snap, event_dict, True
+
+
+def transition_chat_state(
+    cur,
+    event_or_state,
+    reason="",
+    ts=None,
+    *,
+    message_id=None,
+    event_id="",
+    max_history=CHAT_STATE_HISTORY_MAX,
+):
+    """Pure strict state transition returning (snapshot, changed_bool); duplicate event_id is a strict no-op."""
+    nxt, _evt, changed = compute_chat_transition(
+        cur,
+        event_or_state,
+        reason=reason,
+        ts=ts,
+        message_id=message_id,
+        event_id=event_id,
+        max_history=max_history,
+    )
+    return nxt, changed
 
 
 def read_state_snapshot(cfg):
-    """Read state-snapshot.json with safe fallback to clean IDLE snapshot when missing or corrupt."""
+    """Read state-snapshot.json (upgrading v1 cleanly to v2) with safe fallback to IDLE when missing or corrupt."""
     sfile = _state_snapshot_path(cfg)
     if not sfile or not os.path.isfile(sfile):
         return _default_state_snapshot()
@@ -2078,22 +2271,7 @@ def read_state_snapshot(cfg):
         obj = json.loads(open(sfile, "r", encoding="utf-8").read())
         if not isinstance(obj, dict):
             return _default_state_snapshot()
-        raw_state = str(obj.get("state") or "").strip().upper()
-        if raw_state not in CHAT_STATES:
-            return _default_state_snapshot()
-        raw_prev = str(obj.get("prev_state") or "").strip().upper()
-        if raw_prev not in CHAT_STATES:
-            raw_prev = ""
-        return {
-            "version": CHAT_STATE_VERSION,
-            "state": raw_state,
-            "prev_state": raw_prev,
-            "reason": _sanitize_chat_state_reason(obj.get("reason")),
-            "ts": _safe_snapshot_ts(obj.get("ts")),
-            "seq": _safe_snapshot_seq(obj.get("seq")),
-            "message_id": _sanitize_chat_state_message_id(obj.get("message_id")),
-            "history": _normalize_snapshot_history(obj.get("history")),
-        }
+        return _normalize_current_snapshot(obj)
     except Exception:
         return _default_state_snapshot()
 
@@ -2107,17 +2285,397 @@ def _write_state_snapshot_unlocked(cfg, snap):
     return snap
 
 
-def apply_chat_state_transition(cfg, event_or_state, reason="", ts=None, *, message_id=None):
-    """Atomically load, transition, and persist state-snapshot.json (0600) under lock."""
+def _rotate_state_events_unlocked(
+    events_file,
+    keep_lines=STATE_EVENTS_KEEP_LINES,
+    trigger_lines=STATE_EVENTS_ROTATE_LINES,
+    trigger_bytes=STATE_EVENTS_ROTATE_BYTES,
+):
+    """Trim state-events.jsonl to the latest keep_lines when exceeding trigger_lines or trigger_bytes."""
+    result = {"rotated": False, "before_lines": 0, "after_lines": 0, "before_bytes": 0, "after_bytes": 0}
+    if not events_file or not os.path.isfile(events_file):
+        return result
+    try:
+        before_bytes = int(os.stat(events_file).st_size)
+        with open(events_file, "r", encoding="utf-8", errors="replace") as f:
+            raw_lines = [ln for ln in f.read().splitlines() if ln.strip()]
+    except OSError:
+        return result
+    before_lines = len(raw_lines)
+    result["before_lines"] = before_lines
+    result["before_bytes"] = before_bytes
+    result["after_lines"] = before_lines
+    result["after_bytes"] = before_bytes
+    if before_lines <= trigger_lines and before_bytes <= trigger_bytes:
+        return result
+    keep = max(1, int(keep_lines))
+    kept_lines = raw_lines[-keep:]
+    payload = ("\n".join(kept_lines) + "\n").encode("utf-8")
+    atomic_write_private(events_file, payload, mode=0o600)
+    result["rotated"] = True
+    result["after_lines"] = len(kept_lines)
+    result["after_bytes"] = len(payload)
+    return result
+
+
+def rotate_state_events_file(
+    events_file,
+    keep_lines=STATE_EVENTS_KEEP_LINES,
+    trigger_lines=STATE_EVENTS_ROTATE_LINES,
+    trigger_bytes=STATE_EVENTS_ROTATE_BYTES,
+):
+    """Locked rotation helper for state-events.jsonl (0600)."""
+    if not events_file or not os.path.isfile(events_file):
+        return {"rotated": False, "before_lines": 0, "after_lines": 0, "before_bytes": 0, "after_bytes": 0}
+    with _locked_registry(events_file):
+        return _rotate_state_events_unlocked(
+            events_file,
+            keep_lines=keep_lines,
+            trigger_lines=trigger_lines,
+            trigger_bytes=trigger_bytes,
+        )
+
+
+def _append_state_event_unlocked(cfg, event_dict):
+    efile = _state_events_path(cfg)
+    parent = os.path.dirname(os.path.abspath(efile))
+    os.makedirs(parent, mode=0o700, exist_ok=True)
+    safe_evt = {
+        "version": CHAT_STATE_VERSION,
+        "seq": _safe_snapshot_seq(event_dict.get("seq")),
+        "event_id": _sanitize_chat_state_event_id(event_dict.get("event_id")),
+        "from": str(event_dict.get("from") or "").strip().upper(),
+        "to": str(event_dict.get("to") or "").strip().upper(),
+        "reason": _sanitize_chat_state_reason(event_dict.get("reason")),
+        "ts": _safe_snapshot_ts(event_dict.get("ts")),
+        "message_id": _sanitize_chat_state_message_id(event_dict.get("message_id")),
+        "task_op": str(event_dict.get("task_op") or "").strip().lower(),
+        "task_id": _sanitize_chat_state_task_id(event_dict.get("task_id")),
+        "task_state": str(event_dict.get("task_state") or "").strip().upper(),
+    }
+    line = (json.dumps(safe_evt, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+    fd = os.open(efile, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+        os.write(fd, line)
+    finally:
+        os.close(fd)
+    _rotate_state_events_unlocked(efile)
+    return safe_evt
+
+
+def load_state_events(events_file, *, strict=True):
+    """Read state-events.jsonl into a list of dicts; raises ValueError on corrupt lines when strict=True."""
+    if not events_file or not os.path.isfile(events_file):
+        return []
+    events = []
+    with open(events_file, "r", encoding="utf-8") as f:
+        for lineno, raw_line in enumerate(f, start=1):
+            stripped = raw_line.strip()
+            if not stripped:
+                continue
+            try:
+                obj = json.loads(stripped)
+            except json.JSONDecodeError as exc:
+                if strict:
+                    raise ValueError(f"corrupt state event line {lineno}: {exc}") from exc
+                continue
+            if not isinstance(obj, dict):
+                if strict:
+                    raise ValueError(f"invalid state event line {lineno}: expected JSON object")
+                continue
+            events.append(obj)
+    return events
+
+
+def replay_state_events(events, initial_snapshot=None):
+    """Pure deterministic replay rebuilding state snapshot from ordered event dicts (skips duplicate event_id)."""
+    snap = _normalize_current_snapshot(initial_snapshot)
+    for idx, evt in enumerate(events):
+        if not isinstance(evt, dict):
+            raise ValueError(f"invalid event at index {idx}: expected dict")
+        eid = _sanitize_chat_state_event_id(evt.get("event_id"))
+        if eid and eid in snap["seen_event_ids"]:
+            continue
+        evt_from = str(evt.get("from") or "").strip().upper()
+        if evt_from:
+            if evt_from not in CHAT_STATES:
+                raise ValueError(f"invalid event 'from' state at index {idx}: '{evt_from}'")
+            if evt_from != snap["state"]:
+                raise ValueError(
+                    f"replay state mismatch at index {idx}: expected '{snap['state']}', event has '{evt_from}'"
+                )
+        target = evt.get("to")
+        if target is None:
+            raise ValueError(f"missing event 'to' state at index {idx}")
+        task_op = str(evt.get("task_op") or "").strip().lower()
+        task_id = _sanitize_chat_state_task_id(evt.get("task_id")) if task_op else ""
+        task_state = str(evt.get("task_state") or "WORKING").strip().upper() if task_op else ""
+        tasks_override = None
+        if task_op == "start" and task_id:
+            tasks_override = {k: dict(v) for k, v in snap["active_tasks"].items()}
+            tasks_override[task_id] = {
+                "state": task_state if task_state in CHAT_STATES else "WORKING",
+                "reason": _sanitize_chat_state_reason(evt.get("reason")),
+                "ts": _safe_snapshot_ts(evt.get("ts")),
+                "message_id": _sanitize_chat_state_message_id(evt.get("message_id")),
+            }
+        elif task_op == "finish" and task_id:
+            tasks_override = {k: dict(v) for k, v in snap["active_tasks"].items() if k != task_id}
+        snap, _emitted, _changed = compute_chat_transition(
+            snap,
+            target,
+            reason=evt.get("reason", ""),
+            ts=evt.get("ts", 0.0),
+            message_id=evt.get("message_id", ""),
+            event_id=eid,
+            task_op=task_op,
+            task_id=task_id,
+            task_state=task_state,
+            active_tasks_override=tasks_override,
+        )
+    return snap
+
+
+def _emit_transition_hooks(on_transition, emitted):
+    """Invoke transition subscriber callback(s) outside the state lock."""
+    if on_transition is None or not emitted:
+        return
+    hooks = [on_transition] if callable(on_transition) else list(on_transition)
+    for evt, snap in emitted:
+        for hook in hooks:
+            if callable(hook):
+                hook(dict(evt), _copy_state_snapshot(snap))
+
+
+def apply_chat_state_transition(
+    cfg,
+    event_or_state,
+    reason="",
+    ts=None,
+    *,
+    message_id=None,
+    event_id="",
+    on_transition=None,
+):
+    """Atomically load, transition, persist snapshot + event log (0600) under lock, then fire hooks outside lock."""
     sfile = _state_snapshot_path(cfg)
+    emitted = []
     with _locked_registry(sfile):
         cur = read_state_snapshot(cfg)
-        nxt = transition_chat_state(cur, event_or_state, reason=reason, ts=ts, message_id=message_id)
-        return _write_state_snapshot_unlocked(cfg, nxt)
+        nxt, evt, changed = compute_chat_transition(
+            cur,
+            event_or_state,
+            reason=reason,
+            ts=ts,
+            message_id=message_id,
+            event_id=event_id,
+        )
+        if not changed:
+            return cur, False
+        _write_state_snapshot_unlocked(cfg, nxt)
+        _append_state_event_unlocked(cfg, evt)
+        emitted.append((evt, nxt))
+    _emit_transition_hooks(on_transition, emitted)
+    return nxt, True
 
 
-def _sync_snapshot_for_presence_key(cfg, status_key, *, reason="", now=None, message_id=None):
-    """Persist chat state snapshot matching presence key (working|warn|done), settling DONE -> IDLE."""
+def start_chat_task(
+    cfg,
+    task_id,
+    reason="",
+    *,
+    message_id="",
+    event_id=None,
+    now=None,
+    on_transition=None,
+):
+    """Register/update an active task in state-snapshot.json and transition global state monotonically."""
+    tid = _sanitize_chat_state_task_id(task_id)
+    if not tid:
+        raise ValueError("invalid task_id")
+    now_ts = _safe_snapshot_ts(time.time() if now is None else now)
+    eid = _sanitize_chat_state_event_id(event_id)
+    mid = _sanitize_chat_state_message_id(message_id)
+    why = _sanitize_chat_state_reason(reason) or f"task_start:{tid}"
+    sfile = _state_snapshot_path(cfg)
+    emitted = []
+    with _locked_registry(sfile):
+        cur = read_state_snapshot(cfg)
+        if eid and eid in cur["seen_event_ids"]:
+            return cur, False
+        if cur["state"] == "DONE":
+            cur, evt_settle, _ = compute_chat_transition(
+                cur,
+                "IDLE",
+                reason="settled",
+                ts=now_ts,
+                message_id="",
+            )
+            _append_state_event_unlocked(cfg, evt_settle)
+            emitted.append((evt_settle, cur))
+        next_tasks = {k: dict(v) for k, v in cur["active_tasks"].items()}
+        next_tasks[tid] = {
+            "state": "WORKING",
+            "reason": why,
+            "ts": now_ts,
+            "message_id": mid,
+        }
+        target = _derive_global_state_from_tasks(next_tasks) or "WORKING"
+        nxt, evt, _ = compute_chat_transition(
+            cur,
+            target,
+            reason=why,
+            ts=now_ts,
+            message_id=mid if mid else cur["message_id"],
+            event_id=eid,
+            task_op="start",
+            task_id=tid,
+            task_state="WORKING",
+            active_tasks_override=next_tasks,
+        )
+        _write_state_snapshot_unlocked(cfg, nxt)
+        _append_state_event_unlocked(cfg, evt)
+        emitted.append((evt, nxt))
+    _emit_transition_hooks(on_transition, emitted)
+    return nxt, True
+
+
+def finish_chat_task(
+    cfg,
+    task_id,
+    *,
+    outcome="DONE",
+    reason="",
+    event_id=None,
+    now=None,
+    on_transition=None,
+):
+    """Remove a finished task from active_tasks; settle to IDLE only when zero active tasks remain."""
+    tid = _sanitize_chat_state_task_id(task_id)
+    if not tid:
+        raise ValueError("invalid task_id")
+    outcome_state = _resolve_chat_target_state(outcome)
+    now_ts = _safe_snapshot_ts(time.time() if now is None else now)
+    eid = _sanitize_chat_state_event_id(event_id)
+    why = _sanitize_chat_state_reason(reason) or f"task_finish:{tid}:{outcome_state}"
+    sfile = _state_snapshot_path(cfg)
+    emitted = []
+    with _locked_registry(sfile):
+        cur = read_state_snapshot(cfg)
+        if eid and eid in cur["seen_event_ids"]:
+            return cur, False
+        if tid not in cur["active_tasks"]:
+            return cur, False
+        next_tasks = {k: dict(v) for k, v in cur["active_tasks"].items() if k != tid}
+        if next_tasks:
+            if cur["state"] == "DONE":
+                cur, evt_settle, _ = compute_chat_transition(
+                    cur,
+                    "IDLE",
+                    reason="settled",
+                    ts=now_ts,
+                    message_id="",
+                    active_tasks_override=cur["active_tasks"],
+                )
+                _append_state_event_unlocked(cfg, evt_settle)
+                emitted.append((evt_settle, cur))
+            target = _derive_global_state_from_tasks(next_tasks) or "WORKING"
+            nxt, evt, _ = compute_chat_transition(
+                cur,
+                target,
+                reason=why,
+                ts=now_ts,
+                message_id=cur["message_id"],
+                event_id=eid,
+                task_op="finish",
+                task_id=tid,
+                task_state=outcome_state,
+                active_tasks_override=next_tasks,
+            )
+            _write_state_snapshot_unlocked(cfg, nxt)
+            _append_state_event_unlocked(cfg, evt)
+            emitted.append((evt, nxt))
+        else:
+            if outcome_state == "WARN":
+                if cur["state"] == "DONE":
+                    cur, evt_settle, _ = compute_chat_transition(
+                        cur,
+                        "IDLE",
+                        reason="settled",
+                        ts=now_ts,
+                        message_id="",
+                    )
+                    _append_state_event_unlocked(cfg, evt_settle)
+                    emitted.append((evt_settle, cur))
+                nxt, evt, _ = compute_chat_transition(
+                    cur,
+                    "WARN",
+                    reason=why,
+                    ts=now_ts,
+                    message_id=cur["message_id"],
+                    event_id=eid,
+                    task_op="finish",
+                    task_id=tid,
+                    task_state=outcome_state,
+                    active_tasks_override={},
+                )
+                _write_state_snapshot_unlocked(cfg, nxt)
+                _append_state_event_unlocked(cfg, evt)
+                emitted.append((evt, nxt))
+            elif cur["state"] in ("WORKING", "NEED_INPUT", "WARN"):
+                mid_snap, evt1, _ = compute_chat_transition(
+                    cur,
+                    "DONE",
+                    reason=why,
+                    ts=now_ts,
+                    message_id=cur["message_id"],
+                    event_id=eid,
+                    task_op="finish",
+                    task_id=tid,
+                    task_state=outcome_state,
+                    active_tasks_override={},
+                )
+                nxt, evt2, _ = compute_chat_transition(
+                    mid_snap,
+                    "IDLE",
+                    reason="settled",
+                    ts=now_ts,
+                    message_id="",
+                    event_id=_derived_settle_event_id(eid),
+                    active_tasks_override={},
+                )
+                _write_state_snapshot_unlocked(cfg, nxt)
+                _append_state_event_unlocked(cfg, evt1)
+                _append_state_event_unlocked(cfg, evt2)
+                emitted.append((evt1, mid_snap))
+                emitted.append((evt2, nxt))
+            elif cur["state"] in ("RECEIVED", "DONE"):
+                nxt, evt, _ = compute_chat_transition(
+                    cur,
+                    "IDLE",
+                    reason=why,
+                    ts=now_ts,
+                    message_id="",
+                    event_id=eid,
+                    task_op="finish",
+                    task_id=tid,
+                    task_state=outcome_state,
+                    active_tasks_override={},
+                )
+                _write_state_snapshot_unlocked(cfg, nxt)
+                _append_state_event_unlocked(cfg, evt)
+                emitted.append((evt, nxt))
+            else:
+                nxt = _copy_state_snapshot(cur)
+                nxt["active_tasks"] = {}
+                _write_state_snapshot_unlocked(cfg, nxt)
+    _emit_transition_hooks(on_transition, emitted)
+    return nxt, True
+
+
+def _sync_snapshot_for_presence_key(cfg, status_key, *, reason="", now=None, message_id=None, on_transition=None):
+    """Persist chat state snapshot & event log matching presence key (working|warn|done), settling DONE -> IDLE."""
     key = str(status_key or "").strip().lower()
     if key not in PRESENCE_TO_CHAT_STATE:
         allowed = "|".join(PRESENCE_TO_CHAT_STATE.keys())
@@ -2125,26 +2683,47 @@ def _sync_snapshot_for_presence_key(cfg, status_key, *, reason="", now=None, mes
     now_ts = _safe_snapshot_ts(time.time() if now is None else now)
     why = reason or f"presence:{key}"
     sfile = _state_snapshot_path(cfg)
+    emitted = []
     with _locked_registry(sfile):
         cur = read_state_snapshot(cfg)
         cur_state = cur["state"]
         if key == "done":
             if cur_state in ("WORKING", "NEED_INPUT", "WARN"):
                 mid_val = message_id if message_id is not None else cur["message_id"]
-                mid_snap = transition_chat_state(cur, "DONE", reason=why, ts=now_ts, message_id=mid_val)
-                nxt = transition_chat_state(mid_snap, "IDLE", reason="settled", ts=now_ts, message_id="")
-                return _write_state_snapshot_unlocked(cfg, nxt)
-            if cur_state in ("RECEIVED", "DONE"):
-                nxt = transition_chat_state(cur, "IDLE", reason=why, ts=now_ts, message_id="")
-                return _write_state_snapshot_unlocked(cfg, nxt)
-            if not os.path.isfile(sfile):
-                return _write_state_snapshot_unlocked(cfg, cur)
-            return cur
-        target = PRESENCE_TO_CHAT_STATE[key]
-        if cur_state == "DONE":
-            cur = transition_chat_state(cur, "IDLE", reason="settled", ts=now_ts, message_id="")
-        nxt = transition_chat_state(cur, target, reason=why, ts=now_ts, message_id=message_id)
-        return _write_state_snapshot_unlocked(cfg, nxt)
+                mid_snap, evt1, _ = compute_chat_transition(
+                    cur, "DONE", reason=why, ts=now_ts, message_id=mid_val
+                )
+                nxt, evt2, _ = compute_chat_transition(
+                    mid_snap, "IDLE", reason="settled", ts=now_ts, message_id=""
+                )
+                _write_state_snapshot_unlocked(cfg, nxt)
+                _append_state_event_unlocked(cfg, evt1)
+                _append_state_event_unlocked(cfg, evt2)
+                emitted.append((evt1, mid_snap))
+                emitted.append((evt2, nxt))
+            elif cur_state in ("RECEIVED", "DONE"):
+                nxt, evt, _ = compute_chat_transition(cur, "IDLE", reason=why, ts=now_ts, message_id="")
+                _write_state_snapshot_unlocked(cfg, nxt)
+                _append_state_event_unlocked(cfg, evt)
+                emitted.append((evt, nxt))
+            else:
+                if not os.path.isfile(sfile):
+                    _write_state_snapshot_unlocked(cfg, cur)
+                return cur
+        else:
+            target = PRESENCE_TO_CHAT_STATE[key]
+            if cur_state == "DONE":
+                cur, evt_settle, _ = compute_chat_transition(
+                    cur, "IDLE", reason="settled", ts=now_ts, message_id=""
+                )
+                _append_state_event_unlocked(cfg, evt_settle)
+                emitted.append((evt_settle, cur))
+            nxt, evt, _ = compute_chat_transition(cur, target, reason=why, ts=now_ts, message_id=message_id)
+            _write_state_snapshot_unlocked(cfg, nxt)
+            _append_state_event_unlocked(cfg, evt)
+            emitted.append((evt, nxt))
+    _emit_transition_hooks(on_transition, emitted)
+    return nxt
 
 
 def _presence_file_stat_key(cfg):
@@ -2248,11 +2827,42 @@ def sync_presence_if_changed(cfg, ws, last_sig=None):
 
 
 def settle_state_on_send(cfg, *, now=None):
-    """Auto-settle WORKING or RECEIVED state back to IDLE after outbound send; preserve WARN/NEED_INPUT."""
-    snap = read_state_snapshot(cfg)
-    if snap["state"] not in ("WORKING", "RECEIVED"):
-        return False
-    write_presence_state(cfg, "done", now=now)
+    """Auto-settle WORKING or RECEIVED state back to IDLE after outbound send; preserve WARN/NEED_INPUT and active_tasks."""
+    sfile = _state_snapshot_path(cfg)
+    now_ts = _safe_snapshot_ts(time.time() if now is None else now)
+    with _locked_registry(sfile):
+        snap = read_state_snapshot(cfg)
+        if snap.get("active_tasks"):
+            return False
+        if snap["state"] not in ("WORKING", "RECEIVED"):
+            return False
+        if snap["state"] == "WORKING":
+            mid_snap, evt1, _ = compute_chat_transition(
+                snap, "DONE", reason="presence:done", ts=now_ts, message_id=snap["message_id"]
+            )
+            nxt, evt2, _ = compute_chat_transition(
+                mid_snap, "IDLE", reason="settled", ts=now_ts, message_id=""
+            )
+            _write_state_snapshot_unlocked(cfg, nxt)
+            _append_state_event_unlocked(cfg, evt1)
+            _append_state_event_unlocked(cfg, evt2)
+        else:
+            nxt, evt1, _ = compute_chat_transition(
+                snap, "IDLE", reason="presence:done", ts=now_ts, message_id=""
+            )
+            _write_state_snapshot_unlocked(cfg, nxt)
+            _append_state_event_unlocked(cfg, evt1)
+    discord_status, text = PRESENCE_STATUS_MAP["done"]
+    atomic_write_private(
+        _presence_path(cfg),
+        (json.dumps({
+            "state": "done",
+            "discord_status": discord_status,
+            "text": text,
+            "ts": round(now_ts, 3),
+        }, ensure_ascii=False) + "\n").encode("utf-8"),
+        mode=0o600,
+    )
     return True
 
 
@@ -7652,8 +8262,11 @@ def cmd_state(args, cfg):
         prev_s = snap["prev_state"] or "-"
         mid_s = snap["message_id"] or "-"
         why_s = snap["reason"] or "-"
+        active_tasks = snap.get("active_tasks") or {}
+        active_ids = sorted(active_tasks.keys())
+        tasks_s = f"{len(active_ids)} [{','.join(active_ids)}]" if active_ids else "0"
         print(
-            f"state={snap['state']} prev={prev_s} seq={snap['seq']} "
+            f"state={snap['state']} prev={prev_s} seq={snap['seq']} active_tasks={tasks_s} "
             f"msg={mid_s} ts={snap['ts']} reason={why_s}"
         )
         for ent in snap["history"][-8:]:
@@ -11099,42 +11712,44 @@ def cmd_selftest():
             "pending_seen_file": os.path.join(sm_dir, "pending-seen.json"),
             "presence_file": os.path.join(sm_dir, "presence.json"),
             "state_snapshot_file": os.path.join(sm_dir, "state-snapshot.json"),
+            "state_events_file": os.path.join(sm_dir, "state-events.jsonl"),
         })
         # Missing snapshot falls back safely to clean IDLE
         sm0 = read_state_snapshot(sm_cfg)
         assert sm0["version"] == CHAT_STATE_VERSION and sm0["state"] == "IDLE"
         assert sm0["prev_state"] == "" and sm0["seq"] == 0 and sm0["history"] == []
+        assert sm0["active_tasks"] == {} and sm0["seen_event_ids"] == []
 
         # Positive: pure transitions IDLE -> RECEIVED -> WORKING -> DONE -> IDLE (without mutating input)
-        s1 = transition_chat_state(sm0, "RECEIVED", reason="inbound", ts=100.0, message_id="42001")
-        assert sm0["state"] == "IDLE" and sm0["seq"] == 0 and sm0["history"] == []
+        s1, c1 = transition_chat_state(sm0, "RECEIVED", reason="inbound", ts=100.0, message_id="42001")
+        assert c1 is True and sm0["state"] == "IDLE" and sm0["seq"] == 0 and sm0["history"] == []
         assert s1["state"] == "RECEIVED" and s1["prev_state"] == "IDLE" and s1["seq"] == 1 and s1["message_id"] == "42001"
-        s2 = transition_chat_state(s1, "WORKING", reason="dispatch", ts=101.0)
+        s2, _ = transition_chat_state(s1, "WORKING", reason="dispatch", ts=101.0)
         assert s2["state"] == "WORKING" and s2["prev_state"] == "RECEIVED" and s2["seq"] == 2 and s2["message_id"] == "42001"
-        s3 = transition_chat_state(s2, "DONE", reason="replied", ts=102.0)
+        s3, _ = transition_chat_state(s2, "DONE", reason="replied", ts=102.0)
         assert s3["state"] == "DONE" and s3["prev_state"] == "WORKING" and s3["seq"] == 3 and s3["message_id"] == "42001"
-        s4 = transition_chat_state(s3, "IDLE", reason="settled", ts=103.0)
+        s4, _ = transition_chat_state(s3, "IDLE", reason="settled", ts=103.0)
         assert s4["state"] == "IDLE" and s4["prev_state"] == "DONE" and s4["seq"] == 4 and s4["message_id"] == ""
         assert [h["to"] for h in s4["history"]] == ["RECEIVED", "WORKING", "DONE", "IDLE"]
         # Positive: DONE -> RECEIVED directly allowed
-        s4r = transition_chat_state(s3, "received", reason="followup", ts=104.0, message_id="42002")
+        s4r, _ = transition_chat_state(s3, "received", reason="followup", ts=104.0, message_id="42002")
         assert s4r["state"] == "RECEIVED" and s4r["seq"] == 4 and s4r["message_id"] == "42002"
         # Positive: WORKING -> WARN -> WORKING and WORKING -> NEED_INPUT -> WORKING
-        sw1 = transition_chat_state(s2, "warn", reason="rate_limit", ts=105.0)
+        sw1, _ = transition_chat_state(s2, "warn", reason="rate_limit", ts=105.0)
         assert sw1["state"] == "WARN" and sw1["prev_state"] == "WORKING"
-        sw2 = transition_chat_state(sw1, "resume", reason="retried", ts=106.0)
+        sw2, _ = transition_chat_state(sw1, "resume", reason="retried", ts=106.0)
         assert sw2["state"] == "WORKING" and sw2["prev_state"] == "WARN"
-        sn1 = transition_chat_state(sw2, "blocked", reason="await_owner", ts=107.0)
+        sn1, _ = transition_chat_state(sw2, "blocked", reason="await_owner", ts=107.0)
         assert sn1["state"] == "NEED_INPUT" and sn1["prev_state"] == "WORKING"
-        sn2 = transition_chat_state(sn1, "start", reason="owner_replied", ts=108.0)
+        sn2, _ = transition_chat_state(sn1, "start", reason="owner_replied", ts=108.0)
         assert sn2["state"] == "WORKING" and sn2["prev_state"] == "NEED_INPUT"
 
         # Positive: bounded history ring buffer cap + monotonic seq
-        s_ring = transition_chat_state(None, "WORKING", reason="ring-0", ts=200.0)
+        s_ring, _ = transition_chat_state(None, "WORKING", reason="ring-0", ts=200.0)
         total_steps = CHAT_STATE_HISTORY_MAX + 9
         for i_step in range(1, total_steps):
             nxt_st = "WARN" if (i_step % 2 == 1) else "WORKING"
-            s_ring = transition_chat_state(s_ring, nxt_st, reason=f"ring-{i_step}", ts=200.0 + i_step)
+            s_ring, _ = transition_chat_state(s_ring, nxt_st, reason=f"ring-{i_step}", ts=200.0 + i_step)
         assert s_ring["seq"] == total_steps
         assert len(s_ring["history"]) == CHAT_STATE_HISTORY_MAX
         assert s_ring["history"][0]["seq"] == total_steps - CHAT_STATE_HISTORY_MAX + 1
@@ -11233,13 +11848,14 @@ def cmd_selftest():
         fake_sm_sec = "SM_SECRET_TOKEN_XYZ_9876543210"
         register_secret(fake_sm_sec)
         atomic_write_private(sm_cfg["state_snapshot_file"], b"{reset", mode=0o600)
-        sec_snap = apply_chat_state_transition(
+        sec_snap, sec_changed = apply_chat_state_transition(
             sm_cfg,
             "WORKING",
             reason=f"err token={fake_sm_sec}",
             ts=500.0,
             message_id=fake_sm_sec,
         )
+        assert sec_changed is True
         raw_sm_file = open(sm_cfg["state_snapshot_file"], encoding="utf-8").read()
         out_sec = io.StringIO()
         with contextlib.redirect_stdout(out_sec):
@@ -11454,6 +12070,175 @@ def cmd_selftest():
         wd_fired3, wd_snap3 = check_stale_working_state(as_cfg, now=base_ts + 10000.0)
         assert wd_fired3 is False and wd_snap3["state"] == "WARN"
 
+        # 37. FSM v2: concurrent per-task tracking, event_id idempotency, JSONL event log/replay & hooks
+        v2_dir = os.path.join(td, "fsm-v2")
+        os.makedirs(v2_dir, mode=0o700, exist_ok=True)
+        v2_cfg = {
+            "data_dir": v2_dir,
+            "presence_file": os.path.join(v2_dir, "presence.json"),
+            "state_snapshot_file": os.path.join(v2_dir, "state-snapshot.json"),
+            "state_events_file": os.path.join(v2_dir, "state-events.jsonl"),
+        }
+        v2_hook_events = []
+        v2_lock_probe = []
+        def _v2_subscriber(evt, snap):
+            # Must run outside lock: persisted snapshot already matches seq and lock is acquirable.
+            disk_snap = read_state_snapshot(v2_cfg)
+            v2_lock_probe.append(disk_snap["seq"] >= snap["seq"])
+            v2_hook_events.append((evt["event_id"], evt["from"], evt["to"], evt["task_op"], evt["task_id"]))
+
+        # Positive: 2 concurrent tasks t1, t2; finishing t1 keeps WORKING; settle_state_on_send is no-op
+        ts_v2 = 3_000_000.0
+        st1, ch1 = start_chat_task(v2_cfg, "t1", reason="task one", message_id="9001", event_id="evt-t1-start", now=ts_v2, on_transition=_v2_subscriber)
+        assert ch1 is True and st1["state"] == "WORKING" and set(st1["active_tasks"].keys()) == {"t1"}
+        st2, ch2 = start_chat_task(v2_cfg, "t2", reason="task two", message_id="9002", event_id="evt-t2-start", now=ts_v2 + 1.0, on_transition=_v2_subscriber)
+        assert ch2 is True and st2["state"] == "WORKING" and set(st2["active_tasks"].keys()) == {"t1", "t2"}
+        # CLI displays active_tasks count/list
+        out_v2_txt = io.StringIO()
+        with contextlib.redirect_stdout(out_v2_txt):
+            assert cmd_state([], v2_cfg) == 0
+        assert "active_tasks=2 [t1,t2]" in out_v2_txt.getvalue()
+        out_v2_json = io.StringIO()
+        with contextlib.redirect_stdout(out_v2_json):
+            assert cmd_state(["--json"], v2_cfg) == 0
+        assert sorted(json.loads(out_v2_json.getvalue())["active_tasks"].keys()) == ["t1", "t2"]
+
+        # Positive: idempotent replay of evt-t1-start is a strict no-op (no seq bump, no log line, 0 hook fires)
+        pre_dup_seq = read_state_snapshot(v2_cfg)["seq"]
+        pre_dup_lines = len(load_state_events(v2_cfg["state_events_file"]))
+        pre_dup_hooks = len(v2_hook_events)
+        st_dup, ch_dup = start_chat_task(v2_cfg, "t1", reason="dup", message_id="9001", event_id="evt-t1-start", now=ts_v2 + 2.0, on_transition=_v2_subscriber)
+        assert ch_dup is False and st_dup["seq"] == pre_dup_seq
+        assert len(load_state_events(v2_cfg["state_events_file"])) == pre_dup_lines
+        assert len(v2_hook_events) == pre_dup_hooks
+
+        # Positive: finishing t1 keeps global state WORKING because t2 is still active
+        sf1, chf1 = finish_chat_task(v2_cfg, "t1", outcome="DONE", reason="t1 done", event_id="evt-t1-fin", now=ts_v2 + 3.0, on_transition=_v2_subscriber)
+        assert chf1 is True and sf1["state"] == "WORKING" and list(sf1["active_tasks"].keys()) == ["t2"]
+        # Positive: settle_state_on_send does NOT clobber active task t2
+        assert settle_state_on_send(v2_cfg, now=ts_v2 + 4.0) is False
+        assert read_state_snapshot(v2_cfg)["state"] == "WORKING"
+        assert list(read_state_snapshot(v2_cfg)["active_tasks"].keys()) == ["t2"]
+        # Positive: finishing t2 settles cleanly to IDLE (DONE -> IDLE)
+        sf2, chf2 = finish_chat_task(v2_cfg, "t2", outcome="DONE", reason="t2 done", event_id="evt-t2-fin", now=ts_v2 + 5.0, on_transition=_v2_subscriber)
+        assert chf2 is True and sf2["state"] == "IDLE" and sf2["prev_state"] == "DONE" and sf2["active_tasks"] == {}
+        # Positive: idempotent replay of evt-t2-fin after settling is a strict no-op
+        sf2_dup, chf2_dup = finish_chat_task(v2_cfg, "t2", outcome="DONE", reason="dup", event_id="evt-t2-fin", now=ts_v2 + 6.0, on_transition=_v2_subscriber)
+        assert chf2_dup is False and sf2_dup["seq"] == sf2["seq"]
+
+        # Positive: event log permissions 0600, deterministic replay matches snapshot state/seq/tasks/seen
+        assert (os.stat(v2_cfg["state_events_file"]).st_mode & 0o777) == 0o600
+        v2_events = load_state_events(v2_cfg["state_events_file"], strict=True)
+        assert len(v2_events) == sf2["seq"]
+        replayed = replay_state_events(v2_events)
+        assert replayed["state"] == sf2["state"]
+        assert replayed["prev_state"] == sf2["prev_state"]
+        assert replayed["seq"] == sf2["seq"]
+        assert replayed["active_tasks"] == sf2["active_tasks"]
+        assert replayed["seen_event_ids"] == sf2["seen_event_ids"]
+        # Positive: duplicate event inside replay iterable is skipped cleanly
+        replayed_dup = replay_state_events(v2_events + [v2_events[0]])
+        assert replayed_dup["seq"] == sf2["seq"] and replayed_dup["state"] == sf2["state"]
+        # Positive: subscriber fired exactly once per accepted transition (0 on duplicates)
+        assert len(v2_hook_events) == sf2["seq"]
+        assert all(v2_lock_probe)
+
+        # Positive: pure transition_chat_state duplicate event_id is strict no-op
+        p0, pch0 = transition_chat_state(None, "WORKING", reason="p0", ts=10.0, event_id="pure-1")
+        assert pch0 is True and p0["seq"] == 1 and "pure-1" in p0["seen_event_ids"]
+        p1, pch1 = transition_chat_state(p0, "DONE", reason="dup", ts=11.0, event_id="pure-1")
+        assert pch1 is False and p1["seq"] == 1 and p1["state"] == "WORKING"
+
+        # Positive: apply_chat_state_transition duplicate event_id is strict no-op (no log append, no hook)
+        a_hooks = []
+        as1, ach1 = apply_chat_state_transition(v2_cfg, "WORKING", reason="manual", ts=ts_v2 + 10.0, event_id="evt-apply-1", on_transition=lambda e, s: a_hooks.append(e["seq"]))
+        assert ach1 is True and len(a_hooks) == 1
+        ev_count_before = len(load_state_events(v2_cfg["state_events_file"]))
+        as2, ach2 = apply_chat_state_transition(v2_cfg, "DONE", reason="dup", ts=ts_v2 + 11.0, event_id="evt-apply-1", on_transition=lambda e, s: a_hooks.append(e["seq"]))
+        assert ach2 is False and as2["seq"] == as1["seq"] and len(a_hooks) == 1
+        assert len(load_state_events(v2_cfg["state_events_file"])) == ev_count_before
+
+        # Negative: v1 snapshot upgrades cleanly to v2 with empty active_tasks & seen_event_ids
+        v1_snap_path = os.path.join(v2_dir, "v1-snapshot.json")
+        atomic_write_private(
+            v1_snap_path,
+            json.dumps({
+                "version": 1,
+                "state": "WORKING",
+                "prev_state": "IDLE",
+                "reason": "legacy",
+                "ts": 123.0,
+                "seq": 4,
+                "message_id": "77",
+                "history": [{"seq": 4, "from": "IDLE", "to": "WORKING", "reason": "legacy", "ts": 123.0, "message_id": "77"}],
+            }).encode("utf-8"),
+            mode=0o600,
+        )
+        v1_up = read_state_snapshot({"data_dir": v2_dir, "state_snapshot_file": v1_snap_path})
+        assert v1_up["version"] == 2 and v1_up["state"] == "WORKING" and v1_up["seq"] == 4
+        assert v1_up["active_tasks"] == {} and v1_up["seen_event_ids"] == []
+
+        # Negative: corrupt JSONL line & invalid transition in replay raise ValueError
+        corrupt_log = os.path.join(v2_dir, "corrupt.jsonl")
+        atomic_write_private(corrupt_log, b'{"to":"WORKING"}\n{not-json\n', mode=0o600)
+        try:
+            load_state_events(corrupt_log, strict=True)
+            raise AssertionError("expected ValueError on corrupt JSONL line")
+        except ValueError:
+            pass
+        for bad_evts in (
+            [{"from": "IDLE", "to": "DONE", "seq": 1, "ts": 1.0}],
+            [{"from": "WORKING", "to": "IDLE", "seq": 1, "ts": 1.0}],
+            ["not-a-dict"],
+            [{}],
+        ):
+            try:
+                replay_state_events(bad_evts)
+                raise AssertionError(f"expected ValueError for {bad_evts!r}")
+            except ValueError:
+                pass
+
+        # Negative: secret in reason is redacted in BOTH state-snapshot.json and state-events.jsonl
+        fake_v2_sec = "FSMV2_SECRET_TOKEN_ZZZ_55667788"
+        register_secret(fake_v2_sec)
+        apply_chat_state_transition(
+            v2_cfg,
+            "WARN",
+            reason=f"boom token={fake_v2_sec}",
+            ts=ts_v2 + 20.0,
+            message_id=fake_v2_sec,
+            event_id=f"ev-{fake_v2_sec}",
+        )
+        assert fake_v2_sec not in open(v2_cfg["state_snapshot_file"], encoding="utf-8").read()
+        assert fake_v2_sec not in open(v2_cfg["state_events_file"], encoding="utf-8").read()
+
+        # Positive + Negative: state-events.jsonl rotation (<=cap untouched, >2000 lines compacted to 1000, 0600)
+        rot_ev_small = os.path.join(v2_dir, "ev-small.jsonl")
+        with open(rot_ev_small, "w", encoding="utf-8") as ef:
+            for i in range(10):
+                ef.write(json.dumps({"seq": i + 1, "from": "IDLE", "to": "WORKING"}) + "\n")
+        assert rotate_state_events_file(rot_ev_small)["rotated"] is False
+        rot_ev_big = os.path.join(v2_dir, "ev-big.jsonl")
+        with open(rot_ev_big, "w", encoding="utf-8") as ef:
+            for i in range(2050):
+                ef.write(json.dumps({"seq": i + 1, "from": "WORKING", "to": "WARN"}) + "\n")
+        r_ev = rotate_state_events_file(rot_ev_big)
+        assert r_ev["rotated"] is True and r_ev["before_lines"] == 2050 and r_ev["after_lines"] == STATE_EVENTS_KEEP_LINES
+        assert (os.stat(rot_ev_big).st_mode & 0o777) == 0o600
+        assert json.loads(open(rot_ev_big, encoding="utf-8").read().splitlines()[0])["seq"] == 1051
+
+        # Positive: bounded caps on active_tasks (32) and seen_event_ids (128)
+        cap_snap = None
+        for i in range(CHAT_STATE_SEEN_EVENT_IDS_MAX + 15):
+            st_c = "WORKING" if i % 2 == 0 else "WARN"
+            cap_snap, _ = transition_chat_state(cap_snap, st_c, reason=f"c-{i}", ts=1000.0 + i, event_id=f"cap-{i}")
+        assert len(cap_snap["seen_event_ids"]) == CHAT_STATE_SEEN_EVENT_IDS_MAX
+        assert cap_snap["seen_event_ids"][-1] == f"cap-{CHAT_STATE_SEEN_EVENT_IDS_MAX + 14}"
+        many_tasks = {f"tk-{i:02d}": {"state": "WORKING", "reason": "r", "ts": float(i), "message_id": ""} for i in range(CHAT_STATE_ACTIVE_TASKS_MAX + 8)}
+        norm_tasks = _normalize_active_tasks(many_tasks)
+        assert len(norm_tasks) == CHAT_STATE_ACTIVE_TASKS_MAX
+        assert "tk-00" not in norm_tasks and f"tk-{CHAT_STATE_ACTIVE_TASKS_MAX + 7:02d}" in norm_tasks
+
     print(json.dumps({
         "ok": True,
         "selftest": "PASS",
@@ -11494,6 +12279,7 @@ def cmd_selftest():
             "chat_state_machine_atomic_snapshot_and_cli",
             "channel_topic_sync_and_rate_limit_guard",
             "anti_stuck_send_settle_and_working_watchdog",
+            "fsm_v2_tasks_idempotency_event_log_replay",
         ],
     }, ensure_ascii=False))
     return 0
