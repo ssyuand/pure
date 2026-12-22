@@ -215,6 +215,30 @@ cargo build --release                           # 1.3 MB zero-crate binary
 
 ---
 
+## Observability (`o11y`)
+
+Every state transition, gateway tick, and operator action is observable locally with zero external monitoring stack (no Prometheus, Grafana, or Loki) and zero LLM tokens:
+
+| Pillar | Mechanism | What It Exposes |
+|---|---|---|
+| **Logs** | Append-only redacted `state-events.jsonl` (`0600`, auto-rotated keeping **1000** lines once hitting **2000** lines or **512 KiB**), `journalctl --user -u chief-discord.service`, pure `replay_state_events()` | Bounded, secret-redacted audit trail of every FSM transition; deterministic replay rebuilds state from scratch for post-mortems and recovery. |
+| **Metrics & Health** | Atomic redacted `health.json` (`0600`), `HeartbeatTracker` (missed `OP 11` ACK count, zombie declared after **2** missed ACKs), `state-snapshot.json` (`seq#`, `active_tasks`, `seen_event_ids`), `pure-discord state [--json\|--mermaid]` / `verify` / `reconcile`, `tmux-hub --doctor --check` | Zero-LLM liveness, gateway health, drift detection, and alignment audits; every persisted file enforces `0600` permissions and redacts tokens/keys before write. |
+| **Traces / Correlation & Live Status** | `event_id` + `message_id` + monotonic `seq#` correlation across every transition, `#chief` Channel Topic (`seq#`, CST `HH:MM`, `PREV->STATE`, cooldown-throttled), Bot Presence (`OP 2 Identify` + `OP 3` `Watching`), and 3-stage message reactions (`💭` → `⚙️`/`⚠️` → `👌`) | End-to-end correlation from incoming Discord message through FSM transitions to outbound status surfaces, visible in real time on desktop or mobile. |
+
+```bash
+# Inspect live state, FSM invariants, and drift
+./target/release/pure-discord state --json      # snapshot + seq# + active_tasks
+./target/release/pure-discord state --mermaid   # live state graph
+./target/release/pure-discord verify            # exhaustive FSM model check
+./target/release/pure-discord reconcile         # Observe -> Diff -> Act presence heal
+
+# Logs & host-level health
+journalctl --user -u chief-discord.service -n 50 --no-pager
+~/.config/debian/tmux-hub --doctor --check      # SUMMARY ... fail=0
+```
+
+---
+
 ## Repository Layout
 
 ```text

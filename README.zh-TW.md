@@ -213,6 +213,30 @@ cargo build --release                           # 1.3 MB zero-crate binary
 
 ---
 
+## 可觀測性（Observability / `o11y`）
+
+每次狀態轉換、Gateway 心跳與維運操作皆可在本地直接觀測，無須外掛監控平台（零 Prometheus／Grafana／Loki）且零 LLM Token 成本：
+
+| 支柱 | 機制 | 提供什麼 |
+|---|---|---|
+| **日誌（Logs）** | Append-only 且自動遮蔽機密的 `state-events.jsonl`（`0600`，達 **2000** 行或 **512 KiB** 時自動輪替保留最新 **1000** 行）、`journalctl --user -u chief-discord.service`、純函式 `replay_state_events()` | 具容量上限與機密遮蔽的 FSM 轉移稽核紀錄；可從頭確定性重放重建狀態，用於事故回溯與災難復原。 |
+| **指標與健康（Metrics & Health）** | 原子寫入且自動遮蔽機密的 `health.json`（`0600`）、`HeartbeatTracker`（追蹤漏接 `OP 11` ACK 次數，連續 **2** 次即判定殭屍連線）、`state-snapshot.json`（`seq#`、`active_tasks`、`seen_event_ids`）、`pure-discord state [--json\|--mermaid]` / `verify` / `reconcile`、`tmux-hub --doctor --check` | 零 LLM 的存活度、Gateway 健康、飄移偵測與環境對齊稽核；所有持久化檔案皆強制 `0600` 權限並在寫入前遮蔽 Token／金鑰。 |
+| **追蹤關聯與即時狀態（Traces / Correlation & Live Status）** | 跨轉移的 `event_id` + `message_id` + 單調遞增 `seq#` 關聯、`#chief` 頻道主題（`seq#`、CST `HH:MM`、`PREV->STATE`，具冷卻節流）、Bot Presence（`OP 2 Identify` + `OP 3` `Watching`），以及三階段訊息反應（`💭` → `⚙️`/`⚠️` → `👌`） | 從進線 Discord 訊息、FSM 狀態轉換到對外狀態呈現的端到端關聯追蹤，在桌面或手機上皆可即時掌握。 |
+
+```bash
+# 檢視即時狀態、FSM 不變式與飄移修復
+./target/release/pure-discord state --json      # 快照 + seq# + active_tasks
+./target/release/pure-discord state --mermaid   # 狀態機圖表
+./target/release/pure-discord verify            # 窮舉 FSM 模型檢查
+./target/release/pure-discord reconcile         # Observe -> Diff -> Act 修復 presence
+
+# 日誌與主機級健康稽核
+journalctl --user -u chief-discord.service -n 50 --no-pager
+~/.config/debian/tmux-hub --doctor --check      # SUMMARY ... fail=0
+```
+
+---
+
 ## 倉庫目錄結構
 
 ```text
