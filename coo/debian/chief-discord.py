@@ -111,10 +111,10 @@ MEDIA_RETENTION_DAYS = 14
 INBOX_ROTATE_BYTES = 1 * 1024 * 1024
 MAINTENANCE_INTERVAL_S = 3600.0
 BANG_COMMANDS = ("!ping", "!health", "!tabs", "!debug", "!usage")
-SEEN_EMOJI_TEXT = "💭"
+SEEN_EMOJI_TEXT = "👌"
 SEEN_EMOJI_IMAGE = "🖼️"
 SEEN_EMOJI_AUDIO = "🎧"
-SEEN_EMOJI_ENC = "%F0%9F%92%AD"  # 💭
+SEEN_EMOJI_ENC = "%F0%9F%91%8C"  # 👌
 CUSTOM_EMOJI_TOKEN_RE = re.compile(r"^(?:<a?:)?([A-Za-z0-9_]+):(\d+)>?$")
 REACTION_MOODS = {
     "ack": ("🫡", "👀", "🤝", "👌", "👍"),
@@ -1769,7 +1769,7 @@ def _reaction_http_with_retry(
 
 
 def select_seen_emoji(record):
-    """Pick context-matched instant read-receipt emoji: 🎧 for audio/voice, 🖼️ for image, 💭 for text."""
+    """Pick context-matched instant read-receipt emoji: 🎧 for audio/voice, 🖼️ for image, 👌 for text."""
     rec = record if isinstance(record, dict) else {}
     if rec.get("audio"):
         return SEEN_EMOJI_AUDIO
@@ -1972,7 +1972,7 @@ def read_typing_stop_signal(cfg):
 
 
 def signal_reply_cleanup(cfg, request_fn=None, now_mono=None, sleep_fn=None):
-    """Stop active typing keepalive and clear any pending 💭 read receipt."""
+    """Stop active typing keepalive and clear any pending 👌 read receipt."""
     write_typing_stop_signal(cfg, now_mono=now_mono)
     return clear_pending_seen(cfg, request_fn=request_fn, sleep_fn=sleep_fn)
 
@@ -5494,7 +5494,7 @@ def process_gateway_message(
         )
         return {"action": "bang_command", "command": bang_cmd, "result": bres, "record": record}
 
-    # Instant context-matched read receipt (🎧 audio, 🖼️ image, 💭 text) + continuous typing keepalive
+    # Instant context-matched read receipt (🎧 audio, 🖼️ image, 👌 text) + continuous typing keepalive
     seen_emoji = select_seen_emoji(record)
     if seen_fn is not None:
         try:
@@ -6892,7 +6892,7 @@ def cmd_panel(args, cfg):
 
 
 def cmd_typing_stop(args, cfg):
-    """Stop active typing keepalive and clear any pending 💭 read receipt (e.g. intentional silence)."""
+    """Stop active typing keepalive and clear any pending 👌 read receipt (e.g. intentional silence)."""
     ensure_data_dirs(cfg)
     cleared = signal_reply_cleanup(cfg)
     print(json.dumps({"ok": True, "typing_stopped": True, "cleared_seen": cleared}, ensure_ascii=False))
@@ -6900,7 +6900,7 @@ def cmd_typing_stop(args, cfg):
 
 
 def cmd_react(args, cfg, *, request_fn=None, sleep_fn=None):
-    """React to a #chief message with one or more emojis/moods, stop typing keepalive, and clear pending 💭 receipt."""
+    """React to a #chief message with one or more emojis/moods, stop typing keepalive, and clear pending 👌 receipt."""
     if len(args) < 2:
         print("Error: react requires <message_id> <e1> [e2 ...]", file=sys.stderr)
         return 1
@@ -8037,7 +8037,7 @@ def cmd_selftest():
         h_lag = evaluate_health(cfg, now_ts=lag_now, service_state="active", check_pid=True)
         assert h_lag["ok"] is False and h_lag["reasons"] and all("unread inbox lag" in r for r in h_lag["reasons"]), h_lag
 
-        # 15. Live Presence: Instant 💭 read receipt + auto-clear + continuous typing keepalive (positive + negative)
+        # 15. Live Presence: Instant 👌 read receipt + auto-clear + continuous typing keepalive (positive + negative)
         if os.path.exists(cfg["pending_seen_file"]):
             os.unlink(cfg["pending_seen_file"])
         seen_ops = []
@@ -8045,7 +8045,7 @@ def cmd_selftest():
             seen_ops.append((method, url))
             return True
 
-        # Positive: human message triggers 💭 PUT + continuous typing keepalive ticks; stop signal clears 💭 & halts keepalive
+        # Positive: human message triggers 👌 PUT + continuous typing keepalive ticks; stop signal clears 👌 & halts keepalive
         ka_ticks = []
         ka = TypingKeepalive(interval_s=0.05, max_secs=2.0, initial_delay_s=0.0, typing_fn=lambda c: ka_ticks.append(time.monotonic()))
         r_pres = process_gateway_message({
@@ -8058,15 +8058,15 @@ def cmd_selftest():
             seen_fn=lambda c, mid: trigger_seen_receipt(c, mid, background=False, request_fn=mock_seen_req),
             typing_keepalive=ka)
         assert r_pres["action"] == "enqueued_inbox"
-        assert len(seen_ops) == 1 and seen_ops[0][0] == "PUT" and "/3001/reactions/%F0%9F%92%AD/@me" in seen_ops[0][1], seen_ops
+        assert len(seen_ops) == 1 and seen_ops[0][0] == "PUT" and "/3001/reactions/%F0%9F%91%8C/@me" in seen_ops[0][1], seen_ops
         assert os.path.isfile(cfg["pending_seen_file"])
         time.sleep(0.16)
         assert len(ka_ticks) >= 2 and ka.active, f"Expected >=2 keepalive typing ticks, got {len(ka_ticks)}"
 
-        # Stop signal / reply cleanup clears 💭 via DELETE and halts keepalive cleanly
+        # Stop signal / reply cleanup clears 👌 via DELETE and halts keepalive cleanly
         cleared_n = signal_reply_cleanup(cfg, request_fn=mock_seen_req)
         assert cleared_n == 1, cleared_n
-        assert len(seen_ops) == 2 and seen_ops[1][0] == "DELETE" and "/3001/reactions/%F0%9F%92%AD/@me" in seen_ops[1][1], seen_ops
+        assert len(seen_ops) == 2 and seen_ops[1][0] == "DELETE" and "/3001/reactions/%F0%9F%91%8C/@me" in seen_ops[1][1], seen_ops
         assert not os.path.exists(cfg["pending_seen_file"])
         time.sleep(0.08)
         assert not ka.active, "Keepalive must stop immediately after typing-stop.ts signal"
@@ -8098,7 +8098,7 @@ def cmd_selftest():
         assert r_403["action"] == "enqueued_inbox" and len(t_403_calls) == 1
         clear_pending_seen(cfg, request_fn=mock_403)
 
-        # Negative 3: Bang command (!ping) and bot messages NEVER trigger 💭 or typing keepalive
+        # Negative 3: Bang command (!ping) and bot messages NEVER trigger 👌 or typing keepalive
         neg_seen = []
         neg_ka_ticks = []
         neg_ka = TypingKeepalive(interval_s=0.05, max_secs=0.5, initial_delay_s=0.0, typing_fn=lambda c: neg_ka_ticks.append(1))
@@ -9146,7 +9146,7 @@ def cmd_selftest():
         time.sleep(0.20)
         assert len(sig_early_ticks) == 0 and not sig_early_ka.active, sig_early_ticks
 
-        # Negative 25d: quiet wrap-ups ("就這樣吧", "停", "很好") put 💭 + enqueue inbox, NEVER start typing
+        # Negative 25d: quiet wrap-ups ("就這樣吧", "停", "很好") put 👌 + enqueue inbox, NEVER start typing
         wrap_seen = []
         wrap_ticks = []
         wrap_ka = TypingKeepalive(
@@ -9199,7 +9199,7 @@ def cmd_selftest():
         assert len(react_http_ops) == 3
         assert react_http_ops[0][0] == "PUT" and "/messages/12345/reactions/" in react_http_ops[0][1]
         assert react_http_ops[1][0] == "PUT" and "/messages/12345/reactions/%F0%9F%94%A5/@me" in react_http_ops[1][1]
-        assert react_http_ops[2][0] == "DELETE" and "/messages/12345/reactions/%F0%9F%92%AD/@me" in react_http_ops[2][1]
+        assert react_http_ops[2][0] == "DELETE" and "/messages/12345/reactions/%F0%9F%91%8C/@me" in react_http_ops[2][1]
         assert not os.path.exists(cfg["pending_seen_file"])
         time.sleep(0.18)
         assert len(react_ka_ticks) == 0 and not react_ka.active, react_ka_ticks
@@ -9599,16 +9599,16 @@ def cmd_selftest():
         assert extract_transcript_model(corrupt_path) == ""
         assert extract_transcript_model(os.path.join(td, "no-such-tr.jsonl")) == ""
 
-        # 30. Context-matched seen reactions (🎧/🖼️/💭), per-emoji pending-seen auto-clear, and long-wait typing keepalive
+        # 30. Context-matched seen reactions (🎧/🖼️/👌), per-emoji pending-seen auto-clear, and long-wait typing keepalive
         assert TYPING_KEEPALIVE_INTERVAL_S == 7.0 and TYPING_KEEPALIVE_INTERVAL_S < 8.0
         assert TYPING_KEEPALIVE_MAX_S == 25.0 and PENDING_SEEN_MAX_ITEMS == 12
         assert select_seen_emoji({"audio": ["a.ogg"]}) == "🎧"
         assert select_seen_emoji({"images": ["p.png"]}) == "🖼️"
         assert select_seen_emoji({"audio": ["a.ogg"], "images": ["p.png"]}) == "🎧"
-        assert select_seen_emoji({"files": ["d.pdf"]}) == "💭"
-        assert select_seen_emoji({}) == "💭"
+        assert select_seen_emoji({"files": ["d.pdf"]}) == "👌"
+        assert select_seen_emoji({}) == "👌"
 
-        # Positive 30a: text -> 💭, image -> 🖼️, audio -> 🎧, mixed audio+image -> 🎧; cleanup deletes EXACT emojis
+        # Positive 30a: text -> 👌, image -> 🖼️, audio -> 🎧, mixed audio+image -> 🎧; cleanup deletes EXACT emojis
         if os.path.exists(cfg["pending_seen_file"]):
             os.unlink(cfg["pending_seen_file"])
         cm_ops = []
@@ -9650,13 +9650,13 @@ def cmd_selftest():
             ],
             "timestamp": "2026-12-21T02:20:03+08:00",
         }, cfg, download_media=False, notify_fn=mock_notify, seen_fn=cm_seen, typing_fn=lambda c: None)
-        assert r_cm_txt["seen_emoji"] == "💭"
+        assert r_cm_txt["seen_emoji"] == "👌"
         assert r_cm_img["seen_emoji"] == "🖼️" and r_cm_img["quiet_wrapup"] is False
         assert r_cm_aud["seen_emoji"] == "🎧" and r_cm_aud["quiet_wrapup"] is False
         assert r_cm_mix["seen_emoji"] == "🎧"
         saved_cm = json.loads(open(cfg["pending_seen_file"], encoding="utf-8").read())
         assert [(it["id"], it["emoji"]) for it in saved_cm["items"]] == [
-            ("99001", "💭"), ("99002", "🖼️"), ("99003", "🎧"), ("99004", "🎧"),
+            ("99001", "👌"), ("99002", "🖼️"), ("99003", "🎧"), ("99004", "🎧"),
         ], saved_cm
         cleared_cm = signal_reply_cleanup(cfg, request_fn=mock_cm_req)
         assert cleared_cm == 4, cleared_cm
@@ -9664,12 +9664,12 @@ def cmd_selftest():
         put_ops = [u for m, u in cm_ops if m == "PUT"]
         del_ops = [u for m, u in cm_ops if m == "DELETE"]
         assert len(put_ops) == 4 and len(del_ops) == 4
-        assert "/99001/reactions/%F0%9F%92%AD/@me" in put_ops[0] and "/99001/reactions/%F0%9F%92%AD/@me" in del_ops[0]
+        assert "/99001/reactions/%F0%9F%91%8C/@me" in put_ops[0] and "/99001/reactions/%F0%9F%91%8C/@me" in del_ops[0]
         assert "/99002/reactions/%F0%9F%96%BC%EF%B8%8F/@me" in put_ops[1] and "/99002/reactions/%F0%9F%96%BC%EF%B8%8F/@me" in del_ops[1]
         assert "/99003/reactions/%F0%9F%8E%A7/@me" in put_ops[2] and "/99003/reactions/%F0%9F%8E%A7/@me" in del_ops[2]
         assert "/99004/reactions/%F0%9F%8E%A7/@me" in put_ops[3] and "/99004/reactions/%F0%9F%8E%A7/@me" in del_ops[3]
 
-        # Positive 30b: legacy pending-seen.json without emoji defaults cleanly to clearing 💭
+        # Positive 30b: legacy pending-seen.json without emoji defaults cleanly to clearing 👌
         atomic_write_private(
             cfg["pending_seen_file"],
             json.dumps({"message_id": "99010", "message_ids": ["99010"], "ts": time.time()}).encode("utf-8"),
@@ -9677,11 +9677,11 @@ def cmd_selftest():
         )
         leg_ops = []
         assert clear_pending_seen(cfg, request_fn=lambda m, u, t, timeout=5.0: leg_ops.append((m, u)) or True) == 1
-        assert len(leg_ops) == 1 and leg_ops[0][0] == "DELETE" and "/99010/reactions/%F0%9F%92%AD/@me" in leg_ops[0][1]
+        assert len(leg_ops) == 1 and leg_ops[0][0] == "DELETE" and "/99010/reactions/%F0%9F%91%8C/@me" in leg_ops[0][1]
 
         # Positive 30c: burst of 8 messages retained and cleared; negative cap enforced at PENDING_SEEN_MAX_ITEMS (12)
         for i_b in range(8):
-            save_pending_seen(cfg, str(99100 + i_b), emoji=("🖼️" if i_b % 2 else "💭"))
+            save_pending_seen(cfg, str(99100 + i_b), emoji=("🖼️" if i_b % 2 else "👌"))
         burst_saved = json.loads(open(cfg["pending_seen_file"], encoding="utf-8").read())
         assert len(burst_saved["items"]) == 8
         burst_ops = []
@@ -9712,7 +9712,7 @@ def cmd_selftest():
             "attachments": [{"filename": "notes.pdf", "content_type": "application/pdf", "size": 1024, "url": "https://cdn.discordapp.com/attachments/1/2/notes.pdf"}],
             "timestamp": "2026-12-21T02:21:01+08:00",
         }, cfg, download_media=False, notify_fn=mock_notify, seen_fn=lambda c, m, e: neg_cm_seen.append((m, e)), typing_fn=lambda c: None)
-        assert r_cm_doc["seen_emoji"] == "💭" and neg_cm_seen == [("99302", "💭")]
+        assert r_cm_doc["seen_emoji"] == "👌" and neg_cm_seen == [("99302", "👌")]
         atomic_write_private(cfg["pending_seen_file"], b"{corrupt json", mode=0o600)
         assert clear_pending_seen(cfg, request_fn=lambda m, u, t, timeout=5.0: True) == 0
         assert not os.path.exists(cfg["pending_seen_file"])
