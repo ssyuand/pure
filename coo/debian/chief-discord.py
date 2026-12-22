@@ -110,6 +110,7 @@ HISTORY_ROTATE_BYTES = 1 * 1024 * 1024
 MEDIA_RETENTION_DAYS = 14
 INBOX_ROTATE_BYTES = 1 * 1024 * 1024
 MAINTENANCE_INTERVAL_S = 3600.0
+STUCK_WORKING_TIMEOUT_S = 1800.0
 BANG_COMMANDS = ("!ping", "!health", "!tabs", "!debug", "!usage")
 SEEN_EMOJI_TEXT = "👌"
 SEEN_EMOJI_THINKING = "💭"
@@ -2244,6 +2245,27 @@ def sync_presence_if_changed(cfg, ws, last_sig=None):
         return last_sig, False
     ws.send_json(build_presence_payload(st["text"], st["discord_status"]))
     return sig, True
+
+
+def settle_state_on_send(cfg, *, now=None):
+    """Auto-settle WORKING or RECEIVED state back to IDLE after outbound send; preserve WARN/NEED_INPUT."""
+    snap = read_state_snapshot(cfg)
+    if snap["state"] not in ("WORKING", "RECEIVED"):
+        return False
+    write_presence_state(cfg, "done", now=now)
+    return True
+
+
+def check_stale_working_state(cfg, *, now=None, timeout_s=STUCK_WORKING_TIMEOUT_S):
+    """Transition stale WORKING state snapshot to WARN ('working_timeout') and sync presence.json."""
+    now_ts = float(now if now is not None else time.time())
+    snap = read_state_snapshot(cfg)
+    if snap["state"] != "WORKING":
+        return False, snap
+    if snap["ts"] <= 0.0 or (now_ts - snap["ts"]) < float(timeout_s):
+        return False, snap
+    write_presence_state(cfg, "warn", now=now_ts, reason="working_timeout")
+    return True, read_state_snapshot(cfg)
 
 
 def _topic_state_path(cfg):
@@ -6617,6 +6639,10 @@ def cmd_send(args, cfg):
 
     merge_history_records(sent_records, cfg["history_file"])
     signal_reply_cleanup(cfg)
+    try:
+        settle_state_on_send(cfg)
+    except Exception as exc:
+        print(f"Warning: state settle failed ({redact_secrets(exc)})", file=sys.stderr)
     _island_toast("out", text, len(sent_img_files), len(sent_aud_files), len(sent_doc_files))
     out_obj = {
         "ok": True,
@@ -7986,6 +8012,7 @@ def cmd_daemon(cfg):
             last_presence_stat = object()
             last_snapshot_stat = object()
             next_topic_due_mono = None
+            next_working_check_mono = 0.0
             hb.reset_connection()
 
             while not stop_flag["stop"] and not ws.closed:
@@ -7994,6 +8021,17 @@ def cmd_daemon(cfg):
                     _run_maint()
                     next_maint_mono = now + MAINTENANCE_INTERVAL_S
                 if runtime_state["state"] == "READY":
+                    if now >= next_working_check_mono:
+                        next_working_check_mono = now + 30.0
+                        try:
+                            wd_fired, wd_snap = check_stale_working_state(cfg)
+                            if wd_fired:
+                                log_info(
+                                    f"working watchdog transitioned stale WORKING to WARN "
+                                    f"(reason={wd_snap.get('reason')} seq={wd_snap.get('seq')})"
+                                )
+                        except Exception as w_exc:
+                            log_info(f"working watchdog error: {redact_secrets(w_exc)}")
                     cur_pstat = _presence_file_stat_key(cfg)
                     if cur_pstat != last_presence_stat:
                         try:
@@ -11358,6 +11396,64 @@ def cmd_selftest():
         # Persisted topic-state.json remains untouched after failed PATCH
         assert _read_topic_state(tp_cfg)["topic"] == "施工中｜背景任務"
 
+        # 36. Anti-stuck send auto-settle & stale WORKING watchdog
+        assert STUCK_WORKING_TIMEOUT_S == 1800.0
+        as_dir = os.path.join(td, "anti_stuck")
+        as_cfg = {
+            "data_dir": as_dir,
+            "presence_file": os.path.join(as_dir, "presence.json"),
+            "state_snapshot_file": os.path.join(as_dir, "state-snapshot.json"),
+        }
+        os.makedirs(as_dir, exist_ok=True)
+        base_ts = 2_000_000.0
+
+        # Positive: WORKING -> settle_state_on_send settles to IDLE & updates presence.json
+        write_presence_state(as_cfg, "working", now=base_ts, reason="status:working", message_id="123")
+        assert read_state_snapshot(as_cfg)["state"] == "WORKING"
+        assert settle_state_on_send(as_cfg, now=base_ts + 5.0) is True
+        snap_settled = read_state_snapshot(as_cfg)
+        pres_settled = read_presence_state(as_cfg)
+        assert snap_settled["state"] == "IDLE" and snap_settled["prev_state"] == "DONE"
+        assert pres_settled["state"] == "done" and pres_settled["text"] == PRESENCE_DEFAULT_TEXT
+
+        # Positive: RECEIVED -> settle_state_on_send settles to IDLE & updates presence.json
+        apply_chat_state_transition(as_cfg, "RECEIVED", reason="msg:in", ts=base_ts + 10.0, message_id="456")
+        assert read_state_snapshot(as_cfg)["state"] == "RECEIVED"
+        assert settle_state_on_send(as_cfg, now=base_ts + 12.0) is True
+        assert read_state_snapshot(as_cfg)["state"] == "IDLE"
+        assert read_presence_state(as_cfg)["text"] == PRESENCE_DEFAULT_TEXT
+
+        # Negative: IDLE / WARN / NEED_INPUT are NOT clobbered by settle_state_on_send
+        assert settle_state_on_send(as_cfg, now=base_ts + 20.0) is False
+        assert read_state_snapshot(as_cfg)["state"] == "IDLE"
+        write_presence_state(as_cfg, "warn", now=base_ts + 30.0, reason="manual_warn")
+        assert settle_state_on_send(as_cfg, now=base_ts + 35.0) is False
+        assert read_state_snapshot(as_cfg)["state"] == "WARN"
+        assert read_state_snapshot(as_cfg)["reason"] == "manual_warn"
+        assert read_presence_state(as_cfg)["state"] == "warn"
+        apply_chat_state_transition(as_cfg, "NEED_INPUT", reason="need_confirm", ts=base_ts + 40.0)
+        assert settle_state_on_send(as_cfg, now=base_ts + 45.0) is False
+        assert read_state_snapshot(as_cfg)["state"] == "NEED_INPUT"
+        assert read_state_snapshot(as_cfg)["reason"] == "need_confirm"
+
+        # Negative: fresh WORKING (within timeout_s) is untouched by watchdog
+        write_presence_state(as_cfg, "working", now=base_ts + 100.0, reason="active_task")
+        wd_fired, wd_snap = check_stale_working_state(as_cfg, now=base_ts + 100.0 + STUCK_WORKING_TIMEOUT_S - 1.0)
+        assert wd_fired is False and wd_snap["state"] == "WORKING"
+        assert read_presence_state(as_cfg)["state"] == "working"
+
+        # Positive: stale WORKING (>= timeout_s) transitions to WARN with reason="working_timeout"
+        wd_fired2, wd_snap2 = check_stale_working_state(as_cfg, now=base_ts + 100.0 + STUCK_WORKING_TIMEOUT_S)
+        assert wd_fired2 is True and wd_snap2["state"] == "WARN"
+        assert wd_snap2["reason"] == "working_timeout"
+        assert wd_snap2["prev_state"] == "WORKING"
+        assert read_presence_state(as_cfg)["state"] == "warn"
+        assert read_presence_state(as_cfg)["text"] == "需注意｜有異常"
+
+        # Negative: non-WORKING (now WARN) is untouched on subsequent watchdog runs
+        wd_fired3, wd_snap3 = check_stale_working_state(as_cfg, now=base_ts + 10000.0)
+        assert wd_fired3 is False and wd_snap3["state"] == "WARN"
+
     print(json.dumps({
         "ok": True,
         "selftest": "PASS",
@@ -11397,6 +11493,7 @@ def cmd_selftest():
             "health_timers_isolated_chief_tabs_and_safe_retention_rotation_caps",
             "chat_state_machine_atomic_snapshot_and_cli",
             "channel_topic_sync_and_rate_limit_guard",
+            "anti_stuck_send_settle_and_working_watchdog",
         ],
     }, ensure_ascii=False))
     return 0
