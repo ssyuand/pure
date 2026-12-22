@@ -137,6 +137,13 @@ PRESENCE_STATUS_MAP = {
 }
 CHANNEL_TOPIC_MAX_LEN = 1024
 CHANNEL_TOPIC_MIN_INTERVAL_S = 300.0
+CHANNEL_TOPIC_CST = timezone(timedelta(hours=8))
+CHANNEL_TOPIC_NOISE_REASONS = frozenset({
+    "settled",
+    "status:working",
+    "status:done",
+    "status:warn",
+})
 CHANNEL_TOPIC_MAP = {
     "IDLE": "待命中｜全系統正常",
     "DONE": "待命中｜全系統正常",
@@ -2254,24 +2261,69 @@ def _state_snapshot_file_stat_key(cfg):
         return None
 
 
+def _is_noisy_topic_reason(reason_text):
+    low = str(reason_text or "").strip().lower()
+    if not low:
+        return True
+    return low.startswith("presence:") or low in CHANNEL_TOPIC_NOISE_REASONS
+
+
+def _format_topic_cst_hhmm(ts_val):
+    ts = _safe_snapshot_ts(ts_val)
+    if ts <= 0.0:
+        return ""
+    try:
+        return datetime.fromtimestamp(ts, tz=CHANNEL_TOPIC_CST).strftime("%H:%M")
+    except (OverflowError, OSError, ValueError):
+        return ""
+
+
 def build_channel_topic(snapshot_state, reason=""):
-    """Pure formatter mapping chat state (+ optional reason) to concise single-line TC topic."""
+    """Pure formatter mapping chat state snapshot (+ optional reason) to concise single-line TC topic."""
     raw_reason = reason
+    seq = 0
+    ts_val = 0.0
+    prev_state = ""
     if isinstance(snapshot_state, dict):
         state_key = str(snapshot_state.get("state") or "").strip().upper()
         if not raw_reason:
             snap_reason = str(snapshot_state.get("reason") or "").strip()
-            if snap_reason and not snap_reason.startswith("presence:") and snap_reason != "settled":
+            if not _is_noisy_topic_reason(snap_reason):
                 raw_reason = snap_reason
+        seq = _safe_snapshot_seq(snapshot_state.get("seq"))
+        ts_val = _safe_snapshot_ts(snapshot_state.get("ts"))
+        prev_state = str(snapshot_state.get("prev_state") or "").strip().upper()
     else:
         state_key = str(snapshot_state or "").strip().upper()
 
-    base = CHANNEL_TOPIC_MAP.get(state_key, CHANNEL_TOPIC_MAP["IDLE"])
+    resolved_state = state_key if state_key in CHANNEL_TOPIC_MAP else "IDLE"
+    base = CHANNEL_TOPIC_MAP[resolved_state]
+    meta_parts = []
+    if seq > 0:
+        meta_parts.append(f"seq#{seq}")
+    hhmm = _format_topic_cst_hhmm(ts_val)
+    if hhmm:
+        meta_parts.append(hhmm)
+    if prev_state in CHAT_STATES and prev_state != resolved_state:
+        meta_parts.append(f"{prev_state}->{resolved_state}")
+
     clean_reason = ""
-    if raw_reason:
+    if raw_reason and not _is_noisy_topic_reason(raw_reason):
         clean_reason = re.sub(r"\s+", " ", redact_secrets(str(raw_reason))).strip()
-    topic = f"{base}｜{clean_reason}" if clean_reason else base
-    topic = re.sub(r"\s+", " ", redact_secrets(topic)).strip()
+
+    if clean_reason:
+        suffix = ("｜" + "｜".join(meta_parts)) if meta_parts else ""
+        budget = CHANNEL_TOPIC_MAX_LEN - len(base) - 1 - len(suffix)
+        if budget > 0:
+            clean_reason = clean_reason[:budget].strip()
+        else:
+            clean_reason = ""
+
+    parts = [base]
+    if clean_reason:
+        parts.append(clean_reason)
+    parts.extend(meta_parts)
+    topic = re.sub(r"\s+", " ", redact_secrets("｜".join(parts))).strip()
     return topic[:CHANNEL_TOPIC_MAX_LEN]
 
 
@@ -11184,19 +11236,74 @@ def cmd_selftest():
         for st_name, exp_txt in expected_topics.items():
             assert build_channel_topic(st_name) == exp_txt
             assert build_channel_topic({"state": st_name, "reason": "presence:working"}) == exp_txt
+            assert build_channel_topic({"state": st_name, "reason": "settled"}) == exp_txt
+            assert build_channel_topic({"state": st_name, "reason": "status:working"}) == exp_txt
+            assert build_channel_topic({"state": st_name, "reason": "status:done"}) == exp_txt
+            assert build_channel_topic({"state": st_name, "reason": "status:warn"}) == exp_txt
         assert "\n" not in build_channel_topic("WORKING", reason="line1\nline2\tline3")
         assert len(build_channel_topic("WORKING", reason="x" * 2000)) == CHANNEL_TOPIC_MAX_LEN
         assert build_channel_topic("WORKING", reason="部署中") == "施工中｜背景任務｜部署中"
+        assert build_channel_topic("WORKING", "fix bug") == "施工中｜背景任務｜fix bug"
         # Unknown state falls back safely to IDLE topic
         assert build_channel_topic("UNKNOWN_STATE") == "待命中｜全系統正常"
+
+        # Positive: enriched snapshot metadata (seq, CST HH:MM, prev_state->state) and noise suppression
+        ts_2243_cst = datetime(2026, 12, 22, 22, 43, tzinfo=CHANNEL_TOPIC_CST).timestamp()
+        ts_2245_cst = datetime(2026, 12, 22, 22, 45, tzinfo=CHANNEL_TOPIC_CST).timestamp()
+        assert build_channel_topic({
+            "state": "WORKING",
+            "prev_state": "RECEIVED",
+            "reason": "status:working",
+            "seq": 12,
+            "ts": ts_2243_cst,
+        }) == "施工中｜背景任務｜seq#12｜22:43｜RECEIVED->WORKING"
+        assert build_channel_topic({
+            "state": "IDLE",
+            "prev_state": "WORKING",
+            "reason": "settled",
+            "seq": 13,
+            "ts": ts_2245_cst,
+        }) == "待命中｜全系統正常｜seq#13｜22:45｜WORKING->IDLE"
+        # Same prev_state == state omits redundant transition; human reason kept
+        assert build_channel_topic({
+            "state": "WORKING",
+            "prev_state": "WORKING",
+            "reason": "deploying",
+            "seq": 7,
+            "ts": ts_2243_cst,
+        }) == "施工中｜背景任務｜deploying｜seq#7｜22:43"
+        # Huge reason truncates cleanly to 1024 chars while keeping metadata suffix intact
+        long_snap_topic = build_channel_topic({
+            "state": "WORKING",
+            "prev_state": "RECEIVED",
+            "reason": "x" * 2000,
+            "seq": 12,
+            "ts": ts_2243_cst,
+        })
+        assert len(long_snap_topic) == CHANNEL_TOPIC_MAX_LEN
+        assert long_snap_topic.endswith("｜seq#12｜22:43｜RECEIVED->WORKING")
+        # Negative: bogus/overflow ts, invalid prev_state, and bool seq are ignored safely
+        assert build_channel_topic({
+            "state": "WORKING",
+            "prev_state": "BAD_PREV_STATE_LEAK",
+            "seq": True,
+            "ts": 1e30,
+        }) == "施工中｜背景任務"
 
         # Negative: secret in reason is redacted
         tp_secret = "TOPIC_SECRET_ABC_9876543210"
         register_secret(tp_secret)
         red_topic = build_channel_topic("WARN", reason=f"err token={tp_secret}")
         assert tp_secret not in red_topic and "[REDACTED]" in red_topic
-        red_snap_topic = build_channel_topic({"state": "WARN", "reason": f"bearer {tp_secret}"})
+        red_snap_topic = build_channel_topic({
+            "state": "WARN",
+            "prev_state": "WORKING",
+            "reason": f"bearer {tp_secret}",
+            "seq": 19,
+            "ts": ts_2243_cst,
+        })
         assert tp_secret not in red_snap_topic and "[REDACTED]" in red_snap_topic
+        assert red_snap_topic.endswith("｜seq#19｜22:43｜WORKING->WARN")
 
         # Positive: first sync PATCHes /channels/{cid} with exact {"topic": ...} and persists 0600 state
         tp_calls = []
