@@ -116,7 +116,11 @@ cmd_status() {
   fi
 
   local mem_pct disk_pct
-  mem_pct="$(awk '/MemTotal:/{t=$2} /MemAvailable:/{a=$2} END{if(t>0) printf "%d", (t-a)*100/t; else print 0}' /proc/meminfo 2>/dev/null || echo 0)"
+  if [[ "$OSTYPE" == darwin* ]]; then
+    mem_pct="$(vm_stat 2>/dev/null | awk -v t="$(sysctl -n hw.memsize 2>/dev/null || echo 0)" '/page size of/{ps=$8} /^Pages active:/{u+=$3} /^Pages wired down:/{u+=$4} /^Pages occupied by compressor:/{u+=$5} END{if(t>0 && ps>0) printf "%d", u*ps*100/t; else print 0}' || echo 0)"
+  else
+    mem_pct="$(awk '/MemTotal:/{t=$2} /MemAvailable:/{a=$2} END{if(t>0) printf "%d", (t-a)*100/t; else print 0}' /proc/meminfo 2>/dev/null || echo 0)"
+  fi
   disk_pct="$(df / 2>/dev/null | awk 'NR==2 {gsub(/%/,"",$5); print $5+0}' || echo 0)"
   if ((mem_pct >= 85)); then
     alert_txt+="#[fg=#b4befe,bg=#181825]⚠ RAM ${mem_pct}% "
@@ -638,6 +642,8 @@ def detect_child_ai(pane_pid):
     """Fast /proc scan (0 subprocesses) to detect agy/claude/codex running inside bash -lc."""
     if not pane_pid or not pane_pid.isdigit():
         return ""
+    if not os.path.isdir("/proc"):
+        return detect_child_ai_ps(pane_pid)
     try:
         children = []
         stack = [pane_pid]
@@ -667,6 +673,40 @@ def detect_child_ai(pane_pid):
                 continue
     except Exception:
         pass
+    return ""
+
+def detect_child_ai_ps(pane_pid):
+    """Fallback for hosts without /proc (macOS): one ps call, same name matching."""
+    try:
+        out = subprocess.run(["ps", "-A", "-o", "pid=,ppid=,args="], capture_output=True, text=True, timeout=1.5).stdout
+    except Exception:
+        return ""
+    kids = {}
+    args_of = {}
+    for ln in out.splitlines():
+        parts = ln.split(None, 2)
+        if len(parts) < 2:
+            continue
+        kids.setdefault(parts[1], []).append(parts[0])
+        args_of[parts[0]] = parts[2] if len(parts) > 2 else ""
+    children = []
+    stack = [pane_pid]
+    seen = {pane_pid}
+    while stack:
+        for ch in kids.get(stack.pop(), []):
+            if ch not in seen:
+                seen.add(ch)
+                children.append(ch)
+                stack.append(ch)
+    for pid in children:
+        cmdline = args_of.get(pid, "").lower()
+        first = cmdline.split(None, 1)[0] if cmdline else ""
+        comm = os.path.basename(first)
+        if comm in AI_CMDS:
+            return comm
+        for name in ("agy-safe", "agy", "claude", "codex", "gemini", "opencode", "aider"):
+            if re.search(rf"(?:^|/|\s){name}(?:\s|$)", cmdline):
+                return name
     return ""
 
 def classify_cap(text):

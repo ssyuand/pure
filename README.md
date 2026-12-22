@@ -2,7 +2,7 @@
 
 **English** | [繁體中文](README.zh-TW.md)
 
-[![CI](https://img.shields.io/github/actions/workflow/status/ssyuand/pure/ci.yml?branch=main&style=flat-square&label=CI&labelColor=1e1e2e&color=94e2d5)](https://github.com/ssyuand/pure/actions/workflows/ci.yml) ![Runtime deps: zero (stdlib)](https://img.shields.io/badge/Runtime%20Deps-zero%20%C2%B7%20stdlib-89dceb?style=flat-square&labelColor=1e1e2e) ![Cross-CLI SSOT: 4/4 harnesses](https://img.shields.io/badge/Cross--CLI%20SSOT-4%2F4%20harnesses-89b4fa?style=flat-square&labelColor=1e1e2e) ![Python 3.12+](https://img.shields.io/badge/Python-3.12%2B-cba6f7?style=flat-square&labelColor=1e1e2e) ![Platform: Linux · tmux](https://img.shields.io/badge/Platform-Linux%20%C2%B7%20tmux-b4befe?style=flat-square&labelColor=1e1e2e) [![License: MIT](https://img.shields.io/badge/License-MIT-b4befe?style=flat-square&labelColor=1e1e2e)](LICENSE)
+[![CI](https://img.shields.io/github/actions/workflow/status/ssyuand/pure/ci.yml?branch=main&style=flat-square&label=CI&labelColor=1e1e2e&color=94e2d5)](https://github.com/ssyuand/pure/actions/workflows/ci.yml) ![Runtime deps: zero (stdlib)](https://img.shields.io/badge/Runtime%20Deps-zero%20%C2%B7%20stdlib-89dceb?style=flat-square&labelColor=1e1e2e) ![Cross-CLI SSOT: 4/4 harnesses](https://img.shields.io/badge/Cross--CLI%20SSOT-4%2F4%20harnesses-89b4fa?style=flat-square&labelColor=1e1e2e) ![Python 3.12+](https://img.shields.io/badge/Python-3.12%2B-cba6f7?style=flat-square&labelColor=1e1e2e) ![Platform: Linux · macOS · tmux](https://img.shields.io/badge/Platform-Linux%20%C2%B7%20macOS%20%C2%B7%20tmux-b4befe?style=flat-square&labelColor=1e1e2e) [![License: MIT](https://img.shields.io/badge/License-MIT-b4befe?style=flat-square&labelColor=1e1e2e)](LICENSE)
 
 **Suckless AI agent harness for multi-agent engineering** — a cross-CLI rules single source of truth, a zero-dependency Rust (`pure-fsm` + `pure-discord`) & Python stdlib Discord command center, and a tmux-native runtime that keeps Antigravity, Claude Code and Codex agents observable, steerable and verifiable from anywhere.
 
@@ -19,7 +19,7 @@ Syntax checks, the full unified `pure test --ci` self-test suite, and a public-h
 | Metric | Value | Reproduce |
 |---|---|---|
 | Unified control-plane test suite (positive + negative, hermetic CI) | **9 / 9 gates PASS** | `python3 coo/bin/pure test --ci` |
-| Discord bridge self-test suite (offline, positive + negative cases, incl. #39 `reconciler_control_loop_drift_healing`) | **39 / 39 PASS** | `python3 coo/debian/chief-discord.py --selftest` |
+| Discord bridge self-test suite (offline, positive + negative cases, incl. #39 `reconciler_control_loop_drift_healing` & #40 `macos_launchd_label_mapping_and_log_tail_fallback`) | **40 / 40 PASS** | `python3 coo/debian/chief-discord.py --selftest` |
 | Rust FSM v2 core (`pure-fsm`, edition 2024, zero external deps) | **20 / 20 unit + 1 / 1 `compile_fail` doctest PASS · 797 KB release binary** | `cargo test --manifest-path coo/rust/pure-fsm/Cargo.toml` |
 | Rust Discord daemon (`pure-discord`, edition 2024, zero external crates) | **41 / 41 PASS (39 lib + 2 bin) · 0 clippy warnings · 1.3 MB release binary** | `cargo test --manifest-path coo/rust/pure-discord/Cargo.toml` |
 | Cross-harness rule SSOT (Antigravity · Claude Code ×2 · Codex) | **4 / 4 linked, 0 drift** | `coo/debian/sync-agent-rules.sh --check` |
@@ -193,7 +193,7 @@ cargo build --release           # 797 KB (815,848 bytes) zero-dep binary
 
 ### Rust Discord Daemon (`coo/rust/pure-discord/`)
 
-A zero-crate Rust daemon (`edition = "2024"`, local path dependency on `pure-fsm`) implementing the Discord Gateway, REST transport, atomic state persistence, and self-healing control loop without third-party dependencies. Complete through Slice 3 with `daemon --dry-run` verified; Python `chief-discord.py` (`39 / 39 PASS`) remains the current live daemon pending cutover.
+A zero-crate Rust daemon (`edition = "2024"`, local path dependency on `pure-fsm`) implementing the Discord Gateway, REST transport, atomic state persistence, and self-healing control loop without third-party dependencies. Complete through Slice 3 with `daemon --dry-run` verified; Python `chief-discord.py` (`40 / 40 PASS`) remains the current live daemon pending cutover.
 
 - `src/crypto.rs`: SHA-1, Base64, and `/dev/urandom` entropy for RFC 6455 handshakes.
 - `src/lock.rs`: RAII `flock` cross-process locking.
@@ -259,6 +259,7 @@ pure/
     │   ├── agy-safe               # quota & backup-key wrapper (+ --selftest)
     │   ├── sync-agent-rules.sh    # rules SSOT sync / --check
     │   └── *.service, *.timer     # systemd user/system units (bridge, patrol, backup, compact)
+    ├── macos/                     # launchd plist templates (chief-discord, patrol, proactive)
     ├── gemini/plugins/syuan-core/ # global agent rules (AGENTS.md) as an Antigravity plugin
     ├── bin/
     │   ├── pure                   # unified Pure v2 control-plane CLI
@@ -288,6 +289,21 @@ Secrets (Discord bot token, TTS keys) are installed via `chief-discord.py instal
 
 Workbench keys: `Alt+s` live project / window hub · `Alt+a` floating Chief popup · `Alt+1..9` jump to window.
 
+### macOS
+
+Only `./launch.sh --dotfiles` is supported on macOS; the full bootstrap, `--desktop` and `--recorder` rely on apt/systemd and exit with a hint instead. `--pack-memory` works as on Linux.
+
+```bash
+brew install tmux fzf fd bat ripgrep flock python   # Homebrew python is 3.12+ (the system 3.9 is too old)
+git clone https://github.com/ssyuand/pure.git ~/pure && cd ~/pure
+./launch.sh --dotfiles
+```
+
+- Instead of systemd units, `--dotfiles` renders `coo/macos/*.plist` into `~/Library/LaunchAgents/com.pure.{chief-discord,tmux-fleet-patrol,chief-proactive}.plist` using the `python3` found on your `PATH`. They are written but not loaded.
+- Load: `launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.pure.chief-discord.plist` (same for the other two). Unload: `launchctl bootout gui/$(id -u)/com.pure.chief-discord`. Inspect: `launchctl print gui/$(id -u)/com.pure.chief-discord`.
+- Logs: `~/.local/state/tmux-ai/launchd/<job>.log`.
+- `sync-agent-rules.sh` moves an existing regular file (for example your own `~/.claude/CLAUDE.md`) to `<file>.bak.<timestamp>` before replacing it with the symlink on both Linux and macOS.
+
 ### Windows 11 terminal bootstrap
 
 Idempotent, no UAC: borderless Catppuccin Alacritty with direct SSH, Cascadia Mono, and AltSnap rebound to the `Win` key so it never collides with tmux `Alt` bindings.
@@ -313,7 +329,7 @@ The SSH target is validated (rejects option-injection and TOML-breaking characte
 `pure` 是一套極簡 AI Agent 基礎設施：
 
 - **跨 CLI 規則單一真理來源**：一份 `AGENTS.md` 同時餵給 Antigravity、Claude Code、Codex，`sync-agent-rules.sh --check` 驗證 4/4 零飄移；個人化設定走不進 git 的本機 `*.local.md` 疊加層
-- **零相依 Rust（`pure-fsm` + `pure-discord`）與純 Python 標準庫 Discord 指揮中心**：自寫 RFC 6455 WebSocket，雙向文字／圖片／語音、原生按鈕／選單／Modal、即時置底進度卡（1.5 秒輪詢、2 秒節流、零 LLM 成本）、FSM v2 狀態機（原子快照、冪等事件重放、防卡死 watchdog、窮舉模型檢查器與 30 秒自我修復 Reconciler）。Rust `pure-fsm`（`20/20` 單元 + `1/1` `compile_fail`、`797 KB`）與 `pure-discord`（零外部 crate、`41/41 PASS`、`0` clippy warnings、`1.3 MB` release、`daemon --dry-run` 驗證通過）已完成至 Slice 3；目前線上流量仍由 Python `chief-discord.py`（`39/39 PASS`）服務，待正式切換
+- **零相依 Rust（`pure-fsm` + `pure-discord`）與純 Python 標準庫 Discord 指揮中心**：自寫 RFC 6455 WebSocket，雙向文字／圖片／語音、原生按鈕／選單／Modal、即時置底進度卡（1.5 秒輪詢、2 秒節流、零 LLM 成本）、FSM v2 狀態機（原子快照、冪等事件重放、防卡死 watchdog、窮舉模型檢查器與 30 秒自我修復 Reconciler）。Rust `pure-fsm`（`20/20` 單元 + `1/1` `compile_fail`、`797 KB`）與 `pure-discord`（零外部 crate、`41/41 PASS`、`0` clippy warnings、`1.3 MB` release、`daemon --dry-run` 驗證通過）已完成至 Slice 3；目前線上流量仍由 Python `chief-discord.py`（`40/40 PASS`）服務，待正式切換
 - **併發與限流**：`fcntl.flock` 跨行程鎖、HTTP 429 `Retry-After` 退避、送出前重讀狀態的 no-clobber 防競態
 - **tmux 原生多 Agent 執行環境**：Chief 主控＋原生 subagent＋常駐跨模型 tmux worker，JSONL 事件匯流排以 `(inode, offset)` 游標保證不漏不重
 - **一鍵建置**：`./launch.sh` 建好 Ubuntu 工具鏈、系統調校與整套 Agent 工作台

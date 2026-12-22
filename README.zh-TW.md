@@ -2,7 +2,7 @@
 
 [English](README.md) | **繁體中文**
 
-[![CI](https://img.shields.io/github/actions/workflow/status/ssyuand/pure/ci.yml?branch=main&style=flat-square&label=CI&labelColor=1e1e2e&color=94e2d5)](https://github.com/ssyuand/pure/actions/workflows/ci.yml) ![Runtime deps: zero (stdlib)](https://img.shields.io/badge/Runtime%20Deps-zero%20%C2%B7%20stdlib-89dceb?style=flat-square&labelColor=1e1e2e) ![Cross-CLI SSOT: 4/4 harnesses](https://img.shields.io/badge/Cross--CLI%20SSOT-4%2F4%20harnesses-89b4fa?style=flat-square&labelColor=1e1e2e) ![Python 3.12+](https://img.shields.io/badge/Python-3.12%2B-cba6f7?style=flat-square&labelColor=1e1e2e) ![Platform: Linux · tmux](https://img.shields.io/badge/Platform-Linux%20%C2%B7%20tmux-b4befe?style=flat-square&labelColor=1e1e2e) [![License: MIT](https://img.shields.io/badge/License-MIT-b4befe?style=flat-square&labelColor=1e1e2e)](LICENSE)
+[![CI](https://img.shields.io/github/actions/workflow/status/ssyuand/pure/ci.yml?branch=main&style=flat-square&label=CI&labelColor=1e1e2e&color=94e2d5)](https://github.com/ssyuand/pure/actions/workflows/ci.yml) ![Runtime deps: zero (stdlib)](https://img.shields.io/badge/Runtime%20Deps-zero%20%C2%B7%20stdlib-89dceb?style=flat-square&labelColor=1e1e2e) ![Cross-CLI SSOT: 4/4 harnesses](https://img.shields.io/badge/Cross--CLI%20SSOT-4%2F4%20harnesses-89b4fa?style=flat-square&labelColor=1e1e2e) ![Python 3.12+](https://img.shields.io/badge/Python-3.12%2B-cba6f7?style=flat-square&labelColor=1e1e2e) ![Platform: Linux · macOS · tmux](https://img.shields.io/badge/Platform-Linux%20%C2%B7%20macOS%20%C2%B7%20tmux-b4befe?style=flat-square&labelColor=1e1e2e) [![License: MIT](https://img.shields.io/badge/License-MIT-b4befe?style=flat-square&labelColor=1e1e2e)](LICENSE)
 
 **極簡（Suckless）多 Agent 工程基礎設施** — 跨 CLI 規則單一真理來源（SSOT）、零相依 Rust（`pure-fsm` + `pure-discord`）與純 Python 標準庫 Discord 指揮中心，以及 tmux 原生執行環境，讓 Antigravity、Claude Code 與 Codex Agent 隨時隨地可觀測、可操控、可驗證。
 
@@ -17,7 +17,7 @@
 | 指標 | 數值 | 重現方式 |
 |---|---|---|
 | 統一控制平面測試套件（正反向案例，封閉式 CI） | **9 / 9 gates PASS** | `python3 coo/bin/pure test --ci` |
-| Discord 橋接層自測套件（離線、正反向案例，含 #39 `reconciler_control_loop_drift_healing`） | **39 / 39 PASS** | `python3 coo/debian/chief-discord.py --selftest` |
+| Discord 橋接層自測套件（離線、正反向案例，含 #39 `reconciler_control_loop_drift_healing` 與 #40 `macos_launchd_label_mapping_and_log_tail_fallback`） | **40 / 40 PASS** | `python3 coo/debian/chief-discord.py --selftest` |
 | Rust FSM v2 核心（`pure-fsm`，edition 2024，零外部相依） | **20 / 20 單元測試 + 1 / 1 `compile_fail` 文件測試 PASS · 797 KB release 執行檔** | `cargo test --manifest-path coo/rust/pure-fsm/Cargo.toml` |
 | Rust Discord 守護行程（`pure-discord`，edition 2024，零外部 crate） | **41 / 41 PASS（39 lib + 2 bin）· 0 clippy warnings · 1.3 MB release 執行檔** | `cargo test --manifest-path coo/rust/pure-discord/Cargo.toml` |
 | 跨 CLI 規則 SSOT（Antigravity · Claude Code ×2 · Codex） | **4 / 4 已連結，0 飄移** | `coo/debian/sync-agent-rules.sh --check` |
@@ -191,7 +191,7 @@ cargo build --release           # 797 KB (815,848 bytes) zero-dep binary
 
 ### Rust Discord 守護行程（`coo/rust/pure-discord/`）
 
-零外部 crate 的 Rust 守護行程（`edition = "2024"`、僅依賴本地路徑 `pure-fsm`），以零第三方相依實作 Discord Gateway、REST 傳輸、原子狀態持久化與自我修復控制迴圈。已完成至 Slice 3 並通過 `daemon --dry-run` 驗證；目前線上流量仍由 Python `chief-discord.py`（`39 / 39 PASS`）服務，待正式切換。
+零外部 crate 的 Rust 守護行程（`edition = "2024"`、僅依賴本地路徑 `pure-fsm`），以零第三方相依實作 Discord Gateway、REST 傳輸、原子狀態持久化與自我修復控制迴圈。已完成至 Slice 3 並通過 `daemon --dry-run` 驗證；目前線上流量仍由 Python `chief-discord.py`（`40 / 40 PASS`）服務，待正式切換。
 
 - `src/crypto.rs`：RFC 6455 握手所需的 SHA-1、Base64 與 `/dev/urandom` 亂數。
 - `src/lock.rs`：RAII `flock` 跨行程鎖定。
@@ -257,6 +257,7 @@ pure/
     │   ├── agy-safe               # 配額與備用金鑰封裝器（含 --selftest）
     │   ├── sync-agent-rules.sh    # 規則 SSOT 同步／--check
     │   └── *.service, *.timer     # systemd user/system units（bridge、patrol、backup、compact）
+    ├── macos/                     # launchd plist 範本（chief-discord、patrol、proactive）
     ├── gemini/plugins/syuan-core/ # 以 Antigravity 外掛形式封裝的全域 Agent 規則（AGENTS.md）
     ├── bin/
     │   ├── pure                   # 統一 Pure v2 控制平面 CLI
@@ -285,6 +286,21 @@ python3 ~/.config/debian/chief-discord.py --selftest
 機密（Discord bot token、TTS 金鑰）透過 `chief-discord.py install-token --stdin` / `install-gemini-key --stdin` 寫入倉庫外的 `0600` 檔案。`fleet --remote` 使用的機器專屬主機清單放在 `~/.config/pure/fleet-hosts.tsv`（永不進 git）。執行 `./launch.sh --pack-memory` 可建立本機 Agent 記憶與主機設定的 `0600` 備份，方便換機遷移。
 
 工作台快捷鍵：`Alt+s` 即時專案／視窗總覽 · `Alt+a` 浮動 Chief 視窗 · `Alt+1..9` 切換至指定視窗。
+
+### macOS
+
+macOS 目前僅支援 `./launch.sh --dotfiles`；完整建置、`--desktop` 與 `--recorder` 依賴 apt/systemd，執行時會顯示提示並退出。`--pack-memory` 可正常使用。
+
+```bash
+brew install tmux fzf fd bat ripgrep flock python   # Homebrew Python 為 3.12+（系統內建 3.9 版本過舊）
+git clone https://github.com/ssyuand/pure.git ~/pure && cd ~/pure
+./launch.sh --dotfiles
+```
+
+- `--dotfiles` 會改用 `PATH` 上的 `python3` 將 `coo/macos/*.plist` 產生至 `~/Library/LaunchAgents/com.pure.{chief-discord,tmux-fleet-patrol,chief-proactive}.plist`（只寫入、不自動載入）。
+- 載入：`launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.pure.chief-discord.plist`（其餘兩個同理）；卸載：`launchctl bootout gui/$(id -u)/com.pure.chief-discord`；檢視：`launchctl print gui/$(id -u)/com.pure.chief-discord`。
+- 日誌路徑：`~/.local/state/tmux-ai/launchd/<job>.log`。
+- `sync-agent-rules.sh` 在 Linux 與 macOS 皆會先將既有的普通檔案（例如自己的 `~/.claude/CLAUDE.md`）備份為 `<file>.bak.<timestamp>` 再建立 symlink。
 
 ### Windows 11 終端機建置
 

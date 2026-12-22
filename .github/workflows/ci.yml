@@ -39,3 +39,57 @@ jobs:
         env:
           PURE_REPO: ${{ github.workspace }}
         run: python3 coo/bin/pure test --ci
+
+  verify-macos:
+    name: macOS (bash 3.2 syntax, plists, self-tests)
+    runs-on: macos-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install ffmpeg (voice pipeline self-tests)
+        run: |
+          command -v ffmpeg >/dev/null || brew install ffmpeg
+          ffmpeg -version | head -1
+
+      - name: Python syntax (py_compile)
+        run: python3 -m py_compile coo/debian/chief-discord.py coo/debian/tmux-ai-engine.py coo/debian/tmux-mcp.py coo/debian/agy-safe
+
+      - name: Shell syntax (macOS /bin/bash 3.2)
+        run: |
+          for f in launch.sh coo/debian/tmux-hub coo/debian/sync-agent-rules.sh coo/debian/chief-guard .github/scripts/hygiene-check.sh; do
+            /bin/bash -n "$f" && echo "ok  $f"
+          done
+
+      - name: launchd plist templates (plutil -lint)
+        run: plutil -lint coo/macos/*.plist
+
+      - name: agy-safe wrapper self-tests (offline, hermetic)
+        run: python3 coo/debian/agy-safe --selftest
+
+      - name: Discord bridge self-tests (offline, hermetic HOME)
+        run: |
+          export HOME="$(mktemp -d)"
+          python3 coo/debian/chief-discord.py --selftest | tee selftest.log
+          python3 - <<'PY'
+          import json
+          last = [l for l in open("selftest.log", encoding="utf-8") if l.lstrip().startswith("{")][-1]
+          d = json.loads(last)
+          assert d.get("selftest") == "PASS", d
+          print(f"SELFTEST PASS {len(d['checks'])}/{len(d['checks'])} checks")
+          PY
+
+      - name: sync-agent-rules backs up existing files (temp HOME, bash 3.2)
+        run: |
+          export HOME="$(mktemp -d)"
+          mkdir -p "$HOME/.claude"
+          echo "my own rules" > "$HOME/.claude/CLAUDE.md"
+          export AGENT_RULES_MASTER="$PWD/coo/gemini/plugins/syuan-core/rules/AGENTS.md"
+          /bin/bash coo/debian/sync-agent-rules.sh
+          bak="$(ls "$HOME"/.claude/CLAUDE.md.bak.* | head -1)"
+          [ "$(cat "$bak")" = "my own rules" ]
+          /bin/bash coo/debian/sync-agent-rules.sh --check

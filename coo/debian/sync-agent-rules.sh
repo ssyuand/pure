@@ -4,7 +4,7 @@
 # Intentionally does NOT create ~/.gemini/GEMINI.md (avoids double-injection with syuan-core plugin).
 #
 # Usage:
-#   sync-agent-rules.sh          Sync (create parent dirs, replace drifted/regular files with symlinks)
+#   sync-agent-rules.sh          Sync (create parent dirs, back up regular files, then replace drifted files with symlinks)
 #   sync-agent-rules.sh --check  Verify all 4 targets resolve cleanly to master (exit non-zero on drift)
 
 set -euo pipefail
@@ -17,12 +17,17 @@ elif [[ -n "${1:-}" ]]; then
   exit 2
 fi
 
+# readlink -f is missing on macOS < 12.3; fall back to python3's realpath.
+realpath_f() {
+  readlink -f "$1" 2>/dev/null || python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$1" 2>/dev/null
+}
+
 MASTER="${AGENT_RULES_MASTER:-$HOME/pure/coo/gemini/plugins/syuan-core/rules/AGENTS.md}"
 if [[ ! -f "$MASTER" ]]; then
   echo "[FAIL] master rules file missing: $MASTER" >&2
   exit 1
 fi
-MASTER_REAL="$(readlink -f "$MASTER")"
+MASTER_REAL="$(realpath_f "$MASTER")"
 
 TARGETS=(
   "$HOME/.gemini/config/plugins/syuan-core/rules/AGENTS.md"
@@ -45,7 +50,7 @@ if [[ "$MODE" == "check" ]]; then
       fails=$((fails + 1))
       continue
     fi
-    resolved="$(readlink -f "$t" 2>/dev/null || true)"
+    resolved="$(realpath_f "$t" || true)"
     if [[ "$resolved" != "$MASTER_REAL" ]]; then
       echo "[FAIL] drifted symlink: $t -> ${resolved:-broken} (expected $MASTER_REAL)"
       fails=$((fails + 1))
@@ -81,9 +86,14 @@ fi
 # Sync mode (idempotent)
 for t in "${TARGETS[@]}"; do
   mkdir -p "$(dirname "$t")"
-  if [[ -L "$t" && "$(readlink -f "$t" 2>/dev/null || true)" == "$MASTER_REAL" ]]; then
+  if [[ -L "$t" && "$(realpath_f "$t" || true)" == "$MASTER_REAL" ]]; then
     echo "[OK]   already linked: $t"
     continue
+  fi
+  if [[ -e "$t" && ! -L "$t" ]]; then
+    bak="$t.bak.$(date +%Y%m%d-%H%M%S)"
+    mv "$t" "$bak"
+    echo "[BACKUP] $t -> $bak"
   fi
   ln -sfn "$MASTER_REAL" "$t"
   echo "[SYNC] linked: $t -> $MASTER_REAL"
