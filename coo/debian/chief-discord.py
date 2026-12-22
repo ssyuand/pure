@@ -1880,7 +1880,7 @@ def _presence_file_stat_key(cfg):
 
 
 def build_presence_payload(text=PRESENCE_DEFAULT_TEXT, status="online"):
-    """Build Discord Gateway OP 3 Presence Update payload with Custom Status (type 4)."""
+    """Build Discord Gateway OP 3 Presence Update payload with Watching activity (type 3)."""
     clean_text = re.sub(r"\s+", " ", str(text or "")).strip()[:PRESENCE_TEXT_MAX_LEN]
     if not clean_text:
         clean_text = PRESENCE_DEFAULT_TEXT
@@ -1891,7 +1891,7 @@ def build_presence_payload(text=PRESENCE_DEFAULT_TEXT, status="online"):
         "op": 3,
         "d": {
             "since": None,
-            "activities": [{"name": "Custom Status", "type": 4, "state": clean_text}],
+            "activities": [{"name": clean_text, "type": 3}],
             "status": clean_status,
             "afk": False,
         },
@@ -10082,8 +10082,8 @@ def cmd_selftest():
         # Missing presence.json defaults to idle text
         sig_init, sent_init = sync_presence_if_changed(cfg, pws, None)
         assert sent_init is True and sig_init == ("online", PRESENCE_DEFAULT_TEXT)
-        assert pws.sent[-1]["op"] == 3 and pws.sent[-1]["d"]["activities"][0]["type"] == 4
-        assert pws.sent[-1]["d"]["activities"][0]["state"] == PRESENCE_DEFAULT_TEXT
+        assert pws.sent[-1]["op"] == 3 and pws.sent[-1]["d"]["activities"][0]["type"] == 3
+        assert pws.sent[-1]["d"]["activities"][0]["name"] == PRESENCE_DEFAULT_TEXT
         # Unchanged sig does not re-send
         assert sync_presence_if_changed(cfg, pws, sig_init) == (sig_init, False)
         # working / warn / done update presence.json & trigger OP 3
@@ -10109,7 +10109,7 @@ def cmd_selftest():
         atomic_write_private(cfg["presence_file"], json.dumps({"discord_status": "bogus", "text": "  "}).encode("utf-8"), mode=0o600)
         assert read_presence_state(cfg)["text"] == PRESENCE_DEFAULT_TEXT
         assert build_presence_payload("line1\n" + "x" * 200, "bogus")["d"]["status"] == "online"
-        assert len(build_presence_payload("line1\n" + "x" * 200, "bogus")["d"]["activities"][0]["state"]) == PRESENCE_TEXT_MAX_LEN
+        assert len(build_presence_payload("line1\n" + "x" * 200, "bogus")["d"]["activities"][0]["name"]) == PRESENCE_TEXT_MAX_LEN
         try:
             write_presence_state(cfg, "invalid")
             raise AssertionError("expected ValueError for invalid presence status")
