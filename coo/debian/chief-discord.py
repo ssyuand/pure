@@ -2437,6 +2437,290 @@ def replay_state_events(events, initial_snapshot=None):
     return snap
 
 
+def build_chat_state_mermaid(states=None, transitions=None):
+    """Export a valid Mermaid stateDiagram-v2 directly from the live transition table."""
+    states_tuple = tuple(CHAT_STATES if states is None else states)
+    if not states_tuple:
+        raise ValueError("states must not be empty")
+    trans_map = CHAT_STATE_TRANSITIONS if transitions is None else transitions
+    initial = states_tuple[0]
+    lines = ["stateDiagram-v2", f"    [*] --> {initial}"]
+    for src in states_tuple:
+        for dst in sorted(trans_map.get(src, ())):
+            lines.append(f"    {src} --> {dst}")
+    return "\n".join(lines) + "\n"
+
+
+def _apply_abstract_task_step(cur_snap, g_state, t1_state, t2_state, action, tid, step_ts):
+    """Simulate a single start/warn/finish/settle step using compute_chat_transition."""
+    tasks = {}
+    if t1_state != "ABSENT":
+        tasks["t1"] = {"state": t1_state, "reason": "m", "ts": step_ts, "message_id": ""}
+    if t2_state != "ABSENT":
+        tasks["t2"] = {"state": t2_state, "reason": "m", "ts": step_ts, "message_id": ""}
+    snap = cur_snap
+    if action == "start":
+        if snap["state"] == "DONE":
+            snap, _e, _c = compute_chat_transition(snap, "IDLE", reason="settled", ts=step_ts, message_id="")
+        tasks[tid] = {"state": "WORKING", "reason": "start", "ts": step_ts, "message_id": ""}
+        target = _derive_global_state_from_tasks(tasks) or "WORKING"
+        snap, _e, _c = compute_chat_transition(
+            snap, target, reason="start", ts=step_ts, message_id="",
+            task_op="start", task_id=tid, task_state="WORKING", active_tasks_override=tasks,
+        )
+    elif action == "warn":
+        if snap["state"] == "DONE":
+            snap, _e, _c = compute_chat_transition(snap, "IDLE", reason="settled", ts=step_ts, message_id="")
+        tasks[tid] = {"state": "WARN", "reason": "warn", "ts": step_ts, "message_id": ""}
+        target = _derive_global_state_from_tasks(tasks) or "WARN"
+        snap, _e, _c = compute_chat_transition(
+            snap, target, reason="warn", ts=step_ts, message_id="",
+            task_op="start", task_id=tid, task_state="WARN", active_tasks_override=tasks,
+        )
+    elif action in ("finish_done", "finish_warn"):
+        tasks.pop(tid, None)
+        outcome = "DONE" if action == "finish_done" else "WARN"
+        if tasks:
+            if snap["state"] == "DONE":
+                snap, _e, _c = compute_chat_transition(
+                    snap, "IDLE", reason="settled", ts=step_ts, message_id="",
+                    active_tasks_override=snap["active_tasks"],
+                )
+            target = _derive_global_state_from_tasks(tasks) or "WORKING"
+            snap, _e, _c = compute_chat_transition(
+                snap, target, reason="finish", ts=step_ts, message_id="",
+                task_op="finish", task_id=tid, task_state=outcome, active_tasks_override=tasks,
+            )
+        elif outcome == "WARN":
+            if snap["state"] == "DONE":
+                snap, _e, _c = compute_chat_transition(snap, "IDLE", reason="settled", ts=step_ts, message_id="")
+            snap, _e, _c = compute_chat_transition(
+                snap, "WARN", reason="finish_warn", ts=step_ts, message_id="",
+                task_op="finish", task_id=tid, task_state="WARN", active_tasks_override={},
+            )
+        else:
+            if snap["state"] in ("WORKING", "NEED_INPUT", "WARN"):
+                snap, _e, _c = compute_chat_transition(
+                    snap, "DONE", reason="finish_done", ts=step_ts, message_id="",
+                    task_op="finish", task_id=tid, task_state="DONE", active_tasks_override={},
+                )
+                snap, _e, _c = compute_chat_transition(
+                    snap, "IDLE", reason="settled", ts=step_ts, message_id="",
+                    active_tasks_override={},
+                )
+            elif snap["state"] in ("RECEIVED", "DONE"):
+                snap, _e, _c = compute_chat_transition(
+                    snap, "IDLE", reason="finish_done", ts=step_ts, message_id="",
+                    task_op="finish", task_id=tid, task_state="DONE", active_tasks_override={},
+                )
+    elif action == "settle_warn":
+        snap, _e, _c = compute_chat_transition(snap, "DONE", reason="ack", ts=step_ts, message_id="")
+        snap, _e, _c = compute_chat_transition(snap, "IDLE", reason="settled", ts=step_ts, message_id="")
+    else:
+        raise ValueError(f"unknown model action '{action}'")
+    nxt_t1 = tasks["t1"]["state"] if "t1" in tasks else "ABSENT"
+    nxt_t2 = tasks["t2"]["state"] if "t2" in tasks else "ABSENT"
+    return snap, (snap["state"], nxt_t1, nxt_t2)
+
+
+def verify_chat_state_model(states=None, transitions=None, events=None, initial_state="IDLE"):
+    """Bounded exhaustive model checker for chat FSM invariants, reachability, liveness, and 2-task interleavings."""
+    use_live_table = states is None and transitions is None and events is None
+    states_tuple = tuple(CHAT_STATES if states is None else states)
+    trans_map = CHAT_STATE_TRANSITIONS if transitions is None else transitions
+    events_map = CHAT_STATE_EVENTS if events is None else events
+    states_set = set(states_tuple)
+
+    if not states_tuple or initial_state not in states_set:
+        raise ValueError(f"initial state '{initial_state}' not in states")
+    for src, targets in trans_map.items():
+        if src not in states_set:
+            raise ValueError(f"transition source '{src}' not in states")
+        for dst in targets:
+            if dst not in states_set:
+                raise ValueError(f"transition target '{dst}' from '{src}' not in states")
+    for ev_name, ev_target in events_map.items():
+        if ev_target not in states_set:
+            raise ValueError(f"event '{ev_name}' maps to unknown state '{ev_target}'")
+
+    # 1. Reachability from initial_state (forward BFS)
+    reachable = {initial_state}
+    queue = [initial_state]
+    q_idx = 0
+    edges_checked = 0
+    while q_idx < len(queue):
+        cur = queue[q_idx]
+        q_idx += 1
+        for nxt in sorted(trans_map.get(cur, ())):
+            edges_checked += 1
+            if nxt not in reachable:
+                reachable.add(nxt)
+                queue.append(nxt)
+    unreachable = sorted(states_set - reachable)
+    if unreachable:
+        raise ValueError(f"unreachable state(s) from {initial_state}: {unreachable}")
+
+    # 2. Deadlock-freedom / liveness: every state must have a path back to initial_state (reverse BFS)
+    rev_map = {st: set() for st in states_set}
+    for src in states_tuple:
+        for dst in trans_map.get(src, ()):
+            rev_map[dst].add(src)
+    can_return = {initial_state}
+    rqueue = [initial_state]
+    r_idx = 0
+    while r_idx < len(rqueue):
+        cur = rqueue[r_idx]
+        r_idx += 1
+        for prev in sorted(rev_map.get(cur, ())):
+            if prev not in can_return:
+                can_return.add(prev)
+                rqueue.append(prev)
+    deadlocks = sorted(states_set - can_return)
+    if deadlocks:
+        raise ValueError(f"deadlock state(s) with no path to {initial_state}: {deadlocks}")
+
+    # 3. Determinism, idempotency, and negative safety against live compute_chat_transition
+    if use_live_table:
+        for src in states_tuple:
+            allowed = trans_map.get(src, ())
+            base = {
+                "version": CHAT_STATE_VERSION,
+                "state": src,
+                "prev_state": "",
+                "reason": "model",
+                "ts": 100.0,
+                "seq": 1,
+                "message_id": "",
+                "history": [],
+                "active_tasks": {},
+                "seen_event_ids": [],
+            }
+            for dst in sorted(allowed):
+                eid = f"mc-{src}-{dst}"
+                s1, e1, c1 = compute_chat_transition(base, dst, reason="det", ts=101.0, event_id=eid)
+                s2, e2, c2 = compute_chat_transition(base, dst, reason="det", ts=101.0, event_id=eid)
+                if not (c1 is True and c2 is True and s1 == s2 and e1 == e2 and s1["state"] == dst):
+                    raise ValueError(f"non-deterministic transition: {src} -> {dst}")
+                sd, ed, cd = compute_chat_transition(s1, dst, reason="dup", ts=102.0, event_id=eid)
+                if not (cd is False and ed is None and sd["seq"] == s1["seq"] and sd["state"] == s1["state"]):
+                    raise ValueError(f"idempotency violation on {src} -> {dst} (event_id={eid})")
+            for dst in states_tuple:
+                if dst not in allowed:
+                    try:
+                        compute_chat_transition(base, dst, reason="neg", ts=101.0)
+                    except ValueError:
+                        pass
+                    else:
+                        raise ValueError(f"disallowed transition was accepted: {src} -> {dst}")
+            for ev_name, ev_target in events_map.items():
+                if _resolve_chat_target_state(ev_name) != ev_target:
+                    raise ValueError(f"event resolution mismatch for '{ev_name}'")
+                if ev_target in allowed:
+                    se, _ee, ce = compute_chat_transition(base, ev_name, reason="ev", ts=101.0)
+                    if not (ce is True and se["state"] == ev_target):
+                        raise ValueError(f"event transition failed: ({src}, {ev_name}) -> {ev_target}")
+                else:
+                    try:
+                        compute_chat_transition(base, ev_name, reason="ev-neg", ts=101.0)
+                    except ValueError:
+                        pass
+                    else:
+                        raise ValueError(f"disallowed event transition accepted: ({src}, {ev_name})")
+        for bad_ev in ("", "   ", "UNKNOWN_EVENT", None, 123):
+            try:
+                compute_chat_transition(None, bad_ev, reason="bad", ts=100.0)
+            except ValueError:
+                pass
+            else:
+                raise ValueError(f"invalid event {bad_ev!r} was accepted")
+        try:
+            compute_chat_transition({"state": "BOGUS"}, "IDLE", reason="bad", ts=100.0)
+        except ValueError:
+            pass
+        else:
+            raise ValueError("invalid current state 'BOGUS' was accepted")
+
+    # 4. Bounded exhaustive 2-task concurrent active_tasks interleaving check
+    interleavings_checked = 0
+    if use_live_table:
+        init_key = ("IDLE", "ABSENT", "ABSENT")
+        visited = {init_key}
+        adj = {init_key: set()}
+        rev_adj = {init_key: set()}
+        tqueue = [init_key]
+        t_idx = 0
+        while t_idx < len(tqueue):
+            g_st, t1_st, t2_st = tqueue[t_idx]
+            t_idx += 1
+            cur_tasks = {}
+            if t1_st != "ABSENT":
+                cur_tasks["t1"] = {"state": t1_st, "reason": "m", "ts": 100.0, "message_id": ""}
+            if t2_st != "ABSENT":
+                cur_tasks["t2"] = {"state": t2_st, "reason": "m", "ts": 100.0, "message_id": ""}
+            cur_snap = {
+                "version": CHAT_STATE_VERSION,
+                "state": g_st,
+                "prev_state": "",
+                "reason": "m",
+                "ts": 100.0,
+                "seq": 1,
+                "message_id": "",
+                "history": [],
+                "active_tasks": cur_tasks,
+                "seen_event_ids": [],
+            }
+            actions = []
+            for tid, tst in (("t1", t1_st), ("t2", t2_st)):
+                if tst == "ABSENT":
+                    actions.append(("start", tid))
+                else:
+                    if tst == "WORKING":
+                        actions.append(("warn", tid))
+                    actions.append(("finish_done", tid))
+                    actions.append(("finish_warn", tid))
+            if t1_st == "ABSENT" and t2_st == "ABSENT" and g_st == "WARN":
+                actions.append(("settle_warn", ""))
+
+            for act, tid in actions:
+                interleavings_checked += 1
+                nxt_snap, nxt_key = _apply_abstract_task_step(cur_snap, g_st, t1_st, t2_st, act, tid, 101.0)
+                ng, nt1, nt2 = nxt_key
+                any_active = (nt1 != "ABSENT" or nt2 != "ABSENT")
+                if any_active and ng == "IDLE":
+                    raise ValueError(f"invariant violated: IDLE with active tasks {nxt_key} via {act}({tid})")
+                if not any_active and act == "finish_done" and ng != "IDLE":
+                    raise ValueError(f"invariant violated: expected IDLE after final finish_done, got {nxt_key}")
+                if nxt_snap["state"] != ng:
+                    raise ValueError(f"snapshot/key mismatch: {nxt_snap['state']} != {ng}")
+                adj.setdefault((g_st, t1_st, t2_st), set()).add(nxt_key)
+                rev_adj.setdefault(nxt_key, set()).add((g_st, t1_st, t2_st))
+                if nxt_key not in visited:
+                    visited.add(nxt_key)
+                    adj.setdefault(nxt_key, set())
+                    tqueue.append(nxt_key)
+
+        can_settle = {init_key}
+        squeue = [init_key]
+        s_idx = 0
+        while s_idx < len(squeue):
+            key = squeue[s_idx]
+            s_idx += 1
+            for prev_key in sorted(rev_adj.get(key, ())):
+                if prev_key not in can_settle:
+                    can_settle.add(prev_key)
+                    squeue.append(prev_key)
+        stuck = sorted(visited - can_settle)
+        if stuck:
+            raise ValueError(f"2-task interleaving deadlock state(s) with no path to IDLE: {stuck}")
+
+    return {
+        "ok": True,
+        "states_checked": len(states_tuple),
+        "edges_checked": edges_checked,
+        "interleavings_checked": interleavings_checked,
+    }
+
+
 def _emit_transition_hooks(on_transition, emitted):
     """Invoke transition subscriber callback(s) outside the state lock."""
     if on_transition is None or not emitted:
@@ -8249,12 +8533,21 @@ def cmd_status(args, cfg, *, request_fn=None, sleep_fn=None):
 def cmd_state(args, cfg):
     """Inspect current chat state machine snapshot and recent transitions."""
     as_json = False
+    as_mermaid = False
     for arg in args:
         if arg == "--json":
             as_json = True
+        elif arg == "--mermaid":
+            as_mermaid = True
         else:
-            print(f"Error: unknown state flag '{arg}' (expected [--json])", file=sys.stderr)
+            print(f"Error: unknown state flag '{arg}' (expected [--json | --mermaid])", file=sys.stderr)
             return 1
+    if as_json and as_mermaid:
+        print("Error: --json and --mermaid are mutually exclusive", file=sys.stderr)
+        return 1
+    if as_mermaid:
+        print(build_chat_state_mermaid(), end="")
+        return 0
     snap = read_state_snapshot(cfg)
     if as_json:
         print(json.dumps(snap, ensure_ascii=False))
@@ -12239,6 +12532,63 @@ def cmd_selftest():
         assert len(norm_tasks) == CHAT_STATE_ACTIVE_TASKS_MAX
         assert "tk-00" not in norm_tasks and f"tk-{CHAT_STATE_ACTIVE_TASKS_MAX + 7:02d}" in norm_tasks
 
+        # 38. FSM v2 exhaustive model checker & zero-drift Mermaid export
+        # Positive: live model passes reachability, deadlock-freedom, determinism, idempotency & 2-task interleavings
+        mc_res = verify_chat_state_model()
+        assert mc_res["ok"] is True
+        assert mc_res["states_checked"] == len(CHAT_STATES)
+        assert mc_res["edges_checked"] == sum(len(v) for v in CHAT_STATE_TRANSITIONS.values())
+        assert mc_res["interleavings_checked"] > 0
+
+        # Positive: Mermaid export matches live CHAT_STATE_TRANSITIONS edge-for-edge
+        mermaid_txt = build_chat_state_mermaid()
+        assert mermaid_txt.startswith("stateDiagram-v2\n")
+        assert "    [*] --> IDLE" in mermaid_txt
+        for st in CHAT_STATES:
+            assert st in mermaid_txt
+        mermaid_edges = [
+            ln.strip() for ln in mermaid_txt.splitlines()
+            if " --> " in ln and not ln.strip().startswith("[*]")
+        ]
+        expected_edges = sorted(
+            f"{src} --> {dst}"
+            for src in CHAT_STATES
+            for dst in CHAT_STATE_TRANSITIONS[src]
+        )
+        assert sorted(mermaid_edges) == expected_edges
+
+        # Positive: cmd_state --mermaid outputs diagram; mutually exclusive with --json
+        out_mmd = io.StringIO()
+        with contextlib.redirect_stdout(out_mmd):
+            assert cmd_state(["--mermaid"], v2_cfg) == 0
+        assert out_mmd.getvalue() == mermaid_txt
+        err_mmd = io.StringIO()
+        with contextlib.redirect_stderr(err_mmd):
+            assert cmd_state(["--json", "--mermaid"], v2_cfg) == 1
+
+        # Negative: tampered transition tables (deadlock sink, deadlock cycle, unreachable state, unknown target)
+        tampered_sink = {k: set(v) for k, v in CHAT_STATE_TRANSITIONS.items()}
+        tampered_sink["DONE"] = frozenset()
+        tampered_cycle = {k: set(v) for k, v in CHAT_STATE_TRANSITIONS.items()}
+        tampered_cycle["DONE"] = frozenset({"DONE"})
+        tampered_unreachable = {
+            k: frozenset(x for x in v if x != "NEED_INPUT")
+            for k, v in CHAT_STATE_TRANSITIONS.items()
+        }
+        tampered_unknown_target = {k: set(v) for k, v in CHAT_STATE_TRANSITIONS.items()}
+        tampered_unknown_target["IDLE"] = frozenset({"GHOST"})
+        for label, bad_tbl in (
+            ("sink", tampered_sink),
+            ("cycle", tampered_cycle),
+            ("unreachable", tampered_unreachable),
+            ("unknown_target", tampered_unknown_target),
+        ):
+            try:
+                verify_chat_state_model(transitions=bad_tbl)
+                raise AssertionError(f"model checker failed to reject tampered table: {label}")
+            except ValueError:
+                pass
+
     print(json.dumps({
         "ok": True,
         "selftest": "PASS",
@@ -12280,6 +12630,7 @@ def cmd_selftest():
             "channel_topic_sync_and_rate_limit_guard",
             "anti_stuck_send_settle_and_working_watchdog",
             "fsm_v2_tasks_idempotency_event_log_replay",
+            "fsm_v2_model_checker_and_mermaid",
         ],
     }, ensure_ascii=False))
     return 0
@@ -12293,7 +12644,7 @@ def main():
             "edit <msg_id> [TEXT | --stdin] [--embed-title T] [--embed-desc D] [--embed-color HEX] [--field 'name|val[|inline]'] [--clear-fields] [--button ...] [--select ...] [--modal-json JSON] [--clear-components] | "
             "progress <start|update> --key K [--model NAME] [--no-sticky | --sticky] [--watch-pane T] [--watch-file PATH] [--field 'name|val[|inline]'] [--clear-fields] ... | "
             "panel | speak [--engine auto|gemini|edge] [--gemini-voice V] [--style S] [--voice V] [--rate R] [--pitch P] [--also-text] [--stdin | TEXT] | "
-            "react <message_id> <e1> [e2 ...] | status <working|warn|done> | state [--json] | emojis [list|sync] | typing-stop | health [--json] | history [N] [--json] | sync [N] | install-token --stdin | install-gemini-key --stdin [--voice V] | daemon | --selftest>",
+            "react <message_id> <e1> [e2 ...] | status <working|warn|done> | state [--json | --mermaid] | emojis [list|sync] | typing-stop | health [--json] | history [N] [--json] | sync [N] | install-token --stdin | install-gemini-key --stdin [--voice V] | daemon | --selftest>",
             file=sys.stderr,
         )
         return 1
