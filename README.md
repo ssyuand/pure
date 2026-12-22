@@ -17,7 +17,7 @@ Syntax checks, the full unified `pure test --ci` self-test suite, and a public-h
 | Metric | Value | Reproduce |
 |---|---|---|
 | Unified control-plane test suite (positive + negative, hermetic CI) | **9 / 9 gates PASS** | `python3 coo/bin/pure test --ci` |
-| Discord bridge self-test suite (offline, positive + negative cases) | **28 / 28 PASS** | `python3 coo/debian/chief-discord.py --selftest` |
+| Discord bridge self-test suite (offline, positive + negative cases) | **38 / 38 PASS** | `python3 coo/debian/chief-discord.py --selftest` |
 | Cross-harness rule SSOT (Antigravity · Claude Code ×2 · Codex) | **4 / 4 linked, 0 drift** | `coo/debian/sync-agent-rules.sh --check` |
 | Real-time progress watcher | **1.5 s poll / 2.0 s min PATCH interval**, zero LLM calls | `PROGRESS_WATCH_POLL_S`, `PROGRESS_WATCH_MIN_PATCH_S` |
 | Event bus wakeup polling | **0.2 s default** (`wait-event --interval 0.2`) | `tmux-ai-engine.py` |
@@ -119,6 +119,54 @@ Readers persist `(inode, offset)` cursors, so restarts resume exactly where they
 
 ---
 
+## Discord Bridge FSM v2, Snapshots & Model Checker
+
+`chief-discord.py` models chat/task lifecycle with a strict finite state machine (`CHAT_STATE_VERSION = 2`) backed by atomic persistence, replayable event logs, and an exhaustive stdlib model checker.
+
+- **Strict 6-state FSM**: `IDLE`, `RECEIVED`, `WORKING`, `NEED_INPUT`, `WARN`, `DONE` with 24 allowed transition edges.
+- **Per-task isolation & idempotency**: tracks concurrent tasks in `active_tasks` (capped at 32) and deduplicates replayed transitions via `event_id` in `seen_event_ids` (capped at 128).
+- **Crash-safe persistence & replay**: writes atomic `0600` `state-snapshot.json` and append-only `0600` `state-events.jsonl` with auto-rotation, plus deterministic `replay_state_events()`.
+- **Anti-stuck guards**: `settle_state_on_send` avoids clobbering active concurrent tasks, and a 30-minute stale `WORKING` watchdog transitions `working_timeout` to `WARN`.
+- **Decoupled subscriber hooks**: invokes `on_transition` listeners strictly outside the state lock so slow side effects never block transitions.
+- **Discord presence & topic sync**: drives Bot Presence (`OP 2 Identify` + `OP 3` `Watching`) and cooldown-throttled `#chief` channel topic sync (`seq#`, CST `HH:MM`, `PREV->STATE`, secret redaction).
+- **Exhaustive zero-dependency model checker**: `verify_chat_state_model()` verifies 6 states, 24 edges, and 39 two-task interleavings for reachability, deadlock-freedom, and idempotency.
+
+```mermaid
+stateDiagram-v2
+    [*] --> IDLE
+    IDLE --> RECEIVED
+    IDLE --> WARN
+    IDLE --> WORKING
+    RECEIVED --> IDLE
+    RECEIVED --> NEED_INPUT
+    RECEIVED --> WARN
+    RECEIVED --> WORKING
+    WORKING --> DONE
+    WORKING --> IDLE
+    WORKING --> NEED_INPUT
+    WORKING --> WARN
+    WORKING --> WORKING
+    NEED_INPUT --> DONE
+    NEED_INPUT --> IDLE
+    NEED_INPUT --> NEED_INPUT
+    NEED_INPUT --> WARN
+    NEED_INPUT --> WORKING
+    WARN --> DONE
+    WARN --> IDLE
+    WARN --> NEED_INPUT
+    WARN --> WARN
+    WARN --> WORKING
+    DONE --> IDLE
+    DONE --> RECEIVED
+```
+
+```bash
+python3 ~/.config/debian/chief-discord.py state [--json|--mermaid]
+python3 ~/.config/debian/chief-discord.py status <working|warn|done>
+```
+
+---
+
 ## Repository Layout
 
 ```text
@@ -193,7 +241,7 @@ The SSH target is validated (rejects option-injection and TOML-breaking characte
 `pure` 是一套極簡 AI Agent 基礎設施：
 
 - **跨 CLI 規則單一真理來源**：一份 `AGENTS.md` 同時餵給 Antigravity、Claude Code、Codex，`sync-agent-rules.sh --check` 驗證 4/4 零飄移；個人化設定走不進 git 的本機 `*.local.md` 疊加層
-- **純標準庫 Discord 指揮中心**：自寫 RFC 6455 WebSocket，雙向文字／圖片／語音、原生按鈕／選單／Modal、即時置底進度卡（1.5 秒輪詢、2 秒節流、零 LLM 成本），28/28 正反向自測全過
+- **純標準庫 Discord 指揮中心**：自寫 RFC 6455 WebSocket，雙向文字／圖片／語音、原生按鈕／選單／Modal、即時置底進度卡（1.5 秒輪詢、2 秒節流、零 LLM 成本）、FSM v2 狀態機（原子快照、事件重放、防卡死 watchdog、窮舉模型檢查器與 Presence／Topic 同步），38/38 正反向自測全過
 - **併發與限流**：`fcntl.flock` 跨行程鎖、HTTP 429 `Retry-After` 退避、送出前重讀狀態的 no-clobber 防競態
 - **tmux 原生多 Agent 執行環境**：Chief 主控＋原生 subagent＋常駐跨模型 tmux worker，JSONL 事件匯流排以 `(inode, offset)` 游標保證不漏不重
 - **一鍵建置**：`./launch.sh` 建好 Ubuntu 工具鏈、系統調校與整套 Agent 工作台
