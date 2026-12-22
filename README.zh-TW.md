@@ -4,9 +4,9 @@
 
 [![CI](https://img.shields.io/github/actions/workflow/status/ssyuand/pure/ci.yml?branch=main&style=flat-square&label=CI&labelColor=1e1e2e&color=94e2d5)](https://github.com/ssyuand/pure/actions/workflows/ci.yml) ![Runtime deps: zero (stdlib)](https://img.shields.io/badge/Runtime%20Deps-zero%20%C2%B7%20stdlib-89dceb?style=flat-square&labelColor=1e1e2e) ![Cross-CLI SSOT: 4/4 harnesses](https://img.shields.io/badge/Cross--CLI%20SSOT-4%2F4%20harnesses-89b4fa?style=flat-square&labelColor=1e1e2e) ![Python 3.12+](https://img.shields.io/badge/Python-3.12%2B-cba6f7?style=flat-square&labelColor=1e1e2e) ![Platform: Linux · tmux](https://img.shields.io/badge/Platform-Linux%20%C2%B7%20tmux-b4befe?style=flat-square&labelColor=1e1e2e) [![License: MIT](https://img.shields.io/badge/License-MIT-b4befe?style=flat-square&labelColor=1e1e2e)](LICENSE)
 
-**極簡（Suckless）多 Agent 工程基礎設施** — 跨 CLI 規則單一真理來源（SSOT）、純 Python 標準庫 Discord 指揮中心，以及 tmux 原生執行環境，讓 Antigravity、Claude Code 與 Codex Agent 隨時隨地可觀測、可操控、可驗證。
+**極簡（Suckless）多 Agent 工程基礎設施** — 跨 CLI 規則單一真理來源（SSOT）、零相依 Rust（`pure-fsm` + `pure-discord`）與純 Python 標準庫 Discord 指揮中心，以及 tmux 原生執行環境，讓 Antigravity、Claude Code 與 Codex Agent 隨時隨地可觀測、可操控、可驗證。
 
-不依賴 Agent 框架、不架設訊息佇列、不啟動資料庫伺服器：約 15.8k 行 Python 標準庫、Bash 與 Unix 原生元件（`tmux`、JSONL、`fcntl.flock`、systemd user units）。
+不依賴 Agent 框架、不架設訊息佇列、不啟動資料庫伺服器：零外部 crate Rust（`pure-fsm` + `pure-discord`，已完成至 Slice 3 並通過 `daemon --dry-run` 驗證）、約 15.8k 行 Python 標準庫（目前線上流量仍由 `chief-discord.py` 服務，待正式切換）、Bash 與 Unix 原生元件（`tmux`、JSONL、`fcntl.flock`、systemd user units）。
 
 ---
 
@@ -19,6 +19,7 @@
 | 統一控制平面測試套件（正反向案例，封閉式 CI） | **9 / 9 gates PASS** | `python3 coo/bin/pure test --ci` |
 | Discord 橋接層自測套件（離線、正反向案例，含 #39 `reconciler_control_loop_drift_healing`） | **39 / 39 PASS** | `python3 coo/debian/chief-discord.py --selftest` |
 | Rust FSM v2 核心（`pure-fsm`，edition 2024，零外部相依） | **20 / 20 單元測試 + 1 / 1 `compile_fail` 文件測試 PASS · 797 KB release 執行檔** | `cargo test --manifest-path coo/rust/pure-fsm/Cargo.toml` |
+| Rust Discord 守護行程（`pure-discord`，edition 2024，零外部 crate） | **41 / 41 PASS（39 lib + 2 bin）· 0 clippy warnings · 1.3 MB release 執行檔** | `cargo test --manifest-path coo/rust/pure-discord/Cargo.toml` |
 | 跨 CLI 規則 SSOT（Antigravity · Claude Code ×2 · Codex） | **4 / 4 已連結，0 飄移** | `coo/debian/sync-agent-rules.sh --check` |
 | 即時進度監看器 | **1.5 s 輪詢 / 最短 2.0 s PATCH 間隔**，零 LLM 呼叫 | `PROGRESS_WATCH_POLL_S`、`PROGRESS_WATCH_MIN_PATCH_S` |
 | 事件匯流排喚醒輪詢 | **預設 0.2 s**（`wait-event --interval 0.2`） | `tmux-ai-engine.py` |
@@ -186,6 +187,28 @@ cargo build --release           # 797 KB (815,848 bytes) zero-dep binary
 ./target/release/pure-fsm verify   # ok=true states=6 edges=24 interleavings=39
 ./target/release/pure-fsm demo     # replay_match=true events=5
 ./target/release/pure-fsm mermaid  # byte-for-byte match with chief-discord.py
+```
+
+### Rust Discord 守護行程（`coo/rust/pure-discord/`）
+
+零外部 crate 的 Rust 守護行程（`edition = "2024"`、僅依賴本地路徑 `pure-fsm`），以零第三方相依實作 Discord Gateway、REST 傳輸、原子狀態持久化與自我修復控制迴圈。已完成至 Slice 3 並通過 `daemon --dry-run` 驗證；目前線上流量仍由 Python `chief-discord.py`（`39 / 39 PASS`）服務，待正式切換。
+
+- `src/crypto.rs`：RFC 6455 握手所需的 SHA-1、Base64 與 `/dev/urandom` 亂數。
+- `src/lock.rs`：RAII `flock` 跨行程鎖定。
+- `src/json.rs`：零相依 RFC 8259 JSON 解析器。
+- `src/config.rs`：設定載入與自動遮蔽機密的 `Debug`/`Display` 實作。
+- `src/store.rs`：原子 `0600` snapshot/events/presence/topic 持久化、`reconcile_presence` 與 `check_stale_working_state`。
+- `src/discord.rs`：`CurlTransport` stdin 驗證傳輸、`send`/`react`/`topic` REST 操作。
+- `src/ws.rs`：RFC 6455 編解碼器與 Gateway OP 1/2/3/6 封包建構器。
+- `src/gateway.rs`：`openssl s_client` TLS 傳輸、`HeartbeatTracker` 與 `GatewaySession`。
+- `src/daemon.rs`：`SIGTERM`/`SIGINT` 訊號處理、ACL 過濾 → `inbox.jsonl`、30 秒自我修復迴圈與 `health.json` 輸出。
+
+```bash
+cd coo/rust/pure-discord
+cargo clippy --all-targets -- -D warnings       # 0 warnings
+cargo test                                      # 41/41 PASS (39 lib + 2 bin)
+cargo build --release                           # 1.3 MB zero-crate binary
+./target/release/pure-discord daemon --dry-run  # exit 0, tls_ready: true, gateway_url fetched, fsm_verified: ok=true states=6 edges=24 interleavings=39
 ```
 
 ---

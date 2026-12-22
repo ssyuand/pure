@@ -4,9 +4,9 @@
 
 [![CI](https://img.shields.io/github/actions/workflow/status/ssyuand/pure/ci.yml?branch=main&style=flat-square&label=CI&labelColor=1e1e2e&color=94e2d5)](https://github.com/ssyuand/pure/actions/workflows/ci.yml) ![Runtime deps: zero (stdlib)](https://img.shields.io/badge/Runtime%20Deps-zero%20%C2%B7%20stdlib-89dceb?style=flat-square&labelColor=1e1e2e) ![Cross-CLI SSOT: 4/4 harnesses](https://img.shields.io/badge/Cross--CLI%20SSOT-4%2F4%20harnesses-89b4fa?style=flat-square&labelColor=1e1e2e) ![Python 3.12+](https://img.shields.io/badge/Python-3.12%2B-cba6f7?style=flat-square&labelColor=1e1e2e) ![Platform: Linux · tmux](https://img.shields.io/badge/Platform-Linux%20%C2%B7%20tmux-b4befe?style=flat-square&labelColor=1e1e2e) [![License: MIT](https://img.shields.io/badge/License-MIT-b4befe?style=flat-square&labelColor=1e1e2e)](LICENSE)
 
-**Suckless AI agent harness for multi-agent engineering** — a cross-CLI rules single source of truth, a pure-stdlib Discord command center, and a tmux-native runtime that keeps Antigravity, Claude Code and Codex agents observable, steerable and verifiable from anywhere.
+**Suckless AI agent harness for multi-agent engineering** — a cross-CLI rules single source of truth, a zero-dependency Rust (`pure-fsm` + `pure-discord`) & Python stdlib Discord command center, and a tmux-native runtime that keeps Antigravity, Claude Code and Codex agents observable, steerable and verifiable from anywhere.
 
-No agent framework, no message broker, no database server: ~15.8k lines of Python standard library, Bash and Unix primitives (`tmux`, JSONL, `fcntl.flock`, systemd user units).
+No agent framework, no message broker, no database server: zero-crate Rust (`pure-fsm` + `pure-discord`, verified through `daemon --dry-run`), ~15.8k lines of Python standard library (`chief-discord.py` currently serves live traffic pending cutover), Bash and Unix primitives (`tmux`, JSONL, `fcntl.flock`, systemd user units).
 
 > 繁體中文摘要在文末 → [中文摘要](#中文摘要)
 
@@ -21,6 +21,7 @@ Syntax checks, the full unified `pure test --ci` self-test suite, and a public-h
 | Unified control-plane test suite (positive + negative, hermetic CI) | **9 / 9 gates PASS** | `python3 coo/bin/pure test --ci` |
 | Discord bridge self-test suite (offline, positive + negative cases, incl. #39 `reconciler_control_loop_drift_healing`) | **39 / 39 PASS** | `python3 coo/debian/chief-discord.py --selftest` |
 | Rust FSM v2 core (`pure-fsm`, edition 2024, zero external deps) | **20 / 20 unit + 1 / 1 `compile_fail` doctest PASS · 797 KB release binary** | `cargo test --manifest-path coo/rust/pure-fsm/Cargo.toml` |
+| Rust Discord daemon (`pure-discord`, edition 2024, zero external crates) | **41 / 41 PASS (39 lib + 2 bin) · 0 clippy warnings · 1.3 MB release binary** | `cargo test --manifest-path coo/rust/pure-discord/Cargo.toml` |
 | Cross-harness rule SSOT (Antigravity · Claude Code ×2 · Codex) | **4 / 4 linked, 0 drift** | `coo/debian/sync-agent-rules.sh --check` |
 | Real-time progress watcher | **1.5 s poll / 2.0 s min PATCH interval**, zero LLM calls | `PROGRESS_WATCH_POLL_S`, `PROGRESS_WATCH_MIN_PATCH_S` |
 | Event bus wakeup polling | **0.2 s default** (`wait-event --interval 0.2`) | `tmux-ai-engine.py` |
@@ -190,6 +191,28 @@ cargo build --release           # 797 KB (815,848 bytes) zero-dep binary
 ./target/release/pure-fsm mermaid  # byte-for-byte match with chief-discord.py
 ```
 
+### Rust Discord Daemon (`coo/rust/pure-discord/`)
+
+A zero-crate Rust daemon (`edition = "2024"`, local path dependency on `pure-fsm`) implementing the Discord Gateway, REST transport, atomic state persistence, and self-healing control loop without third-party dependencies. Complete through Slice 3 with `daemon --dry-run` verified; Python `chief-discord.py` (`39 / 39 PASS`) remains the current live daemon pending cutover.
+
+- `src/crypto.rs`: SHA-1, Base64, and `/dev/urandom` entropy for RFC 6455 handshakes.
+- `src/lock.rs`: RAII `flock` cross-process locking.
+- `src/json.rs`: zero-dependency RFC 8259 JSON parser.
+- `src/config.rs`: config loading with redacted `Debug`/`Display` implementations.
+- `src/store.rs`: atomic `0600` snapshot/events/presence/topic persistence, `reconcile_presence`, and `check_stale_working_state`.
+- `src/discord.rs`: `CurlTransport` with stdin auth, `send`/`react`/`topic` REST operations.
+- `src/ws.rs`: RFC 6455 codec and Gateway OP 1/2/3/6 frame builders.
+- `src/gateway.rs`: `openssl s_client` TLS transport, `HeartbeatTracker`, and `GatewaySession`.
+- `src/daemon.rs`: `SIGTERM`/`SIGINT` handling, ACL filter → `inbox.jsonl`, 30 s self-healing loop, and `health.json` output.
+
+```bash
+cd coo/rust/pure-discord
+cargo clippy --all-targets -- -D warnings       # 0 warnings
+cargo test                                      # 41/41 PASS (39 lib + 2 bin)
+cargo build --release                           # 1.3 MB zero-crate binary
+./target/release/pure-discord daemon --dry-run  # exit 0, tls_ready: true, gateway_url fetched, fsm_verified: ok=true states=6 edges=24 interleavings=39
+```
+
 ---
 
 ## Repository Layout
@@ -266,7 +289,7 @@ The SSH target is validated (rejects option-injection and TOML-breaking characte
 `pure` 是一套極簡 AI Agent 基礎設施：
 
 - **跨 CLI 規則單一真理來源**：一份 `AGENTS.md` 同時餵給 Antigravity、Claude Code、Codex，`sync-agent-rules.sh --check` 驗證 4/4 零飄移；個人化設定走不進 git 的本機 `*.local.md` 疊加層
-- **純標準庫 Discord 指揮中心**：自寫 RFC 6455 WebSocket，雙向文字／圖片／語音、原生按鈕／選單／Modal、即時置底進度卡（1.5 秒輪詢、2 秒節流、零 LLM 成本）、FSM v2 狀態機（原子快照、冪等事件重放、防卡死 watchdog、窮舉模型檢查器與 30 秒自我修復 Reconciler），39/39 正反向自測全過
+- **零相依 Rust（`pure-fsm` + `pure-discord`）與純 Python 標準庫 Discord 指揮中心**：自寫 RFC 6455 WebSocket，雙向文字／圖片／語音、原生按鈕／選單／Modal、即時置底進度卡（1.5 秒輪詢、2 秒節流、零 LLM 成本）、FSM v2 狀態機（原子快照、冪等事件重放、防卡死 watchdog、窮舉模型檢查器與 30 秒自我修復 Reconciler）。Rust `pure-fsm`（`20/20` 單元 + `1/1` `compile_fail`、`797 KB`）與 `pure-discord`（零外部 crate、`41/41 PASS`、`0` clippy warnings、`1.3 MB` release、`daemon --dry-run` 驗證通過）已完成至 Slice 3；目前線上流量仍由 Python `chief-discord.py`（`39/39 PASS`）服務，待正式切換
 - **併發與限流**：`fcntl.flock` 跨行程鎖、HTTP 429 `Retry-After` 退避、送出前重讀狀態的 no-clobber 防競態
 - **tmux 原生多 Agent 執行環境**：Chief 主控＋原生 subagent＋常駐跨模型 tmux worker，JSONL 事件匯流排以 `(inode, offset)` 游標保證不漏不重
 - **一鍵建置**：`./launch.sh` 建好 Ubuntu 工具鏈、系統調校與整套 Agent 工作台
