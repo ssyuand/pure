@@ -195,6 +195,14 @@ PRESENCE_TO_CHAT_STATE = {
     "warn": "WARN",
     "done": "IDLE",
 }
+CHAT_STATE_TO_PRESENCE = {
+    "IDLE": ("done", *PRESENCE_STATUS_MAP["done"]),
+    "DONE": ("done", *PRESENCE_STATUS_MAP["done"]),
+    "RECEIVED": ("working", *PRESENCE_STATUS_MAP["working"]),
+    "WORKING": ("working", *PRESENCE_STATUS_MAP["working"]),
+    "WARN": ("warn", *PRESENCE_STATUS_MAP["warn"]),
+    "NEED_INPUT": ("need_input", "online", CHANNEL_TOPIC_MAP["NEED_INPUT"]),
+}
 CUSTOM_EMOJI_TOKEN_RE = re.compile(r"^(?:<a?:)?([A-Za-z0-9_]+):(\d+)>?$")
 REACTION_MOODS = {
     "ack": ("🫡", "👀", "🤝", "👌", "👍"),
@@ -3161,6 +3169,35 @@ def check_stale_working_state(cfg, *, now=None, timeout_s=STUCK_WORKING_TIMEOUT_
         return False, snap
     write_presence_state(cfg, "warn", now=now_ts, reason="working_timeout")
     return True, read_state_snapshot(cfg)
+
+
+def reconcile_chief_state(cfg, *, now=None):
+    """Observe->Diff->Act reconciler aligning presence.json to state-snapshot.json (SSOT)."""
+    snap = read_state_snapshot(cfg)
+    snap_state = str(snap.get("state") or "IDLE").strip().upper()
+    presence_key, desired_status, desired_text = CHAT_STATE_TO_PRESENCE.get(
+        snap_state,
+        ("done", *PRESENCE_STATUS_MAP["done"]),
+    )
+    desired = (desired_status, desired_text)
+    actual_obj = read_presence_state(cfg)
+    actual = (actual_obj["discord_status"], actual_obj["text"])
+    if actual == desired:
+        return {"healed": False, "desired": desired, "actual": actual}
+
+    _ = now  # Anchor ts to snapshot so sync_presence_if_changed never mutates SSOT.
+    target_ts = _safe_snapshot_ts(snap.get("ts"))
+    atomic_write_private(
+        _presence_path(cfg),
+        (json.dumps({
+            "state": presence_key,
+            "discord_status": desired_status,
+            "text": desired_text,
+            "ts": target_ts,
+        }, ensure_ascii=False) + "\n").encode("utf-8"),
+        mode=0o600,
+    )
+    return {"healed": True, "desired": desired, "actual": actual}
 
 
 def _topic_state_path(cfg):
@@ -8964,6 +9001,15 @@ def cmd_daemon(cfg):
                                 )
                         except Exception as w_exc:
                             log_info(f"working watchdog error: {redact_secrets(w_exc)}")
+                        try:
+                            rec = reconcile_chief_state(cfg)
+                            if rec.get("healed"):
+                                log_info(
+                                    f"reconciler healed presence.json: "
+                                    f"{rec['actual']} -> {rec['desired']}"
+                                )
+                        except Exception as r_exc:
+                            log_info(f"reconciler error: {redact_secrets(r_exc)}")
                     cur_pstat = _presence_file_stat_key(cfg)
                     if cur_pstat != last_presence_stat:
                         try:
@@ -12641,6 +12687,81 @@ def cmd_selftest():
             except ValueError:
                 pass
 
+        # 39. Reconciler control loop (Observe -> Diff -> Act) drift healing
+        rec_dir = os.path.join(v2_dir, "reconcile")
+        os.makedirs(rec_dir, exist_ok=True)
+        rec_cfg = {
+            "data_dir": rec_dir,
+            "presence_file": os.path.join(rec_dir, "presence.json"),
+            "state_snapshot_file": os.path.join(rec_dir, "state-snapshot.json"),
+            "state_events_file": os.path.join(rec_dir, "state-events.jsonl"),
+        }
+        rec_ts = 2_000_000.0
+        apply_chat_state_transition(rec_cfg, "WORKING", reason="build", ts=rec_ts)
+        seq_before_rec = read_state_snapshot(rec_cfg)["seq"]
+        # Positive: tampered presence.json (stale 'done' with newer ts) healed without bumping snapshot seq
+        atomic_write_private(
+            rec_cfg["presence_file"],
+            json.dumps({
+                "state": "done",
+                "discord_status": "online",
+                "text": PRESENCE_DEFAULT_TEXT,
+                "ts": rec_ts + 99.0,
+            }).encode("utf-8"),
+            mode=0o600,
+        )
+        r_heal1 = reconcile_chief_state(rec_cfg, now=rec_ts + 100.0)
+        assert r_heal1["healed"] is True
+        assert r_heal1["desired"] == ("online", "施工中｜背景任務")
+        assert r_heal1["actual"] == ("online", PRESENCE_DEFAULT_TEXT)
+        assert (os.stat(rec_cfg["presence_file"]).st_mode & 0o777) == 0o600
+        healed_p = read_presence_state(rec_cfg)
+        assert (healed_p["discord_status"], healed_p["text"]) == ("online", "施工中｜背景任務")
+        assert read_state_snapshot(rec_cfg)["seq"] == seq_before_rec
+
+        # Negative: idempotent no-op when presence.json already matches state-snapshot.json
+        st_before_noop = os.stat(rec_cfg["presence_file"])
+        r_noop = reconcile_chief_state(rec_cfg, now=rec_ts + 101.0)
+        st_after_noop = os.stat(rec_cfg["presence_file"])
+        assert r_noop == {"healed": False, "desired": ("online", "施工中｜背景任務"), "actual": ("online", "施工中｜背景任務")}
+        assert st_before_noop.st_ino == st_after_noop.st_ino and st_before_noop.st_mtime_ns == st_after_noop.st_mtime_ns
+
+        # Positive: corrupt presence.json healed back to WORKING without mutating snapshot
+        atomic_write_private(rec_cfg["presence_file"], b"{not-valid-json", mode=0o600)
+        r_corrupt = reconcile_chief_state(rec_cfg)
+        assert r_corrupt["healed"] is True and r_corrupt["desired"] == ("online", "施工中｜背景任務")
+        assert (os.stat(rec_cfg["presence_file"]).st_mode & 0o777) == 0o600
+        assert read_state_snapshot(rec_cfg)["seq"] == seq_before_rec
+
+        # Positive: all state mappings (WARN, NEED_INPUT, DONE, IDLE, RECEIVED) and non-mutation via sync_presence_if_changed
+        rec_ws = _FakePresenceWS()
+        for target_st, expected_pair, expected_pkey in (
+            ("WARN", PRESENCE_STATUS_MAP["warn"], "warn"),
+            ("NEED_INPUT", ("online", "等待回覆｜需你拍板"), "need_input"),
+            ("DONE", PRESENCE_STATUS_MAP["done"], "done"),
+            ("IDLE", PRESENCE_STATUS_MAP["done"], "done"),
+            ("RECEIVED", PRESENCE_STATUS_MAP["working"], "working"),
+        ):
+            rec_ts += 10.0
+            apply_chat_state_transition(rec_cfg, target_st, reason=f"test-{target_st.lower()}", ts=rec_ts)
+            snap_cur = read_state_snapshot(rec_cfg)
+            # Force drift
+            drift_pair = PRESENCE_STATUS_MAP["warn"] if expected_pair != PRESENCE_STATUS_MAP["warn"] else PRESENCE_STATUS_MAP["done"]
+            atomic_write_private(
+                rec_cfg["presence_file"],
+                json.dumps({"state": "done", "discord_status": drift_pair[0], "text": drift_pair[1], "ts": rec_ts + 5.0}).encode("utf-8"),
+                mode=0o600,
+            )
+            r_st = reconcile_chief_state(rec_cfg)
+            assert r_st["healed"] is True and r_st["desired"] == expected_pair
+            p_st = read_presence_state(rec_cfg)
+            assert p_st["state"] == expected_pkey and (p_st["discord_status"], p_st["text"]) == expected_pair
+            assert read_state_snapshot(rec_cfg)["seq"] == snap_cur["seq"]
+            sync_presence_if_changed(rec_cfg, rec_ws, None)
+            assert read_state_snapshot(rec_cfg)["state"] == target_st
+            assert read_state_snapshot(rec_cfg)["seq"] == snap_cur["seq"]
+            assert reconcile_chief_state(rec_cfg)["healed"] is False
+
     print(json.dumps({
         "ok": True,
         "selftest": "PASS",
@@ -12683,6 +12804,7 @@ def cmd_selftest():
             "anti_stuck_send_settle_and_working_watchdog",
             "fsm_v2_tasks_idempotency_event_log_replay",
             "fsm_v2_model_checker_and_mermaid",
+            "reconciler_control_loop_drift_healing",
         ],
     }, ensure_ascii=False))
     return 0
