@@ -113,10 +113,20 @@ MAINTENANCE_INTERVAL_S = 3600.0
 BANG_COMMANDS = ("!ping", "!health", "!tabs", "!debug", "!usage")
 SEEN_EMOJI_TEXT = "👌"
 SEEN_EMOJI_THINKING = "💭"
+SEEN_EMOJI_WORKING = "⚙️"
+SEEN_EMOJI_WARN = "⚠️"
 SEEN_EMOJI_IMAGE = "🖼️"
 SEEN_EMOJI_AUDIO = "🎧"
 SEEN_EMOJI_ENC = "%F0%9F%91%8C"  # 👌
 SEEN_EMOJI_THINKING_ENC = "%F0%9F%92%AD"  # 💭
+SEEN_EMOJI_WORKING_ENC = "%E2%9A%99%EF%B8%8F"  # ⚙️
+SEEN_EMOJI_WARN_ENC = "%E2%9A%A0%EF%B8%8F"  # ⚠️
+SEEN_STATUS_EMOJIS = (SEEN_EMOJI_THINKING, SEEN_EMOJI_WORKING, SEEN_EMOJI_WARN)
+SEEN_STATUS_MAP = {
+    "working": SEEN_EMOJI_WORKING,
+    "warn": SEEN_EMOJI_WARN,
+    "done": SEEN_EMOJI_TEXT,
+}
 CUSTOM_EMOJI_TOKEN_RE = re.compile(r"^(?:<a?:)?([A-Za-z0-9_]+):(\d+)>?$")
 REACTION_MOODS = {
     "ack": ("🫡", "👀", "🤝", "👌", "👍"),
@@ -1795,6 +1805,10 @@ def _seen_reaction_url(cfg, msg_id, emoji=SEEN_EMOJI_TEXT):
         enc = SEEN_EMOJI_ENC
     elif em == SEEN_EMOJI_THINKING:
         enc = SEEN_EMOJI_THINKING_ENC
+    elif em == SEEN_EMOJI_WORKING:
+        enc = SEEN_EMOJI_WORKING_ENC
+    elif em == SEEN_EMOJI_WARN:
+        enc = SEEN_EMOJI_WARN_ENC
     else:
         enc = encode_reaction_for_url(em)
     return f"{DISCORD_API}/channels/{ch_id}/messages/{mid}/reactions/{enc}/@me"
@@ -1938,7 +1952,7 @@ def trigger_seen_receipt(
 
 
 def clear_pending_seen(cfg, request_fn=None, sleep_fn=None, now=None, replace_thinking=True):
-    """Clear pending bot receipt reactions (per stored emoji); replace 💭 with 👌 when replace_thinking=True."""
+    """Clear pending bot receipt reactions (per stored emoji); replace status emojis (💭/⚙️/⚠️) with 👌 when replace_thinking=True."""
     pfile = _pending_seen_path(cfg)
     now_ts = float(now if now is not None else time.time())
     pending_items = []
@@ -1968,7 +1982,7 @@ def clear_pending_seen(cfg, request_fn=None, sleep_fn=None, now=None, replace_th
             emoji=em,
         ):
             cleared += 1
-        if replace_thinking and em == SEEN_EMOJI_THINKING:
+        if replace_thinking and em in SEEN_STATUS_EMOJIS:
             slp(REACTION_PACING_S)
             _put_seen_reaction_sync(
                 cfg,
@@ -1979,6 +1993,89 @@ def clear_pending_seen(cfg, request_fn=None, sleep_fn=None, now=None, replace_th
                 emoji=SEEN_EMOJI_TEXT,
             )
     return cleared
+
+
+def update_pending_seen_status(cfg, status, request_fn=None, sleep_fn=None, now=None):
+    """Swap pending status reaction(s) in pending-seen.json between 💭, ⚙️, ⚠️, and 👌."""
+    status_key = str(status or "").strip().lower()
+    target_em = SEEN_STATUS_MAP.get(status_key)
+    if not target_em:
+        allowed = "|".join(SEEN_STATUS_MAP.keys())
+        raise ValueError(f"invalid status '{status}' (expected {allowed})")
+    if status_key == "done":
+        cleared = clear_pending_seen(
+            cfg,
+            request_fn=request_fn,
+            sleep_fn=sleep_fn,
+            now=now,
+            replace_thinking=True,
+        )
+        return {"ok": True, "status": status_key, "emoji": target_em, "updated": cleared}
+
+    pfile = _pending_seen_path(cfg)
+    now_ts = float(now if now is not None else time.time())
+    with _locked_registry(pfile):
+        pending_items = []
+        if os.path.isfile(pfile):
+            try:
+                obj = json.loads(open(pfile, "r", encoding="utf-8").read())
+                pending_items = _extract_pending_seen_items(obj, now_ts)
+            except Exception:
+                pending_items = []
+    targets = [it for it in pending_items if (it.get("emoji") or SEEN_EMOJI_TEXT) in SEEN_STATUS_EMOJIS]
+    slp = sleep_fn if sleep_fn is not None else (time.sleep if request_fn is None else (lambda _s: None))
+    swapped = {}
+    for idx, it in enumerate(targets):
+        old_em = it.get("emoji") or SEEN_EMOJI_TEXT
+        if old_em == target_em:
+            continue
+        if idx > 0:
+            slp(REACTION_PACING_S)
+        _delete_seen_reaction_sync(
+            cfg,
+            it["id"],
+            timeout=5.0,
+            request_fn=request_fn,
+            sleep_fn=slp,
+            emoji=old_em,
+        )
+        slp(REACTION_PACING_S)
+        if _put_seen_reaction_sync(
+            cfg,
+            it["id"],
+            timeout=5.0,
+            request_fn=request_fn,
+            sleep_fn=slp,
+            emoji=target_em,
+        ):
+            swapped[it["id"]] = old_em
+    if swapped:
+        with _locked_registry(pfile):
+            if os.path.isfile(pfile):
+                try:
+                    obj = json.loads(open(pfile, "r", encoding="utf-8").read())
+                    cur_items = _extract_pending_seen_items(obj, now_ts)
+                except Exception:
+                    cur_items = []
+                for it in cur_items:
+                    if it["id"] in swapped and (it.get("emoji") or SEEN_EMOJI_TEXT) == swapped[it["id"]]:
+                        it["emoji"] = target_em
+                last_it = cur_items[-1] if cur_items else None
+                try:
+                    atomic_write_private(
+                        pfile,
+                        (json.dumps({
+                            "message_id": last_it["id"] if last_it else "",
+                            "message_ids": [it["id"] for it in cur_items],
+                            "emoji": last_it["emoji"] if last_it else target_em,
+                            "items": cur_items,
+                            "ts": round(now_ts, 3),
+                        }, ensure_ascii=False) + "\n").encode("utf-8"),
+                        mode=0o600,
+                    )
+                except OSError:
+                    pass
+    return {"ok": True, "status": status_key, "emoji": target_em, "updated": len(swapped)}
 
 
 def write_typing_stop_signal(cfg, now_mono=None):
@@ -6933,6 +7030,21 @@ def cmd_panel(args, cfg):
     return 0
 
 
+def cmd_status(args, cfg, *, request_fn=None, sleep_fn=None):
+    """Swap pending status reaction on active user message(s): working (⚙️), warn (⚠️), or done (👌)."""
+    if len(args) != 1:
+        print("Error: status requires <working|warn|done>", file=sys.stderr)
+        return 1
+    status_key = str(args[0] or "").strip().lower()
+    if status_key not in SEEN_STATUS_MAP:
+        allowed = "|".join(SEEN_STATUS_MAP.keys())
+        print(f"Error: invalid status '{args[0]}' (expected {allowed})", file=sys.stderr)
+        return 1
+    res = update_pending_seen_status(cfg, status_key, request_fn=request_fn, sleep_fn=sleep_fn)
+    print(json.dumps(res, ensure_ascii=False))
+    return 0
+
+
 def cmd_typing_stop(args, cfg):
     """Stop active typing keepalive and clear any pending receipt (e.g. intentional silence)."""
     ensure_data_dirs(cfg)
@@ -9778,6 +9890,57 @@ def cmd_selftest():
         ) == 1
         assert len(no_rep_ops) == 1 and no_rep_ops[0][0] == "DELETE" and "/99009/reactions/%F0%9F%92%AD/@me" in no_rep_ops[0][1]
 
+        # Positive 30a-status: 💭 -> ⚙️ -> 👌 and 💭 -> ⚠️ -> 👌 lifecycle (leaving non-status 🖼️ untouched)
+        st_w_ops = []
+        st_w_req = lambda m, u, t, timeout=5.0: st_w_ops.append((m, u)) or True
+        save_pending_seen(cfg, "99010", emoji=SEEN_EMOJI_THINKING)
+        save_pending_seen(cfg, "99012", emoji=SEEN_EMOJI_IMAGE)
+        assert cmd_status(["working"], cfg, request_fn=st_w_req) == 0
+        assert [(m, u.split("/reactions/", 1)[1]) for m, u in st_w_ops] == [
+            ("DELETE", f"{SEEN_EMOJI_THINKING_ENC}/@me"),
+            ("PUT", f"{SEEN_EMOJI_WORKING_ENC}/@me"),
+        ], st_w_ops
+        assert all("/99012/" not in u for _m, u in st_w_ops)
+        saved_w = json.loads(open(cfg["pending_seen_file"], encoding="utf-8").read())
+        assert [(it["id"], it["emoji"]) for it in saved_w["items"]] == [
+            ("99010", SEEN_EMOJI_WORKING), ("99012", SEEN_EMOJI_IMAGE),
+        ], saved_w
+        st_w_ops.clear()
+        assert signal_reply_cleanup(cfg, request_fn=st_w_req) == 2
+        assert not os.path.exists(cfg["pending_seen_file"])
+        assert [("/99010/" in u, m, u.split("/reactions/", 1)[1]) for m, u in st_w_ops] == [
+            (True, "DELETE", f"{SEEN_EMOJI_WORKING_ENC}/@me"),
+            (True, "PUT", f"{SEEN_EMOJI_ENC}/@me"),
+            (False, "DELETE", "%F0%9F%96%BC%EF%B8%8F/@me"),
+        ], st_w_ops
+
+        st_warn_ops = []
+        st_warn_req = lambda m, u, t, timeout=5.0: st_warn_ops.append((m, u)) or True
+        save_pending_seen(cfg, "99011", emoji=SEEN_EMOJI_THINKING)
+        assert update_pending_seen_status(cfg, "warn", request_fn=st_warn_req)["emoji"] == SEEN_EMOJI_WARN
+        assert [(m, u.split("/reactions/", 1)[1]) for m, u in st_warn_ops] == [
+            ("DELETE", f"{SEEN_EMOJI_THINKING_ENC}/@me"),
+            ("PUT", f"{SEEN_EMOJI_WARN_ENC}/@me"),
+        ], st_warn_ops
+        saved_warn = json.loads(open(cfg["pending_seen_file"], encoding="utf-8").read())
+        assert [(it["id"], it["emoji"]) for it in saved_warn["items"]] == [("99011", SEEN_EMOJI_WARN)], saved_warn
+        st_warn_ops.clear()
+        assert cmd_status(["done"], cfg, request_fn=st_warn_req) == 0
+        assert not os.path.exists(cfg["pending_seen_file"])
+        assert [(m, u.split("/reactions/", 1)[1]) for m, u in st_warn_ops] == [
+            ("DELETE", f"{SEEN_EMOJI_WARN_ENC}/@me"),
+            ("PUT", f"{SEEN_EMOJI_ENC}/@me"),
+        ], st_warn_ops
+
+        # Negative 30a-status: invalid/missing status rejected non-zero and raises ValueError
+        assert cmd_status([], cfg, request_fn=st_warn_req) != 0
+        assert cmd_status(["bogus"], cfg, request_fn=st_warn_req) != 0
+        try:
+            update_pending_seen_status(cfg, "bogus", request_fn=st_warn_req)
+            raise AssertionError("expected ValueError for invalid status")
+        except ValueError:
+            pass
+
         # Positive 30b: legacy pending-seen.json without emoji defaults cleanly to clearing 👌
         atomic_write_private(
             cfg["pending_seen_file"],
@@ -10241,7 +10404,7 @@ def main():
             "edit <msg_id> [TEXT | --stdin] [--embed-title T] [--embed-desc D] [--embed-color HEX] [--field 'name|val[|inline]'] [--clear-fields] [--button ...] [--select ...] [--modal-json JSON] [--clear-components] | "
             "progress <start|update> --key K [--model NAME] [--no-sticky | --sticky] [--watch-pane T] [--watch-file PATH] [--field 'name|val[|inline]'] [--clear-fields] ... | "
             "panel | speak [--engine auto|gemini|edge] [--gemini-voice V] [--style S] [--voice V] [--rate R] [--pitch P] [--also-text] [--stdin | TEXT] | "
-            "react <message_id> <e1> [e2 ...] | emojis [list|sync] | typing-stop | health [--json] | history [N] [--json] | sync [N] | install-token --stdin | install-gemini-key --stdin [--voice V] | daemon | --selftest>",
+            "react <message_id> <e1> [e2 ...] | status <working|warn|done> | emojis [list|sync] | typing-stop | health [--json] | history [N] [--json] | sync [N] | install-token --stdin | install-gemini-key --stdin [--voice V] | daemon | --selftest>",
             file=sys.stderr,
         )
         return 1
@@ -10263,6 +10426,8 @@ def main():
         return cmd_speak(args[1:], cfg)
     if sub == "react":
         return cmd_react(args[1:], cfg)
+    if sub == "status":
+        return cmd_status(args[1:], cfg)
     if sub == "emojis":
         return cmd_emojis(args[1:], cfg)
     if sub == "typing-stop":
