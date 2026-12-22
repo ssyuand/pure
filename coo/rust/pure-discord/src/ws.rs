@@ -174,11 +174,7 @@ impl std::error::Error for WsError {}
 
 /// Validates RFC 6455 §7.4 close status codes (includes Discord Gateway codes 4000..=4999).
 pub const fn is_valid_close_code(code: u16) -> bool {
-    match code {
-        1000..=1003 | 1007..=1014 => true,
-        3000..=4999 => true,
-        _ => false,
-    }
+    matches!(code, 1000..=1003 | 1007..=1014 | 3000..=4999)
 }
 
 /// Returns `true` for fatal non-resumable Discord Gateway close codes.
@@ -407,7 +403,31 @@ pub fn decode_frame_with_limit(
     ))
 }
 
-/// Redacting, zeroizing wrapper for sensitive Gateway JSON frames (such as `OP 2` IDENTIFY).
+/// Zeroizing wire-bytes wrapper for sensitive encoded WebSocket client frames (`OP 2` / `OP 6`).
+pub struct SecretWireFrame(Vec<u8>);
+
+impl AsRef<[u8]> for SecretWireFrame {
+    fn as_ref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl fmt::Debug for SecretWireFrame {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("[REDACTED_WS_WIRE_FRAME]")
+    }
+}
+
+impl Drop for SecretWireFrame {
+    fn drop(&mut self) {
+        for b in self.0.iter_mut() {
+            unsafe { std::ptr::write_volatile(b, 0) };
+        }
+        compiler_fence(Ordering::SeqCst);
+    }
+}
+
+/// Redacting, zeroizing wrapper for sensitive Gateway JSON frames (`OP 2` IDENTIFY / `OP 6` RESUME).
 #[derive(PartialEq, Eq)]
 pub struct SecretPayload(String);
 
@@ -418,6 +438,38 @@ impl SecretPayload {
 
     pub fn into_ws_frame(self) -> WsFrame {
         WsFrame::text(self.0.clone())
+    }
+
+    /// Encodes this sensitive text payload directly into a masked RFC 6455 wire frame
+    /// without leaving unzeroized intermediate copies behind.
+    pub fn encode_client_wire(&self, mask: [u8; 4]) -> Result<SecretWireFrame, WsError> {
+        let payload = self.0.as_bytes();
+        let len = payload.len();
+        let header_len = 2
+            + if len < 126 {
+                0
+            } else if len <= u16::MAX as usize {
+                2
+            } else {
+                8
+            }
+            + 4;
+        let mut out = Vec::with_capacity(header_len + len);
+        out.push(0x80 | (WsOpcode::Text as u8));
+        if len < 126 {
+            out.push(0x80 | (len as u8));
+        } else if len <= u16::MAX as usize {
+            out.push(0x80 | 126);
+            out.extend_from_slice(&(len as u16).to_be_bytes());
+        } else {
+            out.push(0x80 | 127);
+            out.extend_from_slice(&(len as u64).to_be_bytes());
+        }
+        out.extend_from_slice(&mask);
+        for (i, &b) in payload.iter().enumerate() {
+            out.push(b ^ mask[i & 3]);
+        }
+        Ok(SecretWireFrame(out))
     }
 }
 
@@ -494,6 +546,19 @@ pub fn build_identify_payload(
         ",\"properties\":{\"os\":\"linux\",\"browser\":\"chief-discord\",\"device\":\"chief-discord\"},\"presence\":",
     );
     out.push_str(&pres_json);
+    out.push_str("}}");
+    SecretPayload(out)
+}
+
+/// Builds a Discord Gateway `OP 6` RESUME payload wrapped in a zeroizing, redacted `SecretPayload`.
+pub fn build_resume_payload(token: &SecretToken, session_id: &str, seq: u64) -> SecretPayload {
+    let mut out = String::with_capacity(token.expose().len() + session_id.len() + 64);
+    out.push_str("{\"op\":6,\"d\":{\"token\":");
+    push_json_str(&mut out, token.expose());
+    out.push_str(",\"session_id\":");
+    push_json_str(&mut out, session_id);
+    out.push_str(",\"seq\":");
+    out.push_str(&seq.to_string());
     out.push_str("}}");
     SecretPayload(out)
 }
@@ -764,5 +829,24 @@ mod tests {
                 .and_then(JsonValue::as_u64_exact),
             Some(3)
         );
+
+        // OP 6 RESUME (redacted in Debug/Display, exact structure + masked wire roundtrip).
+        let op6_secret = build_resume_payload(&tok, "sess_abc123", 77);
+        assert!(!format!("{op6_secret:?}").contains(&raw_tok));
+        assert!(!format!("{op6_secret}").contains(&raw_tok));
+        let wire = op6_secret.encode_client_wire([0x11, 0x22, 0x33, 0x44]).unwrap();
+        assert!(!format!("{wire:?}").contains(&raw_tok));
+        let (dec_op6, consumed) = decode_frame(wire.as_ref(), Some(true)).unwrap();
+        assert_eq!(consumed, wire.as_ref().len());
+        let op6 = json::parse(dec_op6.as_text().unwrap()).unwrap();
+        let op6_obj = op6.as_object().unwrap();
+        assert_eq!(op6_obj.get("op").and_then(JsonValue::as_u64_exact), Some(6));
+        let d6 = op6_obj.get("d").unwrap().as_object().unwrap();
+        assert_eq!(d6.get("token").and_then(JsonValue::as_str), Some(raw_tok.as_str()));
+        assert_eq!(
+            d6.get("session_id").and_then(JsonValue::as_str),
+            Some("sess_abc123")
+        );
+        assert_eq!(d6.get("seq").and_then(JsonValue::as_u64_exact), Some(77));
     }
 }

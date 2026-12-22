@@ -1,5 +1,6 @@
 //! Minimal, secret-safe configuration loader matching `chief-discord.py` paths.
 
+use std::collections::BTreeSet;
 use std::env;
 use std::fmt;
 use std::fs;
@@ -17,9 +18,13 @@ pub struct Config {
     pub state_events_file: PathBuf,
     pub presence_file: PathBuf,
     pub topic_state_file: PathBuf,
+    pub inbox_file: PathBuf,
+    pub health_file: PathBuf,
     pub env_file: PathBuf,
     pub fallback_env_file: Option<PathBuf>,
     pub channel_id: String,
+    pub owner_user_id: String,
+    pub allowed_user_ids: BTreeSet<String>,
 }
 
 impl Config {
@@ -33,6 +38,8 @@ impl Config {
         let state_events_file = data_dir.join("state-events.jsonl");
         let presence_file = data_dir.join("presence.json");
         let topic_state_file = data_dir.join("topic-state.json");
+        let inbox_file = data_dir.join("inbox.jsonl");
+        let health_file = data_dir.join("health.json");
         let env_file = data_dir.join("chief-discord.env");
         Self {
             data_dir,
@@ -40,10 +47,30 @@ impl Config {
             state_events_file,
             presence_file,
             topic_state_file,
+            inbox_file,
+            health_file,
             env_file,
             fallback_env_file: None,
             channel_id,
+            owner_user_id: String::new(),
+            allowed_user_ids: BTreeSet::new(),
         }
+    }
+
+    /// Returns `true` if `user_id` is explicitly authorized (owner or allowlist).
+    /// Fails closed when neither `owner_user_id` nor `allowed_user_ids` is configured.
+    pub fn is_authorized_user(&self, user_id: &str) -> bool {
+        let uid = user_id.trim();
+        if uid.is_empty() {
+            return false;
+        }
+        (!self.owner_user_id.is_empty() && uid == self.owner_user_id)
+            || self.allowed_user_ids.contains(uid)
+    }
+
+    /// Returns `true` when at least one owner or allowlisted user ID is configured.
+    pub fn has_acl(&self) -> bool {
+        !self.owner_user_id.is_empty() || !self.allowed_user_ids.is_empty()
     }
 
     pub fn load() -> Self {
@@ -63,12 +90,19 @@ impl Config {
             ),
         };
 
-        Self::load_from_paths_with_fallback(
+        let mut cfg = Self::load_from_paths_with_fallback(
             &data_dir,
             &meta_path,
             &env_path,
             fallback_env_path.as_deref(),
-        )
+        );
+        if let Some(inbox) = non_empty_env("CHIEF_DISCORD_INBOX") {
+            cfg.inbox_file = PathBuf::from(inbox);
+        }
+        if let Some(health) = non_empty_env("CHIEF_DISCORD_HEALTH_FILE") {
+            cfg.health_file = PathBuf::from(health);
+        }
+        cfg
     }
 
     pub fn load_from_paths(data_dir: &Path, meta_path: &Path, env_path: &Path) -> Self {
@@ -81,28 +115,52 @@ impl Config {
         env_path: &Path,
         fallback_env_path: Option<&Path>,
     ) -> Self {
-        // Extract only DISCORD_CHANNEL_ID; discard all other keys (tokens/secrets) immediately.
+        // Extract only routing/ACL IDs; discard all tokens/secrets immediately.
         let mut channel_id = String::new();
-        if let Some(val) = read_kv_key(meta_path, "DISCORD_CHANNEL_ID") {
-            channel_id = val;
-        }
-        if let Some(fb) = fallback_env_path
-            && let Some(val) = read_kv_key(fb, "DISCORD_CHANNEL_ID")
+        let mut owner_user_id = String::new();
+        let mut allowed_raw = String::new();
+
+        for path in [Some(meta_path), fallback_env_path, Some(env_path)]
+            .into_iter()
+            .flatten()
         {
-            channel_id = val;
-        }
-        if let Some(val) = read_kv_key(env_path, "DISCORD_CHANNEL_ID") {
-            channel_id = val;
+            if let Some(val) = read_kv_key(path, "DISCORD_CHANNEL_ID") {
+                channel_id = val;
+            }
+            if let Some(val) = read_kv_key(path, "DISCORD_OWNER_USER_ID") {
+                owner_user_id = val;
+            }
+            if let Some(val) = read_kv_key(path, "DISCORD_ALLOWED_USER_IDS") {
+                allowed_raw = val;
+            }
         }
         if let Some(val) = non_empty_env("DISCORD_CHANNEL_ID") {
             channel_id = val;
         }
+        if let Some(val) = non_empty_env("DISCORD_OWNER_USER_ID") {
+            owner_user_id = val;
+        }
+        if let Some(val) = non_empty_env("DISCORD_ALLOWED_USER_IDS") {
+            allowed_raw = val;
+        }
+
+        let allowed_user_ids = parse_user_id_list(&allowed_raw);
 
         let mut cfg = Self::with_channel_id(data_dir.to_path_buf(), channel_id);
         cfg.env_file = env_path.to_path_buf();
         cfg.fallback_env_file = fallback_env_path.map(Path::to_path_buf);
+        cfg.owner_user_id = owner_user_id.trim().to_string();
+        cfg.allowed_user_ids = allowed_user_ids;
         cfg
     }
+}
+
+fn parse_user_id_list(raw: &str) -> BTreeSet<String> {
+    raw.split(|c: char| c == ',' || c.is_whitespace())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect()
 }
 
 impl fmt::Debug for Config {
@@ -112,14 +170,28 @@ impl fmt::Debug for Config {
         } else {
             "[REDACTED]"
         };
+        let owner = if self.owner_user_id.is_empty() {
+            ""
+        } else {
+            "[REDACTED]"
+        };
+        let acl = if self.allowed_user_ids.is_empty() {
+            "0"
+        } else {
+            "[REDACTED]"
+        };
         f.debug_struct("Config")
             .field("data_dir", &self.data_dir)
             .field("state_snapshot_file", &self.state_snapshot_file)
             .field("state_events_file", &self.state_events_file)
             .field("presence_file", &self.presence_file)
             .field("topic_state_file", &self.topic_state_file)
+            .field("inbox_file", &self.inbox_file)
+            .field("health_file", &self.health_file)
             .field("env_file", &self.env_file)
             .field("channel_id", &ch)
+            .field("owner_user_id", &owner)
+            .field("allowed_user_ids", &acl)
             .finish()
     }
 }
@@ -131,14 +203,21 @@ impl fmt::Display for Config {
         } else {
             "[REDACTED]"
         };
+        let acl = if self.has_acl() {
+            "[REDACTED]"
+        } else {
+            "unset"
+        };
         write!(
             f,
-            "data_dir={} snapshot={} events={} presence={} topic_state={} channel_id={ch}",
+            "data_dir={} snapshot={} events={} presence={} topic_state={} inbox={} health={} channel_id={ch} acl={acl}",
             self.data_dir.display(),
             self.state_snapshot_file.display(),
             self.state_events_file.display(),
             self.presence_file.display(),
             self.topic_state_file.display(),
+            self.inbox_file.display(),
+            self.health_file.display(),
         )
     }
 }
@@ -218,10 +297,14 @@ mod tests {
         ]
         .join(".");
         let fake_channel = "999888777666555444";
+        let fake_owner = "111222333444555666";
+        let fake_allowed = "777888999000111222";
 
         fs::write(
             &meta,
-            format!("# comment\nDISCORD_CHANNEL_ID=\"{fake_channel}\"\n"),
+            format!(
+                "# comment\nDISCORD_CHANNEL_ID=\"{fake_channel}\"\nDISCORD_OWNER_USER_ID={fake_owner}\nDISCORD_ALLOWED_USER_IDS=\"{fake_owner}, {fake_allowed}\"\n"
+            ),
         )
         .unwrap();
         fs::write(
@@ -236,12 +319,25 @@ mod tests {
         assert_eq!(cfg.state_events_file, dir.join("state-events.jsonl"));
         assert_eq!(cfg.presence_file, dir.join("presence.json"));
         assert_eq!(cfg.topic_state_file, dir.join("topic-state.json"));
+        assert_eq!(cfg.inbox_file, dir.join("inbox.jsonl"));
+        assert_eq!(cfg.health_file, dir.join("health.json"));
         assert_eq!(cfg.env_file, env_file);
         assert_eq!(cfg.channel_id, fake_channel);
+        assert!(cfg.has_acl());
+        assert!(cfg.is_authorized_user(fake_owner));
+        assert!(cfg.is_authorized_user(fake_allowed));
+        assert!(!cfg.is_authorized_user("555555555"));
+        assert!(!cfg.is_authorized_user(""));
 
         let dbg = format!("{cfg:?}");
         let disp = format!("{cfg}");
-        for leak in [fake_channel, fake_tok.as_str(), "sk-fake-0123456789abcdef"] {
+        for leak in [
+            fake_channel,
+            fake_owner,
+            fake_allowed,
+            fake_tok.as_str(),
+            "sk-fake-0123456789abcdef",
+        ] {
             assert!(!dbg.contains(leak), "Debug leaked secret: {dbg}");
             assert!(!disp.contains(leak), "Display leaked secret: {disp}");
         }
@@ -256,6 +352,8 @@ mod tests {
         let dir = temp_dir("missing");
         let cfg = Config::load_from_paths(&dir, &dir.join("nope.meta"), &dir.join("nope.env"));
         assert!(cfg.channel_id.is_empty());
+        assert!(!cfg.has_acl());
+        assert!(!cfg.is_authorized_user("12345"));
         assert!(format!("{cfg}").contains("channel_id=unset"));
         let _ = fs::remove_dir_all(&dir);
     }

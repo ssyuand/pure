@@ -30,6 +30,7 @@ pub const STATE_EVENTS_KEEP_LINES: usize = 1000;
 pub const STATE_EVENTS_ROTATE_LINES: usize = 2000;
 pub const STATE_EVENTS_ROTATE_BYTES: u64 = 512 * 1024;
 pub const TOPIC_STATE_MAX_LEN: usize = 1024;
+pub const STUCK_WORKING_TIMEOUT_S: f64 = 1800.0;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct TopicState {
@@ -590,6 +591,36 @@ fn try_read_valid_presence(path: &Path) -> Option<PresenceState> {
     })
 }
 
+/// Reads `presence.json` safely, falling back to `PresenceState::default()` if missing or corrupt.
+pub fn read_presence_or_default(path: &Path) -> PresenceState {
+    try_read_valid_presence(path).unwrap_or_default()
+}
+
+/// 30-minute watchdog: transitions a stale `WORKING` snapshot (`now_ts - snap.ts >= timeout_s`)
+/// to `WARN` (`reason = "working_timeout"`) and updates `presence.json`.
+pub fn check_stale_working_state(
+    cfg: &Config,
+    now_ts: f64,
+    timeout_s: f64,
+) -> Result<(bool, ChatSnapshot), FsmError> {
+    let clean_now = safe_ts(now_ts);
+    let snap = read_snapshot_or_default(&cfg.state_snapshot_file);
+    if snap.state != ChatState::Working {
+        return Ok((false, snap));
+    }
+    let threshold = if timeout_s.is_finite() && timeout_s > 0.0 {
+        timeout_s
+    } else {
+        STUCK_WORKING_TIMEOUT_S
+    };
+    if snap.ts <= 0.0 || (clean_now - snap.ts) < threshold {
+        return Ok((false, snap));
+    }
+    apply_status_at(cfg, "warn", "working_timeout", clean_now)?;
+    let updated = read_snapshot_or_default(&cfg.state_snapshot_file);
+    Ok((true, updated))
+}
+
 fn write_presence_atomic_unlocked(path: &Path, presence: &PresenceState) -> Result<(), FsmError> {
     let mut payload = presence.to_json();
     payload.push('\n');
@@ -611,20 +642,19 @@ pub fn reconcile_presence(
     let (desired_key, desired_status, desired_text) = presence_spec_for_state(snap.state);
     let actual_opt = try_read_valid_presence(presence_path);
 
-    if let Some(ref actual) = actual_opt {
-        if actual.state == desired_key
-            && actual.discord_status == desired_status
-            && actual.text == desired_text
-        {
-            return Ok(ReconcileResult {
-                healed: false,
-                state: snap.state,
-                desired_status: desired_status.to_string(),
-                desired_text: desired_text.to_string(),
-                actual_status: actual.discord_status.clone(),
-                actual_text: actual.text.clone(),
-            });
-        }
+    if let Some(ref actual) = actual_opt
+        && actual.state == desired_key
+        && actual.discord_status == desired_status
+        && actual.text == desired_text
+    {
+        return Ok(ReconcileResult {
+            healed: false,
+            state: snap.state,
+            desired_status: desired_status.to_string(),
+            desired_text: desired_text.to_string(),
+            actual_status: actual.discord_status.clone(),
+            actual_text: actual.text.clone(),
+        });
     }
 
     let (actual_status, actual_text) = match actual_opt {
@@ -1194,6 +1224,58 @@ mod tests {
 
         fs::write(&cfg.topic_state_file, b"{corrupt").unwrap();
         assert_eq!(read_topic_state(&cfg.topic_state_file), TopicState::default());
+
+        let _ = fs::remove_dir_all(&cfg.data_dir);
+    }
+
+    #[test]
+    fn check_stale_working_state_triggers_at_timeout_and_ignores_fresh_or_non_working() {
+        let cfg = temp_cfg("watchdog");
+
+        // Negative: IDLE does not trigger.
+        let (fired_idle, snap_idle) =
+            check_stale_working_state(&cfg, 5000.0, STUCK_WORKING_TIMEOUT_S).unwrap();
+        assert!(!fired_idle);
+        assert_eq!(snap_idle.state, ChatState::Idle);
+
+        // Positive setup: enter WORKING at t=1000.0.
+        apply_status_at(&cfg, "working", "long task", 1000.0).unwrap();
+
+        // Negative: 1 second before threshold does NOT trigger.
+        let (fired_early, snap_early) = check_stale_working_state(
+            &cfg,
+            1000.0 + STUCK_WORKING_TIMEOUT_S - 1.0,
+            STUCK_WORKING_TIMEOUT_S,
+        )
+        .unwrap();
+        assert!(!fired_early);
+        assert_eq!(snap_early.state, ChatState::Working);
+
+        // Positive: at exact threshold -> transitions WORKING -> WARN with working_timeout.
+        let (fired_due, snap_due) = check_stale_working_state(
+            &cfg,
+            1000.0 + STUCK_WORKING_TIMEOUT_S,
+            STUCK_WORKING_TIMEOUT_S,
+        )
+        .unwrap();
+        assert!(fired_due);
+        assert_eq!(snap_due.state, ChatState::Warn);
+        assert_eq!(snap_due.reason, "working_timeout");
+        assert_mode_0600(&cfg.state_snapshot_file);
+        assert_mode_0600(&cfg.presence_file);
+        let pres = read_presence_or_default(&cfg.presence_file);
+        assert_eq!(pres.state, "warn");
+        assert_eq!(pres.discord_status, "idle");
+
+        // Negative: calling again while already WARN is a no-op.
+        let (fired_again, snap_again) = check_stale_working_state(
+            &cfg,
+            1000.0 + STUCK_WORKING_TIMEOUT_S * 3.0,
+            STUCK_WORKING_TIMEOUT_S,
+        )
+        .unwrap();
+        assert!(!fired_again);
+        assert_eq!(snap_again.state, ChatState::Warn);
 
         let _ = fs::remove_dir_all(&cfg.data_dir);
     }

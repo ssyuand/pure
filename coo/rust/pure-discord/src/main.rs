@@ -1,4 +1,7 @@
 use pure_discord::config::Config;
+use pure_discord::daemon::{
+    DaemonOptions, STOP_REQUESTED, install_signal_handlers, run_daemon_dry_run, run_daemon_loop,
+};
 use pure_discord::discord::{
     CHANNEL_TOPIC_MIN_INTERVAL_S, CurlTransport, MAX_CHUNK_CHARS, build_send_payload,
     chunk_message, load_bot_token, resolve_reaction_token, send_message_chunks, send_reactions,
@@ -22,7 +25,8 @@ fn print_usage() {
          pure-discord verify\n  \
          pure-discord send [--reply-to ID] [--dry-run] (<TEXT...> | --stdin)\n  \
          pure-discord react <MSG_ID> <EMOJI> [EMOJI...]\n  \
-         pure-discord topic [--dry-run] [--min-interval SECS]"
+         pure-discord topic [--dry-run] [--min-interval SECS]\n  \
+         pure-discord daemon [--dry-run]"
     );
 }
 
@@ -51,6 +55,9 @@ enum Command {
     Topic {
         dry_run: bool,
         min_interval_s: f64,
+    },
+    Daemon {
+        dry_run: bool,
     },
 }
 
@@ -223,6 +230,20 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
                 dry_run,
                 min_interval_s,
             })
+        }
+        "daemon" => {
+            let mut dry_run = false;
+            for arg in rest {
+                match arg.as_str() {
+                    "--dry-run" => dry_run = true,
+                    other => {
+                        return Err(format!(
+                            "unknown daemon flag '{other}' (expected [--dry-run])"
+                        ));
+                    }
+                }
+            }
+            Ok(Command::Daemon { dry_run })
         }
         other => Err(format!("unknown subcommand '{other}'")),
     }
@@ -473,6 +494,36 @@ fn main() -> ExitCode {
                 ExitCode::from(1)
             }
         }
+        Command::Daemon { dry_run } => {
+            let transport = CurlTransport::new();
+            if dry_run {
+                match run_daemon_dry_run(&cfg, &transport) {
+                    Ok(report) => {
+                        println!("{}", report.to_json());
+                        ExitCode::SUCCESS
+                    }
+                    Err(err) => {
+                        eprintln!("error: {}", redact_secrets(&err.to_string()));
+                        ExitCode::from(1)
+                    }
+                }
+            } else {
+                let Some(token) = load_bot_token(&cfg) else {
+                    eprintln!("error: DISCORD_BOT_TOKEN not configured");
+                    return ExitCode::from(1);
+                };
+                install_signal_handlers();
+                let opts = DaemonOptions::production();
+                match run_daemon_loop(&cfg, &token, &transport, &opts, &STOP_REQUESTED) {
+                    Ok(0) => ExitCode::SUCCESS,
+                    Ok(code) => ExitCode::from(code),
+                    Err(err) => {
+                        eprintln!("error: {}", redact_secrets(&err.to_string()));
+                        ExitCode::from(1)
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -563,6 +614,14 @@ mod tests {
                 min_interval_s: 60.0,
             }
         );
+        assert_eq!(
+            parse_args(&s(&["daemon"])).unwrap(),
+            Command::Daemon { dry_run: false }
+        );
+        assert_eq!(
+            parse_args(&s(&["daemon", "--dry-run"])).unwrap(),
+            Command::Daemon { dry_run: true }
+        );
     }
 
     #[test]
@@ -593,6 +652,8 @@ mod tests {
             s(&["topic", "--min-interval", "-5"]),
             s(&["topic", "--min-interval", "nan"]),
             s(&["topic", "--bogus"]),
+            s(&["daemon", "--bogus"]),
+            s(&["daemon", "extra"]),
         ] {
             assert!(
                 parse_args(&bad).is_err(),

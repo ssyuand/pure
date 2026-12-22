@@ -1,0 +1,1667 @@
+//! Live Discord Gateway v10 daemon loop, graceful `SIGTERM`/`SIGINT` shutdown,
+//! `MESSAGE_CREATE` dispatch filter -> `inbox.jsonl` (`0600` + `FileLock`),
+//! 30-second periodic maintenance tick (watchdog + reconciler + topic sync + `OP 3` presence),
+//! atomic `health.json` (`0600`) telemetry, and `--dry-run` preflight.
+
+use crate::config::Config;
+use crate::discord::{
+    CHANNEL_TOPIC_MIN_INTERVAL_S, HttpTransport, SecretToken, fetch_gateway_url, load_bot_token,
+    sync_channel_topic_if_due, validate_snowflake_id,
+};
+use crate::gateway::{
+    AuthMode, DEFAULT_GATEWAY_BASE_URL, GatewayError, GatewayEvent, GatewaySession, GatewayUrl,
+    HeartbeatTracker, INITIAL_BACKOFF_S, MAX_BACKOFF_S, MAX_MISSED_HEARTBEAT_ACKS,
+    SessionDirective, WsConnection, WsEvent, check_openssl_available, parse_gateway_event,
+};
+use crate::json::{JsonValue, push_json_f64, push_json_str, safe_ts};
+use crate::lock::FileLock;
+use crate::store::{
+    STUCK_WORKING_TIMEOUT_S, check_stale_working_state, now_unix_secs, read_presence_or_default,
+    read_snapshot_or_default, reconcile_presence,
+};
+use crate::ws::{build_heartbeat_payload, build_presence_payload};
+use pure_fsm::{ModelCheckReport, redact_secrets, verify_model, write_atomic_private};
+use std::fmt;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+#[cfg(unix)]
+use std::ffi::c_int;
+#[cfg(unix)]
+use std::fs::DirBuilder;
+#[cfg(unix)]
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+
+pub const PERIODIC_TICK_INTERVAL_S: f64 = 30.0;
+const DEFAULT_IO_TIMEOUT_SECS: u64 = 20;
+const DEFAULT_POLL_SLICE_MS: u64 = 250;
+const HEALTH_ERROR_MAX_CHARS: usize = 240;
+
+#[cfg(unix)]
+const SIGINT: c_int = 2;
+#[cfg(unix)]
+const SIGTERM: c_int = 15;
+
+#[cfg(unix)]
+unsafe extern "C" {
+    fn signal(sig: c_int, handler: usize) -> usize;
+}
+
+/// Process-wide graceful stop flag set by `SIGTERM`/`SIGINT` signal handlers.
+pub static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+#[cfg(unix)]
+extern "C" fn handle_termination_signal(_sig: c_int) {
+    STOP_REQUESTED.store(true, Ordering::SeqCst);
+}
+
+/// Installs async-signal-safe `SIGTERM` and `SIGINT` handlers that set [`STOP_REQUESTED`].
+pub fn install_signal_handlers() {
+    STOP_REQUESTED.store(false, Ordering::SeqCst);
+    #[cfg(unix)]
+    {
+        let handler_addr = handle_termination_signal as *const () as usize;
+        // SAFETY: `handle_termination_signal` only executes an async-signal-safe atomic store.
+        unsafe {
+            signal(SIGTERM, handler_addr);
+            signal(SIGINT, handler_addr);
+        }
+    }
+}
+
+pub fn request_stop() {
+    STOP_REQUESTED.store(true, Ordering::SeqCst);
+}
+
+pub fn is_stop_requested() -> bool {
+    STOP_REQUESTED.load(Ordering::SeqCst)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DaemonError {
+    Config(String),
+    Fsm(String),
+    Gateway(String),
+    Storage(String),
+}
+
+impl fmt::Display for DaemonError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            DaemonError::Config(m) => write!(f, "daemon config error: {m}"),
+            DaemonError::Fsm(m) => write!(f, "fsm verification error: {m}"),
+            DaemonError::Gateway(m) => write!(f, "gateway error: {m}"),
+            DaemonError::Storage(m) => write!(f, "storage error: {m}"),
+        }
+    }
+}
+
+impl std::error::Error for DaemonError {}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InboxRecord {
+    pub id: String,
+    pub ts: String,
+    pub author: String,
+    pub content: String,
+    pub images: Vec<String>,
+    pub audio: Vec<String>,
+    pub files: Vec<String>,
+}
+
+impl InboxRecord {
+    pub fn to_json(&self) -> String {
+        let mut out = String::with_capacity(self.content.len() + 128);
+        out.push_str("{\"id\":");
+        push_json_str(&mut out, &self.id);
+        out.push_str(",\"ts\":");
+        push_json_str(&mut out, &self.ts);
+        out.push_str(",\"author\":");
+        push_json_str(&mut out, &self.author);
+        out.push_str(",\"content\":");
+        push_json_str(&mut out, &self.content);
+        out.push_str(",\"images\":");
+        push_json_str_array(&mut out, &self.images);
+        out.push_str(",\"audio\":");
+        push_json_str_array(&mut out, &self.audio);
+        out.push_str(",\"files\":");
+        push_json_str_array(&mut out, &self.files);
+        out.push('}');
+        out
+    }
+}
+
+fn push_json_str_array(out: &mut String, items: &[String]) {
+    out.push('[');
+    for (idx, item) in items.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        push_json_str(out, item);
+    }
+    out.push(']');
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MessageAction {
+    IgnoredChannel,
+    IgnoredBot,
+    IgnoredWebhook,
+    IgnoredUnallowedUser,
+    IgnoredEmpty,
+    Enqueued(InboxRecord),
+}
+
+fn ensure_private_parent(path: &Path) -> Result<(), DaemonError> {
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    if !parent.exists() {
+        #[cfg(unix)]
+        DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(parent)
+            .map_err(|e| DaemonError::Storage(format!("mkdir failed: {e}")))?;
+        #[cfg(not(unix))]
+        fs::create_dir_all(parent)
+            .map_err(|e| DaemonError::Storage(format!("mkdir failed: {e}")))?;
+    }
+    Ok(())
+}
+
+/// Appends one single-line JSON record to `inbox.jsonl` (`0600`) under an exclusive `FileLock`
+/// and calls `sync_data()` (`fsync`).
+pub fn append_inbox_record(path: &Path, record: &InboxRecord) -> Result<(), DaemonError> {
+    let _lock = FileLock::acquire(path)
+        .map_err(|e| DaemonError::Storage(format!("inbox lock failed: {e}")))?;
+    ensure_private_parent(path)?;
+    let mut line = record.to_json();
+    line.push('\n');
+
+    let mut opts = OpenOptions::new();
+    opts.create(true).append(true).write(true);
+    #[cfg(unix)]
+    opts.mode(0o600);
+    let mut file = opts
+        .open(path)
+        .map_err(|e| DaemonError::Storage(format!("open inbox failed: {e}")))?;
+    #[cfg(unix)]
+    file.set_permissions(fs::Permissions::from_mode(0o600))
+        .map_err(|e| DaemonError::Storage(format!("chmod inbox 0600 failed: {e}")))?;
+    file.write_all(line.as_bytes())
+        .map_err(|e| DaemonError::Storage(format!("write inbox failed: {e}")))?;
+    file.flush()
+        .map_err(|e| DaemonError::Storage(format!("flush inbox failed: {e}")))?;
+    file.sync_data()
+        .map_err(|e| DaemonError::Storage(format!("fsync inbox failed: {e}")))?;
+    Ok(())
+}
+
+fn classify_attachment_filename(att: &BTreeMapRef<'_>) -> Option<(AttachmentKind, String)> {
+    let filename = att
+        .get("filename")
+        .and_then(JsonValue::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let ctype = att
+        .get("content_type")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let lower = filename.to_ascii_lowercase();
+    let kind = if ctype.starts_with("image/")
+        || lower.ends_with(".png")
+        || lower.ends_with(".jpg")
+        || lower.ends_with(".jpeg")
+        || lower.ends_with(".webp")
+        || lower.ends_with(".gif")
+    {
+        AttachmentKind::Image
+    } else if ctype.starts_with("audio/")
+        || lower.ends_with(".ogg")
+        || lower.ends_with(".mp3")
+        || lower.ends_with(".wav")
+        || lower.ends_with(".m4a")
+        || lower.ends_with(".opus")
+    {
+        AttachmentKind::Audio
+    } else {
+        AttachmentKind::File
+    };
+    Some((kind, filename.to_string()))
+}
+
+type BTreeMapRef<'a> = std::collections::BTreeMap<String, JsonValue>;
+
+#[derive(Clone, Copy)]
+enum AttachmentKind {
+    Image,
+    Audio,
+    File,
+}
+
+/// Filters a Discord Gateway `MESSAGE_CREATE` dispatch payload with strict channel check,
+/// bot/webhook anti-loop guard, and fail-closed owner/allowlist ACL, enqueuing valid user
+/// messages to `cfg.inbox_file` (`0600`) under `FileLock`.
+pub fn process_message_create(
+    cfg: &Config,
+    data: &JsonValue,
+    bot_user_id: &str,
+) -> Result<MessageAction, DaemonError> {
+    let Some(obj) = data.as_object() else {
+        return Ok(MessageAction::IgnoredEmpty);
+    };
+
+    // 1. Strict channel filter.
+    let expected_ch = cfg.channel_id.trim();
+    let msg_ch = obj
+        .get("channel_id")
+        .and_then(JsonValue::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if expected_ch.is_empty() || msg_ch != expected_ch {
+        return Ok(MessageAction::IgnoredChannel);
+    }
+
+    // 2. Anti-loop webhook guard.
+    if let Some(wh) = obj.get("webhook_id") {
+        let is_webhook = match wh {
+            JsonValue::Null => false,
+            JsonValue::String(s) => !s.trim().is_empty(),
+            _ => true,
+        };
+        if is_webhook {
+            return Ok(MessageAction::IgnoredWebhook);
+        }
+    }
+
+    // 3. Anti-loop bot & self-message guard.
+    let author_obj = obj.get("author").and_then(JsonValue::as_object);
+    let is_bot = author_obj
+        .and_then(|a| a.get("bot"))
+        .and_then(JsonValue::as_bool)
+        .unwrap_or(false);
+    let author_id = author_obj
+        .and_then(|a| a.get("id"))
+        .and_then(JsonValue::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if is_bot || (!bot_user_id.trim().is_empty() && author_id == bot_user_id.trim()) {
+        return Ok(MessageAction::IgnoredBot);
+    }
+
+    // 4. Fail-closed authorization guard (matches chief-discord.py).
+    if !cfg.is_authorized_user(author_id) {
+        return Ok(MessageAction::IgnoredUnallowedUser);
+    }
+
+    // 5. Extract fields & attachments.
+    let id = obj
+        .get("id")
+        .and_then(JsonValue::as_str)
+        .map(str::trim)
+        .unwrap_or("")
+        .to_string();
+    let ts = obj
+        .get("timestamp")
+        .and_then(JsonValue::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("{:.3}", now_unix_secs()));
+    let author = author_obj
+        .and_then(|a| {
+            a.get("global_name")
+                .and_then(JsonValue::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    a.get("username")
+                        .and_then(JsonValue::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                })
+        })
+        .unwrap_or("syuan")
+        .to_string();
+    let content = obj
+        .get("content")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("")
+        .to_string();
+
+    let mut images = Vec::new();
+    let mut audio = Vec::new();
+    let mut files = Vec::new();
+    if let Some(atts) = obj.get("attachments").and_then(JsonValue::as_array) {
+        for att in atts {
+            if let Some(att_obj) = att.as_object()
+                && let Some((kind, name)) = classify_attachment_filename(att_obj)
+            {
+                match kind {
+                    AttachmentKind::Image => images.push(name),
+                    AttachmentKind::Audio => audio.push(name),
+                    AttachmentKind::File => files.push(name),
+                }
+            }
+        }
+    }
+
+    if content.trim().is_empty() && images.is_empty() && audio.is_empty() && files.is_empty() {
+        return Ok(MessageAction::IgnoredEmpty);
+    }
+
+    let record = InboxRecord {
+        id,
+        ts,
+        author,
+        content,
+        images,
+        audio,
+        files,
+    };
+    append_inbox_record(&cfg.inbox_file, &record)?;
+    Ok(MessageAction::Enqueued(record))
+}
+
+/// Telemetry persisted atomically to `health.json` (`0600`, zero secrets).
+/// Schema matches `chief-discord.py`'s `evaluate_health()`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HealthTelemetry {
+    pub pid: u32,
+    pub started_ts: f64,
+    pub updated_ts: f64,
+    pub state: String,
+    pub bot_username: String,
+    pub bot_user_id: String,
+    pub seq: Option<u64>,
+    pub session_active: bool,
+    pub heartbeat_interval_s: Option<f64>,
+    pub heartbeat_ms: Option<u64>,
+    pub last_hb_sent_ts: Option<f64>,
+    pub last_ack_ts: Option<f64>,
+    pub missed_acks: u32,
+    pub reconnects: u64,
+    pub messages_in: u64,
+    pub last_event_ts: Option<f64>,
+    pub last_error: String,
+}
+
+impl HealthTelemetry {
+    pub fn new(started_ts: f64) -> Self {
+        let ts = safe_ts(started_ts);
+        Self {
+            pid: std::process::id(),
+            started_ts: ts,
+            updated_ts: ts,
+            state: "CONNECTING".to_string(),
+            bot_username: String::new(),
+            bot_user_id: String::new(),
+            seq: None,
+            session_active: false,
+            heartbeat_interval_s: None,
+            heartbeat_ms: None,
+            last_hb_sent_ts: None,
+            last_ack_ts: None,
+            missed_acks: 0,
+            reconnects: 0,
+            messages_in: 0,
+            last_event_ts: None,
+            last_error: String::new(),
+        }
+    }
+
+    pub fn sync_from_runtime(
+        &mut self,
+        session: &GatewaySession,
+        hb: &HeartbeatTracker,
+        now_ts: f64,
+    ) {
+        self.updated_ts = safe_ts(now_ts);
+        self.bot_username = session.bot_username.clone();
+        self.bot_user_id = session.bot_user_id.clone();
+        self.seq = session.last_seq;
+        self.session_active = session.session_id.is_some();
+        self.heartbeat_interval_s = Some(hb.interval_s);
+        self.heartbeat_ms = hb.heartbeat_ms;
+        self.last_hb_sent_ts = hb.sent_ts;
+        self.last_ack_ts = hb.ack_ts;
+        self.missed_acks = hb.missed_acks;
+        self.reconnects = session.reconnects;
+    }
+
+    pub fn set_error(&mut self, raw_error: &str) {
+        self.last_error = redact_secrets(raw_error)
+            .chars()
+            .take(HEALTH_ERROR_MAX_CHARS)
+            .collect();
+    }
+
+    pub fn to_json(&self) -> String {
+        let safe_err: String = redact_secrets(&self.last_error)
+            .chars()
+            .take(HEALTH_ERROR_MAX_CHARS)
+            .collect();
+        let mut out = String::with_capacity(384);
+        out.push_str("{\"pid\":");
+        out.push_str(&self.pid.to_string());
+        out.push_str(",\"started_ts\":");
+        push_json_f64(&mut out, self.started_ts);
+        out.push_str(",\"updated_ts\":");
+        push_json_f64(&mut out, self.updated_ts);
+        out.push_str(",\"state\":");
+        push_json_str(&mut out, &self.state);
+        out.push_str(",\"bot_username\":");
+        push_json_str(&mut out, &self.bot_username);
+        out.push_str(",\"bot_user_id\":");
+        push_json_str(&mut out, &self.bot_user_id);
+        out.push_str(",\"seq\":");
+        match self.seq {
+            Some(s) => out.push_str(&s.to_string()),
+            None => out.push_str("null"),
+        }
+        out.push_str(",\"session_active\":");
+        out.push_str(if self.session_active { "true" } else { "false" });
+        out.push_str(",\"heartbeat_interval_s\":");
+        match self.heartbeat_interval_s {
+            Some(iv) => push_json_f64(&mut out, iv),
+            None => out.push_str("null"),
+        }
+        out.push_str(",\"heartbeat_ms\":");
+        match self.heartbeat_ms {
+            Some(ms) => out.push_str(&ms.to_string()),
+            None => out.push_str("null"),
+        }
+        out.push_str(",\"last_hb_sent_ts\":");
+        match self.last_hb_sent_ts {
+            Some(ts) => push_json_f64(&mut out, ts),
+            None => out.push_str("null"),
+        }
+        out.push_str(",\"last_ack_ts\":");
+        match self.last_ack_ts {
+            Some(ts) => push_json_f64(&mut out, ts),
+            None => out.push_str("null"),
+        }
+        out.push_str(",\"missed_acks\":");
+        out.push_str(&self.missed_acks.to_string());
+        out.push_str(",\"reconnects\":");
+        out.push_str(&self.reconnects.to_string());
+        out.push_str(",\"messages_in\":");
+        out.push_str(&self.messages_in.to_string());
+        out.push_str(",\"last_event_ts\":");
+        match self.last_event_ts {
+            Some(ts) => push_json_f64(&mut out, ts),
+            None => out.push_str("null"),
+        }
+        out.push_str(",\"last_error\":");
+        push_json_str(&mut out, &safe_err);
+        out.push('}');
+        out
+    }
+}
+
+/// Atomically writes `health.json` with mode `0600` (redacting any secrets in `last_error`).
+pub fn write_health_telemetry(path: &Path, telemetry: &HealthTelemetry) -> Result<(), DaemonError> {
+    let mut payload = telemetry.to_json();
+    payload.push('\n');
+    write_atomic_private(path, payload.as_bytes())
+        .map_err(|e| DaemonError::Storage(format!("write health.json failed: {e}")))
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct PeriodicTickState {
+    pub last_presence_sig: Option<(String, String)>,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct PeriodicTickReport {
+    pub watchdog_fired: bool,
+    pub presence_healed: bool,
+    pub topic_synced: bool,
+    pub presence_op3_sent: bool,
+    pub health_written: bool,
+}
+
+/// Executes one periodic 30-second daemon maintenance cycle:
+/// 1. `check_stale_working_state` (30-min watchdog)
+/// 2. `reconcile_presence` (`Observe -> Diff -> Act`)
+/// 3. `sync_channel_topic_if_due` (300s cooldown PATCH)
+/// 4. `OP 3` presence sync on change
+/// 5. Atomic `health.json` (`0600`) telemetry write
+pub fn run_periodic_tick<T, F>(
+    cfg: &Config,
+    token: &SecretToken,
+    transport: &T,
+    now_ts: f64,
+    tick_state: &mut PeriodicTickState,
+    mut send_presence_op3: F,
+    health: &mut HealthTelemetry,
+) -> Result<PeriodicTickReport, DaemonError>
+where
+    T: HttpTransport,
+    F: FnMut(&str) -> Result<(), GatewayError>,
+{
+    let mut report = PeriodicTickReport::default();
+
+    // 1. 30-minute WORKING watchdog.
+    let (wd_fired, _) = check_stale_working_state(cfg, now_ts, STUCK_WORKING_TIMEOUT_S)
+        .map_err(|e| DaemonError::Storage(format!("working watchdog failed: {e}")))?;
+    report.watchdog_fired = wd_fired;
+
+    // 2. Observe -> Diff -> Act presence reconciliation against SSOT state-snapshot.json.
+    let snap = read_snapshot_or_default(&cfg.state_snapshot_file);
+    let rec = reconcile_presence(&snap, &cfg.presence_file)
+        .map_err(|e| DaemonError::Storage(format!("reconcile_presence failed: {e}")))?;
+    report.presence_healed = rec.healed;
+
+    // 3. Channel topic sync if due (best-effort on HTTP error so gateway stays alive).
+    let topic_out = sync_channel_topic_if_due(
+        cfg,
+        &snap,
+        Some(token),
+        transport,
+        now_ts,
+        CHANNEL_TOPIC_MIN_INTERVAL_S,
+        false,
+    );
+    report.topic_synced = topic_out.synced;
+
+    // 4. OP 3 Presence Update on change.
+    let pres = read_presence_or_default(&cfg.presence_file);
+    let sig = (pres.discord_status.clone(), pres.text.clone());
+    if tick_state.last_presence_sig.as_ref() != Some(&sig) {
+        let op3_payload = build_presence_payload(&pres);
+        send_presence_op3(&op3_payload)
+            .map_err(|e| DaemonError::Gateway(redact_secrets(&e.to_string())))?;
+        tick_state.last_presence_sig = Some(sig);
+        report.presence_op3_sent = true;
+    }
+
+    // 5. Atomic health.json telemetry write (0600).
+    health.updated_ts = safe_ts(now_ts);
+    write_health_telemetry(&cfg.health_file, health)?;
+    report.health_written = true;
+
+    Ok(report)
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct DaemonOptions {
+    pub initial_backoff_s: f64,
+    pub max_backoff_s: f64,
+    pub tick_interval_s: f64,
+    pub io_timeout_secs: u64,
+    pub poll_slice_ms: u64,
+    pub gateway_url_override: Option<String>,
+}
+
+impl DaemonOptions {
+    pub fn production() -> Self {
+        Self {
+            initial_backoff_s: INITIAL_BACKOFF_S,
+            max_backoff_s: MAX_BACKOFF_S,
+            tick_interval_s: PERIODIC_TICK_INTERVAL_S,
+            io_timeout_secs: DEFAULT_IO_TIMEOUT_SECS,
+            poll_slice_ms: DEFAULT_POLL_SLICE_MS,
+            gateway_url_override: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DryRunReport {
+    pub ok: bool,
+    pub channel_configured: bool,
+    pub token_configured: bool,
+    pub acl_configured: bool,
+    pub gateway_url: String,
+    pub tls_ready: bool,
+    pub fsm_report: ModelCheckReport,
+}
+
+impl DryRunReport {
+    pub fn to_json(&self) -> String {
+        let mut out = String::with_capacity(256);
+        out.push_str("{\"ok\":");
+        out.push_str(if self.ok { "true" } else { "false" });
+        out.push_str(",\"dry_run\":true,\"channel_configured\":");
+        out.push_str(if self.channel_configured {
+            "true"
+        } else {
+            "false"
+        });
+        out.push_str(",\"token_configured\":");
+        out.push_str(if self.token_configured {
+            "true"
+        } else {
+            "false"
+        });
+        out.push_str(",\"acl_configured\":");
+        out.push_str(if self.acl_configured { "true" } else { "false" });
+        out.push_str(",\"gateway_url\":");
+        push_json_str(&mut out, &self.gateway_url);
+        out.push_str(",\"tls_ready\":");
+        out.push_str(if self.tls_ready { "true" } else { "false" });
+        out.push_str(",\"fsm_verified\":{\"ok\":");
+        out.push_str(if self.fsm_report.ok { "true" } else { "false" });
+        out.push_str(",\"states\":");
+        out.push_str(&self.fsm_report.states_checked.to_string());
+        out.push_str(",\"edges\":");
+        out.push_str(&self.fsm_report.edges_checked.to_string());
+        out.push_str(",\"interleavings\":");
+        out.push_str(&self.fsm_report.interleavings_checked.to_string());
+        out.push_str("}}");
+        out
+    }
+}
+
+/// Validates config, bot token presence (never printing it), FSM model check,
+/// `openssl` TLS binary availability, and live `GET /gateway/bot` URL fetch without
+/// opening a persistent Gateway connection or mutating any files on disk.
+pub fn run_daemon_dry_run<T: HttpTransport>(
+    cfg: &Config,
+    transport: &T,
+) -> Result<DryRunReport, DaemonError> {
+    let _channel = validate_snowflake_id(&cfg.channel_id)
+        .map_err(|_| DaemonError::Config("DISCORD_CHANNEL_ID not configured or invalid".into()))?;
+    let token = load_bot_token(cfg)
+        .ok_or_else(|| DaemonError::Config("DISCORD_BOT_TOKEN not configured".into()))?;
+    let fsm_report = verify_model().map_err(|e| DaemonError::Fsm(e.to_string()))?;
+    let _openssl_ver = check_openssl_available().map_err(|e| DaemonError::Gateway(e.to_string()))?;
+    let gateway_url = fetch_gateway_url(transport, &token)
+        .map_err(|e| DaemonError::Gateway(redact_secrets(&e.to_string())))?;
+    let _parsed_gw = GatewayUrl::parse(&gateway_url)
+        .map_err(|e| DaemonError::Gateway(redact_secrets(&e.to_string())))?;
+
+    Ok(DryRunReport {
+        ok: true,
+        channel_configured: true,
+        token_configured: true,
+        acl_configured: cfg.has_acl(),
+        gateway_url,
+        tls_ready: true,
+        fsm_report,
+    })
+}
+
+fn mono_secs(origin: Instant) -> f64 {
+    origin.elapsed().as_secs_f64()
+}
+
+fn sleep_interruptible(duration_s: f64, stop_flag: &AtomicBool) {
+    let total = Duration::from_secs_f64(duration_s.max(0.0));
+    let deadline = Instant::now() + total;
+    while !stop_flag.load(Ordering::SeqCst) {
+        let now = Instant::now();
+        if now >= deadline {
+            break;
+        }
+        let step = deadline
+            .saturating_duration_since(now)
+            .min(Duration::from_millis(100));
+        std::thread::sleep(step);
+    }
+}
+
+/// Runs the full live Discord Gateway v10 daemon loop until `stop_flag` is set (`Ok(0)`)
+/// or Discord closes with a fatal non-resumable close code (`Ok(1)`).
+pub fn run_daemon_loop<T: HttpTransport>(
+    cfg: &Config,
+    token: &SecretToken,
+    transport: &T,
+    opts: &DaemonOptions,
+    stop_flag: &AtomicBool,
+) -> Result<u8, DaemonError> {
+    let _channel = validate_snowflake_id(&cfg.channel_id)
+        .map_err(|_| DaemonError::Config("DISCORD_CHANNEL_ID not configured or invalid".into()))?;
+    verify_model().map_err(|e| DaemonError::Fsm(e.to_string()))?;
+
+    let origin = Instant::now();
+    let mut session = GatewaySession::with_backoff(opts.initial_backoff_s, opts.max_backoff_s);
+    let mut hb = HeartbeatTracker::new(MAX_MISSED_HEARTBEAT_ACKS);
+    let mut health = HealthTelemetry::new(now_unix_secs());
+    let io_timeout = Duration::from_secs(opts.io_timeout_secs.max(1));
+    let poll_slice = Duration::from_millis(opts.poll_slice_ms.max(10));
+
+    health.sync_from_runtime(&session, &hb, now_unix_secs());
+    let _ = write_health_telemetry(&cfg.health_file, &health);
+
+    let mut exit_code: u8 = 0;
+
+    while !stop_flag.load(Ordering::SeqCst) {
+        let default_base = match opts.gateway_url_override {
+            Some(ref ov) => ov.clone(),
+            None => fetch_gateway_url(transport, token)
+                .unwrap_or_else(|_| DEFAULT_GATEWAY_BASE_URL.to_string()),
+        };
+
+        let target_url_str = match session.select_connect_url(&default_base) {
+            Ok(u) => u,
+            Err(err) => {
+                health.state = "RECONNECTING".to_string();
+                health.set_error(&err.to_string());
+                let delay = session.next_backoff_s();
+                health.sync_from_runtime(&session, &hb, now_unix_secs());
+                let _ = write_health_telemetry(&cfg.health_file, &health);
+                sleep_interruptible(delay, stop_flag);
+                continue;
+            }
+        };
+
+        let parsed_url = match GatewayUrl::parse(&target_url_str) {
+            Ok(u) => u,
+            Err(err) => {
+                health.state = "RECONNECTING".to_string();
+                health.set_error(&err.to_string());
+                let delay = session.next_backoff_s();
+                health.sync_from_runtime(&session, &hb, now_unix_secs());
+                let _ = write_health_telemetry(&cfg.health_file, &health);
+                sleep_interruptible(delay, stop_flag);
+                continue;
+            }
+        };
+
+        health.state = "CONNECTING".to_string();
+        health.sync_from_runtime(&session, &hb, now_unix_secs());
+        let _ = write_health_telemetry(&cfg.health_file, &health);
+
+        let mut ws = match WsConnection::connect(&parsed_url, io_timeout) {
+            Ok(conn) => conn,
+            Err(err) => {
+                health.state = "RECONNECTING".to_string();
+                health.set_error(&err.to_string());
+                let delay = session.next_backoff_s();
+                health.sync_from_runtime(&session, &hb, now_unix_secs());
+                let _ = write_health_telemetry(&cfg.health_file, &health);
+                sleep_interruptible(delay, stop_flag);
+                continue;
+            }
+        };
+
+        hb.reset_connection(None);
+        let mut next_hb_mono: Option<f64> = None;
+        let mut next_tick_mono: Option<f64> = None;
+        let mut tick_state = PeriodicTickState::default();
+        let mut fatal_exit = false;
+
+        while !stop_flag.load(Ordering::SeqCst) && !ws.is_closed() {
+            let now_m = mono_secs(origin);
+
+            // Periodic 30s maintenance tick while READY.
+            if health.state == "READY"
+                && let Some(due_m) = next_tick_mono
+                && now_m >= due_m
+            {
+                next_tick_mono = Some(now_m + opts.tick_interval_s.max(0.05));
+                health.sync_from_runtime(&session, &hb, now_unix_secs());
+                if let Err(err) = run_periodic_tick(
+                    cfg,
+                    token,
+                    transport,
+                    now_unix_secs(),
+                    &mut tick_state,
+                    |op3| ws.send_text(op3),
+                    &mut health,
+                ) {
+                    health.set_error(&err.to_string());
+                    let _ = write_health_telemetry(&cfg.health_file, &health);
+                    break;
+                }
+            }
+
+            // Scheduled OP 1 Heartbeat + zombie detection.
+            if let Some(hb_due) = next_hb_mono
+                && now_m >= hb_due
+            {
+                let now_ts = now_unix_secs();
+                if !hb.on_send(now_m, now_ts) {
+                    health.set_error(&format!(
+                        "heartbeat ACK timeout: {} consecutive missed ACKs (zombie connection)",
+                        hb.missed_acks
+                    ));
+                    health.sync_from_runtime(&session, &hb, now_ts);
+                    let _ = write_health_telemetry(&cfg.health_file, &health);
+                    let _ = ws.send_close(Some(1000), "heartbeat timeout");
+                    break;
+                }
+                let hb_json = build_heartbeat_payload(session.last_seq);
+                if let Err(err) = ws.send_text(&hb_json) {
+                    health.set_error(&err.to_string());
+                    break;
+                }
+                next_hb_mono = Some(now_m + hb.interval_s);
+                health.sync_from_runtime(&session, &hb, now_ts);
+                let _ = write_health_telemetry(&cfg.health_file, &health);
+            }
+
+            // Bound poll slice to next heartbeat / tick deadline so signals & heartbeats stay responsive.
+            let mut wait_s = poll_slice.as_secs_f64();
+            let cur_m = mono_secs(origin);
+            if let Some(hb_due) = next_hb_mono {
+                wait_s = wait_s.min((hb_due - cur_m).max(0.01));
+            }
+            if health.state == "READY"
+                && let Some(t_due) = next_tick_mono
+            {
+                wait_s = wait_s.min((t_due - cur_m).max(0.01));
+            }
+
+            match ws.poll_message(Duration::from_secs_f64(wait_s)) {
+                Ok(WsEvent::Timeout) => continue,
+                Ok(WsEvent::Closed(close_frame)) => {
+                    let code = close_frame.as_ref().map(|c| c.code).or_else(|| ws.close_code());
+                    match session.on_close(code) {
+                        SessionDirective::FatalExit(fatal_code) => {
+                            health.set_error(&format!("fatal gateway close {fatal_code}"));
+                            fatal_exit = true;
+                            exit_code = 1;
+                            break;
+                        }
+                        SessionDirective::Reconnect => break,
+                    }
+                }
+                Ok(WsEvent::Text(raw_json)) => {
+                    let event = match parse_gateway_event(&raw_json) {
+                        Ok(ev) => ev,
+                        Err(err) => {
+                            health.set_error(&err.to_string());
+                            continue;
+                        }
+                    };
+                    match event {
+                        GatewayEvent::Hello {
+                            heartbeat_interval_ms,
+                        } => {
+                            let iv_s = if heartbeat_interval_ms > 0 {
+                                (heartbeat_interval_ms as f64 / 1000.0).max(0.05)
+                            } else {
+                                hb.interval_s
+                            };
+                            hb.reset_connection(Some(iv_s));
+                            // Early initial heartbeat so RTT & last_ack_ts populate quickly.
+                            next_hb_mono = Some(mono_secs(origin) + (iv_s * 0.08).min(2.0));
+                            health.state = "IDENTIFYING".to_string();
+                            health.sync_from_runtime(&session, &hb, now_unix_secs());
+                            let _ = write_health_telemetry(&cfg.health_file, &health);
+
+                            let init_pres = read_presence_or_default(&cfg.presence_file);
+                            let (_mode, auth_payload) =
+                                session.build_auth_payload(token, &init_pres);
+                            if let Err(err) = ws.send_secret_payload(&auth_payload) {
+                                health.set_error(&err.to_string());
+                                break;
+                            }
+                            if matches!(_mode, AuthMode::Identify) {
+                                tick_state.last_presence_sig = Some((
+                                    init_pres.discord_status.clone(),
+                                    init_pres.text.clone(),
+                                ));
+                            }
+                        }
+                        GatewayEvent::HeartbeatRequest => {
+                            let m = mono_secs(origin);
+                            let ts = now_unix_secs();
+                            if !hb.on_send(m, ts) {
+                                health.set_error("heartbeat ACK timeout on OP 1 request");
+                                let _ = ws.send_close(Some(1000), "heartbeat timeout");
+                                break;
+                            }
+                            let hb_json = build_heartbeat_payload(session.last_seq);
+                            if let Err(err) = ws.send_text(&hb_json) {
+                                health.set_error(&err.to_string());
+                                break;
+                            }
+                            health.sync_from_runtime(&session, &hb, ts);
+                            let _ = write_health_telemetry(&cfg.health_file, &health);
+                        }
+                        GatewayEvent::HeartbeatAck => {
+                            let m = mono_secs(origin);
+                            let ts = now_unix_secs();
+                            hb.on_ack(m, ts);
+                            health.last_event_ts = Some(safe_ts(ts));
+                            health.sync_from_runtime(&session, &hb, ts);
+                            let _ = write_health_telemetry(&cfg.health_file, &health);
+                        }
+                        GatewayEvent::Reconnect => {
+                            let _ = session.on_reconnect();
+                            let _ = ws.send_close(Some(1000), "reconnect requested");
+                            break;
+                        }
+                        GatewayEvent::InvalidSession { resumable } => {
+                            let _ = session.on_invalid_session(resumable);
+                            let _ = ws.send_close(Some(1000), "invalid session");
+                            break;
+                        }
+                        GatewayEvent::Dispatch {
+                            event_name,
+                            seq,
+                            data,
+                        } => {
+                            session.update_seq(seq);
+                            let ts = now_unix_secs();
+                            health.last_event_ts = Some(safe_ts(ts));
+                            match event_name.as_str() {
+                                "READY" => {
+                                    let d_obj = data.as_object();
+                                    let sid = d_obj
+                                        .and_then(|m| m.get("session_id"))
+                                        .and_then(JsonValue::as_str)
+                                        .map(str::to_string);
+                                    let rurl = d_obj
+                                        .and_then(|m| m.get("resume_gateway_url"))
+                                        .and_then(JsonValue::as_str)
+                                        .map(str::to_string);
+                                    let user_obj = d_obj
+                                        .and_then(|m| m.get("user"))
+                                        .and_then(JsonValue::as_object);
+                                    let bot_u = user_obj
+                                        .and_then(|u| u.get("username"))
+                                        .and_then(JsonValue::as_str)
+                                        .unwrap_or("bot")
+                                        .to_string();
+                                    let bot_id = user_obj
+                                        .and_then(|u| u.get("id"))
+                                        .and_then(JsonValue::as_str)
+                                        .unwrap_or("")
+                                        .to_string();
+                                    session.on_ready(sid, rurl, bot_u, bot_id);
+                                    health.state = "READY".to_string();
+                                    health.last_error.clear();
+                                    health.sync_from_runtime(&session, &hb, ts);
+                                    // Trigger an immediate maintenance tick on READY, then every tick_interval_s.
+                                    next_tick_mono = Some(mono_secs(origin));
+                                    let _ = write_health_telemetry(&cfg.health_file, &health);
+                                }
+                                "RESUMED" => {
+                                    session.on_resumed();
+                                    health.state = "READY".to_string();
+                                    health.last_error.clear();
+                                    health.sync_from_runtime(&session, &hb, ts);
+                                    next_tick_mono = Some(mono_secs(origin));
+                                    let _ = write_health_telemetry(&cfg.health_file, &health);
+                                }
+                                "MESSAGE_CREATE" => {
+                                    match process_message_create(cfg, &data, &session.bot_user_id) {
+                                        Ok(MessageAction::Enqueued(_)) => {
+                                            health.messages_in =
+                                                health.messages_in.saturating_add(1);
+                                            health.sync_from_runtime(&session, &hb, ts);
+                                            let _ =
+                                                write_health_telemetry(&cfg.health_file, &health);
+                                        }
+                                        Ok(_) => {}
+                                        Err(err) => {
+                                            health.set_error(&err.to_string());
+                                            health.sync_from_runtime(&session, &hb, ts);
+                                            let _ =
+                                                write_health_telemetry(&cfg.health_file, &health);
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        GatewayEvent::Unknown { seq, .. } => {
+                            session.update_seq(seq);
+                        }
+                    }
+                }
+                Err(err) => {
+                    health.set_error(&err.to_string());
+                    break;
+                }
+            }
+        }
+
+        if stop_flag.load(Ordering::SeqCst) && !ws.is_closed() {
+            let _ = ws.send_close(Some(1000), "shutdown");
+        }
+        drop(ws);
+
+        if fatal_exit || stop_flag.load(Ordering::SeqCst) {
+            break;
+        }
+
+        let delay = session.next_backoff_s();
+        health.state = "RECONNECTING".to_string();
+        health.sync_from_runtime(&session, &hb, now_unix_secs());
+        let _ = write_health_telemetry(&cfg.health_file, &health);
+        sleep_interruptible(delay, stop_flag);
+    }
+
+    health.state = "STOPPED".to_string();
+    health.sync_from_runtime(&session, &hb, now_unix_secs());
+    let _ = write_health_telemetry(&cfg.health_file, &health);
+    Ok(exit_code)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::crypto::compute_ws_accept;
+    use crate::discord::{DiscordError, HttpMethod, HttpResponse};
+    use crate::json;
+    use crate::store::{apply_status_at, read_snapshot_or_default};
+    use crate::ws::{WsError, WsFrame, WsOpcode, decode_frame, encode_server_frame};
+    use pure_fsm::ChatState;
+    use std::cell::RefCell;
+    use std::io::Read as _;
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicU64;
+    use std::thread;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    static DAEMON_TEST_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_cfg(label: &str, channel_id: &str, owner_id: &str) -> Config {
+        let seq = DAEMON_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let dir = std::env::temp_dir().join(format!(
+            "pure-discord-daemon-{label}-{}-{seq}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let mut cfg = Config::with_channel_id(dir, channel_id.to_string());
+        cfg.owner_user_id = owner_id.to_string();
+        cfg
+    }
+
+    fn fake_token() -> SecretToken {
+        let raw = [
+            "MTIzNDU2Nzg5MDEyMzQ1Njc4",
+            "GhIjKl",
+            "MnOpQrStUvWxYz0123456789",
+        ]
+        .join(".");
+        SecretToken::new(raw).unwrap()
+    }
+
+    fn assert_mode_0600(path: &Path) {
+        #[cfg(unix)]
+        {
+            let mode = fs::metadata(path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "expected 0600 on {}, got {mode:o}", path.display());
+        }
+    }
+
+    struct MockHttp {
+        calls: RefCell<Vec<(HttpMethod, String, Option<String>)>>,
+        gw_url: String,
+    }
+
+    impl MockHttp {
+        fn new() -> Self {
+            Self {
+                calls: RefCell::new(Vec::new()),
+                gw_url: "wss://gateway.discord.gg".to_string(),
+            }
+        }
+    }
+
+    impl HttpTransport for MockHttp {
+        fn request(
+            &self,
+            method: HttpMethod,
+            url: &str,
+            _token: &SecretToken,
+            json_body: Option<&str>,
+            _timeout_secs: u64,
+        ) -> Result<HttpResponse, DiscordError> {
+            self.calls.borrow_mut().push((
+                method,
+                url.to_string(),
+                json_body.map(str::to_string),
+            ));
+            if url.ends_with("/gateway/bot") {
+                return Ok(HttpResponse {
+                    status: 200,
+                    body: format!("{{\"url\":\"{}\"}}", self.gw_url),
+                    retry_after: None,
+                });
+            }
+            Ok(HttpResponse {
+                status: 200,
+                body: "{}".to_string(),
+                retry_after: None,
+            })
+        }
+    }
+
+    fn server_accept_ws(stream: &mut TcpStream) -> String {
+        let mut req_buf = Vec::new();
+        let mut tmp = [0u8; 2048];
+        let hdr_end = loop {
+            if let Some(pos) = req_buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos;
+            }
+            let n = stream.read(&mut tmp).unwrap();
+            assert!(n > 0, "client disconnected before HTTP upgrade completed");
+            req_buf.extend_from_slice(&tmp[..n]);
+        };
+        let req_str = String::from_utf8_lossy(&req_buf[..hdr_end]).into_owned();
+        let ws_key = req_str
+            .lines()
+            .find_map(|ln| {
+                let (k, v) = ln.split_once(':')?;
+                if k.trim().eq_ignore_ascii_case("sec-websocket-key") {
+                    Some(v.trim().to_string())
+                } else {
+                    None
+                }
+            })
+            .expect("client missing Sec-WebSocket-Key");
+        let accept = compute_ws_accept(&ws_key);
+        let resp = format!(
+            "HTTP/1.1 101 Switching Protocols\r\n\
+             Upgrade: websocket\r\n\
+             Connection: Upgrade\r\n\
+             Sec-WebSocket-Accept: {accept}\r\n\r\n"
+        );
+        stream.write_all(resp.as_bytes()).unwrap();
+        stream.flush().unwrap();
+        req_str
+    }
+
+    fn server_send_frame(stream: &mut TcpStream, frame: &WsFrame) {
+        let wire = encode_server_frame(frame).unwrap();
+        stream.write_all(&wire).unwrap();
+        stream.flush().unwrap();
+    }
+
+    fn server_recv_frame(stream: &mut TcpStream, buf: &mut Vec<u8>) -> WsFrame {
+        let mut tmp = [0u8; 4096];
+        loop {
+            match decode_frame(buf, Some(true)) {
+                Ok((frame, consumed)) => {
+                    buf.drain(..consumed);
+                    return frame;
+                }
+                Err(WsError::Incomplete { .. }) => {
+                    let n = stream.read(&mut tmp).unwrap();
+                    assert!(n > 0, "unexpected EOF waiting for client ws frame");
+                    buf.extend_from_slice(&tmp[..n]);
+                }
+                Err(err) => panic!("server decode client frame failed: {err:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn message_create_filter_rejects_wrong_channel_bot_webhook_acl_and_enqueues_valid_0600() {
+        let cfg = temp_cfg("msg-filter", "111222333", "777000111");
+
+        // Negative 1: wrong channel rejected.
+        let wrong_ch = json::parse(
+            r#"{"id":"m1","channel_id":"999999999","author":{"id":"777000111","username":"syuan","bot":false},"content":"hello"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            process_message_create(&cfg, &wrong_ch, "bot-99").unwrap(),
+            MessageAction::IgnoredChannel
+        );
+
+        // Negative 2: bot flag rejected.
+        let from_bot = json::parse(
+            r#"{"id":"m2","channel_id":"111222333","author":{"id":"777000111","username":"chief","bot":true},"content":"bot reply"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            process_message_create(&cfg, &from_bot, "bot-99").unwrap(),
+            MessageAction::IgnoredBot
+        );
+
+        // Negative 3: self bot_user_id rejected even if bot flag omitted.
+        let from_self = json::parse(
+            r#"{"id":"m3","channel_id":"111222333","author":{"id":"bot-99","username":"chief"},"content":"self echo"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            process_message_create(&cfg, &from_self, "bot-99").unwrap(),
+            MessageAction::IgnoredBot
+        );
+
+        // Negative 4: webhook_id rejected.
+        let from_webhook = json::parse(
+            r#"{"id":"m4","channel_id":"111222333","webhook_id":"wh-123","author":{"id":"777000111","username":"hook"},"content":"hook msg"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            process_message_create(&cfg, &from_webhook, "bot-99").unwrap(),
+            MessageAction::IgnoredWebhook
+        );
+
+        // Negative 5: unauthorized user rejected.
+        let unallowed = json::parse(
+            r#"{"id":"m5","channel_id":"111222333","author":{"id":"888888","username":"stranger","bot":false},"content":"sneak"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            process_message_create(&cfg, &unallowed, "bot-99").unwrap(),
+            MessageAction::IgnoredUnallowedUser
+        );
+
+        // Negative 6: empty ACL fails closed.
+        let cfg_no_acl = temp_cfg("no-acl", "111222333", "");
+        let valid_payload = json::parse(
+            r#"{"id":"m6","channel_id":"111222333","timestamp":"2026-12-22T16:00:00Z","author":{"id":"777000111","global_name":"syuan","username":"syuan_u","bot":false},"content":"全部改寫 Rust 🚀"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            process_message_create(&cfg_no_acl, &valid_payload, "bot-99").unwrap(),
+            MessageAction::IgnoredUnallowedUser
+        );
+        assert!(!cfg_no_acl.inbox_file.exists());
+
+        // Negative 7: empty content with no attachments rejected.
+        let empty_msg = json::parse(
+            r#"{"id":"m7","channel_id":"111222333","author":{"id":"777000111","username":"syuan","bot":false},"content":"   "}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            process_message_create(&cfg, &empty_msg, "bot-99").unwrap(),
+            MessageAction::IgnoredEmpty
+        );
+        assert!(!cfg.inbox_file.exists());
+
+        // Positive: valid authorized user message enqueued to inbox.jsonl (mode 0600).
+        let res = process_message_create(&cfg, &valid_payload, "bot-99").unwrap();
+        match res {
+            MessageAction::Enqueued(rec) => {
+                assert_eq!(rec.id, "m6");
+                assert_eq!(rec.author, "syuan");
+                assert_eq!(rec.content, "全部改寫 Rust 🚀");
+                assert_eq!(rec.ts, "2026-12-22T16:00:00Z");
+            }
+            other => panic!("expected Enqueued, got {other:?}"),
+        }
+        assert_mode_0600(&cfg.inbox_file);
+
+        let lines: Vec<String> = fs::read_to_string(&cfg.inbox_file)
+            .unwrap()
+            .lines()
+            .map(str::to_string)
+            .collect();
+        assert_eq!(lines.len(), 1);
+        let parsed_line = json::parse(&lines[0]).unwrap();
+        let obj = parsed_line.as_object().unwrap();
+        assert_eq!(obj.get("id").and_then(JsonValue::as_str), Some("m6"));
+        assert_eq!(
+            obj.get("content").and_then(JsonValue::as_str),
+            Some("全部改寫 Rust 🚀")
+        );
+
+        let _ = fs::remove_dir_all(&cfg.data_dir);
+        let _ = fs::remove_dir_all(&cfg_no_acl.data_dir);
+    }
+
+    #[test]
+    fn periodic_tick_runs_watchdog_reconciler_topic_op3_and_redacted_health_0600() {
+        let cfg = temp_cfg("tick", "111222333", "777000111");
+        let tok = fake_token();
+        let http = MockHttp::new();
+
+        // Put FSM into stale WORKING (>30m old) and tamper presence.json.
+        apply_status_at(&cfg, "working", "stale deploy", 1000.0).unwrap();
+        fs::write(&cfg.presence_file, b"{corrupt").unwrap();
+
+        let mut tick_state = PeriodicTickState::default();
+        let mut op3_sent: Vec<String> = Vec::new();
+        let mut health = HealthTelemetry::new(1000.0);
+        health.state = "READY".to_string();
+        health.set_error(&format!("err with token {}", tok.expose()));
+
+        let rep1 = run_periodic_tick(
+            &cfg,
+            &tok,
+            &http,
+            1000.0 + STUCK_WORKING_TIMEOUT_S + 5.0,
+            &mut tick_state,
+            |payload| {
+                op3_sent.push(payload.to_string());
+                Ok(())
+            },
+            &mut health,
+        )
+        .unwrap();
+
+        assert!(rep1.watchdog_fired);
+        assert!(rep1.topic_synced);
+        assert!(rep1.presence_op3_sent);
+        assert!(rep1.health_written);
+        assert_eq!(
+            read_snapshot_or_default(&cfg.state_snapshot_file).state,
+            ChatState::Warn
+        );
+        assert_eq!(op3_sent.len(), 1);
+        assert!(op3_sent[0].contains("\"op\":3"));
+        assert!(op3_sent[0].contains("\"status\":\"idle\""));
+
+        // health.json must be mode 0600 and MUST redact any leaked token!
+        assert_mode_0600(&cfg.health_file);
+        let health_raw = fs::read_to_string(&cfg.health_file).unwrap();
+        assert!(!health_raw.contains(tok.expose()), "health.json leaked token");
+        assert!(health_raw.contains("[REDACTED_DISCORD_TOKEN]"));
+
+        // Second tick immediately after: no watchdog, no presence change -> OP 3 NOT re-sent, topic skipped on cooldown.
+        let rep2 = run_periodic_tick(
+            &cfg,
+            &tok,
+            &http,
+            1000.0 + STUCK_WORKING_TIMEOUT_S + 35.0,
+            &mut tick_state,
+            |payload| {
+                op3_sent.push(payload.to_string());
+                Ok(())
+            },
+            &mut health,
+        )
+        .unwrap();
+        assert!(!rep2.watchdog_fired);
+        assert!(!rep2.presence_healed);
+        assert!(!rep2.topic_synced);
+        assert!(!rep2.presence_op3_sent);
+        assert!(rep2.health_written);
+        assert_eq!(op3_sent.len(), 1);
+
+        let _ = fs::remove_dir_all(&cfg.data_dir);
+    }
+
+    #[test]
+    fn dry_run_validates_config_token_gateway_and_fsm_without_mutating_disk_or_leaking_secrets() {
+        let cfg_dir = temp_cfg("dryrun", "111222333", "777000111");
+        let tok = fake_token();
+        let env_path = cfg_dir.data_dir.join("test.env");
+        fs::write(&env_path, format!("DISCORD_BOT_TOKEN={}\n", tok.expose())).unwrap();
+        let mut cfg = cfg_dir.clone();
+        cfg.env_file = env_path;
+
+        let http = MockHttp::new();
+        let report = run_daemon_dry_run(&cfg, &http).unwrap();
+        assert!(report.ok);
+        assert!(report.channel_configured);
+        assert!(report.token_configured);
+        assert!(report.acl_configured);
+        assert!(report.tls_ready);
+        assert!(report.fsm_report.ok);
+        assert_eq!(
+            report.gateway_url,
+            "wss://gateway.discord.gg/?v=10&encoding=json"
+        );
+
+        let json_out = report.to_json();
+        assert!(!json_out.contains(tok.expose()), "dry-run output leaked token");
+        assert!(!json_out.contains("111222333"), "dry-run output leaked channel_id");
+        assert!(!json_out.contains("777000111"), "dry-run output leaked owner_id");
+        assert!(!cfg.health_file.exists(), "dry-run must not write health.json");
+        assert!(!cfg.inbox_file.exists(), "dry-run must not write inbox.jsonl");
+
+        // Negative: missing channel_id rejected.
+        let mut bad_cfg = cfg.clone();
+        bad_cfg.channel_id.clear();
+        assert!(run_daemon_dry_run(&bad_cfg, &http).is_err());
+
+        let _ = fs::remove_dir_all(&cfg.data_dir);
+    }
+
+    #[test]
+    fn e2e_loopback_ws_hello_identify_ready_message_create_ping_pong_and_graceful_close() {
+        let cfg = temp_cfg("e2e-main", "555666777", "999000111");
+        let tok = fake_token();
+        let http = MockHttp::new();
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let stop_server = Arc::clone(&stop_flag);
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let expected_tok = tok.expose().to_string();
+
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let req = server_accept_ws(&mut stream);
+            assert!(req.contains("Upgrade: websocket"));
+            assert!(req.contains("Sec-WebSocket-Version: 13"));
+
+            // 1. Send OP 10 HELLO (long heartbeat interval so we test explicit OP 1 / OP 11 cleanly).
+            server_send_frame(
+                &mut stream,
+                &WsFrame::text(r#"{"op":10,"d":{"heartbeat_interval":60000}}"#),
+            );
+
+            // 2. Receive masked client OP 2 IDENTIFY.
+            let mut sbuf = Vec::new();
+            let id_frame = server_recv_frame(&mut stream, &mut sbuf);
+            assert_eq!(id_frame.opcode, WsOpcode::Text);
+            let id_json = json::parse(id_frame.as_text().unwrap()).unwrap();
+            let id_obj = id_json.as_object().unwrap();
+            assert_eq!(id_obj.get("op").and_then(JsonValue::as_u64_exact), Some(2));
+            let d = id_obj.get("d").unwrap().as_object().unwrap();
+            assert_eq!(
+                d.get("token").and_then(JsonValue::as_str),
+                Some(expected_tok.as_str())
+            );
+
+            // 3. Send OP 0 READY.
+            server_send_frame(
+                &mut stream,
+                &WsFrame::text(
+                    r#"{"op":0,"s":1,"t":"READY","d":{"session_id":"sess-e2e-1","resume_gateway_url":"ws://127.0.0.1:1","user":{"id":"bot-e2e","username":"chief-rust"}}}"#,
+                ),
+            );
+
+            // 4. Send WS PING -> verify client immediately echoes masked PONG with same payload.
+            server_send_frame(&mut stream, &WsFrame::ping(b"ping-42".to_vec()).unwrap());
+            let mut got_pong = false;
+            for _ in 0..4 {
+                let f = server_recv_frame(&mut stream, &mut sbuf);
+                if f.opcode == WsOpcode::Pong {
+                    assert_eq!(f.payload, b"ping-42");
+                    got_pong = true;
+                    break;
+                }
+            }
+            assert!(got_pong, "client did not reply with PONG");
+
+            // 5. Send OP 1 heartbeat request -> receive OP 1 heartbeat -> reply OP 11 ACK.
+            server_send_frame(&mut stream, &WsFrame::text(r#"{"op":1,"d":null}"#));
+            let hb_frame = server_recv_frame(&mut stream, &mut sbuf);
+            let hb_json = json::parse(hb_frame.as_text().unwrap()).unwrap();
+            assert_eq!(
+                hb_json
+                    .as_object()
+                    .unwrap()
+                    .get("op")
+                    .and_then(JsonValue::as_u64_exact),
+                Some(1)
+            );
+            server_send_frame(&mut stream, &WsFrame::text(r#"{"op":11,"d":null}"#));
+
+            // 6. Send MESSAGE_CREATE batch: wrong channel, bot, webhook (all ignored) + valid user (enqueued!).
+            server_send_frame(
+                &mut stream,
+                &WsFrame::text(
+                    r#"{"op":0,"s":2,"t":"MESSAGE_CREATE","d":{"id":"bad-ch","channel_id":"111","author":{"id":"999000111","username":"syuan","bot":false},"content":"wrong"}}"#,
+                ),
+            );
+            server_send_frame(
+                &mut stream,
+                &WsFrame::text(
+                    r#"{"op":0,"s":3,"t":"MESSAGE_CREATE","d":{"id":"bad-bot","channel_id":"555666777","author":{"id":"bot-e2e","username":"chief-rust","bot":true},"content":"loop"}}"#,
+                ),
+            );
+            server_send_frame(
+                &mut stream,
+                &WsFrame::text(
+                    r#"{"op":0,"s":4,"t":"MESSAGE_CREATE","d":{"id":"bad-wh","channel_id":"555666777","webhook_id":"wh-1","author":{"id":"999000111","username":"wh"},"content":"wh"}}"#,
+                ),
+            );
+            server_send_frame(
+                &mut stream,
+                &WsFrame::text(
+                    r#"{"op":0,"s":5,"t":"MESSAGE_CREATE","d":{"id":"ok-100","channel_id":"555666777","timestamp":"2026-12-22T16:05:00Z","author":{"id":"999000111","global_name":"syuan","username":"syuan_u","bot":false},"content":"Slice 3 端到端測試通過"}}"#,
+                ),
+            );
+
+            // Give client a short moment to flush inbox.jsonl, then trigger graceful shutdown.
+            thread::sleep(Duration::from_millis(80));
+            stop_server.store(true, Ordering::SeqCst);
+
+            // 7. Expect client graceful CLOSE(1000) frame.
+            let close_frame = server_recv_frame(&mut stream, &mut sbuf);
+            assert_eq!(close_frame.opcode, WsOpcode::Close);
+            let parsed_close = close_frame.parse_close().unwrap().unwrap();
+            assert_eq!(parsed_close.code, 1000);
+        });
+
+        let opts = DaemonOptions {
+            initial_backoff_s: 0.02,
+            max_backoff_s: 0.1,
+            tick_interval_s: 30.0,
+            io_timeout_secs: 5,
+            poll_slice_ms: 25,
+            gateway_url_override: Some(format!("ws://127.0.0.1:{port}/?v=10&encoding=json")),
+        };
+
+        let rc = run_daemon_loop(&cfg, &tok, &http, &opts, &stop_flag).unwrap();
+        server.join().unwrap();
+        assert_eq!(rc, 0);
+
+        // Verify inbox.jsonl (mode 0600) has ONLY the 1 valid user message.
+        assert_mode_0600(&cfg.inbox_file);
+        let inbox_raw = fs::read_to_string(&cfg.inbox_file).unwrap();
+        let inbox_lines: Vec<&str> = inbox_raw.lines().collect();
+        assert_eq!(inbox_lines.len(), 1, "inbox={inbox_raw}");
+        let rec = json::parse(inbox_lines[0]).unwrap();
+        let rec_obj = rec.as_object().unwrap();
+        assert_eq!(rec_obj.get("id").and_then(JsonValue::as_str), Some("ok-100"));
+        assert_eq!(
+            rec_obj.get("content").and_then(JsonValue::as_str),
+            Some("Slice 3 端到端測試通過")
+        );
+
+        // Verify health.json (mode 0600) recorded STOPPED, messages_in=1, last_ack_ts, seq=5, zero secrets.
+        assert_mode_0600(&cfg.health_file);
+        let health_raw = fs::read_to_string(&cfg.health_file).unwrap();
+        assert!(!health_raw.contains(tok.expose()));
+        let health_json = json::parse(&health_raw).unwrap();
+        let hobj = health_json.as_object().unwrap();
+        assert_eq!(hobj.get("state").and_then(JsonValue::as_str), Some("STOPPED"));
+        assert_eq!(
+            hobj.get("messages_in").and_then(JsonValue::as_u64_exact),
+            Some(1)
+        );
+        assert_eq!(hobj.get("seq").and_then(JsonValue::as_u64_exact), Some(5));
+        assert_eq!(
+            hobj.get("session_active").and_then(JsonValue::as_bool),
+            Some(true)
+        );
+        assert!(hobj.get("last_ack_ts").and_then(JsonValue::as_f64).is_some());
+
+        let _ = fs::remove_dir_all(&cfg.data_dir);
+    }
+
+    #[test]
+    fn e2e_loopback_ws_reconnect_sends_op6_resume_and_exits_fatally_on_close_4004() {
+        let cfg = temp_cfg("e2e-resume", "555666777", "999000111");
+        let tok = fake_token();
+        let http = MockHttp::new();
+        let stop_flag = Arc::new(AtomicBool::new(false));
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let resume_url = format!("ws://127.0.0.1:{port}");
+
+        let server = thread::spawn(move || {
+            // Connection 1: HELLO -> expect OP 2 IDENTIFY -> send READY + seq 7 -> send OP 7 RECONNECT.
+            {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let _ = server_accept_ws(&mut stream);
+                server_send_frame(
+                    &mut stream,
+                    &WsFrame::text(r#"{"op":10,"d":{"heartbeat_interval":60000}}"#),
+                );
+                let mut sbuf = Vec::new();
+                let id_frame = server_recv_frame(&mut stream, &mut sbuf);
+                let id_json = json::parse(id_frame.as_text().unwrap()).unwrap();
+                assert_eq!(
+                    id_json
+                        .as_object()
+                        .unwrap()
+                        .get("op")
+                        .and_then(JsonValue::as_u64_exact),
+                    Some(2)
+                );
+
+                let ready = format!(
+                    r#"{{"op":0,"s":7,"t":"READY","d":{{"session_id":"sess-resume-7","resume_gateway_url":"{resume_url}","user":{{"id":"bot-1","username":"chief-rust"}}}}}}"#
+                );
+                server_send_frame(&mut stream, &WsFrame::text(ready));
+                server_send_frame(&mut stream, &WsFrame::text(r#"{"op":7,"d":null}"#));
+                let _ = server_recv_frame(&mut stream, &mut sbuf);
+            }
+
+            // Connection 2: HELLO -> MUST receive OP 6 RESUME with session_id="sess-resume-7" & seq=7 -> send CLOSE(4004).
+            {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let _ = server_accept_ws(&mut stream);
+                server_send_frame(
+                    &mut stream,
+                    &WsFrame::text(r#"{"op":10,"d":{"heartbeat_interval":60000}}"#),
+                );
+                let mut sbuf = Vec::new();
+                let res_frame = server_recv_frame(&mut stream, &mut sbuf);
+                let res_json = json::parse(res_frame.as_text().unwrap()).unwrap();
+                let robj = res_json.as_object().unwrap();
+                assert_eq!(robj.get("op").and_then(JsonValue::as_u64_exact), Some(6));
+                let d = robj.get("d").unwrap().as_object().unwrap();
+                assert_eq!(
+                    d.get("session_id").and_then(JsonValue::as_str),
+                    Some("sess-resume-7")
+                );
+                assert_eq!(d.get("seq").and_then(JsonValue::as_u64_exact), Some(7));
+
+                // Fatal close 4004 -> daemon MUST stop and return exit code 1.
+                server_send_frame(
+                    &mut stream,
+                    &WsFrame::close(Some(4004), "Authentication failed").unwrap(),
+                );
+            }
+        });
+
+        let opts = DaemonOptions {
+            initial_backoff_s: 0.02,
+            max_backoff_s: 0.1,
+            tick_interval_s: 30.0,
+            io_timeout_secs: 5,
+            poll_slice_ms: 25,
+            gateway_url_override: Some(format!("ws://127.0.0.1:{port}/?v=10&encoding=json")),
+        };
+
+        let rc = run_daemon_loop(&cfg, &tok, &http, &opts, &stop_flag).unwrap();
+        server.join().unwrap();
+        assert_eq!(rc, 1, "fatal close 4004 must exit with status 1");
+
+        let health_raw = fs::read_to_string(&cfg.health_file).unwrap();
+        assert!(health_raw.contains("\"state\":\"STOPPED\""));
+        assert!(health_raw.contains("4004"));
+        assert!(!health_raw.contains(tok.expose()));
+
+        let _ = fs::remove_dir_all(&cfg.data_dir);
+    }
+}

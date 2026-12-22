@@ -806,6 +806,7 @@ pub fn encode_reaction_for_url(resolved: &str) -> String {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HttpMethod {
+    Get,
     Post,
     Patch,
     Put,
@@ -814,6 +815,7 @@ pub enum HttpMethod {
 impl HttpMethod {
     pub const fn as_str(self) -> &'static str {
         match self {
+            HttpMethod::Get => "GET",
             HttpMethod::Post => "POST",
             HttpMethod::Patch => "PATCH",
             HttpMethod::Put => "PUT",
@@ -957,7 +959,7 @@ impl CurlTransport {
         Ok(args)
     }
 
-    fn build_stdin_headers(token: &SecretToken, has_body: bool) -> ZeroizingBytes {
+    fn build_stdin_headers(method: HttpMethod, token: &SecretToken, has_body: bool) -> ZeroizingBytes {
         let mut buf = Vec::with_capacity(token.expose().len() + 128);
         buf.extend_from_slice(b"Authorization: Bot ");
         buf.extend_from_slice(token.expose().as_bytes());
@@ -966,7 +968,7 @@ impl CurlTransport {
         buf.extend_from_slice(b"\nExpect:\n");
         if has_body {
             buf.extend_from_slice(b"Content-Type: application/json\n");
-        } else {
+        } else if method != HttpMethod::Get {
             buf.extend_from_slice(b"Content-Length: 0\n");
         }
         ZeroizingBytes(buf)
@@ -1005,10 +1007,10 @@ fn extract_retry_after(header_text: &str, body_text: &str) -> Option<f64> {
     for line in header_text.lines() {
         if let Some((k, v)) = line.split_once(':') {
             let key = k.trim().to_ascii_lowercase();
-            if key == "retry-after" || key == "x-ratelimit-reset-after" {
-                if let Ok(parsed) = v.trim().parse::<f64>() {
-                    consider(parsed);
-                }
+            if (key == "retry-after" || key == "x-ratelimit-reset-after")
+                && let Ok(parsed) = v.trim().parse::<f64>()
+            {
+                consider(parsed);
             }
         }
     }
@@ -1083,7 +1085,7 @@ impl HttpTransport for CurlTransport {
             body_tmp.as_ref().map(|t| t.path.as_path()),
             timeout_secs,
         )?;
-        let stdin_headers = Self::build_stdin_headers(token, json_body.is_some());
+        let stdin_headers = Self::build_stdin_headers(method, token, json_body.is_some());
 
         let mut child = Command::new("curl")
             .args(&args)
@@ -1139,6 +1141,54 @@ fn check_http_success(
         message: clean_msg,
         retry_after: resp.retry_after,
     })
+}
+
+pub fn discord_get<T: HttpTransport>(
+    transport: &T,
+    url: &str,
+    token: &SecretToken,
+) -> Result<HttpResponse, DiscordError> {
+    let resp = transport.request(
+        HttpMethod::Get,
+        url,
+        token,
+        None,
+        DEFAULT_HTTP_TIMEOUT_SECS,
+    )?;
+    check_http_success(resp, token)
+}
+
+/// Fetches the Discord Gateway v10 WebSocket URL via `GET /gateway/bot` and normalizes
+/// it with `/?v=10&encoding=json`. Rejects non-`wss://` or malformed URLs.
+pub fn fetch_gateway_url<T: HttpTransport>(
+    transport: &T,
+    token: &SecretToken,
+) -> Result<String, DiscordError> {
+    let url = format!("{DISCORD_API_BASE}/gateway/bot");
+    let resp = discord_get(transport, &url, token)?;
+    let parsed = json::parse(&resp.body).map_err(|e| {
+        DiscordError::Transport(format!("invalid JSON from /gateway/bot: {e}"))
+    })?;
+    let raw_gw = parsed
+        .as_object()
+        .and_then(|m| m.get("url"))
+        .and_then(JsonValue::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| DiscordError::Transport("missing 'url' in /gateway/bot response".into()))?;
+    if !raw_gw.starts_with("wss://") || raw_gw.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(DiscordError::InvalidUrl(
+            "invalid gateway url returned by /gateway/bot".to_string(),
+        ));
+    }
+    let base = raw_gw.trim_end_matches('/');
+    if base.contains("v=") {
+        Ok(base.to_string())
+    } else if base.contains('?') {
+        Ok(format!("{base}&v=10&encoding=json"))
+    } else {
+        Ok(format!("{base}/?v=10&encoding=json"))
+    }
 }
 
 pub fn discord_post<T: HttpTransport>(
@@ -1389,9 +1439,12 @@ mod tests {
         body: Option<String>,
     }
 
+    type MockResponder =
+        Box<dyn Fn(HttpMethod, &str, Option<&str>) -> Result<HttpResponse, DiscordError>>;
+
     struct MockTransport {
         calls: RefCell<Vec<MockCall>>,
-        responder: Box<dyn Fn(HttpMethod, &str, Option<&str>) -> Result<HttpResponse, DiscordError>>,
+        responder: MockResponder,
     }
 
     impl MockTransport {
@@ -1908,5 +1961,52 @@ mod tests {
 
         // Negative: garbage without HTTP header separator rejected.
         assert!(parse_curl_output(b"not http at all").is_err());
+    }
+
+    #[test]
+    fn fetch_gateway_url_normalizes_wss_and_rejects_invalid_responses() {
+        let tok = fake_token();
+
+        let ok_transport = MockTransport {
+            calls: RefCell::new(Vec::new()),
+            responder: Box::new(|method, url, body| {
+                assert_eq!(method, HttpMethod::Get);
+                assert_eq!(url, "https://discord.com/api/v10/gateway/bot");
+                assert!(body.is_none());
+                Ok(HttpResponse {
+                    status: 200,
+                    body: r#"{"url":"wss://gateway.discord.gg/"}"#.to_string(),
+                    retry_after: None,
+                })
+            }),
+        };
+        let gw = fetch_gateway_url(&ok_transport, &tok).unwrap();
+        assert_eq!(gw, "wss://gateway.discord.gg/?v=10&encoding=json");
+
+        // Negative 1: non-wss URL rejected.
+        let bad_scheme = MockTransport {
+            calls: RefCell::new(Vec::new()),
+            responder: Box::new(|_, _, _| {
+                Ok(HttpResponse {
+                    status: 200,
+                    body: r#"{"url":"ws://evil.example.com"}"#.to_string(),
+                    retry_after: None,
+                })
+            }),
+        };
+        assert!(fetch_gateway_url(&bad_scheme, &tok).is_err());
+
+        // Negative 2: missing url field rejected.
+        let missing_url = MockTransport {
+            calls: RefCell::new(Vec::new()),
+            responder: Box::new(|_, _, _| {
+                Ok(HttpResponse {
+                    status: 200,
+                    body: r#"{"shards":1}"#.to_string(),
+                    retry_after: None,
+                })
+            }),
+        };
+        assert!(fetch_gateway_url(&missing_url, &tok).is_err());
     }
 }
