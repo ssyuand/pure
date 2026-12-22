@@ -1,0 +1,924 @@
+//! Atomic persistence, v1->v2 snapshot loading, bounded event logging, and
+//! Kubernetes-style `Observe -> Diff -> Act` presence reconciliation.
+
+use crate::config::Config;
+use crate::json::{self, JsonValue, push_json_f64, push_json_str, safe_ts};
+use pure_fsm::{
+    CHAT_STATE_ACTIVE_TASKS_MAX, CHAT_STATE_HISTORY_MAX, CHAT_STATE_SEEN_EVENT_IDS_MAX,
+    CHAT_STATE_VERSION, ChatSnapshot, ChatState, FsmError, HistoryEntry, TaskEntry,
+    TransitionEvent, compute_transition, sanitize_event_id, sanitize_message_id, sanitize_reason,
+    sanitize_task_id, write_atomic_private, write_snapshot_atomic,
+};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::Path;
+use std::str::FromStr;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+#[cfg(unix)]
+use std::fs::DirBuilder;
+#[cfg(unix)]
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+
+pub const PRESENCE_DEFAULT_TEXT: &str = "待命中｜全系統正常";
+pub const PRESENCE_TEXT_MAX_LEN: usize = 128;
+pub const PRESENCE_ALLOWED_DISCORD_STATUSES: [&str; 4] = ["online", "idle", "dnd", "invisible"];
+
+pub const STATE_EVENTS_KEEP_LINES: usize = 1000;
+pub const STATE_EVENTS_ROTATE_LINES: usize = 2000;
+pub const STATE_EVENTS_ROTATE_BYTES: u64 = 512 * 1024;
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct PresenceState {
+    pub state: String,
+    pub discord_status: String,
+    pub text: String,
+    pub ts: f64,
+}
+
+impl Default for PresenceState {
+    fn default() -> Self {
+        Self {
+            state: "done".to_string(),
+            discord_status: "online".to_string(),
+            text: PRESENCE_DEFAULT_TEXT.to_string(),
+            ts: 0.0,
+        }
+    }
+}
+
+impl PresenceState {
+    pub fn to_json(&self) -> String {
+        let mut out = String::with_capacity(128);
+        out.push_str("{\"state\":");
+        push_json_str(&mut out, &self.state);
+        out.push_str(",\"discord_status\":");
+        push_json_str(&mut out, &self.discord_status);
+        out.push_str(",\"text\":");
+        push_json_str(&mut out, &self.text);
+        out.push_str(",\"ts\":");
+        push_json_f64(&mut out, self.ts);
+        out.push('}');
+        out
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReconcileResult {
+    pub healed: bool,
+    pub state: ChatState,
+    pub desired_status: String,
+    pub desired_text: String,
+    pub actual_status: String,
+    pub actual_text: String,
+}
+
+impl ReconcileResult {
+    pub fn to_json(&self) -> String {
+        let mut out = String::with_capacity(192);
+        out.push_str("{\"ok\":true,\"healed\":");
+        out.push_str(if self.healed { "true" } else { "false" });
+        out.push_str(",\"state\":");
+        push_json_str(&mut out, self.state.as_str());
+        out.push_str(",\"desired_status\":");
+        push_json_str(&mut out, &self.desired_status);
+        out.push_str(",\"desired_text\":");
+        push_json_str(&mut out, &self.desired_text);
+        out.push_str(",\"actual_status\":");
+        push_json_str(&mut out, &self.actual_status);
+        out.push_str(",\"actual_text\":");
+        push_json_str(&mut out, &self.actual_text);
+        out.push('}');
+        out
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StatusResult {
+    pub ok: bool,
+    pub status: String,
+    pub state: ChatState,
+    pub seq: u64,
+    pub presence: String,
+    pub events_appended: usize,
+}
+
+impl StatusResult {
+    pub fn to_json(&self) -> String {
+        let mut out = String::with_capacity(160);
+        out.push_str("{\"ok\":");
+        out.push_str(if self.ok { "true" } else { "false" });
+        out.push_str(",\"status\":");
+        push_json_str(&mut out, &self.status);
+        out.push_str(",\"state\":");
+        push_json_str(&mut out, self.state.as_str());
+        out.push_str(",\"seq\":");
+        out.push_str(&self.seq.to_string());
+        out.push_str(",\"presence\":");
+        push_json_str(&mut out, &self.presence);
+        out.push_str(",\"events_appended\":");
+        out.push_str(&self.events_appended.to_string());
+        out.push('}');
+        out
+    }
+}
+
+pub fn presence_spec_for_key(status_key: &str) -> Option<(&'static str, &'static str, &'static str)> {
+    match status_key {
+        "working" => Some(("working", "online", "施工中｜背景任務")),
+        "warn" => Some(("warn", "idle", "需注意｜有異常")),
+        "done" => Some(("done", "online", PRESENCE_DEFAULT_TEXT)),
+        _ => None,
+    }
+}
+
+pub fn presence_spec_for_state(state: ChatState) -> (&'static str, &'static str, &'static str) {
+    match state {
+        ChatState::Idle | ChatState::Done => ("done", "online", PRESENCE_DEFAULT_TEXT),
+        ChatState::Received | ChatState::Working => ("working", "online", "施工中｜背景任務"),
+        ChatState::Warn => ("warn", "idle", "需注意｜有異常"),
+        ChatState::NeedInput => ("need_input", "online", "等待回覆｜需你拍板"),
+    }
+}
+
+fn now_unix_secs() -> f64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0.0, |d| safe_ts(d.as_secs_f64()))
+}
+
+fn collapse_whitespace_truncate(raw: &str, max_chars: usize) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut in_ws = false;
+    for ch in raw.chars() {
+        if ch.is_whitespace() {
+            if !in_ws && !out.is_empty() {
+                out.push(' ');
+                in_ws = true;
+            }
+        } else {
+            out.push(ch);
+            in_ws = false;
+        }
+    }
+    let trimmed = out.trim_end();
+    if trimmed.chars().count() <= max_chars {
+        trimmed.to_string()
+    } else {
+        trimmed.chars().take(max_chars).collect()
+    }
+}
+
+fn parse_chat_state_opt(raw: &str) -> Option<ChatState> {
+    ChatState::from_str(raw.trim()).ok()
+}
+
+fn normalize_history(raw: Option<&JsonValue>) -> VecDeque<HistoryEntry> {
+    let Some(items) = raw.and_then(JsonValue::as_array) else {
+        return VecDeque::new();
+    };
+    let mut out = VecDeque::new();
+    for item in items {
+        let Some(map) = item.as_object() else {
+            continue;
+        };
+        let Some(from) = map
+            .get("from")
+            .and_then(JsonValue::as_str)
+            .and_then(parse_chat_state_opt)
+        else {
+            continue;
+        };
+        let Some(to) = map
+            .get("to")
+            .and_then(JsonValue::as_str)
+            .and_then(parse_chat_state_opt)
+        else {
+            continue;
+        };
+        let seq = map
+            .get("seq")
+            .and_then(JsonValue::as_u64_exact)
+            .unwrap_or(0);
+        let reason = map
+            .get("reason")
+            .and_then(JsonValue::as_str)
+            .map(sanitize_reason)
+            .unwrap_or_default();
+        let ts = map
+            .get("ts")
+            .and_then(JsonValue::as_f64)
+            .map(safe_ts)
+            .unwrap_or(0.0);
+        let message_id = map
+            .get("message_id")
+            .and_then(JsonValue::as_str)
+            .map(sanitize_message_id)
+            .unwrap_or_default();
+        out.push_back(HistoryEntry {
+            seq,
+            from,
+            to,
+            reason,
+            ts,
+            message_id,
+        });
+    }
+    while out.len() > CHAT_STATE_HISTORY_MAX {
+        out.pop_front();
+    }
+    out
+}
+
+fn normalize_active_tasks(raw: Option<&JsonValue>) -> BTreeMap<String, TaskEntry> {
+    let Some(map) = raw.and_then(JsonValue::as_object) else {
+        return BTreeMap::new();
+    };
+    let mut out = BTreeMap::new();
+    for (raw_tid, raw_meta) in map {
+        let tid = sanitize_task_id(raw_tid);
+        if tid.is_empty() {
+            continue;
+        }
+        let Some(meta) = raw_meta.as_object() else {
+            continue;
+        };
+        let state = match meta.get("state").and_then(JsonValue::as_str) {
+            Some(s) if !s.trim().is_empty() => match parse_chat_state_opt(s) {
+                Some(st) => st,
+                None => continue,
+            },
+            _ => ChatState::Working,
+        };
+        let reason = meta
+            .get("reason")
+            .and_then(JsonValue::as_str)
+            .map(sanitize_reason)
+            .unwrap_or_default();
+        let ts = meta
+            .get("ts")
+            .and_then(JsonValue::as_f64)
+            .map(safe_ts)
+            .unwrap_or(0.0);
+        let message_id = meta
+            .get("message_id")
+            .and_then(JsonValue::as_str)
+            .map(sanitize_message_id)
+            .unwrap_or_default();
+        out.insert(
+            tid,
+            TaskEntry {
+                state,
+                reason,
+                ts,
+                message_id,
+            },
+        );
+    }
+    while out.len() > CHAT_STATE_ACTIVE_TASKS_MAX {
+        let oldest = out
+            .iter()
+            .min_by(|(ka, va), (kb, vb)| va.ts.total_cmp(&vb.ts).then_with(|| ka.cmp(kb)))
+            .map(|(k, _)| k.clone());
+        if let Some(k) = oldest {
+            out.remove(&k);
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+fn normalize_seen_event_ids(raw: Option<&JsonValue>) -> VecDeque<String> {
+    let Some(items) = raw.and_then(JsonValue::as_array) else {
+        return VecDeque::new();
+    };
+    let mut seen = BTreeSet::new();
+    let mut out = VecDeque::new();
+    for item in items {
+        let Some(s) = item.as_str() else {
+            continue;
+        };
+        let eid = sanitize_event_id(s);
+        if eid.is_empty() || !seen.insert(eid.clone()) {
+            continue;
+        }
+        out.push_back(eid);
+    }
+    while out.len() > CHAT_STATE_SEEN_EVENT_IDS_MAX {
+        out.pop_front();
+    }
+    out
+}
+
+/// Reads `state-snapshot.json` (upgrading v1 cleanly to v2), falling back to `Idle`
+/// when the file is missing, unreadable, corrupt, or invalid.
+pub fn read_snapshot_or_default(path: &Path) -> ChatSnapshot {
+    let Ok(raw) = fs::read_to_string(path) else {
+        return ChatSnapshot::default();
+    };
+    let Ok(parsed) = json::parse(&raw) else {
+        return ChatSnapshot::default();
+    };
+    let Some(map) = parsed.as_object() else {
+        return ChatSnapshot::default();
+    };
+    let Some(state) = map
+        .get("state")
+        .and_then(JsonValue::as_str)
+        .and_then(parse_chat_state_opt)
+    else {
+        return ChatSnapshot::default();
+    };
+    let prev_state = map
+        .get("prev_state")
+        .and_then(JsonValue::as_str)
+        .and_then(parse_chat_state_opt);
+    let reason = map
+        .get("reason")
+        .and_then(JsonValue::as_str)
+        .map(sanitize_reason)
+        .unwrap_or_default();
+    let ts = map
+        .get("ts")
+        .and_then(JsonValue::as_f64)
+        .map(safe_ts)
+        .unwrap_or(0.0);
+    let seq = map
+        .get("seq")
+        .and_then(JsonValue::as_u64_exact)
+        .unwrap_or(0);
+    let message_id = map
+        .get("message_id")
+        .and_then(JsonValue::as_str)
+        .map(sanitize_message_id)
+        .unwrap_or_default();
+
+    ChatSnapshot {
+        version: CHAT_STATE_VERSION,
+        state,
+        prev_state,
+        reason,
+        ts,
+        seq,
+        message_id,
+        active_tasks: normalize_active_tasks(map.get("active_tasks")),
+        seen_event_ids: normalize_seen_event_ids(map.get("seen_event_ids")),
+        history: normalize_history(map.get("history")),
+    }
+}
+
+/// Atomically persists a snapshot using `pure_fsm::write_snapshot_atomic` (`0600`).
+pub fn save_snapshot_atomic(path: &Path, snap: &ChatSnapshot) -> Result<(), FsmError> {
+    write_snapshot_atomic(path, snap)
+}
+
+fn ensure_private_parent(path: &Path) -> Result<(), FsmError> {
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    if !parent.exists() {
+        #[cfg(unix)]
+        DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(parent)?;
+        #[cfg(not(unix))]
+        fs::create_dir_all(parent)?;
+    }
+    Ok(())
+}
+
+fn rotate_events_if_needed(
+    path: &Path,
+    keep_lines: usize,
+    trigger_lines: usize,
+    trigger_bytes: u64,
+) -> Result<bool, FsmError> {
+    let meta = match fs::metadata(path) {
+        Ok(m) => m,
+        Err(_) => return Ok(false),
+    };
+    let before_bytes = meta.len();
+    let content = fs::read(path)?;
+    let text = String::from_utf8_lossy(&content);
+    let raw_lines: Vec<&str> = text.lines().filter(|ln| !ln.trim().is_empty()).collect();
+    if raw_lines.len() <= trigger_lines && before_bytes <= trigger_bytes {
+        return Ok(false);
+    }
+    let keep = keep_lines.max(1);
+    let start = raw_lines.len().saturating_sub(keep);
+    let mut payload = raw_lines[start..].join("\n");
+    payload.push('\n');
+    write_atomic_private(path, payload.as_bytes())?;
+    Ok(true)
+}
+
+/// Appends one sanitized transition event JSON line (`0600`) with bounded rotation.
+pub fn append_event_jsonl(path: &Path, event: &TransitionEvent) -> Result<(), FsmError> {
+    append_event_jsonl_bounded(
+        path,
+        event,
+        STATE_EVENTS_KEEP_LINES,
+        STATE_EVENTS_ROTATE_LINES,
+        STATE_EVENTS_ROTATE_BYTES,
+    )
+}
+
+pub fn append_event_jsonl_bounded(
+    path: &Path,
+    event: &TransitionEvent,
+    keep_lines: usize,
+    trigger_lines: usize,
+    trigger_bytes: u64,
+) -> Result<(), FsmError> {
+    ensure_private_parent(path)?;
+    let sanitized = TransitionEvent {
+        version: CHAT_STATE_VERSION,
+        seq: event.seq,
+        event_id: sanitize_event_id(&event.event_id),
+        from: event.from,
+        to: event.to,
+        reason: sanitize_reason(&event.reason),
+        ts: safe_ts(event.ts),
+        message_id: sanitize_message_id(&event.message_id),
+        task_op: event.task_op,
+        task_id: sanitize_task_id(&event.task_id),
+        task_state: event.task_state,
+    };
+    let mut line = sanitized.to_json();
+    line.push('\n');
+
+    let mut opts = OpenOptions::new();
+    opts.create(true).append(true).write(true);
+    #[cfg(unix)]
+    opts.mode(0o600);
+    let mut file = opts.open(path)?;
+    #[cfg(unix)]
+    file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    file.write_all(line.as_bytes())?;
+    file.flush()?;
+    drop(file);
+
+    let _ = rotate_events_if_needed(path, keep_lines, trigger_lines, trigger_bytes)?;
+    Ok(())
+}
+
+fn try_read_valid_presence(path: &Path) -> Option<PresenceState> {
+    let raw = fs::read_to_string(path).ok()?;
+    let parsed = json::parse(&raw).ok()?;
+    let map = parsed.as_object()?;
+    let state = map.get("state")?.as_str()?.trim().to_ascii_lowercase();
+    if state.is_empty() {
+        return None;
+    }
+    let discord_status = map
+        .get("discord_status")?
+        .as_str()?
+        .trim()
+        .to_ascii_lowercase();
+    if !PRESENCE_ALLOWED_DISCORD_STATUSES.contains(&discord_status.as_str()) {
+        return None;
+    }
+    let text_raw = map.get("text")?.as_str()?;
+    let text = collapse_whitespace_truncate(text_raw, PRESENCE_TEXT_MAX_LEN);
+    if text.is_empty() {
+        return None;
+    }
+    let ts = map.get("ts").and_then(JsonValue::as_f64).map(safe_ts)?;
+    Some(PresenceState {
+        state,
+        discord_status,
+        text,
+        ts,
+    })
+}
+
+fn write_presence_atomic(path: &Path, presence: &PresenceState) -> Result<(), FsmError> {
+    let mut payload = presence.to_json();
+    payload.push('\n');
+    write_atomic_private(path, payload.as_bytes())
+}
+
+/// Pure Kubernetes-style `Observe -> Diff -> Act` reconciler aligning `presence.json`
+/// to `state-snapshot.json` (SSOT), anchored to `snap.ts`, mode `0600`, zero mutation of `snap`.
+pub fn reconcile_presence(
+    snap: &ChatSnapshot,
+    presence_path: &Path,
+) -> Result<ReconcileResult, FsmError> {
+    let (desired_key, desired_status, desired_text) = presence_spec_for_state(snap.state);
+    let actual_opt = try_read_valid_presence(presence_path);
+
+    if let Some(ref actual) = actual_opt {
+        if actual.state == desired_key
+            && actual.discord_status == desired_status
+            && actual.text == desired_text
+        {
+            return Ok(ReconcileResult {
+                healed: false,
+                state: snap.state,
+                desired_status: desired_status.to_string(),
+                desired_text: desired_text.to_string(),
+                actual_status: actual.discord_status.clone(),
+                actual_text: actual.text.clone(),
+            });
+        }
+    }
+
+    let (actual_status, actual_text) = match actual_opt {
+        Some(actual) => (actual.discord_status, actual.text),
+        None => (String::new(), String::new()),
+    };
+
+    let healed_presence = PresenceState {
+        state: desired_key.to_string(),
+        discord_status: desired_status.to_string(),
+        text: desired_text.to_string(),
+        ts: safe_ts(snap.ts),
+    };
+    write_presence_atomic(presence_path, &healed_presence)?;
+
+    Ok(ReconcileResult {
+        healed: true,
+        state: snap.state,
+        desired_status: desired_status.to_string(),
+        desired_text: desired_text.to_string(),
+        actual_status,
+        actual_text,
+    })
+}
+
+/// Applies `status <working|warn|done> [--reason TEXT]` atomically to snapshot (`0600`),
+/// event JSONL (`0600`, bounded rotation), and derived `presence.json` (`0600`).
+pub fn apply_status(cfg: &Config, status_key: &str, reason: &str) -> Result<StatusResult, FsmError> {
+    apply_status_at(cfg, status_key, reason, now_unix_secs())
+}
+
+pub fn apply_status_at(
+    cfg: &Config,
+    status_key: &str,
+    reason: &str,
+    now_ts: f64,
+) -> Result<StatusResult, FsmError> {
+    let key = status_key.trim().to_ascii_lowercase();
+    let Some((_p_key, discord_status, presence_text)) = presence_spec_for_key(&key) else {
+        return Err(FsmError::UnknownStateOrEvent(status_key.to_string()));
+    };
+    let clean_ts = safe_ts(now_ts);
+    let clean_reason = sanitize_reason(reason);
+    let reason_val = if clean_reason.is_empty() {
+        format!("status:{key}")
+    } else {
+        clean_reason
+    };
+
+    let mut cur = read_snapshot_or_default(&cfg.state_snapshot_file);
+    let mut emitted: Vec<TransitionEvent> = Vec::with_capacity(2);
+    let mut write_snap = true;
+
+    if key == "done" {
+        match cur.state {
+            ChatState::Working | ChatState::NeedInput | ChatState::Warn => {
+                let (mid_snap, evt1, _) =
+                    compute_transition(&cur, ChatState::Done, &reason_val, clean_ts, None, "")?;
+                if let Some(e) = evt1 {
+                    emitted.push(e);
+                }
+                let (idle_snap, evt2, _) = compute_transition(
+                    &mid_snap,
+                    ChatState::Idle,
+                    "settled",
+                    clean_ts,
+                    Some(""),
+                    "",
+                )?;
+                if let Some(e) = evt2 {
+                    emitted.push(e);
+                }
+                cur = idle_snap;
+            }
+            ChatState::Received | ChatState::Done => {
+                let (idle_snap, evt, _) =
+                    compute_transition(&cur, ChatState::Idle, &reason_val, clean_ts, Some(""), "")?;
+                if let Some(e) = evt {
+                    emitted.push(e);
+                }
+                cur = idle_snap;
+            }
+            ChatState::Idle => {
+                write_snap = !cfg.state_snapshot_file.is_file();
+            }
+        }
+    } else {
+        let target = if key == "working" {
+            ChatState::Working
+        } else {
+            ChatState::Warn
+        };
+        if cur.state == ChatState::Done {
+            let (settled, evt_settle, _) =
+                compute_transition(&cur, ChatState::Idle, "settled", clean_ts, Some(""), "")?;
+            if let Some(e) = evt_settle {
+                emitted.push(e);
+            }
+            cur = settled;
+        }
+        let (nxt, evt, _) = compute_transition(&cur, target, &reason_val, clean_ts, None, "")?;
+        if let Some(e) = evt {
+            emitted.push(e);
+        }
+        cur = nxt;
+    }
+
+    // Persist SSOT snapshot + event log before updating derived presence.json projection.
+    if write_snap {
+        save_snapshot_atomic(&cfg.state_snapshot_file, &cur)?;
+    }
+    for evt in &emitted {
+        append_event_jsonl(&cfg.state_events_file, evt)?;
+    }
+
+    let presence = PresenceState {
+        state: key.clone(),
+        discord_status: discord_status.to_string(),
+        text: presence_text.to_string(),
+        ts: clean_ts,
+    };
+    write_presence_atomic(&cfg.presence_file, &presence)?;
+
+    Ok(StatusResult {
+        ok: true,
+        status: key,
+        state: cur.state,
+        seq: cur.seq,
+        presence: presence_text.to_string(),
+        events_appended: emitted.len(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_cfg(label: &str) -> Config {
+        let seq = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let dir = std::env::temp_dir().join(format!(
+            "pure-discord-store-{label}-{}-{seq}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        Config::from_data_dir(dir)
+    }
+
+    fn assert_mode_0600(path: &Path) {
+        #[cfg(unix)]
+        {
+            let mode = fs::metadata(path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "expected 0600 on {}, got {mode:o}", path.display());
+        }
+    }
+
+    #[test]
+    fn status_working_then_done_writes_0600_snapshot_events_and_presence() {
+        let cfg = temp_cfg("lifecycle");
+
+        let r1 = apply_status_at(&cfg, "working", "fix bug", 1000.5).unwrap();
+        assert!(r1.ok);
+        assert_eq!(r1.status, "working");
+        assert_eq!(r1.state, ChatState::Working);
+        assert_eq!(r1.seq, 1);
+        assert_eq!(r1.events_appended, 1);
+
+        assert_mode_0600(&cfg.state_snapshot_file);
+        assert_mode_0600(&cfg.state_events_file);
+        assert_mode_0600(&cfg.presence_file);
+
+        let snap1 = read_snapshot_or_default(&cfg.state_snapshot_file);
+        assert_eq!(snap1.version, 2);
+        assert_eq!(snap1.state, ChatState::Working);
+        assert_eq!(snap1.prev_state, Some(ChatState::Idle));
+        assert_eq!(snap1.reason, "fix bug");
+        assert_eq!(snap1.ts, 1000.5);
+        assert_eq!(snap1.seq, 1);
+
+        let ev_text1 = fs::read_to_string(&cfg.state_events_file).unwrap();
+        let ev_lines1: Vec<&str> = ev_text1.lines().collect();
+        assert_eq!(ev_lines1.len(), 1);
+        assert!(ev_lines1[0].contains("\"from\":\"IDLE\",\"to\":\"WORKING\""));
+        assert!(ev_lines1[0].contains("\"reason\":\"fix bug\""));
+
+        let pres1 = try_read_valid_presence(&cfg.presence_file).unwrap();
+        assert_eq!(pres1.state, "working");
+        assert_eq!(pres1.discord_status, "online");
+        assert_eq!(pres1.text, "施工中｜背景任務");
+        assert_eq!(pres1.ts, 1000.5);
+
+        let r2 = apply_status_at(&cfg, "done", "bug fixed", 1005.25).unwrap();
+        assert!(r2.ok);
+        assert_eq!(r2.status, "done");
+        assert_eq!(r2.state, ChatState::Idle);
+        assert_eq!(r2.seq, 3);
+        assert_eq!(r2.events_appended, 2);
+
+        let snap2 = read_snapshot_or_default(&cfg.state_snapshot_file);
+        assert_eq!(snap2.state, ChatState::Idle);
+        assert_eq!(snap2.prev_state, Some(ChatState::Done));
+        assert_eq!(snap2.reason, "settled");
+        assert_eq!(snap2.seq, 3);
+
+        let ev_text2 = fs::read_to_string(&cfg.state_events_file).unwrap();
+        assert_eq!(ev_text2.lines().count(), 3);
+        assert!(ev_text2.contains("\"from\":\"WORKING\",\"to\":\"DONE\""));
+        assert!(ev_text2.contains("\"from\":\"DONE\",\"to\":\"IDLE\""));
+
+        let pres2 = try_read_valid_presence(&cfg.presence_file).unwrap();
+        assert_eq!(pres2.state, "done");
+        assert_eq!(pres2.discord_status, "online");
+        assert_eq!(pres2.text, PRESENCE_DEFAULT_TEXT);
+        assert_eq!(pres2.ts, 1005.25);
+
+        let _ = fs::remove_dir_all(&cfg.data_dir);
+    }
+
+    #[test]
+    fn status_warn_and_reconcile_heals_tampered_and_corrupt_presence_idempotently() {
+        let cfg = temp_cfg("reconcile");
+        apply_status_at(&cfg, "warn", "disk spike", 2000.75).unwrap();
+        let snap = read_snapshot_or_default(&cfg.state_snapshot_file);
+        assert_eq!(snap.state, ChatState::Warn);
+
+        // Already matching -> idempotent (healed: false).
+        let rec_ok = reconcile_presence(&snap, &cfg.presence_file).unwrap();
+        assert!(!rec_ok.healed);
+        assert_eq!(rec_ok.desired_status, "idle");
+        assert_eq!(rec_ok.actual_status, "idle");
+
+        // Tamper presence.json -> healed: true, ts anchored to snap.ts, mode 0600.
+        let tampered = PresenceState {
+            state: "done".to_string(),
+            discord_status: "dnd".to_string(),
+            text: "tampered".to_string(),
+            ts: 999999.0,
+        };
+        write_presence_atomic(&cfg.presence_file, &tampered).unwrap();
+        let snap_before = fs::read_to_string(&cfg.state_snapshot_file).unwrap();
+
+        let rec_heal = reconcile_presence(&snap, &cfg.presence_file).unwrap();
+        assert!(rec_heal.healed);
+        assert_eq!(rec_heal.actual_status, "dnd");
+        assert_eq!(rec_heal.desired_status, "idle");
+        assert_mode_0600(&cfg.presence_file);
+
+        let healed = try_read_valid_presence(&cfg.presence_file).unwrap();
+        assert_eq!(healed.state, "warn");
+        assert_eq!(healed.discord_status, "idle");
+        assert_eq!(healed.text, "需注意｜有異常");
+        assert_eq!(healed.ts, snap.ts);
+        assert_eq!(
+            fs::read_to_string(&cfg.state_snapshot_file).unwrap(),
+            snap_before,
+            "reconcile must never mutate state-snapshot.json"
+        );
+
+        // Corrupt presence.json -> healed even for IDLE snapshot.
+        let idle = ChatSnapshot {
+            ts: 555.0,
+            ..ChatSnapshot::default()
+        };
+        fs::write(&cfg.presence_file, b"{not valid json").unwrap();
+        let rec_corrupt = reconcile_presence(&idle, &cfg.presence_file).unwrap();
+        assert!(rec_corrupt.healed);
+        assert_mode_0600(&cfg.presence_file);
+        let healed_idle = try_read_valid_presence(&cfg.presence_file).unwrap();
+        assert_eq!(healed_idle.state, "done");
+        assert_eq!(healed_idle.discord_status, "online");
+        assert_eq!(healed_idle.text, PRESENCE_DEFAULT_TEXT);
+        assert_eq!(healed_idle.ts, 555.0);
+
+        // Second call is strictly idempotent.
+        let rec_again = reconcile_presence(&idle, &cfg.presence_file).unwrap();
+        assert!(!rec_again.healed);
+
+        let _ = fs::remove_dir_all(&cfg.data_dir);
+    }
+
+    #[test]
+    fn missing_corrupt_and_v1_snapshots_normalize_safely() {
+        let cfg = temp_cfg("compat");
+
+        // Missing file -> Idle v2 default.
+        let s_missing = read_snapshot_or_default(&cfg.state_snapshot_file);
+        assert_eq!(s_missing, ChatSnapshot::default());
+
+        // Corrupt JSON -> Idle v2 default.
+        fs::write(&cfg.state_snapshot_file, b"{{broken").unwrap();
+        assert_eq!(
+            read_snapshot_or_default(&cfg.state_snapshot_file),
+            ChatSnapshot::default()
+        );
+
+        // Valid v1 snapshot (no version, no active_tasks, no seen_event_ids) -> upgraded to v2.
+        let v1 = r#"{"state":"WORKING","prev_state":"IDLE","reason":"legacy work","ts":123.4567,"seq":7,"message_id":"42","history":[{"seq":7,"from":"IDLE","to":"WORKING","reason":"legacy work","ts":123.4,"message_id":"42"}]}"#;
+        fs::write(&cfg.state_snapshot_file, v1).unwrap();
+        let s_v1 = read_snapshot_or_default(&cfg.state_snapshot_file);
+        assert_eq!(s_v1.version, 2);
+        assert_eq!(s_v1.state, ChatState::Working);
+        assert_eq!(s_v1.prev_state, Some(ChatState::Idle));
+        assert_eq!(s_v1.seq, 7);
+        assert_eq!(s_v1.ts, 123.457);
+        assert_eq!(s_v1.message_id, "42");
+        assert!(s_v1.active_tasks.is_empty());
+        assert!(s_v1.seen_event_ids.is_empty());
+        assert_eq!(s_v1.history.len(), 1);
+
+        // Invalid state string -> Idle default.
+        fs::write(&cfg.state_snapshot_file, r#"{"state":"BOGUS"}"#).unwrap();
+        assert_eq!(
+            read_snapshot_or_default(&cfg.state_snapshot_file),
+            ChatSnapshot::default()
+        );
+
+        // Invalid seq type (bool/float) safely falls back to 0.
+        fs::write(
+            &cfg.state_snapshot_file,
+            r#"{"state":"WORKING","seq":true,"ts":-5.0}"#,
+        )
+        .unwrap();
+        let s_bad_num = read_snapshot_or_default(&cfg.state_snapshot_file);
+        assert_eq!(s_bad_num.state, ChatState::Working);
+        assert_eq!(s_bad_num.seq, 0);
+        assert_eq!(s_bad_num.ts, 0.0);
+
+        let _ = fs::remove_dir_all(&cfg.data_dir);
+    }
+
+    #[test]
+    fn secret_in_reason_is_redacted_in_snapshot_and_event_jsonl() {
+        let cfg = temp_cfg("redact");
+        let fake_bearer = format!("{} {}.{}", "Bearer", "eyJhbGciOiJIUzI1NiJ9", "FAKE_PAYLOAD");
+        let fake_sk = ["sk", "proj", "FAKE_KEY_0123456789abcdef"].join("-");
+        let reason = format!("deploy {fake_bearer} key={fake_sk}");
+
+        apply_status_at(&cfg, "working", &reason, 3000.0).unwrap();
+
+        let snap_raw = fs::read_to_string(&cfg.state_snapshot_file).unwrap();
+        let ev_raw = fs::read_to_string(&cfg.state_events_file).unwrap();
+        for leak in ["eyJhbGciOiJIUzI1NiJ9", "FAKE_PAYLOAD", "FAKE_KEY_0123456789abcdef"] {
+            assert!(!snap_raw.contains(leak), "snapshot leaked secret: {snap_raw}");
+            assert!(!ev_raw.contains(leak), "event log leaked secret: {ev_raw}");
+        }
+        assert!(snap_raw.contains("Bearer [REDACTED]"));
+        assert!(snap_raw.contains("[REDACTED_API_KEY]"));
+        assert!(ev_raw.contains("Bearer [REDACTED]"));
+        assert!(ev_raw.contains("[REDACTED_API_KEY]"));
+
+        let _ = fs::remove_dir_all(&cfg.data_dir);
+    }
+
+    #[test]
+    fn invalid_status_is_rejected_without_touching_disk() {
+        let cfg = temp_cfg("bad-status");
+        let err = apply_status_at(&cfg, "bogus", "nope", 1.0).unwrap_err();
+        assert_eq!(err, FsmError::UnknownStateOrEvent("bogus".to_string()));
+        assert!(!cfg.state_snapshot_file.exists());
+        assert!(!cfg.state_events_file.exists());
+        assert!(!cfg.presence_file.exists());
+        let _ = fs::remove_dir_all(&cfg.data_dir);
+    }
+
+    #[test]
+    fn append_event_jsonl_rotates_and_preserves_0600() {
+        let cfg = temp_cfg("rotate");
+        for seq in 1..=10u64 {
+            let evt = TransitionEvent {
+                version: CHAT_STATE_VERSION,
+                seq,
+                event_id: format!("ev-{seq}"),
+                from: ChatState::Idle,
+                to: ChatState::Working,
+                reason: format!("step-{seq}"),
+                ts: seq as f64,
+                message_id: String::new(),
+                task_op: None,
+                task_id: String::new(),
+                task_state: None,
+            };
+            append_event_jsonl_bounded(&cfg.state_events_file, &evt, 3, 5, 1024 * 1024).unwrap();
+        }
+        assert_mode_0600(&cfg.state_events_file);
+        let raw = fs::read_to_string(&cfg.state_events_file).unwrap();
+        let lines: Vec<&str> = raw.lines().collect();
+        assert!(lines.len() <= 5, "expected bounded lines, got {}", lines.len());
+        assert!(lines.last().unwrap().contains("\"seq\":10"));
+
+        let _ = fs::remove_dir_all(&cfg.data_dir);
+    }
+}

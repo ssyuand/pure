@@ -1,0 +1,9 @@
+[package]
+name = "pure-discord"
+version = "0.1.0"
+edition = "2024"
+description = "Zero-dependency Rust Discord bridge CLI core (Slice 1: config, atomic store, reconciler)"
+license = "MIT"
+
+[dependencies]
+pure-fsm = { path = "../pure-fsm" }
