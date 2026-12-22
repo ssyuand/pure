@@ -7563,12 +7563,14 @@ def cmd_daemon(cfg):
                             "d": {"token": cfg["token"], "session_id": session_id, "seq": last_seq},
                         })
                     else:
+                        init_pres = read_presence_state(cfg)
                         ws.send_json({
                             "op": 2,
                             "d": {
                                 "token": cfg["token"],
                                 "intents": GATEWAY_INTENTS,
                                 "properties": {"os": "linux", "browser": "chief-discord", "device": "chief-discord"},
+                                "presence": build_presence_payload(init_pres["text"], init_pres["discord_status"])["d"],
                             },
                         })
                 elif op == 1:  # Immediate heartbeat requested
