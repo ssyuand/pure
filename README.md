@@ -43,6 +43,7 @@ Pure v2 consolidates health monitoring, online context backups, idle compaction,
 | `pure chief <attach\|status\|logs\|backup\|restore\|compact\|restart>` | Manages the isolated PID 1 `chief-core.service` (`tmux -L chief`), online SQLite snapshots, safe off-peak `/compact`, and `--yes`-guarded restarts. |
 | `pure models <status\|check\|list>` | Tracks Antigravity model inventory and official release diffs with zero-noise reporting. |
 | `pure logs [--tail N] [--rotate] [--clear-stale]` | Bounds and inspects `~/.local/state/tmux-ai/errors.log`. |
+| `coo/debian/pure-learn.py <--check\|--sync\|--init\|--selftest>` | Zero-dependency markdown doc digest & SHA-256 drift tracker that builds a redacted local overlay (`LEARNED-INDEX.local.md`, `0600` atomic write). |
 
 ---
 
