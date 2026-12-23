@@ -4,16 +4,69 @@
 # Intentionally does NOT create ~/.gemini/GEMINI.md (avoids double-injection with syuan-core plugin).
 #
 # Usage:
-#   sync-agent-rules.sh          Sync (create parent dirs, back up regular files, then replace drifted files with symlinks)
-#   sync-agent-rules.sh --check  Verify all 4 targets resolve cleanly to master (exit non-zero on drift)
+#   sync-agent-rules.sh                       Sync (create parent dirs, back up regular files, then replace drifted files with symlinks)
+#   sync-agent-rules.sh --check               Verify all 4 targets resolve cleanly to master (exit non-zero on drift)
+#   sync-agent-rules.sh --export <dest> [--force]  Export canonical AGENTS.md (never *.local.md overlays) to <dest>
+#   sync-agent-rules.sh --import <src>        Validate <src>, back up existing AGENTS.md, replace it, and run --check
 
 set -euo pipefail
 
 MODE="sync"
-if [[ "${1:-}" == "--check" ]]; then
-  MODE="check"
-elif [[ -n "${1:-}" ]]; then
-  echo "Usage: $0 [--check]" >&2
+MODE_SET=0
+ARG_PATH=""
+FORCE=0
+
+usage() {
+  echo "Usage: $0 [--check | --export <dest> [--force] | --import <src>]" >&2
+  exit 2
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --check)
+      if (( MODE_SET )); then usage; fi
+      MODE="check"
+      MODE_SET=1
+      shift
+      ;;
+    --export)
+      if (( MODE_SET )); then usage; fi
+      if [[ $# -lt 2 || -z "${2:-}" || "${2:-}" == --* ]]; then
+        echo "[FAIL] --export requires a destination path" >&2
+        exit 2
+      fi
+      MODE="export"
+      MODE_SET=1
+      ARG_PATH="$2"
+      shift 2
+      ;;
+    --import)
+      if (( MODE_SET )); then usage; fi
+      if [[ $# -lt 2 || -z "${2:-}" || "${2:-}" == --* ]]; then
+        echo "[FAIL] --import requires a source file path" >&2
+        exit 2
+      fi
+      MODE="import"
+      MODE_SET=1
+      ARG_PATH="$2"
+      shift 2
+      ;;
+    --force)
+      FORCE=1
+      shift
+      ;;
+    -h|--help)
+      echo "Usage: $0 [--check | --export <dest> [--force] | --import <src>]"
+      exit 0
+      ;;
+    *)
+      usage
+      ;;
+  esac
+done
+
+if (( FORCE )) && [[ "$MODE" != "export" ]]; then
+  echo "[FAIL] --force is only valid with --export" >&2
   exit 2
 fi
 
@@ -41,6 +94,84 @@ GEMINI_MD="$HOME/.gemini/GEMINI.md"
 # Optional machine-local private overlay (personal voice / business specifics).
 # Never tracked in this repo; absent on public clones. A dangling link is drift.
 OVERLAY="${AGENT_RULES_OVERLAY:-$HOME/.gemini/config/plugins/syuan-core/rules/VOICE.local.md}"
+
+if [[ "$MODE" == "export" ]]; then
+  dest="$ARG_PATH"
+  if [[ -d "$dest" ]]; then
+    echo "[FAIL] export destination is a directory: $dest" >&2
+    exit 1
+  fi
+  if [[ -e "$dest" || -L "$dest" ]]; then
+    if (( ! FORCE )); then
+      echo "[FAIL] export destination already exists (use --force to overwrite): $dest" >&2
+      exit 1
+    fi
+  fi
+  dest_real="$(realpath_f "$dest" || true)"
+  if [[ -n "$dest_real" && "$dest_real" == "$MASTER_REAL" ]]; then
+    echo "[FAIL] export destination resolves to master rules file: $dest" >&2
+    exit 1
+  fi
+  dest_dir="$(dirname "$dest")"
+  mkdir -p "$dest_dir"
+  tmp_export="$(mktemp "$dest_dir/.agents-export.XXXXXX")"
+  trap 'rm -f "$tmp_export"' EXIT
+  cp "$MASTER_REAL" "$tmp_export"
+  chmod 644 "$tmp_export"
+  mv -f "$tmp_export" "$dest"
+  trap - EXIT
+  echo "[EXPORT] $MASTER_REAL -> $dest"
+  echo "RULES_EXPORT_OK dest=$dest master=$MASTER_REAL"
+  exit 0
+fi
+
+if [[ "$MODE" == "import" ]]; then
+  src="$ARG_PATH"
+  if [[ ! -e "$src" ]]; then
+    echo "[FAIL] import source missing: $src" >&2
+    exit 1
+  fi
+  if [[ -d "$src" ]]; then
+    echo "[FAIL] import source is a directory: $src" >&2
+    exit 1
+  fi
+  if [[ ! -f "$src" ]]; then
+    echo "[FAIL] import source is not a regular file: $src" >&2
+    exit 1
+  fi
+  if [[ ! -r "$src" ]]; then
+    echo "[FAIL] import source is not readable: $src" >&2
+    exit 1
+  fi
+  if [[ ! -s "$src" ]]; then
+    echo "[FAIL] import source is empty: $src" >&2
+    exit 1
+  fi
+  if ! grep -q '[^[:space:]]' "$src"; then
+    echo "[FAIL] import source contains only whitespace: $src" >&2
+    exit 1
+  fi
+  src_real="$(realpath_f "$src" || true)"
+  if [[ -n "$src_real" && "$src_real" == "$MASTER_REAL" ]]; then
+    echo "[FAIL] import source is the master rules file itself: $src" >&2
+    exit 1
+  fi
+  master_dir="$(dirname "$MASTER_REAL")"
+  bak="${MASTER_REAL}.bak.$(date +%Y%m%d-%H%M%S)"
+  if [[ -e "$bak" || -L "$bak" ]]; then
+    bak="${bak}.$$"
+  fi
+  cp -p "$MASTER_REAL" "$bak"
+  echo "[BACKUP] $MASTER_REAL -> $bak"
+  tmp_import="$(mktemp "$master_dir/.agents-import.XXXXXX")"
+  trap 'rm -f "$tmp_import"' EXIT
+  cp "$src" "$tmp_import"
+  chmod 644 "$tmp_import"
+  mv -f "$tmp_import" "$MASTER_REAL"
+  trap - EXIT
+  echo "[IMPORT] $src -> $MASTER_REAL"
+  exec "$0" --check
+fi
 
 if [[ "$MODE" == "check" ]]; then
   fails=0
