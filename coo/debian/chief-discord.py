@@ -526,14 +526,28 @@ def _locked_registry(path):
 def atomic_write_private(path, content_bytes, mode=0o600):
     parent = os.path.dirname(os.path.abspath(path))
     os.makedirs(parent, mode=0o700, exist_ok=True)
-    tmp = f"{path}.{os.getpid()}.{random.randint(1000, 9999)}.tmp"
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+    fd, tmp = tempfile.mkstemp(dir=parent, prefix=f".{os.path.basename(path)}.", suffix=".tmp")
+    fd_adopted = False
     try:
         os.fchmod(fd, mode)
-        os.write(fd, content_bytes)
-    finally:
-        os.close(fd)
-    os.replace(tmp, path)
+        with os.fdopen(fd, "wb") as fh:
+            fd_adopted = True
+            fh.write(content_bytes)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+        os.chmod(path, mode)
+    except Exception:
+        if not fd_adopted:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def load_config(data_dir=None, meta_file=None, env_file=None, webhook_file=None, gemini_env_file=None):
@@ -3566,6 +3580,38 @@ def clear_pending_seen(cfg, request_fn=None, sleep_fn=None, now=None, replace_th
     return cleared
 
 
+def _no_settle_guard_path(cfg):
+    return cfg.get("no_settle_guard_file") or os.path.join(cfg["data_dir"], "no-settle-guard.json")
+
+
+def _mark_no_settle_window(cfg, duration_s=10.0, now=None):
+    """Record a short window so daemon bot-echo cleanup skips --no-settle/--alert sends."""
+    now_ts = float(time.time() if now is None else now)
+    until = round(now_ts + max(1.0, float(duration_s)), 3)
+    try:
+        atomic_write_private(
+            _no_settle_guard_path(cfg),
+            (json.dumps({"until": until}) + "\n").encode("utf-8"),
+            mode=0o600,
+        )
+    except OSError:
+        pass
+
+
+def _is_no_settle_active(cfg, now=None):
+    gfile = _no_settle_guard_path(cfg)
+    if not gfile or not os.path.isfile(gfile):
+        return False
+    now_ts = float(time.time() if now is None else now)
+    try:
+        obj = json.loads(open(gfile, "r", encoding="utf-8").read())
+        if isinstance(obj, dict) and float(obj.get("until") or 0.0) >= now_ts:
+            return True
+    except Exception:
+        pass
+    return False
+
+
 def _latest_inbox_message_id(cfg):
     """Return the most recent valid Discord snowflake ID from inbox.jsonl, or ''."""
     inbox_path = cfg.get("inbox_file") or os.path.join(cfg.get("data_dir", ""), "inbox.jsonl")
@@ -3584,6 +3630,8 @@ def _latest_inbox_message_id(cfg):
             obj = json.loads(raw)
         except (ValueError, TypeError):
             continue
+        if not isinstance(obj, dict):
+            continue
         mid = str(obj.get("id") or "").strip()
         if mid.isdigit():
             return mid
@@ -3599,18 +3647,23 @@ def update_pending_seen_status(cfg, status, request_fn=None, sleep_fn=None, now=
         raise ValueError(f"invalid status '{status}' (expected {allowed})")
     clean_reason = _sanitize_chat_state_reason(reason)
     reason_val = clean_reason or f"status:{status_key}"
+    explicit_mid = str(message_id or "").strip()
+    explicit_mid = explicit_mid if explicit_mid.isdigit() else ""
     if status_key == "done":
         last_mid = ""
+        peek_ids = set()
         pfile = _pending_seen_path(cfg)
         now_ts = float(now if now is not None else time.time())
-        if os.path.isfile(pfile):
-            try:
-                obj = json.loads(open(pfile, "r", encoding="utf-8").read())
-                peek_items = _extract_pending_seen_items(obj, now_ts)
-                if peek_items:
-                    last_mid = peek_items[-1]["id"]
-            except Exception:
-                last_mid = ""
+        with _locked_registry(pfile):
+            if os.path.isfile(pfile):
+                try:
+                    obj = json.loads(open(pfile, "r", encoding="utf-8").read())
+                    peek_items = _extract_pending_seen_items(obj, now_ts)
+                    if peek_items:
+                        last_mid = peek_items[-1]["id"]
+                        peek_ids = {it["id"] for it in peek_items}
+                except Exception:
+                    last_mid = ""
         cleared = clear_pending_seen(
             cfg,
             request_fn=request_fn,
@@ -3618,6 +3671,29 @@ def update_pending_seen_status(cfg, status, request_fn=None, sleep_fn=None, now=
             now=now_ts,
             replace_thinking=True,
         )
+        if explicit_mid and explicit_mid not in peek_ids:
+            slp = sleep_fn if sleep_fn is not None else (time.sleep if request_fn is None else (lambda _s: None))
+            for st_em in SEEN_STATUS_EMOJIS:
+                _delete_seen_reaction_sync(
+                    cfg,
+                    explicit_mid,
+                    timeout=5.0,
+                    request_fn=request_fn,
+                    sleep_fn=slp,
+                    emoji=st_em,
+                )
+                slp(REACTION_PACING_S)
+            if _put_seen_reaction_sync(
+                cfg,
+                explicit_mid,
+                timeout=5.0,
+                request_fn=request_fn,
+                sleep_fn=slp,
+                emoji=SEEN_EMOJI_TEXT,
+            ):
+                cleared += 1
+        if explicit_mid:
+            last_mid = explicit_mid
         pres = write_presence_state(cfg, status_key, now=now_ts, reason=reason_val, message_id=last_mid)
         return {"ok": True, "status": status_key, "emoji": target_em, "updated": cleared, "presence": pres["text"]}
 
@@ -3634,10 +3710,13 @@ def update_pending_seen_status(cfg, status, request_fn=None, sleep_fn=None, now=
     targets = [it for it in pending_items if (it.get("emoji") or SEEN_EMOJI_TEXT) in SEEN_STATUS_EMOJIS]
     slp = sleep_fn if sleep_fn is not None else (time.sleep if request_fn is None else (lambda _s: None))
     swapped = {}
-    explicit_mid = str(message_id or "").strip()
-    fallback_mid = explicit_mid if explicit_mid.isdigit() else ""
-    if not fallback_mid and not targets and not pending_items:
+    fallback_mid = explicit_mid
+    if not fallback_mid and not targets:
         fallback_mid = _latest_inbox_message_id(cfg)
+        if not fallback_mid and pending_items:
+            cand_mid = str(pending_items[-1].get("id") or "").strip()
+            if cand_mid.isdigit():
+                fallback_mid = cand_mid
     for idx, it in enumerate(targets):
         old_em = it.get("emoji") or SEEN_EMOJI_TEXT
         if old_em == target_em:
@@ -3687,7 +3766,10 @@ def update_pending_seen_status(cfg, status, request_fn=None, sleep_fn=None, now=
             for it in cur_items:
                 if it["id"] in swapped and swapped[it["id"]] and (it.get("emoji") or SEEN_EMOJI_TEXT) == swapped[it["id"]]:
                     it["emoji"] = target_em
-            if fallback_added and not any(it.get("id") == fallback_mid for it in cur_items):
+            if fallback_added and not any(
+                it.get("id") == fallback_mid and (it.get("emoji") or SEEN_EMOJI_TEXT) == target_em
+                for it in cur_items
+            ):
                 cur_items.append({"id": fallback_mid, "emoji": target_em, "ts": round(now_ts, 3)})
             last_it = cur_items[-1] if cur_items else None
             try:
@@ -7569,7 +7651,7 @@ def _load_modal_specs_from_flags(modal_jsons, modal_files):
     return specs
 
 
-def cmd_send(args, cfg):
+def cmd_send(args, cfg, *, send_fn=None):
     files = []
     buttons = []
     selects = []
@@ -7579,6 +7661,7 @@ def cmd_send(args, cfg):
     components_json_raw = None
     components_file = None
     use_stdin = False
+    no_settle = False
     reply_to = None
     pos = []
     i = 0
@@ -7640,6 +7723,9 @@ def cmd_send(args, cfg):
             i += 1
         elif tok == "--stdin":
             use_stdin = True
+            i += 1
+        elif tok in ("--no-settle", "--alert"):
+            no_settle = True
             i += 1
         elif tok.startswith("-"):
             print(f"Error: unknown option '{tok}'", file=sys.stderr)
@@ -7709,6 +7795,9 @@ def cmd_send(args, cfg):
         if os.path.splitext(fp)[1].lower() not in ALLOWED_IMG_EXTS
         and os.path.splitext(fp)[1].lower() not in ALLOWED_AUDIO_EXTS
     ]
+    send_req = send_fn or discord_send_request
+    if no_settle:
+        _mark_no_settle_window(cfg)
     sent_records = []
     for idx, chunk in enumerate(chunks):
         is_last = idx == len(chunks) - 1
@@ -7718,7 +7807,7 @@ def cmd_send(args, cfg):
             components=(components if (is_last and components and use_bot) else None),
         ) or None
         try:
-            _, resp = discord_send_request(url, token, chunk, file_paths=chunk_files, extra_payload=extra)
+            _, resp = send_req(url, token, chunk, file_paths=chunk_files, extra_payload=extra)
         except Exception as exc:
             print(f"Error: send failed ({redact_secrets(exc)})", file=sys.stderr)
             return 1
@@ -7748,11 +7837,12 @@ def cmd_send(args, cfg):
         sent_records.append(rec)
 
     merge_history_records(sent_records, cfg["history_file"])
-    signal_reply_cleanup(cfg)
-    try:
-        settle_state_on_send(cfg)
-    except Exception as exc:
-        print(f"Warning: state settle failed ({redact_secrets(exc)})", file=sys.stderr)
+    if not no_settle:
+        signal_reply_cleanup(cfg)
+        try:
+            settle_state_on_send(cfg)
+        except Exception as exc:
+            print(f"Warning: state settle failed ({redact_secrets(exc)})", file=sys.stderr)
     _island_toast("out", text, len(sent_img_files), len(sent_aud_files), len(sent_doc_files))
     out_obj = {
         "ok": True,
@@ -7760,6 +7850,8 @@ def cmd_send(args, cfg):
         "chunks": len(sent_records),
         "message_ids": [r["id"] for r in sent_records],
     }
+    if no_settle:
+        out_obj["no_settle"] = True
     if reply_to:
         out_obj["reply_to"] = reply_to
     print(json.dumps(out_obj, ensure_ascii=False))
@@ -7820,6 +7912,9 @@ def _parse_speak_args(args):
             i += 1
         elif tok == "--stdin":
             use_stdin = True
+            i += 1
+        elif tok in ("--no-settle", "--alert"):
+            no_settle = True
             i += 1
         elif tok.startswith("-"):
             raise ValueError(f"unknown option '{tok}'")
@@ -8199,6 +8294,9 @@ def cmd_edit(args, cfg, *, patch_fn=None):
             i += 1
         elif tok == "--stdin":
             use_stdin = True
+            i += 1
+        elif tok in ("--no-settle", "--alert"):
+            no_settle = True
             i += 1
         elif tok.startswith("-"):
             print(f"Error: unknown option '{tok}'", file=sys.stderr)
@@ -9376,7 +9474,7 @@ def cmd_daemon(cfg):
                             elif act == "recorded_only_bot":
                                 bot_uid = str(runtime_state.get("bot_user_id") or "")
                                 msg_uid = str(((d.get("author") or {}).get("id")) or "")
-                                if bot_uid and msg_uid == bot_uid:
+                                if bot_uid and msg_uid == bot_uid and not _is_no_settle_active(cfg):
                                     keepalive.stop()
                                     threading.Thread(
                                         target=clear_pending_seen,
@@ -13099,6 +13197,64 @@ def cmd_selftest():
         assert st_ops_done[0][0] == "DELETE" and SEEN_EMOJI_THINKING_ENC in st_ops_done[0][1]
         assert st_ops_done[1][0] == "PUT" and SEEN_EMOJI_ENC in st_ops_done[1][1]
 
+        # 41. Regression: --no-settle/--alert preserves WORKING + pending-seen; image-only status working fallback; done --msg; non-dict inbox line
+        ns_dir = os.path.join(td, "no-settle-and-status")
+        os.makedirs(ns_dir, exist_ok=True)
+        ns_inbox = os.path.join(ns_dir, "inbox.jsonl")
+        with open(ns_inbox, "w", encoding="utf-8") as nsf:
+            nsf.write(json.dumps({"id": "999000111222333777", "content": "img msg"}) + "\n")
+            nsf.write("null\n[]\n123\n{broken\n")
+        ns_cfg = dict(
+            cfg,
+            token="tok_test_ns",
+            channel_id="1234567890",
+            data_dir=ns_dir,
+            media_dir=os.path.join(ns_dir, "media"),
+            history_file=os.path.join(ns_dir, "history.jsonl"),
+            inbox_file=ns_inbox,
+            pending_seen_file=os.path.join(ns_dir, "pending-seen.json"),
+            presence_file=os.path.join(ns_dir, "presence.json"),
+            state_snapshot_file=os.path.join(ns_dir, "state-snapshot.json"),
+            state_events_file=os.path.join(ns_dir, "state-events.jsonl"),
+            typing_stop_file=os.path.join(ns_dir, "typing-stop.ts"),
+            no_settle_guard_file=os.path.join(ns_dir, "no-settle-guard.json"),
+        )
+        # 41a: _latest_inbox_message_id skips non-dict JSON lines safely
+        assert _latest_inbox_message_id(ns_cfg) == "999000111222333777"
+
+        # 41b: image-only pending-seen.json does NOT block status working fallback, and tracks both 🖼️ and ⚙️
+        save_pending_seen(ns_cfg, "999000111222333777", emoji=SEEN_EMOJI_IMAGE)
+        ns_ops = []
+        ns_req = lambda m, u, t, timeout=5.0: ns_ops.append((m, u)) or True
+        r_img_work = update_pending_seen_status(ns_cfg, "working", request_fn=ns_req, reason="inspect img")
+        assert r_img_work["updated"] == 1, r_img_work
+        assert any(m == "PUT" and "999000111222333777" in u and SEEN_EMOJI_WORKING_ENC in u for m, u in ns_ops), ns_ops
+        ns_saved = json.loads(open(ns_cfg["pending_seen_file"], encoding="utf-8").read())
+        ns_pairs = [(it["id"], it["emoji"]) for it in ns_saved["items"]]
+        assert ("999000111222333777", SEEN_EMOJI_IMAGE) in ns_pairs and ("999000111222333777", SEEN_EMOJI_WORKING) in ns_pairs, ns_pairs
+
+        # 41c: cmd_send --no-settle and --alert preserve WORKING state and pending-seen.json
+        sent_calls = []
+        def _fake_send(u, t, chunk, file_paths=None, extra_payload=None):
+            sent_calls.append(chunk)
+            return 200, {"id": f"88800{len(sent_calls)}", "content": chunk, "author": {"id": "1", "username": "Chief", "bot": True}, "timestamp": "2026-12-23T00:00:00+00:00"}
+        assert cmd_send(["--no-settle", "[watchdog] test alert"], ns_cfg, send_fn=_fake_send) == 0
+        assert read_state_snapshot(ns_cfg)["state"] == "WORKING"
+        assert os.path.isfile(ns_cfg["pending_seen_file"])
+        assert _is_no_settle_active(ns_cfg) is True
+        assert cmd_send(["--alert", "[watchdog] second alert"], ns_cfg, send_fn=_fake_send) == 0
+        assert read_state_snapshot(ns_cfg)["state"] == "WORKING"
+        assert os.path.isfile(ns_cfg["pending_seen_file"])
+
+        # 41d: status done clears both 🖼️ and ⚙️; explicit status done --msg <ID> works even when pending-seen.json is absent
+        ns_ops.clear()
+        r_img_done = update_pending_seen_status(ns_cfg, "done", request_fn=ns_req)
+        assert r_img_done["updated"] == 2 and not os.path.exists(ns_cfg["pending_seen_file"]), r_img_done
+        ns_ops.clear()
+        assert cmd_status(["done", "--msg", "999000111222333888"], ns_cfg, request_fn=ns_req) == 0
+        assert any(m == "PUT" and "999000111222333888" in u and SEEN_EMOJI_ENC in u for m, u in ns_ops), ns_ops
+        assert read_state_snapshot(ns_cfg)["state"] == "IDLE"
+
     print(json.dumps({
         "ok": True,
         "selftest": "PASS",
@@ -13144,6 +13300,7 @@ def cmd_selftest():
             "reconciler_control_loop_drift_healing",
             "macos_launchd_label_mapping_and_log_tail_fallback",
             "reconciler_stale_thinking_reaction_healing",
+            "send_no_settle_and_status_fallback_guards",
         ],
     }, ensure_ascii=False))
     return 0
@@ -13153,11 +13310,11 @@ def main():
     args = sys.argv[1:]
     if not args or args[0] in ("-h", "--help", "help"):
         print(
-            "Usage: chief-discord.py <send [--button 'label|style|custom_id' ...] [--select 'id|ph|lbl=val[:desc];...' ...] [--select-json JSON] [--modal-json JSON] [--modal-file PATH] [--components-json JSON | --components-file PATH] [--file PATH ...] [--reply-to MSG_ID] [--stdin | TEXT] | "
+            "Usage: chief-discord.py <send [--no-settle | --alert] [--button 'label|style|custom_id' ...] [--select 'id|ph|lbl=val[:desc];...' ...] [--select-json JSON] [--modal-json JSON] [--modal-file PATH] [--components-json JSON | --components-file PATH] [--file PATH ...] [--reply-to MSG_ID] [--stdin | TEXT] | "
             "edit <msg_id> [TEXT | --stdin] [--embed-title T] [--embed-desc D] [--embed-color HEX] [--field 'name|val[|inline]'] [--clear-fields] [--button ...] [--select ...] [--modal-json JSON] [--clear-components] | "
             "progress <start|update> --key K [--model NAME] [--no-sticky | --sticky] [--watch-pane T] [--watch-file PATH] [--field 'name|val[|inline]'] [--clear-fields] ... | "
             "panel | speak [--engine auto|gemini|edge] [--gemini-voice V] [--style S] [--voice V] [--rate R] [--pitch P] [--also-text] [--stdin | TEXT] | "
-            "react <message_id> <e1> [e2 ...] | status <working|warn|done> [--reason TEXT] | state [--json | --mermaid] | emojis [list|sync] | typing-stop | health [--json] | history [N] [--json] | sync [N] | install-token --stdin | install-gemini-key --stdin [--voice V] | daemon | --selftest>",
+            "react <message_id> <e1> [e2 ...] | status <working|warn|done> [--reason TEXT] [--msg ID] | state [--json | --mermaid] | emojis [list|sync] | typing-stop | health [--json] | history [N] [--json] | sync [N] | install-token --stdin | install-gemini-key --stdin [--voice V] | daemon | --selftest>",
             file=sys.stderr,
         )
         return 1

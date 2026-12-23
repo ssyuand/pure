@@ -124,10 +124,10 @@ install_dotfiles_and_tmux() {
 
   if [ -d "$PURE_DIR/coo/debian" ]; then
     local f
-    for f in tmux.conf chief-tmux.conf bashrc assistant-brief.md chief-core.system.service chief-watchdog.system.service chief-watchdog.system.timer chief-discord.service tmux-fleet-patrol.service tmux-fleet-patrol.timer chief-proactive.service chief-proactive.timer agy-model-watch.service agy-model-watch.timer chief-context-backup.service chief-context-backup.timer chief-auto-compact.service chief-auto-compact.timer; do
+    for f in tmux.conf chief-tmux.conf bashrc assistant-brief.md pure_lib.py chief-core.system.service chief-watchdog.system.service chief-watchdog.system.timer chief-discord.service tmux-fleet-patrol.service tmux-fleet-patrol.timer chief-proactive.service chief-proactive.timer agy-model-watch.service agy-model-watch.timer chief-context-backup.service chief-context-backup.timer chief-auto-compact.service chief-auto-compact.timer; do
       [ -f "$PURE_DIR/coo/debian/$f" ] && install_dotfile "$PURE_DIR/coo/debian/$f" "$HOME/.config/debian/$f" 644
     done
-    for f in tmux-hub tmux-ai-engine.py tmux-mcp.py chief-discord.py chief-guard chief-core chief-portal chief-watchdog sync-agent-rules.sh agy-safe agy-model-watch chief-auto-compact; do
+    for f in tmux-hub tmux-ai-engine.py tmux-mcp.py chief-discord.py pure-watchdog.py pure-learn.py chief-guard chief-core chief-portal chief-watchdog sync-agent-rules.sh agy-safe agy-model-watch chief-auto-compact; do
       [ -f "$PURE_DIR/coo/debian/$f" ] && install_dotfile "$PURE_DIR/coo/debian/$f" "$HOME/.config/debian/$f" 755
     done
     if [ "$IS_MACOS" -eq 0 ]; then

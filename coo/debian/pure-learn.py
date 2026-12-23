@@ -28,61 +28,13 @@ DEFAULT_OUT_PATH = Path.home() / ".config" / "pure" / "LEARNED-INDEX.local.md"
 
 SKIP_DIRS = {".git", "node_modules", "__pycache__", ".venv", "venv"}
 
-# Patterns used to redact sensitive material before writing the digest overlay.
-_SECRET_PATTERNS: list[tuple[re.Pattern[str], str]] = [
-    # PEM private keys (single-line or multi-line)
-    (
-        re.compile(
-            r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----",
-            re.DOTALL,
-        ),
-        "[REDACTED:PRIVATE_KEY]",
-    ),
-    # Common provider / token prefixes
-    (re.compile(r"\bsk-[A-Za-z0-9_-]{16,}\b"), "[REDACTED:API_KEY]"),
-    (re.compile(r"\bgh[pousr]_[A-Za-z0-9]{16,}\b"), "[REDACTED:GITHUB_TOKEN]"),
-    (re.compile(r"\bAKIA[0-9A-Z]{16}\b"), "[REDACTED:AWS_KEY]"),
-    (re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{16,}\b"), "[REDACTED:SLACK_TOKEN]"),
-    (re.compile(r"\bBearer\s+[A-Za-z0-9._\-+/=]{16,}\b", re.IGNORECASE), "Bearer [REDACTED:TOKEN]"),
-    # Generic key=value / key: value assignments
-    (
-        re.compile(
-            r"(?i)\b(api[_-]?key|secret|token|password|passwd|private[_-]?key)"
-            r"(\s*[:=]\s*)"
-            r"(['\"]?)([^\s'\",;]{8,})\3"
-        ),
-        r"\1\2[REDACTED]",
-    ),
-]
+_SCRIPT_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPT_DIR)
 
+from pure_lib import atomic_write_0600, redact  # noqa: E402
 
-def redact(text: str) -> str:
-    """Strip synthetic or real secret/key/token patterns from extracted text."""
-    result = text
-    for pattern, repl in _SECRET_PATTERNS:
-        result = pattern.sub(repl, result)
-    return result
-
-
-def atomic_write_0600(path: Path, content: str) -> None:
-    """Atomically write UTF-8 text to path with mode 0600."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp")
-    tmp_path = Path(tmp_name)
-    try:
-        os.fchmod(fd, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(content)
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp_path, path)
-        os.chmod(path, 0o600)
-    except Exception:
-        try:
-            tmp_path.unlink(missing_ok=True)
-        except OSError:
-            pass
-        raise
+_FENCE_OPEN_RE = re.compile(r"^(`{3,}|~{3,})")
 
 
 def sha256_file(path: Path) -> str:
@@ -117,46 +69,73 @@ def load_state(state_path: Path) -> dict[str, Any]:
     return data
 
 
-def discover_markdown_files(sources: list[str]) -> list[Path]:
-    """Expand source directories/files into sorted unique .md file paths."""
+def discover_markdown_files_checked(sources: list[str]) -> tuple[list[Path], list[str]]:
+    """Expand sources into sorted unique .md file paths, reporting missing sources safely."""
     found: dict[Path, None] = {}
+    missing: list[str] = []
     for raw in sources:
         p = Path(raw).expanduser()
-        if not p.exists():
+        try:
+            rp = p.resolve(strict=True)
+        except (OSError, RuntimeError):
+            missing.append(raw)
             continue
-        if p.is_file():
-            if p.suffix.lower() == ".md":
-                found[p.resolve()] = None
+        if rp.is_file():
+            if p.suffix.lower() == ".md" or rp.suffix.lower() == ".md":
+                found[rp] = None
             continue
-        if p.is_dir():
-            for root, dirs, files in os.walk(p):
+        if rp.is_dir():
+            for root, dirs, files in os.walk(rp):
                 dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS)
                 for fname in sorted(files):
-                    if fname.lower().endswith(".md"):
-                        found[(Path(root) / fname).resolve()] = None
-    return sorted(found.keys())
+                    if not fname.lower().endswith(".md"):
+                        continue
+                    try:
+                        rf = (Path(root) / fname).resolve(strict=True)
+                    except (OSError, RuntimeError):
+                        continue
+                    if rf.is_file():
+                        found[rf] = None
+    return sorted(found.keys()), missing
+
+
+def discover_markdown_files(sources: list[str]) -> list[Path]:
+    """Expand source directories/files into sorted unique .md file paths."""
+    files, _missing = discover_markdown_files_checked(sources)
+    return files
 
 
 def extract_doc_metadata(path: Path) -> dict[str, Any]:
-    """Extract title, H2 headings, and last-modified date with redaction."""
-    raw = path.read_text(encoding="utf-8", errors="replace")
+    """Extract title, H2 headings, SHA-256 of exact bytes read, and mtime with redaction."""
+    raw_bytes = path.read_bytes()
+    digest_hex = hashlib.sha256(raw_bytes).hexdigest()
+    raw = raw_bytes.decode("utf-8", errors="replace")
     redacted = redact(raw)
 
     title = path.stem
+    title_found = False
     h2s: list[str] = []
-    in_fence = False
+    fence_char = ""
+    fence_len = 0
 
     for line in redacted.splitlines():
         stripped = line.strip()
-        if stripped.startswith("```") or stripped.startswith("~~~"):
-            in_fence = not in_fence
+        if fence_char:
+            if stripped and len(stripped) >= fence_len and set(stripped) == {fence_char}:
+                fence_char = ""
+                fence_len = 0
             continue
-        if in_fence:
+        fm = _FENCE_OPEN_RE.match(stripped)
+        if fm:
+            token = fm.group(1)
+            fence_char = token[0]
+            fence_len = len(token)
             continue
-        if stripped.startswith("# ") and title == path.stem:
+        if stripped.startswith("# ") and not title_found:
             candidate = stripped[2:].strip()
             if candidate:
                 title = candidate
+                title_found = True
         elif stripped.startswith("## "):
             heading = stripped[3:].strip()
             if heading:
@@ -168,6 +147,7 @@ def extract_doc_metadata(path: Path) -> dict[str, Any]:
         "title": redact(title),
         "h2": [redact(h) for h in h2s],
         "mtime": mtime.strftime("%Y-%m-%d"),
+        "sha256": digest_hex,
     }
 
 
@@ -208,22 +188,21 @@ def render_digest(entries: list[dict[str, Any]]) -> str:
     return "\n".join(lines)
 
 
-def resolve_sources_and_out(args: argparse.Namespace) -> tuple[list[str], Path, Path]:
-    """Resolve effective sources list, state path, and output digest path."""
-    cfg = load_config(Path(args.config).expanduser())
+def resolve_sources_and_out(args: argparse.Namespace) -> tuple[list[str], Path, Path, bool]:
+    """Resolve effective sources list, state path, output digest path, and config_missing flag."""
+    cfg_path = Path(args.config).expanduser()
+    config_missing = (not args.source) and (not cfg_path.exists())
+    cfg = load_config(cfg_path)
     if args.source:
         sources = list(args.source)
     else:
         cfg_sources = cfg.get("sources", [])
         sources = [str(s) for s in cfg_sources] if isinstance(cfg_sources, list) else []
 
-    out_path = (
-        Path(args.out).expanduser()
-        if args.out
-        else Path(str(cfg.get("out", DEFAULT_OUT_PATH))).expanduser()
-    )
+    raw_out = args.out if args.out else (cfg.get("out") or DEFAULT_OUT_PATH)
+    out_path = Path(str(raw_out)).expanduser()
     state_path = Path(args.state).expanduser()
-    return sources, state_path, out_path
+    return sources, state_path, out_path, config_missing
 
 
 def cmd_init(config_path: Path, force: bool = False) -> int:
@@ -242,7 +221,9 @@ def cmd_init(config_path: Path, force: bool = False) -> int:
 
 def cmd_check(sources: list[str], state_path: Path, out_path: Path) -> int:
     """Check if the digest is up to date; exit 0 if clean, 1 if drift detected."""
-    files = discover_markdown_files(sources)
+    files, missing_sources = discover_markdown_files_checked(sources)
+    for ms in missing_sources:
+        print(f"WARN: missing source: {ms}", file=sys.stderr)
     current_hashes = {str(p): sha256_file(p) for p in files}
     state = load_state(state_path)
     prev_files = state.get("files", {})
@@ -252,7 +233,7 @@ def cmd_check(sources: list[str], state_path: Path, out_path: Path) -> int:
     }
 
     added, modified, removed = compute_diff(current_hashes, prev_hashes)
-    if not added and not modified and not removed and out_path.exists():
+    if not added and not modified and not removed and out_path.exists() and not missing_sources:
         print(f"OK: digest up to date ({len(current_hashes)} file(s)).")
         return 0
 
@@ -263,6 +244,8 @@ def cmd_check(sources: list[str], state_path: Path, out_path: Path) -> int:
         parts.append(f"~{len(modified)} modified")
     if removed:
         parts.append(f"-{len(removed)} removed")
+    if missing_sources:
+        parts.append(f"!{len(missing_sources)} missing source(s)")
     if not out_path.exists() and not parts:
         parts.append("digest missing")
     print("DRIFT: " + ", ".join(parts))
@@ -275,10 +258,46 @@ def cmd_check(sources: list[str], state_path: Path, out_path: Path) -> int:
     return 1
 
 
-def cmd_sync(sources: list[str], state_path: Path, out_path: Path) -> int:
-    """Rebuild the digest overlay and persist updated SHA-256 state (0600)."""
-    files = discover_markdown_files(sources)
+def cmd_sync(
+    sources: list[str],
+    state_path: Path,
+    out_path: Path,
+    *,
+    allow_empty: bool = False,
+    config_missing: bool = False,
+) -> int:
+    """Rebuild the digest overlay and persist updated SHA-256 state (0600) idempotently."""
+    files, missing_sources = discover_markdown_files_checked(sources)
+    for ms in missing_sources:
+        print(f"WARN: missing source: {ms}", file=sys.stderr)
+
+    prev_state = load_state(state_path)
+    prev_files = prev_state.get("files", {})
+    prev_hashes = {
+        k: (v["sha256"] if isinstance(v, dict) else str(v))
+        for k, v in prev_files.items()
+    }
+
+    if not files and not allow_empty and (prev_hashes or missing_sources or config_missing):
+        print(
+            "ERROR: 0 markdown files resolved with missing/empty sources; refusing to wipe existing digest "
+            "(pass --allow-empty to override).",
+            file=sys.stderr,
+        )
+        return 1
+
     entries = [extract_doc_metadata(p) for p in files]
+    current_hashes = {e["path"]: e["sha256"] for e in entries}
+
+    if (
+        current_hashes == prev_hashes
+        and out_path.exists()
+        and state_path.exists()
+        and prev_state.get("out") == str(out_path)
+    ):
+        print(f"UNCHANGED: {len(entries)} file(s) already synced -> {out_path}")
+        return 0
+
     digest = render_digest(entries)
     atomic_write_0600(out_path, digest)
 
@@ -288,8 +307,8 @@ def cmd_sync(sources: list[str], state_path: Path, out_path: Path) -> int:
         "updated_at": now,
         "out": str(out_path),
         "files": {
-            str(p): {"sha256": sha256_file(p), "mtime": e["mtime"]}
-            for p, e in zip(files, entries)
+            e["path"]: {"sha256": e["sha256"], "mtime": e["mtime"]}
+            for e in entries
         },
     }
     atomic_write_0600(state_path, json.dumps(state_payload, indent=2, sort_keys=True) + "\n")
@@ -306,16 +325,20 @@ def run_selftest() -> int:
         state_path = root / "state" / "doc-learn-state.json"
         out_path = root / "out" / "LEARNED-INDEX.local.md"
 
+        pem_sample = "-----BEGIN " + "PRIVATE KEY-----\nSYNTHETICKEYDATA\n-----END " + "PRIVATE KEY-----"
+        rsa_sample = "-----BEGIN " + "RSA PRIVATE KEY-----\nMIIE_SYNTHETIC\n-----END " + "RSA PRIVATE KEY-----"
+        fake_sk = "sk-" + "abcdefghijklmnop1234567890"
+        fake_gkey = "AIza" + "Sy" + "0123456789abcdef0123456789abcde"
+        fake_wh = "https://discord.com/api/webhooks/123456789/SyntheticWebhookTokenXYZ"
+
         doc1 = docs_dir / "runbook.md"
         doc1.write_text(
             "# Service Runbook\n"
             "\n"
             "## Deployment\n"
             "api_key=SYNTHETIC_SECRET_VALUE_123456\n"
-            "Token: sk-abcdefghijklmnop1234567890\n"
-            "-----BEGIN PRIVATE KEY-----\n"
-            "SYNTHETICKEYDATA\n"
-            "-----END PRIVATE KEY-----\n"
+            f"Token: {fake_sk}\n"
+            f"{pem_sample}\n"
             "\n"
             "## Rollback\n"
             "Revert to previous tag.\n",
@@ -340,7 +363,7 @@ def run_selftest() -> int:
         assert out_mode == 0o600, f"Expected digest mode 0600, got {oct(out_mode)}"
         assert state_mode == 0o600, f"Expected state mode 0600, got {oct(state_mode)}"
 
-        # 3. Positive: digest includes titles & H2s, second --check exits 0
+        # 3. Positive: digest includes titles & H2s, second --check exits 0, second --sync is truly idempotent
         digest_text = out_path.read_text(encoding="utf-8")
         assert "Service Runbook" in digest_text
         assert "Deployment" in digest_text
@@ -348,28 +371,73 @@ def run_selftest() -> int:
         assert "Ops Notes" in digest_text
         rc = cmd_check(sources, state_path, out_path)
         assert rc == 0, f"Expected OK (0) after sync, got {rc}"
+        before_out_stat = out_path.stat()
+        before_state_stat = state_path.stat()
+        assert cmd_sync(sources, state_path, out_path) == 0
+        assert out_path.stat().st_mtime_ns == before_out_stat.st_mtime_ns, "non-idempotent rewrite of digest"
+        assert state_path.stat().st_mtime_ns == before_state_stat.st_mtime_ns, "non-idempotent rewrite of state"
 
-        # 4. Negative: secret redaction strips synthetic tokens / private keys
+        # 4. Negative: unified secret redaction strips prefixed env vars, Gemini keys, webhooks, tokens & PEM
         doc_secret = docs_dir / "secret-heading.md"
         doc_secret.write_text(
             "# Key Guide\n"
-            "## Using sk-abcdefghijklmnop1234567890\n"
-            "## api_key=SYNTHETIC_SECRET_VALUE_123456\n",
+            f"## Using {fake_sk}\n"
+            "## api_key=SYNTHETIC_SECRET_VALUE_123456\n"
+            "## DISCORD_BOT_TOKEN=SYNTHETIC_BOT_TOKEN_987654\n"
+            f"## GEMINI_API_KEY={fake_gkey}\n"
+            "## DB_PASSWORD=SyntheticPassword999\n"
+            f"## Hook {fake_wh}\n",
             encoding="utf-8",
         )
         cmd_sync(sources, state_path, out_path)
         digest_text = out_path.read_text(encoding="utf-8")
-        assert "sk-abcdefghijklmnop1234567890" not in digest_text, "OpenAI-style token leaked!"
-        assert "SYNTHETIC_SECRET_VALUE_123456" not in digest_text, "api_key value leaked!"
+        for leaked in (
+            fake_sk,
+            "SYNTHETIC_SECRET_VALUE_123456",
+            "SYNTHETIC_BOT_TOKEN_987654",
+            fake_gkey,
+            "SyntheticPassword999",
+            "SyntheticWebhookTokenXYZ",
+        ):
+            assert leaked not in digest_text, f"secret leaked: {leaked}"
         assert "[REDACTED:API_KEY]" in digest_text
+        assert "[REDACTED:GEMINI_KEY]" in digest_text
+        assert "[REDACTED:DISCORD_WEBHOOK]" in digest_text
         assert "[REDACTED]" in digest_text
-        redacted_key = redact(
-            "-----BEGIN RSA PRIVATE KEY-----\nMIIE_SYNTHETIC\n-----END RSA PRIVATE KEY-----"
-        )
+        redacted_key = redact(rsa_sample)
         assert "MIIE_SYNTHETIC" not in redacted_key, "PEM private key leaked!"
         assert "[REDACTED:PRIVATE_KEY]" in redacted_key
 
-        # 5. Negative: modified doc detected by --check
+        # 5. Negative: broken symlink and symlink loop inside source dir do not crash --check or --sync
+        (docs_dir / "broken.md").symlink_to(docs_dir / "does-not-exist.md")
+        loop_a = docs_dir / "loop_a.md"
+        loop_b = docs_dir / "loop_b.md"
+        loop_a.symlink_to(loop_b)
+        loop_b.symlink_to(loop_a)
+        assert cmd_check(sources, state_path, out_path) == 0
+        assert cmd_sync(sources, state_path, out_path) == 0
+
+        # 6. Positive: nested code fences (~~~~ containing ```) do not leak fake headings
+        doc_fence = docs_dir / "fenced.md"
+        doc_fence.write_text(
+            "# Real Title\n"
+            "~~~~markdown\n"
+            "```bash\n"
+            "# Not A Title\n"
+            "## Not A Section\n"
+            "```\n"
+            "## Still Inside Tilde Fence\n"
+            "~~~~\n"
+            "## Real Section\n",
+            encoding="utf-8",
+        )
+        assert cmd_sync(sources, state_path, out_path) == 0
+        digest_text = out_path.read_text(encoding="utf-8")
+        assert "Real Section" in digest_text
+        assert "Not A Section" not in digest_text
+        assert "Still Inside Tilde Fence" not in digest_text
+
+        # 7. Negative: modified doc detected by --check
         doc1.write_text(doc1.read_text(encoding="utf-8") + "\n## Postmortem\n", encoding="utf-8")
         rc = cmd_check(sources, state_path, out_path)
         assert rc == 1, f"Expected DRIFT (1) for modified doc, got {rc}"
@@ -378,12 +446,21 @@ def run_selftest() -> int:
         assert cmd_sync(sources, state_path, out_path) == 0
         assert cmd_check(sources, state_path, out_path) == 0
 
-        # 6. Negative: deleted doc detected by --check
+        # 8. Negative: deleted doc detected by --check
         doc2.unlink()
         rc = cmd_check(sources, state_path, out_path)
         assert rc == 1, f"Expected DRIFT (1) for deleted doc, got {rc}"
 
-    print("SELFTEST PASS: 6/6 checks passed.")
+        # 9. Negative+Positive: missing/empty sources refuse to wipe non-empty state unless --allow-empty
+        assert cmd_sync(sources, state_path, out_path) == 0
+        saved_digest = out_path.read_text(encoding="utf-8")
+        rc_wipe = cmd_sync([str(root / "nonexistent-dir")], state_path, out_path)
+        assert rc_wipe == 1, "Expected refusal (rc=1) when all sources missing"
+        assert out_path.read_text(encoding="utf-8") == saved_digest, "Digest was wiped despite refusal!"
+        rc_allow = cmd_sync([str(root / "nonexistent-dir")], state_path, out_path, allow_empty=True)
+        assert rc_allow == 0, "Expected --allow-empty to permit empty sync"
+
+    print("SELFTEST PASS: 9/9 checks passed.")
     return 0
 
 
@@ -408,6 +485,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Markdown file or directory to scan (repeatable; overrides config sources).",
     )
     parser.add_argument("--force", action="store_true", help="Overwrite existing config on --init.")
+    parser.add_argument(
+        "--allow-empty",
+        action="store_true",
+        help="Allow --sync to overwrite an existing digest with 0 files when sources are empty/missing.",
+    )
     return parser
 
 
@@ -420,11 +502,17 @@ def main(argv: list[str] | None = None) -> int:
     if args.init:
         return cmd_init(Path(args.config).expanduser(), force=args.force)
 
-    sources, state_path, out_path = resolve_sources_and_out(args)
+    sources, state_path, out_path, config_missing = resolve_sources_and_out(args)
     if args.check:
         return cmd_check(sources, state_path, out_path)
     if args.sync:
-        return cmd_sync(sources, state_path, out_path)
+        return cmd_sync(
+            sources,
+            state_path,
+            out_path,
+            allow_empty=args.allow_empty,
+            config_missing=config_missing,
+        )
     return 2
 
 
