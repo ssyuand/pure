@@ -44,6 +44,7 @@ Pure v2 consolidates health monitoring, online context backups, idle compaction,
 | `pure models <status\|check\|list>` | Tracks Antigravity model inventory and official release diffs with zero-noise reporting. |
 | `pure logs [--tail N] [--rotate] [--clear-stale]` | Bounds and inspects `~/.local/state/tmux-ai/errors.log`. |
 | `coo/debian/pure-learn.py <--check\|--sync\|--init\|--selftest>` | Zero-dependency markdown doc digest & SHA-256 drift tracker that builds a redacted local overlay (`LEARNED-INDEX.local.md`, `0600` atomic write). |
+| `coo/debian/pure-watchdog.py <--check\|--status\|--init\|--selftest>` | Zero-token 3-layer FSM watchdog (`HEALTHY`/`SUSPECT`/`HEALING`/`ALERTING`/`RECOVERED`) with L1 systemd, L2 effect probes, L3 debounced self-heal/alert cooldown, and atomic `0600` state/event logs. |
 
 ---
 
