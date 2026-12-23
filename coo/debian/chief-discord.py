@@ -111,6 +111,7 @@ MEDIA_RETENTION_DAYS = 14
 INBOX_ROTATE_BYTES = 1 * 1024 * 1024
 MAINTENANCE_INTERVAL_S = 3600.0
 STUCK_WORKING_TIMEOUT_S = 1800.0
+STALE_THINKING_REACTION_TIMEOUT_S = 180.0
 BANG_COMMANDS = ("!ping", "!health", "!tabs", "!debug", "!usage")
 SEEN_EMOJI_TEXT = "👌"
 SEEN_EMOJI_THINKING = "💭"
@@ -3198,6 +3199,71 @@ def reconcile_chief_state(cfg, *, now=None):
         mode=0o600,
     )
     return {"healed": True, "desired": desired, "actual": actual}
+
+
+def reconcile_stale_thinking_reaction(
+    cfg,
+    *,
+    now=None,
+    timeout_s=STALE_THINKING_REACTION_TIMEOUT_S,
+    request_fn=None,
+):
+    """Swap stale pending 💭 reaction to 👌 when state-snapshot.json is IDLE/DONE past timeout_s."""
+    snap = read_state_snapshot(cfg)
+    snap_state = str(snap.get("state") or "IDLE").strip().upper()
+    if snap_state not in ("IDLE", "DONE"):
+        return {"healed": False, "reason": "not_idle", "state": snap_state}
+
+    pfile = _pending_seen_path(cfg)
+    if not pfile or not os.path.isfile(pfile):
+        return {"healed": False, "reason": "missing"}
+
+    now_ts = float(now if now is not None else time.time())
+    try:
+        obj = json.loads(open(pfile, "r", encoding="utf-8").read())
+    except Exception:
+        return {"healed": False, "reason": "corrupt"}
+    if not isinstance(obj, dict):
+        return {"healed": False, "reason": "corrupt"}
+
+    try:
+        items = _extract_pending_seen_items(obj, now_ts)
+    except Exception:
+        return {"healed": False, "reason": "corrupt"}
+    if not items:
+        return {"healed": False, "reason": "empty"}
+
+    thinking_items = [
+        it for it in items
+        if (it.get("emoji") or SEEN_EMOJI_TEXT) == SEEN_EMOJI_THINKING
+    ]
+    if not thinking_items:
+        return {"healed": False, "reason": "not_thinking"}
+
+    ages = []
+    for it in thinking_items:
+        try:
+            ages.append(now_ts - float(it.get("ts") or now_ts))
+        except (TypeError, ValueError):
+            return {"healed": False, "reason": "corrupt"}
+    if any(age < float(timeout_s) for age in ages):
+        return {"healed": False, "reason": "fresh", "min_age_s": round(min(ages), 1)}
+
+    res = update_pending_seen_status(
+        cfg,
+        "done",
+        request_fn=request_fn,
+        now=now_ts,
+        reason="stale_thinking_timeout",
+    )
+    return {
+        "healed": True,
+        "reason": "stale_thinking_timeout",
+        "state": snap_state,
+        "message_id": thinking_items[-1]["id"],
+        "age_s": round(max(ages), 1),
+        "updated": int(res.get("updated") or 0),
+    }
 
 
 def _topic_state_path(cfg):
@@ -9078,6 +9144,16 @@ def cmd_daemon(cfg):
                                 )
                         except Exception as r_exc:
                             log_info(f"reconciler error: {redact_secrets(r_exc)}")
+                        try:
+                            srec = reconcile_stale_thinking_reaction(cfg)
+                            if srec.get("healed"):
+                                log_info(
+                                    f"reconciler healed stale thinking reaction: "
+                                    f"msg={srec.get('message_id')} age_s={srec.get('age_s')} "
+                                    f"state={srec.get('state')} updated={srec.get('updated')}"
+                                )
+                        except Exception as sr_exc:
+                            log_info(f"stale thinking reconciler error: {redact_secrets(sr_exc)}")
                     cur_pstat = _presence_file_stat_key(cfg)
                     if cur_pstat != last_presence_stat:
                         try:
@@ -12846,6 +12922,100 @@ def cmd_selftest():
         assert len(ld_tail) == 12 and ld_tail[-1].startswith("gateway reconnect") and "old line" not in ld_tail
         assert "abc123SECRET" not in redact_secrets(ld_tail[-1])
 
+        # 41. Reconciler stale thinking reaction (💭 -> 👌) healing when IDLE/DONE
+        st_rec_dir = os.path.join(v2_dir, "stale-thinking")
+        os.makedirs(st_rec_dir, exist_ok=True)
+        st_rec_cfg = {
+            "data_dir": st_rec_dir,
+            "channel_id": "1234567890",
+            "token": "tok_test_stale",
+            "presence_file": os.path.join(st_rec_dir, "presence.json"),
+            "state_snapshot_file": os.path.join(st_rec_dir, "state-snapshot.json"),
+            "state_events_file": os.path.join(st_rec_dir, "state-events.jsonl"),
+            "pending_seen_file": os.path.join(st_rec_dir, "pending-seen.json"),
+        }
+        st_base_ts = 2_100_000.0
+        # Missing pending-seen.json -> no-op
+        assert reconcile_stale_thinking_reaction(st_rec_cfg, now=st_base_ts)["healed"] is False
+
+        # Negative: WORKING + stale 💭 -> untouched
+        apply_chat_state_transition(st_rec_cfg, "WORKING", reason="busy", ts=st_base_ts - 300.0)
+        save_pending_seen(st_rec_cfg, "77001", now=st_base_ts - 240.0, emoji=SEEN_EMOJI_THINKING)
+        st_ops_busy = []
+        r_busy = reconcile_stale_thinking_reaction(
+            st_rec_cfg,
+            now=st_base_ts,
+            request_fn=lambda m, u, t, timeout=5.0: st_ops_busy.append((m, u)) or True,
+        )
+        assert r_busy["healed"] is False and r_busy["reason"] == "not_idle"
+        assert st_ops_busy == [] and os.path.isfile(st_rec_cfg["pending_seen_file"])
+
+        # Negative: IDLE + fresh 💭 (<180s) -> untouched
+        apply_chat_state_transition(st_rec_cfg, "DONE", reason="wrap", ts=st_base_ts - 60.0)
+        apply_chat_state_transition(st_rec_cfg, "IDLE", reason="settled", ts=st_base_ts - 60.0)
+        save_pending_seen(st_rec_cfg, "77001", now=st_base_ts - 60.0, emoji=SEEN_EMOJI_THINKING)
+        st_ops_fresh = []
+        r_fresh = reconcile_stale_thinking_reaction(
+            st_rec_cfg,
+            now=st_base_ts,
+            request_fn=lambda m, u, t, timeout=5.0: st_ops_fresh.append((m, u)) or True,
+        )
+        assert r_fresh["healed"] is False and r_fresh["reason"] == "fresh"
+        assert st_ops_fresh == [] and os.path.isfile(st_rec_cfg["pending_seen_file"])
+
+        # Positive: IDLE + stale 💭 (>180s) -> healed, swaps 💭 -> 👌 and clears pending-seen.json
+        save_pending_seen(st_rec_cfg, "77001", now=st_base_ts - 200.0, emoji=SEEN_EMOJI_THINKING)
+        st_ops_heal = []
+        r_healed = reconcile_stale_thinking_reaction(
+            st_rec_cfg,
+            now=st_base_ts,
+            request_fn=lambda m, u, t, timeout=5.0: st_ops_heal.append((m, u)) or True,
+        )
+        assert r_healed["healed"] is True and r_healed["message_id"] == "77001"
+        assert r_healed["state"] == "IDLE" and r_healed["updated"] == 1
+        assert len(st_ops_heal) == 2
+        assert st_ops_heal[0][0] == "DELETE" and SEEN_EMOJI_THINKING_ENC in st_ops_heal[0][1]
+        assert st_ops_heal[1][0] == "PUT" and SEEN_EMOJI_ENC in st_ops_heal[1][1]
+        assert not os.path.exists(st_rec_cfg["pending_seen_file"])
+
+        # Negative: non-thinking emoji (🖼️) even when stale -> untouched
+        save_pending_seen(st_rec_cfg, "77002", now=st_base_ts - 250.0, emoji=SEEN_EMOJI_IMAGE)
+        st_ops_img = []
+        r_img = reconcile_stale_thinking_reaction(
+            st_rec_cfg,
+            now=st_base_ts,
+            request_fn=lambda m, u, t, timeout=5.0: st_ops_img.append((m, u)) or True,
+        )
+        assert r_img["healed"] is False and r_img["reason"] == "not_thinking"
+        assert st_ops_img == [] and os.path.isfile(st_rec_cfg["pending_seen_file"])
+
+        # Positive: HTTP failure during swap is fail-safe (does not raise)
+        save_pending_seen(st_rec_cfg, "77003", now=st_base_ts - 250.0, emoji=SEEN_EMOJI_THINKING)
+        def _fail_http(m, u, t, timeout=5.0):
+            raise DiscordHTTPError(502, "bad gateway")
+        r_http_err = reconcile_stale_thinking_reaction(
+            st_rec_cfg,
+            now=st_base_ts,
+            request_fn=_fail_http,
+        )
+        assert r_http_err["healed"] is True and r_http_err["updated"] == 0
+        assert not os.path.exists(st_rec_cfg["pending_seen_file"])
+
+        # Positive: DONE state + stale 💭 also heals
+        apply_chat_state_transition(st_rec_cfg, "WORKING", reason="w2", ts=st_base_ts - 220.0)
+        apply_chat_state_transition(st_rec_cfg, "DONE", reason="d2", ts=st_base_ts - 210.0)
+        save_pending_seen(st_rec_cfg, "77004", now=st_base_ts - 205.0, emoji=SEEN_EMOJI_THINKING)
+        st_ops_done = []
+        r_done_heal = reconcile_stale_thinking_reaction(
+            st_rec_cfg,
+            now=st_base_ts,
+            request_fn=lambda m, u, t, timeout=5.0: st_ops_done.append((m, u)) or True,
+        )
+        assert r_done_heal["healed"] is True and r_done_heal["state"] == "DONE"
+        assert len(st_ops_done) == 2
+        assert st_ops_done[0][0] == "DELETE" and SEEN_EMOJI_THINKING_ENC in st_ops_done[0][1]
+        assert st_ops_done[1][0] == "PUT" and SEEN_EMOJI_ENC in st_ops_done[1][1]
+
     print(json.dumps({
         "ok": True,
         "selftest": "PASS",
@@ -12890,6 +13060,7 @@ def cmd_selftest():
             "fsm_v2_model_checker_and_mermaid",
             "reconciler_control_loop_drift_healing",
             "macos_launchd_label_mapping_and_log_tail_fallback",
+            "reconciler_stale_thinking_reaction_healing",
         ],
     }, ensure_ascii=False))
     return 0
