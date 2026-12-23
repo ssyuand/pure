@@ -4072,12 +4072,12 @@ def cmd_wait_event(args):
                 }
                 print(json.dumps(ev_report, ensure_ascii=False))
                 sys.exit(0)
-        # Priority 0c: systemd patrol / chief-events.jsonl (stat-gated, persistent cursor, dedup unchanged PATROL_ALERT)
+        # Priority 0c: systemd patrol / chief-events.jsonl (stat-gated, persistent cursor, dedup unchanged PATROL_ALERT & event_id)
         e_sig = _file_stat_sig(events_path)
         if force or e_sig != stat_cache.get("events"):
             stat_cache["events"] = e_sig
             while True:
-                c_evs = _read_persistent_jsonl_unread(events_path, events_cursor_path, max_records=1)
+                c_evs = _read_persistent_jsonl_unread(events_path, events_cursor_path, id_field="event_id", max_records=1)
                 if not c_evs:
                     break
                 ev = c_evs[0]

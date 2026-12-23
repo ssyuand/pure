@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import hashlib
 import json
 import os
 import shlex
@@ -32,11 +33,14 @@ _SCRIPT_DIR = str(Path(__file__).resolve().parent)
 if _SCRIPT_DIR not in sys.path:
     sys.path.insert(0, _SCRIPT_DIR)
 
-from pure_lib import atomic_write_0600, flock_guard, rotate_jsonl, run_cmd  # noqa: E402
+from pure_lib import atomic_write_0600, flock_guard, redact, rotate_jsonl, run_cmd  # noqa: E402
 
 DEFAULT_CONFIG_PATH = Path.home() / ".config" / "pure" / "watchdog.json"
 DEFAULT_STATE_PATH = Path.home() / ".local" / "state" / "pure" / "watchdog-state.json"
 DEFAULT_EVENTS_PATH = Path.home() / ".local" / "state" / "pure" / "watchdog-events.jsonl"
+DEFAULT_ALLOWED_BRIDGE_LEVELS = ("warn", "bad", "critical", "error")
+BRIDGE_SEEN_IDS_MAX = 200
+ALERT_TEXT_MAX_LEN = 400
 
 STATES = ("HEALTHY", "SUSPECT", "HEALING", "ALERTING", "RECOVERED")
 
@@ -58,7 +62,9 @@ TEMPLATE_CONFIG: dict[str, Any] = {
         "heal_cooldown_s": 300,
         "alert_cooldown_s": 900,
         "alert_cmd": "",
+        "chief_events_path": "",
     },
+    "alert_bridges": [],
     "targets": [
         {
             "name": "disk-root",
@@ -155,10 +161,86 @@ def default_target_state() -> dict[str, Any]:
         "last_transition_ts": 0.0,
         "last_heal_ts": 0.0,
         "last_alert_ts": 0.0,
+        "last_chief_alert_ts": 0.0,
         "last_reason": "init",
         "heal_attempts": 0,
         "alert_count": 0,
+        "chief_alert_count": 0,
     }
+
+
+def default_bridge_state() -> dict[str, Any]:
+    return {
+        "cursor": "",
+        "seen_ids": [],
+        "key_cooldowns": {},
+        "last_poll_ts": 0.0,
+        "last_ok": True,
+        "last_error": "",
+        "emitted_count": 0,
+        "suppressed_count": 0,
+    }
+
+
+def _resolve_optional_path(raw: Any) -> Path | None:
+    s = str(raw or "").strip()
+    if not s:
+        return None
+    return Path(os.path.expanduser(s))
+
+
+def emit_chief_alert(
+    chief_events_path: Path | None,
+    *,
+    source: str,
+    key: str,
+    level: str,
+    title: str,
+    detail: str,
+    now: float,
+    event_id: str | None = None,
+    mode: int = 0o600,
+) -> dict[str, Any] | None:
+    """Append a redacted, idempotent SYSTEM_ALERT JSON line to chief-events.jsonl (flock + 0600 + fsync).
+
+    Never rotates/replaces chief-events.jsonl so wait-event's inode/offset cursor stays intact.
+    """
+    if chief_events_path is None:
+        return None
+    clean_source = redact(str(source or "pure-watchdog").strip())[:64]
+    clean_key = redact(str(key or "unknown").strip())[:120]
+    clean_level = str(level or "warn").strip().lower()[:16] or "warn"
+    clean_title = redact(str(title or clean_key).strip().replace("\r", " ").replace("\n", " "))[:200]
+    clean_detail = redact(str(detail or "").strip().replace("\r", " "))[:ALERT_TEXT_MAX_LEN]
+    if event_id:
+        eid = str(event_id).strip()[:80]
+    else:
+        raw_id = f"{clean_source}|{clean_key}|{clean_level}|{int(now)}|{clean_title}"
+        eid = hashlib.sha1(raw_id.encode("utf-8", errors="replace")).hexdigest()[:16]
+
+    ev: dict[str, Any] = {
+        "event": "SYSTEM_ALERT",
+        "event_id": eid,
+        "ts": utc_now_iso(now),
+        "epoch": int(now),
+        "source": clean_source,
+        "level": clean_level,
+        "key": clean_key,
+        "title": clean_title,
+        "detail": clean_detail,
+    }
+    chief_events_path.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = chief_events_path.with_name(f"{chief_events_path.name}.lock")
+    line = (json.dumps(ev, ensure_ascii=False, sort_keys=True) + "\n").encode("utf-8")
+    with flock_guard(lock_path, blocking=True):
+        fd = os.open(str(chief_events_path), os.O_WRONLY | os.O_CREAT | os.O_APPEND, mode)
+        try:
+            os.fchmod(fd, mode)
+            os.write(fd, line)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    return ev
 
 
 def _run_shell(cmd: str, timeout_s: int = 10, env: dict[str, str] | None = None) -> tuple[int, str, str]:
@@ -319,38 +401,303 @@ def _maybe_run_alert(
     now: float,
     events_path: Path,
     runner: Callable[[str, int], tuple[int, str, str]],
+    chief_events_path: Path | None = None,
 ) -> None:
-    if not alert_cmd:
+    safe_reason = redact(reason)
+    msg = f"[pure-watchdog] {target_name} ALERTING: {safe_reason}"
+
+    if alert_cmd:
+        last_alert_ts = float(tstate.get("last_alert_ts", 0.0))
+        if not (last_alert_ts > 0 and now - last_alert_ts < cooldown_s):
+            try:
+                if runner is _run_shell:
+                    argv = shlex.split(alert_cmd) + [msg]
+                    rc, out, err = run_cmd(argv, timeout_s=20, shell=False)
+                else:
+                    cmd = f"{alert_cmd} {shlex.quote(msg)}"
+                    rc, out, err = runner(cmd, 20)
+                detail = f"alert rc={rc}" + (f" err={redact(err)[:80]}" if err else "")
+            except Exception as exc:
+                rc = -1
+                detail = f"alert error={redact(str(exc))[:120]}"
+            if rc == 0:
+                tstate["last_alert_ts"] = now
+                tstate["alert_count"] = int(tstate.get("alert_count", 0)) + 1
+            append_event(
+                events_path,
+                {
+                    "ts": utc_now_iso(now),
+                    "target": target_name,
+                    "action": "alert",
+                    "rc": rc,
+                    "reason": detail,
+                    "alert_count": int(tstate.get("alert_count", 0)),
+                },
+            )
+
+    if chief_events_path is not None:
+        last_chief_ts = float(tstate.get("last_chief_alert_ts", 0.0))
+        if not (last_chief_ts > 0 and now - last_chief_ts < cooldown_s):
+            try:
+                ev = emit_chief_alert(
+                    chief_events_path,
+                    source="pure-watchdog",
+                    key=target_name,
+                    level="bad",
+                    title=f"[pure-watchdog] {target_name} ALERTING",
+                    detail=safe_reason,
+                    now=now,
+                    event_id=f"watchdog:{target_name}:{int(now)}",
+                )
+                if ev is not None:
+                    tstate["last_chief_alert_ts"] = now
+                    tstate["chief_alert_count"] = int(tstate.get("chief_alert_count", 0)) + 1
+                    append_event(
+                        events_path,
+                        {
+                            "ts": utc_now_iso(now),
+                            "target": target_name,
+                            "action": "chief_alert",
+                            "rc": 0,
+                            "event_id": ev["event_id"],
+                            "chief_alert_count": int(tstate["chief_alert_count"]),
+                        },
+                    )
+            except Exception as exc:
+                append_event(
+                    events_path,
+                    {
+                        "ts": utc_now_iso(now),
+                        "target": target_name,
+                        "action": "chief_alert",
+                        "rc": -1,
+                        "reason": f"chief_alert error={redact(str(exc))[:120]}",
+                    },
+                )
+
+
+def _is_bridge_alert_allowed(
+    item: dict[str, Any],
+    allowed_levels: set[str],
+    exclude_key_prefixes: tuple[str, ...],
+    exclude_title_substrings: tuple[str, ...],
+) -> tuple[bool, str]:
+    level = str(item.get("level") or "").strip().lower()
+    if level not in allowed_levels:
+        return False, f"level:{level or 'empty'}"
+    key = str(item.get("key") or "").strip()
+    if not key:
+        return False, "empty_key"
+    for pref in exclude_key_prefixes:
+        if pref and key.startswith(pref):
+            return False, f"key_prefix:{pref}"
+    title_low = str(item.get("title") or "").strip().lower()
+    for sub in exclude_title_substrings:
+        if sub and sub in title_low:
+            return False, f"title_filter:{sub}"
+    return True, "ok"
+
+
+def _run_alert_bridge(
+    bridge: dict[str, Any],
+    bstate: dict[str, Any],
+    *,
+    default_cooldown_s: float,
+    default_alert_cmd: str,
+    chief_events_path: Path | None,
+    events_path: Path,
+    now: float,
+    bridge_runner: Callable[[str, int, dict[str, str]], tuple[int, str, str]] | None = None,
+    cmd_runner: Callable[[str, int], tuple[int, str, str]] = _run_shell,
+) -> None:
+    name = str(bridge.get("name", "")).strip()
+    cmd = str(bridge.get("cmd", "")).strip()
+    if not name or not cmd:
         return
-    last_alert_ts = float(tstate.get("last_alert_ts", 0.0))
-    if last_alert_ts > 0 and now - last_alert_ts < cooldown_s:
-        return
-    msg = f"[pure-watchdog] {target_name} ALERTING: {reason}"
-    try:
-        if runner is _run_shell:
-            argv = shlex.split(alert_cmd) + [msg]
-            rc, out, err = run_cmd(argv, timeout_s=20, shell=False)
-        else:
-            cmd = f"{alert_cmd} {shlex.quote(msg)}"
-            rc, out, err = runner(cmd, 20)
-        detail = f"alert rc={rc}" + (f" err={err[:80]}" if err else "")
-    except Exception as exc:
-        rc = -1
-        detail = f"alert error={exc}"
-    if rc == 0:
-        tstate["last_alert_ts"] = now
-        tstate["alert_count"] = int(tstate.get("alert_count", 0)) + 1
-    append_event(
-        events_path,
-        {
-            "ts": utc_now_iso(now),
-            "target": target_name,
-            "action": "alert",
-            "rc": rc,
-            "reason": detail,
-            "alert_count": int(tstate.get("alert_count", 0)),
-        },
+    timeout_s = max(2, int(bridge.get("timeout_s", 15)))
+    cooldown_s = max(0.0, float(bridge.get("cooldown_s", default_cooldown_s)))
+    raw_levels = bridge.get("allowed_levels")
+    allowed_levels = {
+        str(x).strip().lower()
+        for x in (raw_levels if isinstance(raw_levels, list) and raw_levels else DEFAULT_ALLOWED_BRIDGE_LEVELS)
+        if str(x).strip()
+    }
+    exclude_key_prefixes = tuple(
+        str(x).strip() for x in (bridge.get("exclude_key_prefixes") or []) if str(x).strip()
     )
+    exclude_title_substrings = tuple(
+        str(x).strip().lower() for x in (bridge.get("exclude_title_substrings") or []) if str(x).strip()
+    )
+    notify_alert_cmd = bool(bridge.get("notify_alert_cmd", False))
+    alert_cmd = str(bridge.get("alert_cmd", default_alert_cmd)).strip() if notify_alert_cmd else ""
+
+    prev_cursor = str(bstate.get("cursor") or "").strip()
+    bstate["last_poll_ts"] = now
+
+    env = dict(os.environ)
+    env["WATCHDOG_ALERT_CURSOR"] = prev_cursor
+
+    try:
+        if bridge_runner is not None:
+            rc, out, err = bridge_runner(cmd, timeout_s, env)
+        else:
+            argv = shlex.split(cmd)
+            rc, out, err = run_cmd(argv, timeout_s=timeout_s, shell=False, env=env)
+    except subprocess.TimeoutExpired:
+        bstate["last_ok"] = False
+        bstate["last_error"] = f"timeout after {timeout_s}s"
+        append_event(events_path, {"ts": utc_now_iso(now), "bridge": name, "action": "bridge_error", "reason": bstate["last_error"]})
+        return
+    except Exception as exc:
+        bstate["last_ok"] = False
+        bstate["last_error"] = redact(str(exc))[:160]
+        append_event(events_path, {"ts": utc_now_iso(now), "bridge": name, "action": "bridge_error", "reason": bstate["last_error"]})
+        return
+
+    if rc != 0:
+        bstate["last_ok"] = False
+        bstate["last_error"] = f"rc={rc}" + (f" err={redact(err)[:120]}" if err else "")
+        append_event(events_path, {"ts": utc_now_iso(now), "bridge": name, "action": "bridge_error", "reason": bstate["last_error"]})
+        return
+
+    try:
+        payload = json.loads(out)
+        if not isinstance(payload, dict):
+            raise ValueError("bridge stdout must be a JSON object")
+    except Exception as exc:
+        bstate["last_ok"] = False
+        bstate["last_error"] = f"invalid json: {redact(str(exc))[:120]}"
+        append_event(events_path, {"ts": utc_now_iso(now), "bridge": name, "action": "bridge_error", "reason": bstate["last_error"]})
+        return
+
+    new_cursor = str(payload.get("cursor") if payload.get("cursor") is not None else prev_cursor).strip()
+    alerts = payload.get("alerts")
+    if not isinstance(alerts, list):
+        alerts = []
+
+    bstate["last_ok"] = True
+    bstate["last_error"] = ""
+
+    # Bootstrap safety: first run with empty cursor establishes watermark without replaying history.
+    if not prev_cursor:
+        if not new_cursor and alerts:
+            ids = [str(a.get("id", "")).strip() for a in alerts if isinstance(a, dict) and str(a.get("id", "")).strip()]
+            if ids:
+                new_cursor = ids[-1]
+        bstate["cursor"] = new_cursor or "0"
+        append_event(
+            events_path,
+            {"ts": utc_now_iso(now), "bridge": name, "action": "bridge_bootstrap", "cursor": bstate["cursor"]},
+        )
+        return
+
+    seen_ids: list[str] = [str(x) for x in (bstate.get("seen_ids") or [])[-BRIDGE_SEEN_IDS_MAX:]]
+    seen_set = set(seen_ids)
+    key_cooldowns: dict[str, float] = {}
+    cutoff = now - max(cooldown_s * 2.0, 86400.0)
+    if isinstance(bstate.get("key_cooldowns"), dict):
+        for k, v in bstate["key_cooldowns"].items():
+            try:
+                fv = float(v)
+                if fv >= cutoff:
+                    key_cooldowns[str(k)] = fv
+            except (TypeError, ValueError):
+                continue
+
+    prev_cursor_int = int(prev_cursor) if prev_cursor.isdigit() else None
+    max_cursor_int = prev_cursor_int
+
+    for item in alerts:
+        if not isinstance(item, dict):
+            continue
+        raw_id = str(item.get("id") or "").strip()
+        if raw_id:
+            if raw_id in seen_set:
+                bstate["suppressed_count"] = int(bstate.get("suppressed_count", 0)) + 1
+                continue
+            if prev_cursor_int is not None and raw_id.isdigit():
+                iid = int(raw_id)
+                if iid <= prev_cursor_int:
+                    bstate["suppressed_count"] = int(bstate.get("suppressed_count", 0)) + 1
+                    continue
+                if max_cursor_int is None or iid > max_cursor_int:
+                    max_cursor_int = iid
+            seen_set.add(raw_id)
+            seen_ids.append(raw_id)
+
+        allowed, filter_reason = _is_bridge_alert_allowed(
+            item, allowed_levels, exclude_key_prefixes, exclude_title_substrings
+        )
+        if not allowed:
+            bstate["suppressed_count"] = int(bstate.get("suppressed_count", 0)) + 1
+            continue
+
+        key = redact(str(item.get("key") or "").strip())[:120]
+        level = str(item.get("level") or "warn").strip().lower()
+        title = redact(str(item.get("title") or key).strip())[:200]
+        detail = redact(str(item.get("detail") or "").strip())[:ALERT_TEXT_MAX_LEN]
+        source = redact(str(item.get("source") or name).strip())[:64]
+
+        last_k_ts = float(key_cooldowns.get(key, 0.0))
+        if cooldown_s > 0 and last_k_ts > 0 and (now - last_k_ts) < cooldown_s:
+            bstate["suppressed_count"] = int(bstate.get("suppressed_count", 0)) + 1
+            append_event(
+                events_path,
+                {
+                    "ts": utc_now_iso(now),
+                    "bridge": name,
+                    "action": "bridge_deduped",
+                    "key": key,
+                    "id": raw_id,
+                },
+            )
+            continue
+
+        event_id = f"bridge:{name}:{raw_id}" if raw_id else f"bridge:{name}:{key}:{int(now)}"
+        emitted_ev = emit_chief_alert(
+            chief_events_path,
+            source=source,
+            key=key,
+            level=level,
+            title=title,
+            detail=detail,
+            now=now,
+            event_id=event_id,
+        )
+        if alert_cmd:
+            msg = redact(f"[{source}] ({level}) {title}: {detail}" if detail else f"[{source}] ({level}) {title}")
+            try:
+                if cmd_runner is _run_shell:
+                    run_cmd(shlex.split(alert_cmd) + [msg], timeout_s=20, shell=False)
+                else:
+                    cmd_runner(f"{alert_cmd} {shlex.quote(msg)}", 20)
+            except Exception:
+                pass
+        if emitted_ev is not None or alert_cmd:
+            key_cooldowns[key] = now
+            bstate["emitted_count"] = int(bstate.get("emitted_count", 0)) + 1
+            append_event(
+                events_path,
+                {
+                    "ts": utc_now_iso(now),
+                    "bridge": name,
+                    "action": "bridge_alert",
+                    "key": key,
+                    "level": level,
+                    "event_id": event_id,
+                },
+            )
+
+    if new_cursor:
+        if max_cursor_int is not None and new_cursor.isdigit():
+            bstate["cursor"] = str(max(int(new_cursor), max_cursor_int))
+        else:
+            bstate["cursor"] = new_cursor
+    elif max_cursor_int is not None:
+        bstate["cursor"] = str(max_cursor_int)
+
+    bstate["seen_ids"] = seen_ids[-BRIDGE_SEEN_IDS_MAX:]
+    bstate["key_cooldowns"] = key_cooldowns
 
 
 def run_cycle(
@@ -360,6 +707,7 @@ def run_cycle(
     now: float | None = None,
     check_fn: Callable[[dict[str, Any], float], tuple[bool, str]] = run_check,
     cmd_runner: Callable[[str, int], tuple[int, str, str]] = _run_shell,
+    bridge_runner: Callable[[str, int, dict[str, str]], tuple[int, str, str]] | None = None,
 ) -> dict[str, Any]:
     lock_path = state_path.with_name(f"{state_path.name}.lock")
     with flock_guard(lock_path, blocking=False) as acquired:
@@ -373,12 +721,17 @@ def run_cycle(
         default_heal_cd = float(defaults.get("heal_cooldown_s", 300.0))
         default_alert_cd = float(defaults.get("alert_cooldown_s", 900.0))
         default_alert_cmd = str(defaults.get("alert_cmd", "")).strip()
+        default_chief_events_path = _resolve_optional_path(defaults.get("chief_events_path", ""))
 
-        state = load_json(state_path, {"version": 1, "updated_at": "", "targets": {}}, allow_corrupt=True)
+        state = load_json(state_path, {"version": 1, "updated_at": "", "targets": {}, "bridges": {}}, allow_corrupt=True)
         targets_state = state.setdefault("targets", {})
         if not isinstance(targets_state, dict):
             targets_state = {}
             state["targets"] = targets_state
+        bridges_state = state.setdefault("bridges", {})
+        if not isinstance(bridges_state, dict):
+            bridges_state = {}
+            state["bridges"] = bridges_state
 
         for target in cfg.get("targets", []):
             if not target.get("enabled", True):
@@ -391,6 +744,11 @@ def run_cycle(
             alert_cd = float(target.get("alert_cooldown_s", default_alert_cd))
             heal_cmd = str(target.get("heal_cmd", "")).strip()
             alert_cmd = str(target.get("alert_cmd", default_alert_cmd)).strip()
+            chief_path = (
+                _resolve_optional_path(target.get("chief_events_path"))
+                if "chief_events_path" in target
+                else default_chief_events_path
+            )
 
             tstate = targets_state.setdefault(name, default_target_state())
             tstate["last_check_ts"] = ts
@@ -428,7 +786,9 @@ def run_cycle(
                             _maybe_run_heal(name, tstate, heal_cmd, heal_cd, ts, events_path, cmd_runner)
                         else:
                             _transition(name, tstate, "ALERTING", f"unhealed_failure: {summary}", ts, events_path)
-                            _maybe_run_alert(name, tstate, alert_cmd, alert_cd, summary, ts, events_path, cmd_runner)
+                            _maybe_run_alert(
+                                name, tstate, alert_cmd, alert_cd, summary, ts, events_path, cmd_runner, chief_path
+                            )
                 elif cur == "SUSPECT":
                     if fails >= debounce:
                         if heal_cmd:
@@ -436,21 +796,51 @@ def run_cycle(
                             _maybe_run_heal(name, tstate, heal_cmd, heal_cd, ts, events_path, cmd_runner)
                         else:
                             _transition(name, tstate, "ALERTING", f"unhealed_failure: {summary}", ts, events_path)
-                            _maybe_run_alert(name, tstate, alert_cmd, alert_cd, summary, ts, events_path, cmd_runner)
+                            _maybe_run_alert(
+                                name, tstate, alert_cmd, alert_cd, summary, ts, events_path, cmd_runner, chief_path
+                            )
                     else:
                         _transition(name, tstate, "SUSPECT", summary, ts, events_path)
                 elif cur == "HEALING":
                     _transition(name, tstate, "ALERTING", f"still_failing_after_heal: {summary}", ts, events_path)
-                    _maybe_run_alert(name, tstate, alert_cmd, alert_cd, summary, ts, events_path, cmd_runner)
+                    _maybe_run_alert(
+                        name, tstate, alert_cmd, alert_cd, summary, ts, events_path, cmd_runner, chief_path
+                    )
                 elif cur == "ALERTING":
                     _transition(name, tstate, "ALERTING", summary, ts, events_path)
                     if ts - float(tstate.get("last_heal_ts", 0.0)) >= heal_cd and heal_cmd:
                         _transition(name, tstate, "HEALING", f"retry_heal: {summary}", ts, events_path)
                         _maybe_run_heal(name, tstate, heal_cmd, heal_cd, ts, events_path, cmd_runner)
                     else:
-                        _maybe_run_alert(name, tstate, alert_cmd, alert_cd, summary, ts, events_path, cmd_runner)
+                        _maybe_run_alert(
+                            name, tstate, alert_cmd, alert_cd, summary, ts, events_path, cmd_runner, chief_path
+                        )
                 elif cur == "RECOVERED":
                     _transition(name, tstate, "SUSPECT", summary, ts, events_path)
+
+        for bridge in cfg.get("alert_bridges", []):
+            if not isinstance(bridge, dict) or not bridge.get("enabled", True):
+                continue
+            bname = str(bridge.get("name", "")).strip()
+            if not bname:
+                continue
+            bstate = bridges_state.setdefault(bname, default_bridge_state())
+            b_chief_path = (
+                _resolve_optional_path(bridge.get("chief_events_path"))
+                if "chief_events_path" in bridge
+                else default_chief_events_path
+            )
+            _run_alert_bridge(
+                bridge,
+                bstate,
+                default_cooldown_s=default_alert_cd,
+                default_alert_cmd=default_alert_cmd,
+                chief_events_path=b_chief_path,
+                events_path=events_path,
+                now=ts,
+                bridge_runner=bridge_runner,
+                cmd_runner=cmd_runner,
+            )
 
         state["updated_at"] = utc_now_iso(ts)
         atomic_write_json(state_path, state, mode=0o600)
@@ -470,9 +860,10 @@ def cmd_status(state_path: Path) -> int:
     if not state_path.exists():
         print(f"No state file yet: {state_path}")
         return 0
-    state = load_json(state_path, {"targets": {}})
+    state = load_json(state_path, {"targets": {}, "bridges": {}})
     targets = state.get("targets", {})
-    if not targets:
+    bridges = state.get("bridges", {})
+    if not targets and not bridges:
         print("No tracked targets.")
         return 0
     print(f"updated_at={state.get('updated_at', '')}")
@@ -481,7 +872,15 @@ def cmd_status(state_path: Path) -> int:
         print(
             f"{name}: state={t.get('state')} fails={t.get('consecutive_failures', 0)} "
             f"heals={t.get('heal_attempts', 0)} alerts={t.get('alert_count', 0)} "
+            f"chief_alerts={t.get('chief_alert_count', 0)} "
             f"reason={t.get('last_reason', '')}"
+        )
+    for bname in sorted(bridges):
+        b = bridges[bname]
+        err_part = f" err={b.get('last_error')}" if b.get("last_error") else ""
+        print(
+            f"bridge:{bname}: ok={b.get('last_ok', True)} cursor={b.get('cursor', '')} "
+            f"emitted={b.get('emitted_count', 0)} suppressed={b.get('suppressed_count', 0)}{err_part}"
         )
     return 0
 
@@ -712,10 +1111,140 @@ def run_selftest() -> int:
         rot_lines = rot_ev.read_text(encoding="utf-8").splitlines()
         assert len(rot_lines) == 10 and json.loads(rot_lines[-1])["i"] == 39, len(rot_lines)
 
+        # 16. Positive + Negative: target ALERTING wakes Chief local queue even if alert_cmd fails, respects cooldown, redacts secrets
+        chief_ev = root / "chief-events.jsonl"
+        cfg_chief = root / "chief.json"
+        st_chief = root / "chief-state.json"
+        ev_chief = root / "chief-wd-events.jsonl"
+        fake_wh = "https://discord.com/api/webhooks/1111111111/" + "SyntheticWebhookSecretABC"
+        fake_sk = "sk-" + "syntheticAlertSecret1234567890"
+        atomic_write_json(
+            cfg_chief,
+            {
+                "version": 1,
+                "defaults": {
+                    "debounce": 1,
+                    "alert_cooldown_s": 600,
+                    "chief_events_path": str(chief_ev),
+                },
+                "targets": [
+                    {
+                        "name": "discord-down",
+                        "enabled": True,
+                        "checks": [{"type": "probe", "cmd": "printf ok"}],
+                        "heal_cmd": "",
+                        "alert_cmd": "echo discord_send",
+                    }
+                ],
+            },
+        )
+        # alert_cmd fails (rc=1), yet Chief local queue STILL receives redacted SYSTEM_ALERT
+        run_cycle(
+            cfg_chief,
+            st_chief,
+            ev_chief,
+            now=2000.0,
+            check_fn=lambda _c, _t: (False, f"down webhook={fake_wh} key={fake_sk}"),
+            cmd_runner=lambda _c, _t: (1, "", f"fail {fake_wh}"),
+        )
+        assert chief_ev.exists(), "chief-events.jsonl must be written even when alert_cmd fails"
+        _assert_mode_0600(chief_ev)
+        c_lines = [json.loads(x) for x in chief_ev.read_text(encoding="utf-8").splitlines() if x.strip()]
+        assert len(c_lines) == 1 and c_lines[0]["event"] == "SYSTEM_ALERT"
+        assert c_lines[0]["key"] == "discord-down" and c_lines[0]["level"] == "bad"
+        raw_chief_txt = chief_ev.read_text(encoding="utf-8")
+        assert "SyntheticWebhookSecretABC" not in raw_chief_txt and fake_sk not in raw_chief_txt
+        assert "[REDACTED:" in raw_chief_txt
+        # Next tick inside cooldown must NOT append a duplicate SYSTEM_ALERT
+        run_cycle(
+            cfg_chief,
+            st_chief,
+            ev_chief,
+            now=2060.0,
+            check_fn=lambda _c, _t: (False, "still down"),
+            cmd_runner=lambda _c, _t: (0, "ok", ""),
+        )
+        c_lines2 = [json.loads(x) for x in chief_ev.read_text(encoding="utf-8").splitlines() if x.strip()]
+        assert len(c_lines2) == 1, f"expected cooldown dedupe, got {len(c_lines2)}"
+
+        # 17. Positive + Negative: alert_bridges bootstrap safety, infra filtering, cooldown dedup, chatter drop, secret redaction, fault isolation
+        b_chief = root / "bridge-chief-events.jsonl"
+        cfg_bridge = root / "bridge.json"
+        st_bridge = root / "bridge-state.json"
+        ev_bridge = root / "bridge-events.jsonl"
+        atomic_write_json(
+            cfg_bridge,
+            {
+                "version": 1,
+                "defaults": {"alert_cooldown_s": 900, "chief_events_path": str(b_chief)},
+                "targets": [],
+                "alert_bridges": [
+                    {
+                        "name": "remote-ops",
+                        "enabled": True,
+                        "cmd": "poll-remote",
+                        "cooldown_s": 900,
+                        "allowed_levels": ["warn", "bad"],
+                        "exclude_key_prefixes": ["watch:stream_", "ask:", "central:broadcast:", "lp:"],
+                        "exclude_title_substrings": ["開播", "下播", "收播"],
+                    }
+                ],
+            },
+        )
+
+        # 17a. Bootstrap run (cursor == "") records cursor=100 and emits ZERO historical alerts
+        def _bridge_boot(_cmd: str, _to: int, env: dict[str, str]) -> tuple[int, str, str]:
+            assert env.get("WATCHDOG_ALERT_CURSOR") == ""
+            return 0, json.dumps({
+                "cursor": "100",
+                "alerts": [{"id": 99, "key": "old:bad", "level": "bad", "title": "old", "detail": "old"}],
+            }), ""
+
+        st_b1 = run_cycle(cfg_bridge, st_bridge, ev_bridge, now=3000.0, bridge_runner=_bridge_boot)
+        assert st_b1["bridges"]["remote-ops"]["cursor"] == "100"
+        assert not b_chief.exists(), "bootstrap must not emit historical alerts"
+
+        # 17b. Next poll: 1 valid infra alert + 1 same-key dup + 1 old-id replay + 1 info + 3 chatter + 1 secret-laden warn
+        def _bridge_poll(_cmd: str, _to: int, env: dict[str, str]) -> tuple[int, str, str]:
+            assert env.get("WATCHDOG_ALERT_CURSOR") == "100"
+            return 0, json.dumps({
+                "cursor": "108",
+                "alerts": [
+                    {"id": 100, "key": "replay:old", "level": "bad", "title": "replayed", "detail": ""},
+                    {"id": 101, "key": "watch:exit_online", "level": "info", "title": "recovered", "detail": ""},
+                    {"id": 102, "key": "watch:stream_start", "level": "warn", "title": "stream started", "detail": ""},
+                    {"id": 103, "key": "central:broadcast:s01", "level": "warn", "title": "normal end", "detail": ""},
+                    {"id": 104, "key": "watch:other", "level": "warn", "title": "主播開播了", "detail": ""},
+                    {"id": 105, "key": "watch:exit_offline", "level": "bad", "title": "exit offline", "detail": "no heartbeat 3m"},
+                    {"id": 106, "key": "watch:exit_offline", "level": "bad", "title": "exit offline again", "detail": "dup in cooldown"},
+                    {"id": 107, "key": "recorder:gs3_probing", "level": "warn", "title": "gs3 probe", "detail": f"leaked {fake_wh}"},
+                ],
+            }), ""
+
+        st_b2 = run_cycle(cfg_bridge, st_bridge, ev_bridge, now=3100.0, bridge_runner=_bridge_poll)
+        assert st_b2["bridges"]["remote-ops"]["cursor"] == "108"
+        assert st_b2["bridges"]["remote-ops"]["emitted_count"] == 2
+        assert st_b2["bridges"]["remote-ops"]["suppressed_count"] == 6
+        b_lines = [json.loads(x) for x in b_chief.read_text(encoding="utf-8").splitlines() if x.strip()]
+        assert [x["key"] for x in b_lines] == ["watch:exit_offline", "recorder:gs3_probing"]
+        assert "SyntheticWebhookSecretABC" not in b_chief.read_text(encoding="utf-8")
+        assert "[REDACTED:DISCORD_WEBHOOK]" in b_lines[1]["detail"]
+
+        # 17c. Bridge command failure does NOT advance cursor or crash run_cycle
+        st_b3 = run_cycle(
+            cfg_bridge,
+            st_bridge,
+            ev_bridge,
+            now=3200.0,
+            bridge_runner=lambda _c, _t, _e: (255, "", "ssh failed"),
+        )
+        assert st_b3["bridges"]["remote-ops"]["cursor"] == "108"
+        assert st_b3["bridges"]["remote-ops"]["last_ok"] is False
+
         _assert_mode_0600(state_path)
         _assert_mode_0600(events_path)
 
-    print("SELFTEST_OK: 15/15 checks passed")
+    print("SELFTEST_OK: 17/17 checks passed")
     return 0
 
 
