@@ -3566,7 +3566,31 @@ def clear_pending_seen(cfg, request_fn=None, sleep_fn=None, now=None, replace_th
     return cleared
 
 
-def update_pending_seen_status(cfg, status, request_fn=None, sleep_fn=None, now=None, reason=""):
+def _latest_inbox_message_id(cfg):
+    """Return the most recent valid Discord snowflake ID from inbox.jsonl, or ''."""
+    inbox_path = cfg.get("inbox_file") or os.path.join(cfg.get("data_dir", ""), "inbox.jsonl")
+    if not inbox_path or not os.path.isfile(inbox_path):
+        return ""
+    try:
+        with open(inbox_path, "r", encoding="utf-8") as fh:
+            lines = fh.readlines()
+    except OSError:
+        return ""
+    for line in reversed(lines):
+        raw = line.strip()
+        if not raw:
+            continue
+        try:
+            obj = json.loads(raw)
+        except (ValueError, TypeError):
+            continue
+        mid = str(obj.get("id") or "").strip()
+        if mid.isdigit():
+            return mid
+    return ""
+
+
+def update_pending_seen_status(cfg, status, request_fn=None, sleep_fn=None, now=None, reason="", message_id=""):
     """Swap pending status reaction(s) in pending-seen.json between 💭, ⚙️, ⚠️, and 👌."""
     status_key = str(status or "").strip().lower()
     target_em = SEEN_STATUS_MAP.get(status_key)
@@ -3610,6 +3634,10 @@ def update_pending_seen_status(cfg, status, request_fn=None, sleep_fn=None, now=
     targets = [it for it in pending_items if (it.get("emoji") or SEEN_EMOJI_TEXT) in SEEN_STATUS_EMOJIS]
     slp = sleep_fn if sleep_fn is not None else (time.sleep if request_fn is None else (lambda _s: None))
     swapped = {}
+    explicit_mid = str(message_id or "").strip()
+    fallback_mid = explicit_mid if explicit_mid.isdigit() else ""
+    if not fallback_mid and not targets and not pending_items:
+        fallback_mid = _latest_inbox_message_id(cfg)
     for idx, it in enumerate(targets):
         old_em = it.get("emoji") or SEEN_EMOJI_TEXT
         if old_em == target_em:
@@ -3634,6 +3662,18 @@ def update_pending_seen_status(cfg, status, request_fn=None, sleep_fn=None, now=
             emoji=target_em,
         ):
             swapped[it["id"]] = old_em
+    fallback_added = False
+    if fallback_mid and fallback_mid not in swapped and not any(it.get("id") == fallback_mid for it in targets):
+        if _put_seen_reaction_sync(
+            cfg,
+            fallback_mid,
+            timeout=5.0,
+            request_fn=request_fn,
+            sleep_fn=slp,
+            emoji=target_em,
+        ):
+            swapped[fallback_mid] = ""
+            fallback_added = True
     if swapped:
         with _locked_registry(pfile):
             if os.path.isfile(pfile):
@@ -3642,25 +3682,33 @@ def update_pending_seen_status(cfg, status, request_fn=None, sleep_fn=None, now=
                     cur_items = _extract_pending_seen_items(obj, now_ts)
                 except Exception:
                     cur_items = []
-                for it in cur_items:
-                    if it["id"] in swapped and (it.get("emoji") or SEEN_EMOJI_TEXT) == swapped[it["id"]]:
-                        it["emoji"] = target_em
-                last_it = cur_items[-1] if cur_items else None
-                try:
-                    atomic_write_private(
-                        pfile,
-                        (json.dumps({
-                            "message_id": last_it["id"] if last_it else "",
-                            "message_ids": [it["id"] for it in cur_items],
-                            "emoji": last_it["emoji"] if last_it else target_em,
-                            "items": cur_items,
-                            "ts": round(now_ts, 3),
-                        }, ensure_ascii=False) + "\n").encode("utf-8"),
-                        mode=0o600,
-                    )
-                except OSError:
-                    pass
-    last_mid = targets[-1]["id"] if targets else (pending_items[-1]["id"] if pending_items else "")
+            else:
+                cur_items = []
+            for it in cur_items:
+                if it["id"] in swapped and swapped[it["id"]] and (it.get("emoji") or SEEN_EMOJI_TEXT) == swapped[it["id"]]:
+                    it["emoji"] = target_em
+            if fallback_added and not any(it.get("id") == fallback_mid for it in cur_items):
+                cur_items.append({"id": fallback_mid, "emoji": target_em, "ts": round(now_ts, 3)})
+            last_it = cur_items[-1] if cur_items else None
+            try:
+                atomic_write_private(
+                    pfile,
+                    (json.dumps({
+                        "message_id": last_it["id"] if last_it else "",
+                        "message_ids": [it["id"] for it in cur_items],
+                        "emoji": last_it["emoji"] if last_it else target_em,
+                        "items": cur_items,
+                        "ts": round(now_ts, 3),
+                    }, ensure_ascii=False) + "\n").encode("utf-8"),
+                    mode=0o600,
+                )
+            except OSError:
+                pass
+    last_mid = (
+        fallback_mid
+        if fallback_added
+        else (targets[-1]["id"] if targets else (pending_items[-1]["id"] if pending_items else ""))
+    )
     pres = write_presence_state(cfg, status_key, now=now_ts, reason=reason_val, message_id=last_mid)
     return {"ok": True, "status": status_key, "emoji": target_em, "updated": len(swapped), "presence": pres["text"]}
 
@@ -8686,6 +8734,7 @@ def cmd_panel(args, cfg):
 def cmd_status(args, cfg, *, request_fn=None, sleep_fn=None):
     """Swap pending status reaction on active user message(s): working (⚙️), warn (⚠️), or done (👌)."""
     reason = ""
+    msg_id = ""
     positional = []
     i = 0
     while i < len(args):
@@ -8696,14 +8745,23 @@ def cmd_status(args, cfg, *, request_fn=None, sleep_fn=None):
                 return 1
             reason = args[i + 1]
             i += 2
+        elif arg == "--msg":
+            if i + 1 >= len(args):
+                print("Error: --msg requires a message ID", file=sys.stderr)
+                return 1
+            msg_id = str(args[i + 1]).strip()
+            if not msg_id.isdigit():
+                print(f"Error: invalid --msg '{msg_id}' (expected numeric snowflake ID)", file=sys.stderr)
+                return 1
+            i += 2
         elif arg.startswith("-"):
-            print(f"Error: unknown status flag '{arg}' (expected [--reason TEXT])", file=sys.stderr)
+            print(f"Error: unknown status flag '{arg}' (expected [--reason TEXT] [--msg ID])", file=sys.stderr)
             return 1
         else:
             positional.append(arg)
             i += 1
     if len(positional) != 1:
-        print("Error: status requires <working|warn|done> [--reason TEXT]", file=sys.stderr)
+        print("Error: status requires <working|warn|done> [--reason TEXT] [--msg ID]", file=sys.stderr)
         return 1
     status_key = str(positional[0] or "").strip().lower()
     if status_key not in SEEN_STATUS_MAP:
@@ -8716,6 +8774,7 @@ def cmd_status(args, cfg, *, request_fn=None, sleep_fn=None):
         request_fn=request_fn,
         sleep_fn=sleep_fn,
         reason=reason,
+        message_id=msg_id,
     )
     print(json.dumps(res, ensure_ascii=False))
     return 0
@@ -11770,8 +11829,32 @@ def cmd_selftest():
         assert cmd_status(["bogus"], cfg, request_fn=st_warn_req) != 0
         assert cmd_status(["working", "--reason"], cfg, request_fn=st_warn_req) != 0
         assert cmd_status(["--reason"], cfg, request_fn=st_warn_req) != 0
+        assert cmd_status(["working", "--msg"], cfg, request_fn=st_warn_req) != 0
+        assert cmd_status(["working", "--msg", "not-a-snowflake"], cfg, request_fn=st_warn_req) != 0
         assert cmd_status(["working", "--unknown"], cfg, request_fn=st_warn_req) != 0
         assert cmd_status(["working", "extra"], cfg, request_fn=st_warn_req) != 0
+        # Positive: missing pending-seen.json falls back to latest inbox.jsonl owner message
+        fb_dir = os.path.join(td, "status-fallback")
+        os.makedirs(fb_dir, exist_ok=True)
+        fb_inbox = os.path.join(fb_dir, "inbox.jsonl")
+        with open(fb_inbox, "w", encoding="utf-8") as fb_fh:
+            fb_fh.write(json.dumps({"id": "999000111222333444", "text": "first"}) + "\n")
+            fb_fh.write(json.dumps({"id": "999000111222333555", "text": "latest"}) + "\n")
+        fb_cfg = dict(cfg, data_dir=fb_dir, pending_seen_file=os.path.join(fb_dir, "pending-seen.json"), inbox_file=fb_inbox)
+        fb_ops = []
+        fb_res = update_pending_seen_status(fb_cfg, "working", request_fn=lambda m, u, t, timeout=5.0: fb_ops.append((m, u)) or True)
+        assert fb_res["updated"] == 1 and fb_res["emoji"] == SEEN_EMOJI_WORKING, fb_res
+        assert any(m == "PUT" and "999000111222333555" in u for m, u in fb_ops), fb_ops
+        assert os.path.isfile(fb_cfg["pending_seen_file"])
+        # Positive: explicit --msg targets exact snowflake
+        ex_ops = []
+        assert cmd_status(["working", "--msg", "999000111222333666"], fb_cfg, request_fn=lambda m, u, t, timeout=5.0: ex_ops.append((m, u)) or True) == 0
+        assert any(m == "PUT" and "999000111222333666" in u for m, u in ex_ops), ex_ops
+        # Negative: missing pending-seen.json AND missing inbox.jsonl -> updated == 0
+        empty_dir = os.path.join(td, "status-empty")
+        os.makedirs(empty_dir, exist_ok=True)
+        empty_cfg = dict(cfg, data_dir=empty_dir, pending_seen_file=os.path.join(empty_dir, "pending-seen.json"), inbox_file=os.path.join(empty_dir, "inbox.jsonl"))
+        assert update_pending_seen_status(empty_cfg, "working", request_fn=lambda m, u, t, timeout=5.0: True)["updated"] == 0
         try:
             update_pending_seen_status(cfg, "bogus", request_fn=st_warn_req)
             raise AssertionError("expected ValueError for invalid status")
