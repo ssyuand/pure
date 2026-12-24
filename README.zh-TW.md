@@ -302,15 +302,27 @@ python3 ~/.config/debian/chief-discord.py --selftest
 macOS 目前僅支援 `./launch.sh --dotfiles`；完整建置、`--desktop` 與 `--recorder` 依賴 apt/systemd，執行時會顯示提示並退出。`--pack-memory` 可正常使用。
 
 ```bash
-brew install tmux fzf fd bat ripgrep flock python   # Homebrew Python 為 3.12+（系統內建 3.9 版本過舊）
+brew install tmux fzf fd bat ripgrep flock python ffmpeg   # Homebrew Python 為 3.12+（系統內建 3.9 版本過舊）；ffmpeg 供語音與 --selftest 使用
 git clone https://github.com/ssyuand/pure.git ~/pure && cd ~/pure
 ./launch.sh --dotfiles
+
+# 將 ~/.local/bin 加入 PATH（macOS 預設為 zsh；--dotfiles 不會自動修改 ~/.zshrc）
+echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.zshrc && source ~/.zshrc
+
+# 驗證
+~/.config/debian/sync-agent-rules.sh --check       # RULES_CHECK_OK linked=4/4
+python3 ~/.config/debian/chief-discord.py --selftest
+~/.config/debian/tmux-hub --doctor --check         # SUMMARY ... fail=0
+pure test --fast
 ```
 
-- `--dotfiles` 會改用 `PATH` 上的 `python3` 將 `coo/macos/*.plist` 產生至 `~/Library/LaunchAgents/com.pure.{chief-discord,tmux-fleet-patrol,chief-proactive}.plist`（只寫入、不自動載入）。
+- `--dotfiles` 會優先選用 `PATH`、`/opt/homebrew/bin/python3` 或 `/usr/local/bin/python3` 中的 Python 3.12+，將 `coo/macos/*.plist` 產生至 `~/Library/LaunchAgents/com.pure.{chief-discord,tmux-fleet-patrol,chief-proactive}.plist`（只寫入、不自動載入）。
+- 選用 Discord 橋接：載入 `com.pure.chief-discord` 前先執行 `python3 ~/.config/debian/chief-discord.py install-token --stdin`（寫入倉庫外的 `0600` 檔案）。
 - 載入：`launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.pure.chief-discord.plist`（其餘兩個同理）；卸載：`launchctl bootout gui/$(id -u)/com.pure.chief-discord`；檢視：`launchctl print gui/$(id -u)/com.pure.chief-discord`。
 - 日誌路徑：`~/.local/state/tmux-ai/launchd/<job>.log`。
+- 選用自動同步：`coo/macos/com.pure.auto-sync.plist`（不會自動安裝）每 15 分鐘執行 `coo/bin/pure-sync`，在工作樹乾淨時將 `~/pure` fast-forward 同步至 `origin/main`。
 - `sync-agent-rules.sh` 在 Linux 與 macOS 皆會先將既有的普通檔案（例如自己的 `~/.claude/CLAUDE.md`）備份為 `<file>.bak.<timestamp>` 再建立 symlink。
+- 若使用 bash 並載入 `~/.config/debian/bashrc`，可加 `export DISABLE_AUTO_TMUX=1` 避免開新終端機自動 attach 至 `assistant`。
 
 ### Windows 11 終端機建置
 

@@ -61,9 +61,12 @@ jobs:
 
       - name: Shell syntax (macOS /bin/bash 3.2)
         run: |
-          for f in launch.sh coo/debian/tmux-hub coo/debian/sync-agent-rules.sh coo/debian/chief-guard .github/scripts/hygiene-check.sh; do
+          for f in launch.sh coo/debian/tmux-hub coo/debian/sync-agent-rules.sh coo/debian/chief-guard coo/debian/bashrc coo/bin/pure-sync .github/scripts/hygiene-check.sh; do
             /bin/bash -n "$f" && echo "ok  $f"
           done
+
+      - name: Public hygiene scan (macOS /bin/bash 3.2 runtime)
+        run: /bin/bash .github/scripts/hygiene-check.sh
 
       - name: launchd plist templates (plutil -lint)
         run: plutil -lint coo/macos/*.plist

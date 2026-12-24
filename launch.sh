@@ -94,8 +94,15 @@ install_tmux_plugin() {
 
 install_launchd_agents() {
   [ -d "$PURE_DIR/coo/macos" ] || return 0
-  local py3 pyver tmp f
-  py3="$(command -v python3 || true)"
+  local py3="" pyver cand tmp f
+  for cand in "$(command -v python3 || true)" /opt/homebrew/bin/python3 /usr/local/bin/python3; do
+    [ -n "$cand" ] && [ -x "$cand" ] || continue
+    if "$cand" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 12) else 1)' 2>/dev/null; then
+      py3="$cand"
+      break
+    fi
+    [ -z "$py3" ] && py3="$cand"
+  done
   if [ -z "$py3" ]; then
     echo "[pure] 警告：找不到 python3，launchd plist 無法產生（brew install python）。" >&2
     return 0
@@ -109,11 +116,28 @@ install_launchd_agents() {
   tmp="$(mktemp -d)"
   for f in com.pure.chief-discord.plist com.pure.tmux-fleet-patrol.plist com.pure.chief-proactive.plist; do
     [ -f "$PURE_DIR/coo/macos/$f" ] || continue
-    sed -e "s|__HOME__|$HOME|g" -e "s|__PYTHON3__|$py3|g" "$PURE_DIR/coo/macos/$f" > "$tmp/$f"
+    "$py3" - "$PURE_DIR/coo/macos/$f" "$tmp/$f" "$HOME" "$py3" <<'PY'
+import sys
+from xml.sax.saxutils import escape
+src, dst, home, py = sys.argv[1:5]
+txt = open(src, encoding="utf-8").read()
+txt = txt.replace("__HOME__", escape(home)).replace("__PYTHON3__", escape(py))
+open(dst, "w", encoding="utf-8").write(txt)
+PY
     install_dotfile "$tmp/$f" "$HOME/Library/LaunchAgents/$f" 644
   done
   rm -rf "$tmp"
   echo "[pure] 已寫入 ~/Library/LaunchAgents/com.pure.*.plist（尚未載入）。啟用：launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.pure.chief-discord.plist"
+}
+
+warn_macos_prereqs() {
+  local missing=() tool
+  for tool in tmux fzf flock ffmpeg; do
+    command -v "$tool" >/dev/null 2>&1 || missing+=("$tool")
+  done
+  if [ "${#missing[@]}" -gt 0 ]; then
+    echo "[pure] 提示：macOS 缺少建議工具：${missing[*]}（brew install ${missing[*]}）" >&2
+  fi
 }
 
 install_dotfiles_and_tmux() {
@@ -155,6 +179,12 @@ install_dotfiles_and_tmux() {
   if [ -f "$PURE_DIR/coo/gemini/plugins/syuan-core/plugin.json" ]; then
     install_dotfile "$PURE_DIR/coo/gemini/plugins/syuan-core/plugin.json" "$HOME/.gemini/config/plugins/syuan-core/plugin.json" 644
   fi
+  if [ -d "$PURE_DIR/coo/gemini/plugins/syuan-core/skills" ]; then
+    local skill_f
+    for skill_f in "$PURE_DIR/coo/gemini/plugins/syuan-core/skills/"*.md; do
+      [ -f "$skill_f" ] && install_dotfile "$skill_f" "$HOME/.gemini/config/plugins/syuan-core/skills/$(basename "$skill_f")" 644
+    done
+  fi
   if [ -x "$HOME/.config/debian/sync-agent-rules.sh" ] && [ -f "$PURE_DIR/coo/gemini/plugins/syuan-core/rules/AGENTS.md" ]; then
     # Sync ends with its own --check; a drift report (e.g. a pre-existing ~/.gemini/GEMINI.md from Gemini CLI)
     # must not abort the rest of the install under set -e.
@@ -192,6 +222,11 @@ install_dotfiles_and_tmux() {
   if command -v tmux >/dev/null 2>&1 && tmux info >/dev/null 2>&1; then
     tmux source-file "$HOME/.tmux.conf" >/dev/null 2>&1 || true
   fi
+  if [ "$IS_MACOS" -eq 1 ]; then
+    warn_macos_prereqs
+    echo "[pure] macOS 提示：預設 shell 為 zsh（不會自動修改 ~/.zshrc）。請自行加入 PATH："
+    echo "[pure]   echo 'export PATH=\"\$HOME/.local/bin:\$PATH\"' >> ~/.zshrc && source ~/.zshrc"
+  fi
   if [ -x "$HOME/.config/debian/tmux-hub" ]; then
     echo "[pure] 執行系統自我健檢..."
     "$HOME/.config/debian/tmux-hub" --doctor --check || true
@@ -206,7 +241,7 @@ fi
 
 if [ "$IS_MACOS" -eq 1 ]; then
   echo "[pure] macOS 目前只支援 --dotfiles（完整安裝、--desktop、--recorder 依賴 apt/systemd，僅限 Ubuntu）。" >&2
-  echo "[pure] 請先安裝：brew install tmux fzf fd bat ripgrep flock python" >&2
+  echo "[pure] 請先安裝：brew install tmux fzf fd bat ripgrep flock python ffmpeg" >&2
   echo "[pure] 然後執行：./launch.sh --dotfiles" >&2
   exit 1
 fi

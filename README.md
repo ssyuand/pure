@@ -306,15 +306,27 @@ Workbench keys: `Alt+s` live project / window hub · `Alt+a` floating Chief popu
 Only `./launch.sh --dotfiles` is supported on macOS; the full bootstrap, `--desktop` and `--recorder` rely on apt/systemd and exit with a hint instead. `--pack-memory` works as on Linux.
 
 ```bash
-brew install tmux fzf fd bat ripgrep flock python   # Homebrew python is 3.12+ (the system 3.9 is too old)
+brew install tmux fzf fd bat ripgrep flock python ffmpeg   # Homebrew python is 3.12+ (system 3.9 is too old); ffmpeg is used by voice & --selftest
 git clone https://github.com/ssyuand/pure.git ~/pure && cd ~/pure
 ./launch.sh --dotfiles
+
+# add ~/.local/bin to your shell PATH (macOS defaults to zsh; --dotfiles does not edit ~/.zshrc)
+echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.zshrc && source ~/.zshrc
+
+# verify
+~/.config/debian/sync-agent-rules.sh --check       # RULES_CHECK_OK linked=4/4
+python3 ~/.config/debian/chief-discord.py --selftest
+~/.config/debian/tmux-hub --doctor --check         # SUMMARY ... fail=0
+pure test --fast
 ```
 
-- Instead of systemd units, `--dotfiles` renders `coo/macos/*.plist` into `~/Library/LaunchAgents/com.pure.{chief-discord,tmux-fleet-patrol,chief-proactive}.plist` using the `python3` found on your `PATH`. They are written but not loaded.
+- Instead of systemd units, `--dotfiles` renders `coo/macos/*.plist` into `~/Library/LaunchAgents/com.pure.{chief-discord,tmux-fleet-patrol,chief-proactive}.plist`, preferring a `python3` ≥ 3.12 from `PATH`, `/opt/homebrew/bin/python3`, or `/usr/local/bin/python3`. They are written but not loaded.
+- Optional Discord bridge: install your bot token with `python3 ~/.config/debian/chief-discord.py install-token --stdin` (writes `0600` outside the repo) before bootstrapping `com.pure.chief-discord`.
 - Load: `launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.pure.chief-discord.plist` (same for the other two). Unload: `launchctl bootout gui/$(id -u)/com.pure.chief-discord`. Inspect: `launchctl print gui/$(id -u)/com.pure.chief-discord`.
 - Logs: `~/.local/state/tmux-ai/launchd/<job>.log`.
+- Optional auto-sync: `coo/macos/com.pure.auto-sync.plist` (not installed automatically) runs `coo/bin/pure-sync` every 15 minutes to fast-forward a clean `~/pure` from `origin/main`.
 - `sync-agent-rules.sh` moves an existing regular file (for example your own `~/.claude/CLAUDE.md`) to `<file>.bak.<timestamp>` before replacing it with the symlink on both Linux and macOS.
+- If you use bash and source `~/.config/debian/bashrc`, add `export DISABLE_AUTO_TMUX=1` to skip auto-attaching to `assistant` on new terminal tabs.
 
 ### Windows 11 terminal bootstrap
 

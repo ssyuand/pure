@@ -56,8 +56,8 @@ if ((BASH_VERSINFO[0] >= 4)); then
     shopt -s autocd
 fi
 
-alias rm='trash-put'
 alias py='python3'
+command -v trash-put >/dev/null 2>&1 && alias rm='trash-put'
 alias ta='tmux attach'
 if command -v eza >/dev/null 2>&1; then
     alias ll='eza -al --color=always --group-directories-first'
@@ -65,11 +65,14 @@ if command -v eza >/dev/null 2>&1; then
 elif command -v exa >/dev/null 2>&1; then
     alias ll='exa -al --color=always --group-directories-first'
     alias ls='exa -a -s modified --reverse --color=always --group-directories-first'
-else
+elif ls --color=auto / >/dev/null 2>&1; then
     alias ll='ls -al --color=auto'
     alias ls='ls -a -t -h --color=auto'
+else
+    alias ll='ls -alG'
+    alias ls='ls -a -t -h -G'
 fi
-alias ip='ip --color=auto'
+[[ "$(uname -s)" == "Linux" ]] && command -v ip >/dev/null 2>&1 && alias ip='ip --color=auto'
 
 # =============================================================================
 # Zoxide

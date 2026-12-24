@@ -224,7 +224,14 @@ def collect_chief() -> dict[str, Any]:
 
 
 def collect_discord() -> dict[str, Any]:
-    rc_svc, out_svc, _ = run_cmd(["systemctl", "--user", "is-active", "chief-discord.service"], timeout=3)
+    if sys.platform == "darwin":
+        rc_svc, out_svc, _ = run_cmd(["launchctl", "print", f"gui/{os.getuid()}/com.pure.chief-discord"], timeout=3)
+        is_active = rc_svc == 0 and bool(re.search(r"\bstate = running\b", out_svc))
+        svc_label = "active" if is_active else "inactive"
+    else:
+        rc_svc, out_svc, _ = run_cmd(["systemctl", "--user", "is-active", "chief-discord.service"], timeout=3)
+        is_active = rc_svc == 0 and out_svc.strip() == "active"
+        svc_label = out_svc.strip() or f"rc={rc_svc}"
     tool = resolve_tool("chief-discord.py", prefer_debian=True)
     health: dict[str, Any] = {}
     if tool:
@@ -236,8 +243,8 @@ def collect_discord() -> dict[str, Any]:
             health = {"ok": False, "status": "ERROR"}
     inbox = health.get("inbox") if isinstance(health.get("inbox"), dict) else {}
     return {
-        "service": out_svc.strip() or f"rc={rc_svc}",
-        "active": rc_svc == 0 and out_svc.strip() == "active",
+        "service": svc_label,
+        "active": is_active,
         "ok": bool(health.get("ok")),
         "state": health.get("state") or "UNKNOWN",
         "heartbeat_ms": health.get("heartbeat_ms"),
@@ -320,6 +327,26 @@ def collect_models_api(include_quota: bool = False) -> dict[str, Any]:
 
 def read_memory_info() -> dict[str, int]:
     info: dict[str, int] = {}
+    if sys.platform == "darwin":
+        rc_t, out_t, _ = run_cmd(["sysctl", "-n", "hw.memsize"], timeout=2)
+        rc_v, out_v, _ = run_cmd(["vm_stat"], timeout=2)
+        if rc_t == 0 and out_t.strip().isdigit():
+            total = int(out_t.strip())
+            info["MemTotal"] = total
+            if rc_v == 0:
+                ps = 4096
+                used_pages = 0
+                for line in out_v.splitlines():
+                    if "page size of" in line:
+                        m = re.search(r"page size of (\d+)", line)
+                        if m:
+                            ps = int(m.group(1))
+                    elif line.startswith(("Pages active:", "Pages wired down:", "Pages occupied by compressor:")):
+                        m = re.search(r":\s*(\d+)", line)
+                        if m:
+                            used_pages += int(m.group(1))
+                info["MemAvailable"] = max(0, total - used_pages * ps)
+        return info
     try:
         for line in Path("/proc/meminfo").read_text(encoding="utf-8").splitlines():
             parts = line.split()
@@ -709,6 +736,13 @@ def cmd_chief(args: argparse.Namespace) -> int:
         print(json.dumps(data, indent=2))
         return 0
     if action == "logs":
+        if sys.platform == "darwin":
+            print(
+                "macOS uses launchd (no journalctl / chief-core.service). "
+                "See ~/.local/state/tmux-ai/launchd/ for job logs.",
+                file=sys.stderr,
+            )
+            return 1
         rc, out, err = run_cmd(
             ["journalctl", "-u", "chief-core.service", "-n", str(args.tail), "--no-pager"],
             timeout=10,

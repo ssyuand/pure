@@ -21,8 +21,8 @@
   <key>RunAtLoad</key>
   <false/>
   <key>StandardOutPath</key>
-  <string>__HOME__/.local/state/tmux-ai/launchd/com.pure.auto-sync.log</string>
+  <string>__HOME__/.local/state/tmux-ai/launchd/auto-sync.log</string>
   <key>StandardErrorPath</key>
-  <string>__HOME__/.local/state/tmux-ai/launchd/com.pure.auto-sync.log</string>
+  <string>__HOME__/.local/state/tmux-ai/launchd/auto-sync.log</string>
 </dict>
 </plist>

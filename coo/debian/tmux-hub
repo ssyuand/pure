@@ -1954,39 +1954,51 @@ if os.access(chief_portal, os.X_OK):
 else:
     results.append(("Chief", "FAIL", "chief-portal", "missing or not executable"))
 
-sys_chief_unit = "/etc/systemd/system/chief-core.service"
-legacy_user_unit = os.path.join(home, ".config/systemd/user/chief-core.service")
-if os.path.exists(legacy_user_unit):
-    results.append(("Chief", "FAIL", "chief-core.service", "duplicate legacy user unit present"))
-elif not os.path.isfile(sys_chief_unit):
-    results.append(("Chief", "FAIL", "chief-core.service", "PID 1 unit missing"))
-elif shutil.which("systemctl"):
-    rc_en, out_en = run_out(["systemctl", "is-enabled", "chief-core.service"])
-    rc_sh, out_sh = run_out(["systemctl", "show", "chief-core.service", "-p", "OOMScoreAdjust", "-p", "StartLimitIntervalUSec"])
-    oom_ok = "OOMScoreAdjust=-900" in out_sh
-    sl_ok = "StartLimitIntervalUSec=0" in out_sh
-    if rc_en == 0 and out_en.strip() == "enabled" and oom_ok and sl_ok:
-        results.append(("Chief", "PASS", "chief-core.service", "PID 1 enabled · OOM=-900 · no start-limit"))
+is_macos = (sys.platform == "darwin")
+if is_macos:
+    la_dir = os.path.join(home, "Library/LaunchAgents")
+    for label in ("com.pure.chief-discord", "com.pure.tmux-fleet-patrol", "com.pure.chief-proactive"):
+        plist_path = os.path.join(la_dir, label + ".plist")
+        if os.path.isfile(plist_path):
+            results.append(("Launchd", "PASS", label, "plist present"))
+        else:
+            results.append(("Launchd", "WARN", label, "missing (run ./launch.sh --dotfiles)"))
+    results.append(("Chief", "PASS", "chief-core.service", "macOS: N/A (systemd-only)"))
+    results.append(("Chief", "PASS", "chief-watchdog", "macOS: N/A (systemd-only)"))
+else:
+    sys_chief_unit = "/etc/systemd/system/chief-core.service"
+    legacy_user_unit = os.path.join(home, ".config/systemd/user/chief-core.service")
+    if os.path.exists(legacy_user_unit):
+        results.append(("Chief", "FAIL", "chief-core.service", "duplicate legacy user unit present"))
+    elif not os.path.isfile(sys_chief_unit):
+        results.append(("Chief", "FAIL", "chief-core.service", "PID 1 unit missing"))
+    elif shutil.which("systemctl"):
+        rc_en, out_en = run_out(["systemctl", "is-enabled", "chief-core.service"])
+        rc_sh, out_sh = run_out(["systemctl", "show", "chief-core.service", "-p", "OOMScoreAdjust", "-p", "StartLimitIntervalUSec"])
+        oom_ok = "OOMScoreAdjust=-900" in out_sh
+        sl_ok = "StartLimitIntervalUSec=0" in out_sh
+        if rc_en == 0 and out_en.strip() == "enabled" and oom_ok and sl_ok:
+            results.append(("Chief", "PASS", "chief-core.service", "PID 1 enabled · OOM=-900 · no start-limit"))
+        else:
+            bad = []
+            if not (rc_en == 0 and out_en.strip() == "enabled"):
+                bad.append(f"state={out_en.strip() or f'rc={rc_en}'}")
+            if not oom_ok:
+                bad.append("OOM!=-900")
+            if not sl_ok:
+                bad.append("StartLimit!=0")
+            results.append(("Chief", "FAIL", "chief-core.service", ", ".join(bad)))
     else:
-        bad = []
-        if not (rc_en == 0 and out_en.strip() == "enabled"):
-            bad.append(f"state={out_en.strip() or f'rc={rc_en}'}")
-        if not oom_ok:
-            bad.append("OOM!=-900")
-        if not sl_ok:
-            bad.append("StartLimit!=0")
-        results.append(("Chief", "FAIL", "chief-core.service", ", ".join(bad)))
-else:
-    results.append(("Chief", "WARN", "chief-core.service", "unit present (no systemctl)"))
+        results.append(("Chief", "WARN", "chief-core.service", "unit present (no systemctl)"))
 
-wd_bin = "/usr/local/sbin/chief-watchdog"
-wd_svc = "/etc/systemd/system/chief-watchdog.service"
-wd_tmr = "/etc/systemd/system/chief-watchdog.timer"
-if os.access(wd_bin, os.X_OK) and os.path.isfile(wd_svc) and os.path.isfile(wd_tmr):
-    rc_wd, out_wd = run_out(["bash", "-n", wd_bin])
-    results.append(("Chief", "PASS" if rc_wd == 0 else "FAIL", "chief-watchdog", "installed + 60s timer present" if rc_wd == 0 else out_wd[:42]))
-else:
-    results.append(("Chief", "FAIL", "chief-watchdog", "missing /usr/local/sbin/chief-watchdog or timer"))
+    wd_bin = "/usr/local/sbin/chief-watchdog"
+    wd_svc = "/etc/systemd/system/chief-watchdog.service"
+    wd_tmr = "/etc/systemd/system/chief-watchdog.timer"
+    if os.access(wd_bin, os.X_OK) and os.path.isfile(wd_svc) and os.path.isfile(wd_tmr):
+        rc_wd, out_wd = run_out(["bash", "-n", wd_bin])
+        results.append(("Chief", "PASS" if rc_wd == 0 else "FAIL", "chief-watchdog", "installed + 60s timer present" if rc_wd == 0 else out_wd[:42]))
+    else:
+        results.append(("Chief", "FAIL", "chief-watchdog", "missing /usr/local/sbin/chief-watchdog or timer"))
 
 chief_bin = os.path.join(home, ".local/bin/chief")
 results.append((
@@ -2011,7 +2023,9 @@ if os.access(mw_bin, os.X_OK):
 else:
     results.append(("Models", "FAIL", "agy-model-watch", "missing or not executable"))
 
-if os.path.isfile(mw_svc) and os.path.isfile(mw_tmr):
+if is_macos:
+    results.append(("Models", "PASS", "model-watch timer", "macOS: N/A (systemd-only)"))
+elif os.path.isfile(mw_svc) and os.path.isfile(mw_tmr):
     if shutil.which("systemctl"):
         rc_mwt, out_mwt = run_out(["systemctl", "--user", "is-enabled", "agy-model-watch.timer"])
         if rc_mwt == 0 and out_mwt.strip() == "enabled":
@@ -2039,12 +2053,14 @@ else:
 cbak_bin = os.path.join(home, ".local/bin/chief-context-backup")
 cbak_svc = os.path.join(home, ".config/systemd/user/chief-context-backup.service")
 cbak_tmr = os.path.join(home, ".config/systemd/user/chief-context-backup.timer")
-if os.access(cbak_bin, os.X_OK) and os.path.isfile(cbak_svc) and os.path.isfile(cbak_tmr):
+if os.access(cbak_bin, os.X_OK) and (is_macos or (os.path.isfile(cbak_svc) and os.path.isfile(cbak_tmr))):
     try:
         import ast
         with open(cbak_bin, "r", encoding="utf-8") as f:
             ast.parse(f.read(), filename=cbak_bin)
-        if shutil.which("systemctl"):
+        if is_macos:
+            results.append(("Backup", "PASS", "chief-context-backup", "executable + syntax ok (no systemd)"))
+        elif shutil.which("systemctl"):
             rc_cbt, out_cbt = run_out(["systemctl", "--user", "is-enabled", "chief-context-backup.timer"])
             if rc_cbt == 0 and out_cbt.strip() == "enabled":
                 results.append(("Backup", "PASS", "chief-context-backup", "executable + timer enabled"))
@@ -2060,12 +2076,14 @@ else:
 cac_bin = os.path.join(home, ".config/debian/chief-auto-compact")
 cac_svc = os.path.join(home, ".config/systemd/user/chief-auto-compact.service")
 cac_tmr = os.path.join(home, ".config/systemd/user/chief-auto-compact.timer")
-if os.access(cac_bin, os.X_OK) and os.path.isfile(cac_svc) and os.path.isfile(cac_tmr):
+if os.access(cac_bin, os.X_OK) and (is_macos or (os.path.isfile(cac_svc) and os.path.isfile(cac_tmr))):
     try:
         import ast
         with open(cac_bin, "r", encoding="utf-8") as f:
             ast.parse(f.read(), filename=cac_bin)
-        if shutil.which("systemctl"):
+        if is_macos:
+            results.append(("Backup", "PASS", "chief-auto-compact", "executable + syntax ok (no systemd)"))
+        elif shutil.which("systemctl"):
             rc_cact, out_cact = run_out(["systemctl", "--user", "is-enabled", "chief-auto-compact.timer"])
             if rc_cact == 0 and out_cact.strip() == "enabled":
                 results.append(("Backup", "PASS", "chief-auto-compact", "executable + timer enabled"))
