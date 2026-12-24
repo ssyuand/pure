@@ -123,6 +123,16 @@ Readers persist `(inode, offset)` cursors, so restarts resume exactly where they
 ### One rulebook, many harnesses
 `AGENTS.md` is the only copy. Antigravity, Claude Code (`~/.claude/CLAUDE.md`, `~/CLAUDE.md`) and Codex (`~/.codex/AGENTS.md`) resolve to it via symlinks; `--check` fails on any drift or on a duplicate `~/.gemini/GEMINI.md`. Machine-local `*.local.md` overlays (git-ignored) carry personal or business-specific context without ever entering the public repo; a dangling overlay link is also reported as drift.
 
+### Portable engineering playbooks (zero-dependency gates)
+Four tool-agnostic, zero-dependency Markdown playbooks inspired by [`mattpocock/skills`](https://github.com/mattpocock/skills) live under `coo/gemini/plugins/syuan-core/skills/` and plug into any agent harness that can read plain text:
+
+| Playbook | Gate |
+|---|---|
+| [`grill.md`](coo/gemini/plugins/syuan-core/skills/grill.md) | Frontier-first design grilling — ground workspace facts first, walk the decision tree one branch at a time with recommendations, probe invariants/failure modes, and emit a decision ledger. |
+| [`diagnose.md`](coo/gemini/plugins/syuan-core/skills/diagnose.md) | Hard-gated bug diagnosis — require a failing repro command before editing, tag probes `[DEBUG-<tag>]`, prove fixes with positive + negative tests and a mutation sanity check, and grep debug tags to zero. |
+| [`review.md`](coo/gemini/plugins/syuan-core/skills/review.md) | Dual-axis unblended code review — score **Standards** (hygiene, scope, safety, tests) and **Spec** (requirements, invariants, removals, real data) separately with severity labels; never average them. |
+| [`handoff.md`](coo/gemini/plugins/syuan-core/skills/handoff.md) | Anti-staleness handoffs — ISO-8601 point-in-time snapshot timestamps, pointers over pasted blobs, explicit `[UNKNOWN]` markers, and a live re-grounding checklist before acting. |
+
 ---
 
 ## Discord Bridge FSM v2, Snapshots & Model Checker
