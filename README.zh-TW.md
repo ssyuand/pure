@@ -119,6 +119,16 @@ Discord 限流採逐路由（per-route）且易有突發限制（尤其 reaction
 ### 一份規則書，多套 Harness 共用
 `AGENTS.md` 是唯一正本。Antigravity、Claude Code（`~/.claude/CLAUDE.md`、`~/CLAUDE.md`）與 Codex（`~/.codex/AGENTS.md`）皆透過 symlink 指向它；只要有任何飄移或存在重複的 `~/.gemini/GEMINI.md`，`--check` 就會失敗。機器本機的 `*.local.md` 疊加層（已由 git 忽略）用來承載個人或業務專屬脈絡，不會進入公開倉庫；懸空的疊加層連結也會被視為飄移回報。
 
+### 可攜式工程 Playbook（零相依性關卡）
+四份與工具無關、零相依性的 Markdown Playbook，靈感來自 [`mattpocock/skills`](https://github.com/mattpocock/skills)，位於 `coo/gemini/plugins/syuan-core/skills/`，可接入任何能讀取純文字的 Agent Harness：
+
+| Playbook | 關卡 |
+|---|---|
+| [`grill.md`](coo/gemini/plugins/syuan-core/skills/grill.md) | 前緣優先的設計詰問 — 先核對工作區事實，逐分支附建議走過決策樹，追問不變式與失敗模式，並輸出決策台帳。 |
+| [`diagnose.md`](coo/gemini/plugins/syuan-core/skills/diagnose.md) | 硬性關卡的除錯流程 — 動手修改前必須先有失敗的重現指令，探針加上 `[DEBUG-<tag>]` 標記，以正向＋負向測試與突變健全性檢查證明修復，並確認除錯標記 grep 歸零。 |
+| [`review.md`](coo/gemini/plugins/syuan-core/skills/review.md) | 雙軸不混分的程式碼審查 — 將 **Standards**（衛生、範圍、安全性、測試）與 **Spec**（需求、不變式、移除項目、真實資料）分開評分並標示嚴重度；絕不平均混為一談。 |
+| [`handoff.md`](coo/gemini/plugins/syuan-core/skills/handoff.md) | 防過期的任務交接 — 使用 ISO-8601 時間點快照時間戳記、以指標取代大段貼上內容、明確標示 `[UNKNOWN]`，並在動手前執行即時狀態重新對齊檢查清單。 |
+
 ---
 
 ## Discord 橋接層 FSM v2、快照與模型檢查器
