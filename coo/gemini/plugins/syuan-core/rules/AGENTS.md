@@ -49,7 +49,10 @@ These baseline rules apply to **every** agent (Chief and workers) across **every
 - **Positive + Negative Verification**: Every code change, guard, script, or check MUST be verified with real execution proving BOTH:
   1. **Positive**: valid cases pass with exact observed numbers.
   2. **Negative**: intentionally broken/tampered/edge cases are actually rejected by the guard.
+  3. **Mutation Sanity Check**: confirm each negative test's injected fault actually changed state (e.g., `git diff` / nonzero check / hash delta) so a silent no-op can never pass as red.
   Reading code alone is never verification.
+- **Bug-Diagnosis Hard Gate**: For non-trivial bugs, complete Phase 1 before theorizing or editing: name **one exact command already run** that reproduces red. Tag any temporary probe `[DEBUG-<tag>]` and grep to zero hits before commit (playbook: `coo/gemini/plugins/syuan-core/skills/diagnose.md`).
+- **Anti-Staleness Handoffs**: Every handoff carries an ISO-8601 timestamp and point-in-time snapshot warning, favors pointers (paths, SHAs, symbols) over pasted duplication, and requires verifying live `git status`, PIDs, and services before acting (playbook: `coo/gemini/plugins/syuan-core/skills/handoff.md`).
 - **Visual Proof on Every UI/Visual Change**: Whenever modifying any webpage, dashboard, desktop UI, or visual asset, ALWAYS capture and inspect a real rendered screenshot (headless Chromium / real render) and attach the rendered AFTER (or BEFORE/AFTER) screenshot to `#chief` Discord when reporting back.
 - **Surgical Scope & Cleanup**: Modify only files within assigned scope; delete every temp file in `/tmp` or `%TEMP%`; leave repos clean and pushed when commits are requested.
 - **Cross-Language Impact Sweep**: Before deleting or renaming any function, CLI flag, field, or config key, grep across all languages, shell scripts, systemd units, frontend assets, and remote scripts to eliminate silent breakage.
@@ -73,4 +76,5 @@ These baseline rules apply to **every** agent (Chief and workers) across **every
 - **Chief Delegation Standard (Lean Pure XML — Inversion Layout)**:
   - Layout: `<context>` (minimal scoped facts: paths, SHAs, live state) → `<preflight>` (verify before acting) → `<task>` (specify **WHAT + invariants + acceptance criteria**, never micromanage HOW) → `<verification>` (positive + negative evidence required) → `<constraints>` (task-specific boundaries + fallback on block; rely on `syuan-core` instead of repeating global rules).
   - Pass multi-line prompts via `python3 subprocess.run` or `--stdin <<'EOF'`, and **verify within 3 seconds** that the target worker entered `working` state.
-  - Always run independent verification (`verify <target>` + diff/test inspection) before reporting done to the owner.
+  - Always run independent verification (`verify <target>` + diff/test inspection) with a **Dual-Axis Unblended Verdict** before reporting done to the owner: report **Standards** (hygiene, scope, conventions, tests) and **Spec** (requirements, invariants, acceptance criteria) separately — never blend them into one score (playbook: `coo/gemini/plugins/syuan-core/skills/review.md`).
+  - Portable workflow playbooks live in `coo/gemini/plugins/syuan-core/skills/{grill,diagnose,review,handoff}.md`.
