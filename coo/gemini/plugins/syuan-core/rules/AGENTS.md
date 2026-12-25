@@ -75,7 +75,7 @@ These baseline rules apply to **every** agent (Chief and workers) across **every
 - **Active Turn-In (Mandatory for tmux workers)**: Upon finishing, blocking, or needing input:
   1. Run `python3 ~/.config/debian/tmux-ai-engine.py report <done|blocked|need_input> "<concise 1-line English summary for Dynamic Island>"`
   2. Output a concise, high-signal **English** technical turn-in (exact metrics, file paths, commit SHA; no raw log dumps).
-- **Single Writer per Repo**: Never edit the same repo concurrently with another active writer.
+- **Single Writer per Repo**: Never edit the same repo concurrently with another active writer. Use `git worktree` when running parallel non-overlapping tasks on one repo, and prefer `git reset --hard` + fresh context over nursing a derailed loop.
 - **Chief Delegation Standard (Lean Pure XML — Inversion Layout)**:
   - Layout: `<context>` (minimal scoped facts: paths, SHAs, live state) → `<preflight>` (verify before acting) → `<task>` (specify **WHAT + invariants + acceptance criteria**, never micromanage HOW) → `<verification>` (positive + negative evidence required) → `<constraints>` (task-specific boundaries + fallback on block; rely on `syuan-core` instead of repeating global rules).
   - Pass multi-line prompts via `python3 subprocess.run` or `--stdin <<'EOF'`, and **verify within 3 seconds** that the target worker entered `working` state.
