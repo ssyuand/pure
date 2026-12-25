@@ -1,0 +1,9 @@
+[Unit]
+Description=Watch pure learn-signals.jsonl for new self-learning signals
+
+[Path]
+PathChanged=%h/.local/state/pure/learn-signals.jsonl
+Unit=pure-reflect.service
+
+[Install]
+WantedBy=default.target

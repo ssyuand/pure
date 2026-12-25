@@ -1,0 +1,9 @@
+[Unit]
+Description=Pure async event-driven self-learning processor (pure-reflect)
+StartLimitIntervalSec=60s
+StartLimitBurst=10
+
+[Service]
+Type=oneshot
+TimeoutStartSec=30s
+ExecStart=/usr/bin/python3 %h/pure/coo/debian/pure-reflect.py process
