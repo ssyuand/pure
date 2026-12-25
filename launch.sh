@@ -191,6 +191,19 @@ install_dotfiles_and_tmux() {
     AGENT_RULES_MASTER="$PURE_DIR/coo/gemini/plugins/syuan-core/rules/AGENTS.md" "$HOME/.config/debian/sync-agent-rules.sh" \
       || echo "[pure] 警告：規則檢查未通過（見上方 [FAIL]），其餘安裝繼續進行。" >&2
   fi
+  local rules_dir="$HOME/.gemini/config/plugins/syuan-core/rules"
+  local has_local_overlay=0 overlay_f
+  if [ -d "$rules_dir" ]; then
+    for overlay_f in "$rules_dir/"*.local.md; do
+      if [ -f "$overlay_f" ]; then
+        has_local_overlay=1
+        break
+      fi
+    done
+  fi
+  if [ "$has_local_overlay" -eq 0 ] && [ -f "$PURE_DIR/coo/gemini/plugins/syuan-core/rules/VOICE.local.md.example" ]; then
+    echo "[pure] 提示：尚未設定個人語氣／脈絡檔（*.local.md）；可複製 $PURE_DIR/coo/gemini/plugins/syuan-core/rules/VOICE.local.md.example 到 $rules_dir/VOICE.local.md 自訂回覆風格、結構與語言。"
+  fi
   mkdir -p -m 700 "$HOME/.local/state/assistant" "$HOME/.local/state/tmux-ai"
 
   if [ "$IS_MACOS" -eq 0 ] && command -v loginctl >/dev/null 2>&1 && command -v systemctl >/dev/null 2>&1; then

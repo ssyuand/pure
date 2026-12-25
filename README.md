@@ -299,6 +299,8 @@ python3 ~/.config/debian/chief-discord.py --selftest
 
 Secrets (Discord bot token, TTS keys) are installed via `chief-discord.py install-token --stdin` / `install-gemini-key --stdin` into `0600` files outside the repo. Machine-specific hosts for `fleet --remote` live in `~/.config/pure/fleet-hosts.tsv` (never committed). `./launch.sh --pack-memory` creates a `0600` backup of local agent memory and host config for machine migration.
 
+**Customize reply tone & structure**: copy [`coo/gemini/plugins/syuan-core/rules/VOICE.local.md.example`](coo/gemini/plugins/syuan-core/rules/VOICE.local.md.example) to `~/.gemini/config/plugins/syuan-core/rules/VOICE.local.md` (git-ignored) and edit language, structure, domain context, and guardrails.
+
 Workbench keys: `Alt+s` live project / window hub · `Alt+a` floating Chief popup · `Alt+1..9` jump to window.
 
 ### macOS

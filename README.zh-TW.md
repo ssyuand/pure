@@ -295,6 +295,8 @@ python3 ~/.config/debian/chief-discord.py --selftest
 
 機密（Discord bot token、TTS 金鑰）透過 `chief-discord.py install-token --stdin` / `install-gemini-key --stdin` 寫入倉庫外的 `0600` 檔案。`fleet --remote` 使用的機器專屬主機清單放在 `~/.config/pure/fleet-hosts.tsv`（永不進 git）。執行 `./launch.sh --pack-memory` 可建立本機 Agent 記憶與主機設定的 `0600` 備份，方便換機遷移。
 
+**自訂回覆語氣與結構**：複製 [`coo/gemini/plugins/syuan-core/rules/VOICE.local.md.example`](coo/gemini/plugins/syuan-core/rules/VOICE.local.md.example) 到 `~/.gemini/config/plugins/syuan-core/rules/VOICE.local.md`（git 已忽略），即可調整語言、回覆結構、領域脈絡與禁忌清單。
+
 工作台快捷鍵：`Alt+s` 即時專案／視窗總覽 · `Alt+a` 浮動 Chief 視窗 · `Alt+1..9` 切換至指定視窗。
 
 ### macOS
