@@ -9,8 +9,9 @@ Zero-dependency stdlib tool that reuses `pure_lib.py` primitives:
                  edit snapshots, and routes higher-impact proposals (e.g. agents_md) to
                  learn-proposals.jsonl + a low-priority LEARN_PROPOSAL event in
                  chief-events.jsonl (never auto-editing AGENTS.md)
-  - `rollback` : revert a recorded INSIGHTS.local.md edit by evidence_ref or fingerprint
-                 (fails closed if the target file drifted, unless --force is passed)
+  - `rollback` : revert a recorded INSIGHTS.local.md edit by evidence_ref, fingerprint,
+                 or prune:<id> (fails closed if the target file drifted)
+  - `prune`    : deterministic, archive-backed INSIGHTS.local.md pruning (default --dry-run)
   - `rank`     : zero-LLM content-addressed digest + CJK-bigram/Latin IDF ranking
   - `status`   : concise JSON snapshot of queue, cursor, insights, digest, and proposals
   - `--selftest`: hermetic positive + negative + mutation-sanity verification
@@ -39,9 +40,11 @@ DEFAULT_STATE_DIR = Path.home() / ".local" / "state" / "pure"
 DEFAULT_SIGNALS_PATH = DEFAULT_STATE_DIR / "learn-signals.jsonl"
 DEFAULT_CURSOR_PATH = DEFAULT_STATE_DIR / "learn-signals.cursor"
 DEFAULT_PROPOSALS_PATH = DEFAULT_STATE_DIR / "learn-proposals.jsonl"
+DEFAULT_ARCHIVE_PATH = DEFAULT_STATE_DIR / "insights-archive.jsonl"
 DEFAULT_INSIGHTS_PATH = (
     Path.home() / ".gemini" / "config" / "plugins" / "syuan-core" / "rules" / "INSIGHTS.local.md"
 )
+DEFAULT_AGENTS_PATH = DEFAULT_INSIGHTS_PATH.parent / "AGENTS.md"
 DEFAULT_CHIEF_EVENTS_PATH = Path.home() / ".local" / "state" / "tmux-ai" / "chief-events.jsonl"
 
 ALLOWED_KINDS = ("owner_correction", "incident_mishandling", "rule_delta", "repeat_failure")
@@ -63,6 +66,10 @@ SELF_SOURCE = "pure-reflect"
 DEDUP_WINDOW_S = 86400
 IN_FLIGHT_STALE_S = 300.0
 DEFAULT_INSIGHTS_CAP = 40
+DEFAULT_WARN_RATIO = 0.85
+DEFAULT_TARGET_RATIO = 0.75
+DEFAULT_MIN_AGE_DAYS = 14
+DEFAULT_MAX_PRUNE = 10
 DEFAULT_RANK_TOP = 5
 MAX_EVIDENCE_REF_LEN = 160
 MAX_SUMMARY_LEN = 300
@@ -82,6 +89,10 @@ _FENCE_OPEN_RE = re.compile(r"^(`{3,}|~{3,})")
 _BULLET_RE = re.compile(r"^\s*[-*]\s+\S")
 _BULLET_PREFIX_RE = re.compile(r"^\s*[-*]\s+")
 _DATE_HEADING_RE = re.compile(r"^##\s+(\d{4}-\d{2}-\d{2})\s*$")
+_SECTION_HEADING_RE = re.compile(r"^##\s+(.+?)\s*$")
+_BULLET_META_RE = re.compile(r"\s*\(ref:\s*`([^`]*)`\s*,\s*([A-Za-z0-9_]+)\s*\)\s*")
+_PIN_TAG_RE = re.compile(r"\[pin\]", re.IGNORECASE)
+_GRADUATED_TAG_RE = re.compile(r"\[graduated:\s*([^\]]+)\]", re.IGNORECASE)
 _TIMESTAMP_RE = re.compile(
     r"\b\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)?\b"
     r"|\b\d{2}:\d{2}:\d{2}\b"
@@ -212,11 +223,12 @@ def _save_cursor(cursor_path: Path, cursor: dict[str, Any]) -> None:
 
 
 def extract_insights_bullets(text: str) -> list[dict[str, Any]]:
-    """Extract markdown bullets outside fenced code blocks along with line and heading date."""
+    """Extract markdown bullets outside fenced code blocks with line, section, and heading date."""
     bullets: list[dict[str, Any]] = []
     fence_char = ""
     fence_len = 0
     current_date = ""
+    current_section = ""
     for line_no, line in enumerate(text.splitlines(), start=1):
         stripped = line.lstrip()
         if fence_char:
@@ -233,12 +245,19 @@ def extract_insights_bullets(text: str) -> list[dict[str, Any]]:
         m_date = _DATE_HEADING_RE.match(line.strip())
         if m_date:
             current_date = m_date.group(1)
+            current_section = current_date
+            continue
+        m_sec = _SECTION_HEADING_RE.match(line.strip())
+        if m_sec:
+            current_date = ""
+            current_section = m_sec.group(1).strip()
             continue
         if _BULLET_RE.match(line):
             bullets.append(
                 {
                     "index": len(bullets),
                     "line": line_no,
+                    "section": current_section,
                     "date": current_date,
                     "text": line.strip(),
                 }
@@ -424,17 +443,552 @@ def _load_jsonl_records(path: Path) -> list[dict[str, Any]]:
     return records
 
 
+def _parse_bullet_meta(bullet_text: str) -> dict[str, Any]:
+    """Extract optional (ref: `...`, kind), [pin], and [graduated: <ref>] metadata."""
+    m_meta = _BULLET_META_RE.search(bullet_text)
+    ref = m_meta.group(1).strip() if m_meta else ""
+    kind = m_meta.group(2).strip() if m_meta else ""
+    pinned = bool(_PIN_TAG_RE.search(bullet_text))
+    m_grad = _GRADUATED_TAG_RE.search(bullet_text)
+    graduated_ref = m_grad.group(1).strip() if m_grad else ""
+    return {
+        "ref": ref,
+        "kind": kind,
+        "pinned": pinned,
+        "graduated_ref": graduated_ref,
+    }
+
+
+def _core_bullet_text(bullet_text: str) -> str:
+    """Strip markdown bullet marker, timestamps, ref/kind footer, and tags before tokenizing."""
+    body = _BULLET_PREFIX_RE.sub("", bullet_text.strip())
+    body = _BULLET_META_RE.sub(" ", body)
+    body = _PIN_TAG_RE.sub(" ", body)
+    body = _GRADUATED_TAG_RE.sub(" ", body)
+    body = _TIMESTAMP_RE.sub(" ", body)
+    return _WS_RE.sub(" ", body).strip()
+
+
+def _validate_guard_ref(guard_ref: str) -> tuple[bool, str, str]:
+    """Validate --guard-ref <path[#symbol]>; fails closed if empty or local file missing."""
+    raw = str(guard_ref or "").strip()
+    if not raw:
+        return False, "guard_ref_empty", ""
+    path_part, _sep, _sym = raw.partition("#")
+    clean_path = path_part.strip()
+    if not clean_path:
+        return False, "guard_ref_empty", ""
+    candidate = Path(clean_path).expanduser()
+    if not candidate.is_file():
+        return False, "guard_ref_missing", str(candidate)
+    return True, "", raw
+
+
+def _strip_orphan_date_headings(lines: list[str]) -> str:
+    """Drop empty ## YYYY-MM-DD headings left behind after removing bullets (outside fences)."""
+    fence_char = ""
+    fence_len = 0
+    is_date_heading: dict[int, bool] = {}
+    is_any_heading: set[int] = set()
+    for i, line in enumerate(lines):
+        stripped = line.lstrip()
+        if fence_char:
+            m_close = _FENCE_OPEN_RE.match(stripped)
+            if m_close and m_close.group(1)[0] == fence_char and len(m_close.group(1)) >= fence_len:
+                fence_char = ""
+                fence_len = 0
+            continue
+        m_open = _FENCE_OPEN_RE.match(stripped)
+        if m_open:
+            fence_char = m_open.group(1)[0]
+            fence_len = len(m_open.group(1))
+            continue
+        s = line.strip()
+        if _DATE_HEADING_RE.match(s):
+            is_date_heading[i] = True
+            is_any_heading.add(i)
+        elif _SECTION_HEADING_RE.match(s):
+            is_any_heading.add(i)
+
+    drop: set[int] = set()
+    for i in sorted(is_date_heading):
+        has_content = False
+        for j in range(i + 1, len(lines)):
+            if j in is_any_heading:
+                break
+            if lines[j].strip():
+                has_content = True
+                break
+        if not has_content:
+            drop.add(i)
+
+    kept: list[str] = []
+    for i, line in enumerate(lines):
+        if i in drop:
+            continue
+        if not line.strip() and kept and not kept[-1].strip():
+            continue
+        kept.append(line)
+    while kept and not kept[-1].strip():
+        kept.pop()
+    return ("\n".join(kept) + "\n") if kept else ""
+
+
+def _bullet_keep_key(item: dict[str, Any]) -> tuple[int, int, str, int, int, int]:
+    """Higher tuple wins when deduplicating insights: pinned, owner_correction, newer, more specific."""
+    return (
+        1 if item["pinned"] else 0,
+        1 if item["kind"] == "owner_correction" else 0,
+        item["date"],
+        len(item["tokens"]),
+        len(item["core"]),
+        item["index"],
+    )
+
+
+def _plan_prune(
+    *,
+    insights_text: str,
+    agents_text: str,
+    cap: int = DEFAULT_INSIGHTS_CAP,
+    warn_ratio: float = DEFAULT_WARN_RATIO,
+    target_ratio: float = DEFAULT_TARGET_RATIO,
+    min_age_days: int = DEFAULT_MIN_AGE_DAYS,
+    max_prune: int = DEFAULT_MAX_PRUNE,
+    graduate_id: str = "",
+    guard_ref: str = "",
+    today_str: str | None = None,
+) -> dict[str, Any]:
+    """Compute deterministic prune candidates in strict priority order without mutating disk."""
+    clean_grad = str(graduate_id or "").strip()
+    clean_guard = str(guard_ref or "").strip()
+    if clean_grad or clean_guard:
+        if not clean_grad:
+            return {"ok": False, "error": "graduate_id_empty"}
+        ok_ref, err_ref, resolved_guard = _validate_guard_ref(clean_guard)
+        if not ok_ref:
+            return {"ok": False, "error": err_ref, "guard_ref": clean_guard}
+        clean_guard = resolved_guard
+
+    today_date = dt.date.fromisoformat(today_str or today_iso())
+    raw_bullets = extract_insights_bullets(insights_text)
+    entries: list[dict[str, Any]] = []
+    for b in raw_bullets:
+        meta = _parse_bullet_meta(b["text"])
+        core = _core_bullet_text(b["text"])
+        entries.append(
+            {
+                **b,
+                **meta,
+                "core": core,
+                "tokens": _tokenize_cjk_latin(core),
+            }
+        )
+
+    agent_entries: list[dict[str, Any]] = []
+    for ab in extract_insights_bullets(agents_text):
+        ac = _core_bullet_text(ab["text"])
+        agent_entries.append({"line": ab["line"], "text": ab["text"], "tokens": _tokenize_cjk_latin(ac)})
+
+    pruned_indices: set[int] = set()
+    candidates: list[dict[str, Any]] = []
+
+    def _mark(entry: dict[str, Any], reason: str, **extra: Any) -> None:
+        pruned_indices.add(entry["index"])
+        rec: dict[str, Any] = {
+            "index": entry["index"],
+            "line": entry["line"],
+            "section": entry["section"],
+            "date": entry["date"],
+            "ref": entry["ref"],
+            "kind": entry["kind"],
+            "reason": reason,
+            "text": entry["text"],
+        }
+        rec.update(extra)
+        candidates.append(rec)
+
+    # Priority 1: dup_agents (containment >= 0.55 or Jaccard >= 0.40, >= 4 tokens)
+    for e in entries:
+        toks = e["tokens"]
+        if len(toks) < 4:
+            continue
+        best: tuple[float, float, int] | None = None
+        for ae in agent_entries:
+            atoks = ae["tokens"]
+            if len(atoks) < 4:
+                continue
+            inter = len(toks & atoks)
+            if inter == 0:
+                continue
+            union = len(toks | atoks)
+            cont = inter / len(toks)
+            jacc = inter / union if union else 0.0
+            if cont >= 0.55 or jacc >= 0.40:
+                score = (max(cont, jacc), cont, ae["line"])
+                if best is None or score > best:
+                    best = score
+        if best is not None:
+            inter_line = best[2]
+            ae_match = next(x for x in agent_entries if x["line"] == inter_line)
+            inter = len(toks & ae_match["tokens"])
+            cont = inter / len(toks)
+            jacc = inter / len(toks | ae_match["tokens"])
+            _mark(
+                e,
+                "dup_agents",
+                containment=round(cont, 4),
+                jaccard=round(jacc, 4),
+                agents_line=ae_match["line"],
+            )
+
+    # Priority 2: dup_insight (Jaccard >= 0.50 or containment >= 0.65, >= 4 tokens)
+    for i in range(len(entries)):
+        ei = entries[i]
+        if ei["index"] in pruned_indices or len(ei["tokens"]) < 4:
+            continue
+        for j in range(i + 1, len(entries)):
+            ej = entries[j]
+            if ej["index"] in pruned_indices or len(ej["tokens"]) < 4:
+                continue
+            inter = len(ei["tokens"] & ej["tokens"])
+            if inter == 0:
+                continue
+            jacc = inter / len(ei["tokens"] | ej["tokens"])
+            cont = inter / min(len(ei["tokens"]), len(ej["tokens"]))
+            if jacc >= 0.50 or cont >= 0.65:
+                if _bullet_keep_key(ei) >= _bullet_keep_key(ej):
+                    keeper, loser = ei, ej
+                else:
+                    keeper, loser = ej, ei
+                _mark(
+                    loser,
+                    "dup_insight",
+                    jaccard=round(jacc, 4),
+                    containment=round(cont, 4),
+                    kept_line=keeper["line"],
+                    kept_ref=keeper["ref"],
+                )
+                if loser is ei:
+                    break
+
+    # Priority 3: graduated (explicit --graduate ID --guard-ref PATH, or [graduated: <ref>])
+    grad_matched = False
+    for e in entries:
+        if e["index"] in pruned_indices:
+            continue
+        if clean_grad and (
+            (e["ref"] and e["ref"] == clean_grad)
+            or f"`{clean_grad}`" in e["text"]
+            or clean_grad in e["text"]
+        ):
+            grad_matched = True
+            _mark(e, "graduated", guard_ref=clean_guard, graduated_by="flag")
+        elif e["graduated_ref"]:
+            _mark(e, "graduated", guard_ref=e["graduated_ref"], graduated_by="tag")
+
+    if clean_grad and not grad_matched:
+        # Check whether it was already matched in priority 1 or 2.
+        already = any(
+            (e["ref"] and e["ref"] == clean_grad)
+            or f"`{clean_grad}`" in e["text"]
+            or clean_grad in e["text"]
+            for e in entries
+            if e["index"] in pruned_indices
+        )
+        if not already:
+            return {"ok": False, "error": "graduate_id_not_found", "graduate_id": clean_grad}
+
+    # Priority 4: cap_evict (only at bullets >= ceil(cap * warn_ratio), stop at floor(cap * target_ratio))
+    total_bullets = len(entries)
+    warn_threshold = math.ceil(cap * warn_ratio) if cap > 0 else 0
+    target_bullets = math.floor(cap * target_ratio) if cap > 0 else 0
+    protected_skipped = 0
+    if total_bullets >= warn_threshold and (total_bullets - len(pruned_indices)) > target_bullets:
+        eligible: list[tuple[dt.date, int, dict[str, Any]]] = []
+        for e in entries:
+            if e["index"] in pruned_indices:
+                continue
+            if e["pinned"] or not e["date"] or e["kind"] == "owner_correction":
+                protected_skipped += 1
+                continue
+            try:
+                b_date = dt.date.fromisoformat(e["date"])
+            except ValueError:
+                protected_skipped += 1
+                continue
+            age_days = (today_date - b_date).days
+            if age_days < min_age_days:
+                protected_skipped += 1
+                continue
+            eligible.append((b_date, e["line"], e))
+        eligible.sort(key=lambda item: (item[0], item[1]))
+        for b_date, _line, e in eligible:
+            if (total_bullets - len(pruned_indices)) <= target_bullets:
+                break
+            _mark(e, "cap_evict", age_days=(today_date - b_date).days)
+
+    cap_pct = round((total_bullets / cap) * 100.0, 1) if cap > 0 else 0.0
+    prune_recommended = total_bullets >= warn_threshold if cap > 0 else False
+    return {
+        "ok": True,
+        "total_bullets": total_bullets,
+        "cap": cap,
+        "warn_ratio": warn_ratio,
+        "target_ratio": target_ratio,
+        "warn_threshold": warn_threshold,
+        "target_bullets": target_bullets,
+        "min_age_days": min_age_days,
+        "max_prune": max_prune,
+        "cap_pct": cap_pct,
+        "prune_recommended": prune_recommended,
+        "prune_count": len(candidates),
+        "remaining_bullets": total_bullets - len(candidates),
+        "would_exceed_max_prune": len(candidates) > max_prune,
+        "protected_skipped": protected_skipped,
+        "candidates": candidates,
+    }
+
+
+def _prune_insights(
+    *,
+    insights_path: Path,
+    agents_path: Path = DEFAULT_AGENTS_PATH,
+    archive_path: Path = DEFAULT_ARCHIVE_PATH,
+    apply: bool = False,
+    cap: int = DEFAULT_INSIGHTS_CAP,
+    warn_ratio: float = DEFAULT_WARN_RATIO,
+    target_ratio: float = DEFAULT_TARGET_RATIO,
+    min_age_days: int = DEFAULT_MIN_AGE_DAYS,
+    max_prune: int = DEFAULT_MAX_PRUNE,
+    graduate_id: str = "",
+    guard_ref: str = "",
+    now: float | None = None,
+) -> dict[str, Any]:
+    """Preview or apply deterministic pruning with archive-first 0600 backup and flock."""
+    ts = time.time() if now is None else now
+    day_str = today_iso(ts)
+    real_insights = Path(os.path.realpath(str(insights_path)))
+    real_agents = Path(os.path.realpath(str(agents_path)))
+    real_archive = Path(os.path.realpath(str(archive_path)))
+
+    if not apply:
+        insights_text = real_insights.read_text(encoding="utf-8", errors="replace") if real_insights.is_file() else ""
+        agents_text = real_agents.read_text(encoding="utf-8", errors="replace") if real_agents.is_file() else ""
+        plan = _plan_prune(
+            insights_text=insights_text,
+            agents_text=agents_text,
+            cap=cap,
+            warn_ratio=warn_ratio,
+            target_ratio=target_ratio,
+            min_age_days=min_age_days,
+            max_prune=max_prune,
+            graduate_id=graduate_id,
+            guard_ref=guard_ref,
+            today_str=day_str,
+        )
+        if not plan.get("ok"):
+            return plan
+        plan.update(
+            {
+                "mode": "dry_run",
+                "applied": False,
+                "insights_path": str(real_insights),
+                "agents_path": str(real_agents),
+                "archive_path": str(real_archive),
+            }
+        )
+        return plan
+
+    lock_path = _resolve_lock_path(real_insights)
+    with flock_guard(lock_path, blocking=True):
+        before_bytes = real_insights.read_bytes() if real_insights.is_file() else b""
+        before_text = before_bytes.decode("utf-8", errors="replace")
+        agents_text = real_agents.read_text(encoding="utf-8", errors="replace") if real_agents.is_file() else ""
+        plan = _plan_prune(
+            insights_text=before_text,
+            agents_text=agents_text,
+            cap=cap,
+            warn_ratio=warn_ratio,
+            target_ratio=target_ratio,
+            min_age_days=min_age_days,
+            max_prune=max_prune,
+            graduate_id=graduate_id,
+            guard_ref=guard_ref,
+            today_str=day_str,
+        )
+        if not plan.get("ok"):
+            return plan
+
+        candidates = plan["candidates"]
+        if not candidates:
+            plan.update(
+                {
+                    "mode": "apply",
+                    "applied": False,
+                    "insights_path": str(real_insights),
+                    "agents_path": str(real_agents),
+                    "archive_path": str(real_archive),
+                }
+            )
+            return plan
+
+        if len(candidates) > max_prune:
+            return {
+                "ok": False,
+                "error": "exceeds_max_prune",
+                "mode": "apply",
+                "applied": False,
+                "prune_count": len(candidates),
+                "max_prune": max_prune,
+                "insights_path": str(real_insights),
+                "candidates": candidates,
+            }
+
+        drop_lines = {int(c["line"]) - 1 for c in candidates}
+        kept_lines = [line for idx, line in enumerate(before_text.splitlines()) if idx not in drop_lines]
+        after_text = _strip_orphan_date_headings(kept_lines)
+        after_bytes = after_text.encode("utf-8")
+        before_sha = _sha256_bytes(before_bytes)
+        after_sha = _sha256_bytes(after_bytes)
+        prune_id = f"prune:{after_sha[:12]}"
+
+        archive_record: dict[str, Any] = {
+            "prune_id": prune_id,
+            "ts": utc_now_iso(ts),
+            "epoch": int(ts),
+            "insights_path": str(real_insights),
+            "before_sha256": before_sha,
+            "after_sha256": after_sha,
+            "before_count": plan["total_bullets"],
+            "after_count": count_insights_bullets(after_text),
+            "before": before_text,
+            "items": candidates,
+        }
+        # Persist 0600 archive record BEFORE mutating INSIGHTS.local.md.
+        _append_jsonl_0600(real_archive, archive_record)
+        atomic_write_0600(real_insights, after_bytes, mode=0o600)
+
+    plan.update(
+        {
+            "mode": "apply",
+            "applied": True,
+            "prune_id": prune_id,
+            "before_sha256": before_sha,
+            "after_sha256": after_sha,
+            "remaining_bullets": count_insights_bullets(after_text),
+            "insights_path": str(real_insights),
+            "agents_path": str(real_agents),
+            "archive_path": str(real_archive),
+        }
+    )
+    return plan
+
+
+def _rollback_prune(
+    *,
+    prune_id: str,
+    insights_path: Path,
+    archive_path: Path = DEFAULT_ARCHIVE_PATH,
+    now: float | None = None,
+) -> dict[str, Any]:
+    """Restore exact pre-prune INSIGHTS bytes from insights-archive.jsonl (fail closed on drift)."""
+    clean_id = str(prune_id or "").strip()
+    ts = time.time() if now is None else now
+    records = _load_jsonl_records(archive_path)
+    matched: dict[str, Any] | None = None
+    for rec in reversed(records):
+        if rec.get("status") == "rolled_back":
+            continue
+        if rec.get("prune_id") == clean_id:
+            matched = rec
+            break
+    if matched is None:
+        return {"ok": False, "error": "prune_batch_not_found", "id": clean_id}
+
+    after_sha = str(matched.get("after_sha256") or "")
+    before_sha = str(matched.get("before_sha256") or "")
+    before_snapshot = matched.get("before")
+    if not after_sha or not before_sha or not isinstance(before_snapshot, str):
+        return {"ok": False, "error": "missing_snapshot", "id": clean_id}
+
+    for rec in reversed(records):
+        if (
+            rec.get("status") == "rolled_back"
+            and rec.get("prune_id") == clean_id
+            and rec.get("after_sha256") == after_sha
+        ):
+            return {"ok": False, "error": "already_rolled_back", "id": clean_id}
+
+    real_insights = Path(os.path.realpath(str(insights_path)))
+    lock_path = _resolve_lock_path(real_insights)
+    with flock_guard(lock_path, blocking=True):
+        if not real_insights.is_file():
+            return {"ok": False, "error": "target_missing", "id": clean_id, "insights_path": str(real_insights)}
+        current_bytes = real_insights.read_bytes()
+        current_sha = _sha256_bytes(current_bytes)
+        if current_sha != after_sha:
+            return {
+                "ok": False,
+                "error": "target_drifted",
+                "id": clean_id,
+                "expected_after_sha256": after_sha,
+                "actual_sha256": current_sha,
+            }
+        restored_bytes = before_snapshot.encode("utf-8")
+        restored_sha = _sha256_bytes(restored_bytes)
+        if restored_sha != before_sha:
+            return {
+                "ok": False,
+                "error": "before_hash_mismatch",
+                "id": clean_id,
+                "expected_before_sha256": before_sha,
+                "actual_before_sha256": restored_sha,
+            }
+        atomic_write_0600(real_insights, restored_bytes, mode=0o600)
+
+    audit_record: dict[str, Any] = {
+        "ts": utc_now_iso(ts),
+        "epoch": int(ts),
+        "status": "rolled_back",
+        "prune_id": clean_id,
+        "insights_path": str(real_insights),
+        "before_sha256": before_sha,
+        "after_sha256": after_sha,
+        "restored_sha256": restored_sha,
+    }
+    _append_jsonl_0600(archive_path, audit_record)
+    return {
+        "ok": True,
+        "status": "rolled_back",
+        "id": clean_id,
+        "prune_id": clean_id,
+        "insights_path": str(real_insights),
+        "before_sha256": before_sha,
+        "after_sha256": after_sha,
+        "restored_sha256": restored_sha,
+    }
+
+
 def _rollback_proposal(
     *,
     target_id: str,
     insights_path: Path,
     proposals_path: Path,
+    archive_path: Path = DEFAULT_ARCHIVE_PATH,
     force: bool = False,
     now: float | None = None,
 ) -> dict[str, Any]:
     clean_id = str(target_id or "").strip()
     if not clean_id:
         return {"ok": False, "error": "empty_id"}
+    if clean_id.startswith("prune:"):
+        return _rollback_prune(
+            prune_id=clean_id,
+            insights_path=insights_path,
+            archive_path=archive_path,
+            now=now,
+        )
 
     ts = time.time() if now is None else now
     records = _load_jsonl_records(proposals_path)
@@ -1001,6 +1555,7 @@ def _get_status(
     insights_path: Path,
     proposals_path: Path,
     insights_cap: int = DEFAULT_INSIGHTS_CAP,
+    warn_ratio: float = DEFAULT_WARN_RATIO,
 ) -> dict[str, Any]:
     sig_exists = signals_path.is_file()
     sig_bytes = signals_path.stat().st_size if sig_exists else 0
@@ -1010,6 +1565,8 @@ def _get_status(
     real_insights = Path(os.path.realpath(str(insights_path)))
     insights_text = real_insights.read_text(encoding="utf-8", errors="replace") if real_insights.is_file() else ""
     insights_bullets = count_insights_bullets(insights_text)
+    cap_pct = round((insights_bullets / insights_cap) * 100.0, 1) if insights_cap > 0 else 0.0
+    prune_recommended = insights_bullets >= math.ceil(insights_cap * warn_ratio) if insights_cap > 0 else False
     digest = compute_insights_digest(insights_text)
     return {
         "signals_path": str(signals_path),
@@ -1025,6 +1582,8 @@ def _get_status(
         "insights_path": str(insights_path),
         "insights_bullets": insights_bullets,
         "insights_cap": insights_cap,
+        "cap_pct": cap_pct,
+        "prune_recommended": prune_recommended,
         "digest": digest,
         "digest_fingerprint": digest[:16],
         "proposals_path": str(proposals_path),
@@ -1380,6 +1939,8 @@ def _run_selftest() -> int:
         assert st["unread_bytes"] == 0
         assert st["insights_bullets"] == DEFAULT_INSIGHTS_CAP
         assert st["insights_cap"] == DEFAULT_INSIGHTS_CAP
+        assert st["cap_pct"] == 100.0
+        assert st["prune_recommended"] is True
         assert st["proposals_count"] > 0
         assert st["cursor_epoch"] > 0
         assert st["in_flight"] is False
@@ -1721,6 +2282,241 @@ def _run_selftest() -> int:
         assert r_short["results"] == [], r_short
         passed += 1
 
+        # 19. V2.1 Positive: extract_insights_bullets tracks section and resets date on non-date headings
+        sec_sample = (
+            "# Insights\n\n"
+            "## 2026-12-23\n"
+            "- dated first bullet\n\n"
+            "## Distilled from Past Incidents & Runbooks\n"
+            "- curated undated bullet\n\n"
+            "## 2026-12-25\n"
+            "- dated later bullet\n"
+        )
+        sec_bullets = extract_insights_bullets(sec_sample)
+        assert len(sec_bullets) == 3, sec_bullets
+        assert sec_bullets[0]["date"] == "2026-12-23" and sec_bullets[0]["section"] == "2026-12-23"
+        assert sec_bullets[1]["date"] == "" and sec_bullets[1]["section"] == "Distilled from Past Incidents & Runbooks"
+        assert sec_bullets[2]["date"] == "2026-12-25" and sec_bullets[2]["section"] == "2026-12-25"
+        passed += 1
+
+        # 20. V2.1 Positive + Negative: prune priorities, dry-run, fail-closed guards, orphan heading cleanup, rollback
+        pr_dir = root / "prune"
+        pr_dir.mkdir()
+        pr_ins = pr_dir / "INSIGHTS.local.md"
+        pr_agents = pr_dir / "AGENTS.md"
+        pr_archive = pr_dir / "insights-archive.jsonl"
+        pr_guard = pr_dir / "guard_check.py"
+        pr_guard.write_text("def check_invariant():\n    return True\n", encoding="utf-8")
+        pr_agents.write_text(
+            "# Global Rules\n\n"
+            "- Always verify actual side-effect counts and real schema responses before declaring CLI success\n",
+            encoding="utf-8",
+        )
+        pr_seed = (
+            "# Insights\n\n"
+            "## 2026-11-01\n"
+            "- Always verify actual side-effect counts and real schema responses before declaring CLI success (ref: `p:dup_a`, rule_delta)\n\n"
+            "## 2026-11-02\n"
+            "- Check systemd drop-ins reset OnBootSec after overriding OnUnitActiveSec reliably (ref: `p:old_cap1`, rule_delta)\n"
+            "- Validate external IPv4 responses strictly across multiple providers before updating DNS (ref: `p:old_cap2`, rule_delta)\n"
+            "- Protected owner lesson about candid direct technical pushback with evidence (ref: `p:owner_old`, owner_correction)\n"
+            "- Pinned old lesson about keeping scripts minimal and dependency free [pin] (ref: `p:pinned`, rule_delta)\n\n"
+            "## Curated Playbook\n"
+            "- Undated curated lesson on batching remote SSH commands over ControlMaster (ref: `p:curated`, rule_delta)\n\n"
+            "## 2026-12-20\n"
+            "- Recent lesson about bounded deduplication against indexed timestamps (ref: `p:recent`, rule_delta)\n"
+            "- Separate independent spec assertions from implementation code paths strictly (ref: `p:dup_rule`, rule_delta)\n"
+            "- Separate independent spec assertions from implementation code paths strictly (ref: `p:dup_owner`, owner_correction)\n"
+            "- Marked graduated lesson verified inside automated regression checks [graduated: guard_check.py#check_invariant] (ref: `p:grad_tag`, rule_delta)\n"
+        )
+        atomic_write_0600(pr_ins, pr_seed, mode=0o600)
+        pr_seed_bytes = pr_ins.read_bytes()
+        pr_seed_sha = _sha256_bytes(pr_seed_bytes)
+
+        # Negative: status reports prune_recommended False when below warn threshold
+        st_low = _get_status(
+            signals_path=pr_dir / "none.jsonl",
+            cursor_path=pr_dir / "none.cursor",
+            insights_path=pr_ins,
+            proposals_path=pr_dir / "none.prop",
+            insights_cap=20,
+        )
+        assert st_low["cap_pct"] == 50.0 and st_low["prune_recommended"] is False, st_low
+
+        # Negative: explicit --graduate with missing/empty --guard-ref fails closed
+        for bad_guard in ("", str(pr_dir / "does-not-exist.py"), str(pr_dir / "does-not-exist.py#sym")):
+            r_bad_g = _prune_insights(
+                insights_path=pr_ins,
+                agents_path=pr_agents,
+                archive_path=pr_archive,
+                apply=False,
+                graduate_id="p:recent",
+                guard_ref=bad_guard,
+                now=dt.datetime(2026, 12, 26, tzinfo=dt.timezone.utc).timestamp(),
+            )
+            assert r_bad_g["ok"] is False, (bad_guard, r_bad_g)
+        r_bad_gid = _prune_insights(
+            insights_path=pr_ins,
+            agents_path=pr_agents,
+            archive_path=pr_archive,
+            apply=False,
+            graduate_id="p:nonexistent",
+            guard_ref=f"{pr_guard}#check_invariant",
+            now=dt.datetime(2026, 12, 26, tzinfo=dt.timezone.utc).timestamp(),
+        )
+        assert r_bad_gid["ok"] is False and r_bad_gid["error"] == "graduate_id_not_found", r_bad_gid
+
+        # Positive: dry-run is read-only and chooses exact priorities (cap=10, warn=0.85->9, target=0.40->4)
+        # 10 total bullets: dup_agents(1), dup_insight(1, drops p:dup_rule keeping p:dup_owner),
+        # graduated(1 tag + 1 flag=2), cap_evict(2 oldest eligible: p:old_cap1, p:old_cap2; remaining=4).
+        pr_now = dt.datetime(2026, 12, 26, tzinfo=dt.timezone.utc).timestamp()
+        r_dry = _prune_insights(
+            insights_path=pr_ins,
+            agents_path=pr_agents,
+            archive_path=pr_archive,
+            apply=False,
+            cap=10,
+            warn_ratio=0.85,
+            target_ratio=0.40,
+            min_age_days=14,
+            max_prune=10,
+            graduate_id="p:recent",
+            guard_ref=f"{pr_guard}#check_invariant",
+            now=pr_now,
+        )
+        assert r_dry["ok"] is True and r_dry["mode"] == "dry_run" and r_dry["applied"] is False, r_dry
+        assert pr_ins.read_bytes() == pr_seed_bytes and not pr_archive.exists()
+        by_ref = {c["ref"]: c["reason"] for c in r_dry["candidates"]}
+        assert by_ref == {
+            "p:dup_a": "dup_agents",
+            "p:dup_rule": "dup_insight",
+            "p:grad_tag": "graduated",
+            "p:recent": "graduated",
+            "p:old_cap1": "cap_evict",
+            "p:old_cap2": "cap_evict",
+        }, by_ref
+        assert r_dry["remaining_bullets"] == 4 and r_dry["prune_recommended"] is True
+
+        # Negative: max_prune cap refuses apply without mutating file or archive
+        r_too_many = _prune_insights(
+            insights_path=pr_ins,
+            agents_path=pr_agents,
+            archive_path=pr_archive,
+            apply=True,
+            cap=10,
+            warn_ratio=0.85,
+            target_ratio=0.40,
+            min_age_days=14,
+            max_prune=3,
+            graduate_id="p:recent",
+            guard_ref=f"{pr_guard}#check_invariant",
+            now=pr_now,
+        )
+        assert r_too_many["ok"] is False and r_too_many["error"] == "exceeds_max_prune", r_too_many
+        assert pr_ins.read_bytes() == pr_seed_bytes and not pr_archive.exists()
+
+        # Positive: apply writes 0600 archive record BEFORE updating file and strips orphan date heading
+        r_app = _prune_insights(
+            insights_path=pr_ins,
+            agents_path=pr_agents,
+            archive_path=pr_archive,
+            apply=True,
+            cap=10,
+            warn_ratio=0.85,
+            target_ratio=0.40,
+            min_age_days=14,
+            max_prune=10,
+            graduate_id="p:recent",
+            guard_ref=f"{pr_guard}#check_invariant",
+            now=pr_now,
+        )
+        assert r_app["ok"] is True and r_app["applied"] is True, r_app
+        assert r_app["prune_id"].startswith("prune:") and len(r_app["prune_id"]) == len("prune:") + 12
+        assert stat.S_IMODE(pr_archive.stat().st_mode) == 0o600
+        assert stat.S_IMODE(pr_ins.stat().st_mode) == 0o600
+        pr_after_bytes = pr_ins.read_bytes()
+        pr_after_text = pr_after_bytes.decode("utf-8")
+        assert "## 2026-11-01" not in pr_after_text  # orphan heading stripped
+        assert "## 2026-11-02" in pr_after_text and "## Curated Playbook" in pr_after_text
+        assert "p:owner_old" in pr_after_text and "p:pinned" in pr_after_text and "p:curated" in pr_after_text
+        assert "p:dup_owner" in pr_after_text and "p:dup_rule" not in pr_after_text
+        assert count_insights_bullets(pr_after_text) == 4
+        arch_rec = _load_jsonl_records(pr_archive)[-1]
+        assert arch_rec["prune_id"] == r_app["prune_id"]
+        assert arch_rec["before_sha256"] == pr_seed_sha
+        assert arch_rec["after_sha256"] == _sha256_bytes(pr_after_bytes)
+        assert arch_rec["before"] == pr_seed and len(arch_rec["items"]) == 6
+
+        # Negative: rollback prune:<id> fails closed on unknown id and on target_drifted (+ mutation sanity check)
+        r_prb_miss = _rollback_proposal(
+            target_id="prune:000000000000",
+            insights_path=pr_ins,
+            proposals_path=pr_dir / "none.prop",
+            archive_path=pr_archive,
+            now=pr_now + 1,
+        )
+        assert r_prb_miss["ok"] is False and r_prb_miss["error"] == "prune_batch_not_found", r_prb_miss
+
+        pr_drifted = pr_after_bytes + b"- extra manual drift\n"
+        atomic_write_0600(pr_ins, pr_drifted, mode=0o600)
+        assert _sha256_bytes(pr_ins.read_bytes()) != arch_rec["after_sha256"]  # mutation sanity check
+        r_prb_drift = _rollback_proposal(
+            target_id=r_app["prune_id"],
+            insights_path=pr_ins,
+            proposals_path=pr_dir / "none.prop",
+            archive_path=pr_archive,
+            now=pr_now + 2,
+        )
+        assert r_prb_drift["ok"] is False and r_prb_drift["error"] == "target_drifted", r_prb_drift
+        assert pr_ins.read_bytes() == pr_drifted
+
+        # Positive: rollback prune:<id> restores exact before bytes & SHA-256
+        atomic_write_0600(pr_ins, pr_after_bytes, mode=0o600)
+        r_prb_ok = _rollback_proposal(
+            target_id=r_app["prune_id"],
+            insights_path=pr_ins,
+            proposals_path=pr_dir / "none.prop",
+            archive_path=pr_archive,
+            now=pr_now + 3,
+        )
+        assert r_prb_ok["ok"] is True and r_prb_ok["restored_sha256"] == pr_seed_sha, r_prb_ok
+        assert pr_ins.read_bytes() == pr_seed_bytes
+
+        # Negative: double rollback prune:<id> rejected cleanly
+        r_prb_dup = _rollback_proposal(
+            target_id=r_app["prune_id"],
+            insights_path=pr_ins,
+            proposals_path=pr_dir / "none.prop",
+            archive_path=pr_archive,
+            now=pr_now + 4,
+        )
+        assert r_prb_dup["ok"] is False and r_prb_dup["error"] == "already_rolled_back", r_prb_dup
+        passed += 1
+
+        # 21. V2.1 Positive: cap_evict protects bullets newer than min_age_days
+        age_ins = pr_dir / "AGE.md"
+        age_text = (
+            "# Insights\n\n"
+            "## 2026-12-20\n"
+            "- Brand new bullet alpha discussing kernel ring buffers cleanly (ref: `a:1`, rule_delta)\n"
+            "- Brand new bullet beta examining packet pacing heuristics safely (ref: `a:2`, rule_delta)\n"
+            "- Brand new bullet gamma auditing socket timeout fallback chains (ref: `a:3`, rule_delta)\n"
+        )
+        age_ins.write_text(age_text, encoding="utf-8")
+        r_age = _prune_insights(
+            insights_path=age_ins,
+            agents_path=pr_dir / "missing_agents.md",
+            archive_path=pr_archive,
+            apply=False,
+            cap=3,
+            warn_ratio=0.85,
+            target_ratio=0.33,
+            min_age_days=14,
+            now=pr_now,
+        )
+        assert r_age["ok"] is True and r_age["prune_count"] == 0 and r_age["protected_skipped"] == 3, r_age
+        passed += 1
+
     print(f"PURE_REFLECT_SELFTEST_OK: {passed}/{passed} checks passed (emit={emit_ms:.2f}ms)")
     return 0
 
@@ -1817,11 +2613,27 @@ def main(argv: list[str] | None = None) -> int:
     p_proc.add_argument("--cooldown-s", type=float, default=0.0, help="Defer bursts inside cooldown window (seconds)")
     p_proc.add_argument("--epoch", type=int, default=None, help="Expected cursor epoch (discard if stale)")
 
-    p_rb = sub.add_parser("rollback", help="Revert a recorded INSIGHTS edit by evidence_ref or fingerprint")
-    p_rb.add_argument("id", help="evidence_ref or 16-char fingerprint of an applied proposal")
-    p_rb.add_argument("--force", action="store_true", help="Attempt revert even if target file drifted")
+    p_rb = sub.add_parser("rollback", help="Revert a recorded INSIGHTS edit by evidence_ref, fingerprint, or prune:<id>")
+    p_rb.add_argument("id", help="evidence_ref, 16-char fingerprint, or prune:<id>")
+    p_rb.add_argument("--force", action="store_true", help="Attempt revert even if target file drifted (proposals only)")
     p_rb.add_argument("--insights", type=Path, default=DEFAULT_INSIGHTS_PATH)
     p_rb.add_argument("--proposals", type=Path, default=DEFAULT_PROPOSALS_PATH)
+    p_rb.add_argument("--archive", type=Path, default=DEFAULT_ARCHIVE_PATH)
+
+    p_prune = sub.add_parser("prune", help="Prune duplicate, graduated, or old cap-overflow INSIGHTS bullets")
+    p_prune_mode = p_prune.add_mutually_exclusive_group()
+    p_prune_mode.add_argument("--dry-run", action="store_true", help="Preview prune plan without writing (default)")
+    p_prune_mode.add_argument("--apply", action="store_true", help="Archive and apply prune plan under flock")
+    p_prune.add_argument("--cap", type=int, default=DEFAULT_INSIGHTS_CAP)
+    p_prune.add_argument("--warn-ratio", type=float, default=DEFAULT_WARN_RATIO)
+    p_prune.add_argument("--target-ratio", type=float, default=DEFAULT_TARGET_RATIO)
+    p_prune.add_argument("--min-age-days", type=int, default=DEFAULT_MIN_AGE_DAYS)
+    p_prune.add_argument("--max-prune", type=int, default=DEFAULT_MAX_PRUNE)
+    p_prune.add_argument("--graduate", dest="graduate_id", default="", help="Explicit bullet ref/id to graduate")
+    p_prune.add_argument("--guard-ref", default="", help="Local path[#symbol] proving deterministic guard exists")
+    p_prune.add_argument("--agents", type=Path, default=DEFAULT_AGENTS_PATH)
+    p_prune.add_argument("--insights", type=Path, default=DEFAULT_INSIGHTS_PATH)
+    p_prune.add_argument("--archive", type=Path, default=DEFAULT_ARCHIVE_PATH)
 
     p_rank = sub.add_parser("rank", help="Rank INSIGHTS bullets using zero-LLM CJK-bigram/Latin IDF")
     p_rank.add_argument("--query", required=True, help="Search query (zh-TW/EN)")
@@ -1831,6 +2643,7 @@ def main(argv: list[str] | None = None) -> int:
     p_stat = sub.add_parser("status", help="Show concise JSON summary")
     _add_path_args(p_stat)
     p_stat.add_argument("--cap", type=int, default=DEFAULT_INSIGHTS_CAP)
+    p_stat.add_argument("--warn-ratio", type=float, default=DEFAULT_WARN_RATIO)
 
     args = parser.parse_args(args_list)
     if args.selftest:
@@ -1873,12 +2686,33 @@ def main(argv: list[str] | None = None) -> int:
             target_id=args.id,
             insights_path=args.insights.expanduser(),
             proposals_path=args.proposals.expanduser(),
+            archive_path=args.archive.expanduser(),
             force=bool(args.force),
         )
         if not res.get("ok"):
             print(json.dumps(res, ensure_ascii=False), file=sys.stderr)
             return 2
         print(json.dumps(res, ensure_ascii=False))
+        return 0
+
+    if args.cmd == "prune":
+        res = _prune_insights(
+            insights_path=args.insights.expanduser(),
+            agents_path=args.agents.expanduser(),
+            archive_path=args.archive.expanduser(),
+            apply=bool(args.apply),
+            cap=max(1, int(args.cap)),
+            warn_ratio=float(args.warn_ratio),
+            target_ratio=float(args.target_ratio),
+            min_age_days=max(0, int(args.min_age_days)),
+            max_prune=max(0, int(args.max_prune)),
+            graduate_id=str(args.graduate_id or ""),
+            guard_ref=str(args.guard_ref or ""),
+        )
+        if not res.get("ok"):
+            print(json.dumps(res, ensure_ascii=False, indent=2), file=sys.stderr)
+            return 2
+        print(json.dumps(res, ensure_ascii=False, indent=2))
         return 0
 
     if args.cmd == "rank":
@@ -1897,6 +2731,7 @@ def main(argv: list[str] | None = None) -> int:
             insights_path=args.insights.expanduser(),
             proposals_path=args.proposals.expanduser(),
             insights_cap=max(1, int(args.cap)),
+            warn_ratio=float(args.warn_ratio),
         )
         print(json.dumps(res, ensure_ascii=False, indent=2))
         return 0
