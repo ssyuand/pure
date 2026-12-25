@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Public-repo hygiene guard: fail if any tracked text file contains private LAN
-# addresses or credential-shaped strings. Runs in CI and locally:
+# addresses, credential-shaped strings, or symlinks. Runs in CI and locally:
 #   .github/scripts/hygiene-check.sh            # scan tracked files (git ls-files)
 #   .github/scripts/hygiene-check.sh FILE...    # scan specific files
 set -euo pipefail
@@ -34,27 +34,45 @@ PATTERNS=(
 )
 
 files=()
+fails=0
 if (( $# > 0 )); then
-  files=("$@")
+  for _f in "$@"; do
+    if [[ -L "$_f" ]]; then
+      echo "[FAIL] symlink argument (not followed): $_f"
+      fails=$((fails + 1))
+      continue
+    fi
+    files+=("$_f")
+  done
 else
+  # Reject tracked symlinks (mode 120000) so scans never follow links out of the repo.
+  tracked_symlinks=$(git ls-files -s | awk '$1 == "120000"' | cut -f2-)
+  if [[ -n "$tracked_symlinks" ]]; then
+    echo "[FAIL] tracked symlink:"
+    while IFS= read -r _s; do
+      [[ -n "$_s" ]] && echo "  $_s"
+    done <<<"$tracked_symlinks"
+    fails=$((fails + 1))
+  fi
   while IFS= read -r _f; do
-    [[ -n "$_f" ]] && files+=("$_f")
+    [[ -n "$_f" && ! -L "$_f" ]] && files+=("$_f")
   done < <(git ls-files)
 fi
 
-fails=0
-i=0
-while (( i < ${#LABELS[@]} )); do
-  label="${LABELS[$i]}"
-  pattern="${PATTERNS[$i]}"
-  # -I skips binary files (e.g. font archives); -H/-n give file:line for triage.
-  if hits=$(grep -IHnE -- "$pattern" "${files[@]}" 2>/dev/null); then
-    echo "[FAIL] $label:"
-    awk -F: '{print "  " $1 ":" $2}' <<<"$hits"
-    fails=$((fails + 1))
-  fi
-  i=$((i + 1))
-done
+if (( ${#files[@]} > 0 )); then
+  i=0
+  while (( i < ${#LABELS[@]} )); do
+    label="${LABELS[$i]}"
+    pattern="${PATTERNS[$i]}"
+    # -I skips binary files (e.g. font archives); -H/-n give file:line for triage.
+    if hits=$(grep -IHnE -- "$pattern" "${files[@]}" 2>/dev/null); then
+      echo "[FAIL] $label:"
+      awk -F: '{print "  " $1 ":" $2}' <<<"$hits"
+      fails=$((fails + 1))
+    fi
+    i=$((i + 1))
+  done
+fi
 
 if (( fails > 0 )); then
   echo "HYGIENE_FAIL categories=$fails"
