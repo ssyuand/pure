@@ -91,6 +91,11 @@ TARGETS=(
 
 GEMINI_MD="$HOME/.gemini/GEMINI.md"
 
+# Optional sibling skills directory (syuan-core/skills/*.md).
+# Active only when the directory exists alongside rules/AGENTS.md.
+SKILLS_SRC="${AGENT_SKILLS_SRC:-$(dirname "$(dirname "$MASTER_REAL")")/skills}"
+SKILLS_DST="${AGENT_SKILLS_DST:-$HOME/.gemini/config/plugins/syuan-core/skills}"
+
 # Optional machine-local private overlay (personal voice / business specifics).
 # Never tracked in this repo; absent on public clones. A dangling link is drift.
 OVERLAY="${AGENT_RULES_OVERLAY:-$HOME/.gemini/config/plugins/syuan-core/rules/VOICE.local.md}"
@@ -206,11 +211,41 @@ if [[ "$MODE" == "check" ]]; then
   else
     echo "[INFO] no private overlay (optional): $OVERLAY"
   fi
+  skills_total=0
+  skills_ok=0
+  if [[ -d "$SKILLS_SRC" ]]; then
+    for skill_src in "$SKILLS_SRC"/*.md; do
+      [[ -f "$skill_src" ]] || continue
+      skills_total=$((skills_total + 1))
+      skill_real="$(realpath_f "$skill_src")"
+      skill_dst="$SKILLS_DST/$(basename "$skill_src")"
+      if [[ -L "$skill_dst" ]]; then
+        skill_resolved="$(realpath_f "$skill_dst" || true)"
+        if [[ "$skill_resolved" == "$skill_real" ]]; then
+          echo "[OK]   skill $skill_dst -> $skill_real"
+          skills_ok=$((skills_ok + 1))
+        else
+          echo "[FAIL] drifted skill symlink: $skill_dst -> ${skill_resolved:-broken} (expected $skill_real)"
+          fails=$((fails + 1))
+        fi
+      elif [[ -f "$skill_dst" ]] && cmp -s "$skill_real" "$skill_dst"; then
+        echo "[OK]   skill copy current: $skill_dst"
+        skills_ok=$((skills_ok + 1))
+      else
+        echo "[FAIL] skill missing or stale: $skill_dst (expected $skill_real)"
+        fails=$((fails + 1))
+      fi
+    done
+  fi
   if (( fails > 0 )); then
     echo "RULES_CHECK_FAIL failures=$fails"
     exit 1
   fi
-  echo "RULES_CHECK_OK linked=${#TARGETS[@]}/${#TARGETS[@]} overlay=$overlay_state master=$MASTER_REAL"
+  if (( skills_total > 0 )); then
+    echo "RULES_CHECK_OK linked=${#TARGETS[@]}/${#TARGETS[@]} skills=${skills_ok}/${skills_total} overlay=$overlay_state master=$MASTER_REAL"
+  else
+    echo "RULES_CHECK_OK linked=${#TARGETS[@]}/${#TARGETS[@]} overlay=$overlay_state master=$MASTER_REAL"
+  fi
   exit 0
 fi
 
@@ -229,6 +264,28 @@ for t in "${TARGETS[@]}"; do
   ln -sfn "$MASTER_REAL" "$t"
   echo "[SYNC] linked: $t -> $MASTER_REAL"
 done
+
+if [[ -d "$SKILLS_SRC" ]]; then
+  for skill_src in "$SKILLS_SRC"/*.md; do
+    [[ -f "$skill_src" ]] || continue
+    mkdir -p "$SKILLS_DST"
+    skill_real="$(realpath_f "$skill_src")"
+    skill_dst="$SKILLS_DST/$(basename "$skill_src")"
+    if [[ -L "$skill_dst" && "$(realpath_f "$skill_dst" || true)" == "$skill_real" ]]; then
+      echo "[OK]   skill already linked: $skill_dst"
+      continue
+    fi
+    if [[ -e "$skill_dst" && ! -L "$skill_dst" ]]; then
+      if ! cmp -s "$skill_real" "$skill_dst"; then
+        bak="$skill_dst.bak.$(date +%Y%m%d-%H%M%S)"
+        mv "$skill_dst" "$bak"
+        echo "[BACKUP] $skill_dst -> $bak"
+      fi
+    fi
+    ln -sfn "$skill_real" "$skill_dst"
+    echo "[SYNC] skill linked: $skill_dst -> $skill_real"
+  done
+fi
 
 if [[ -e "$GEMINI_MD" || -L "$GEMINI_MD" ]]; then
   echo "[WARN] unexpected duplicate file present (not created by this script): $GEMINI_MD" >&2

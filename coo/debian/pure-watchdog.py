@@ -17,6 +17,7 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import hashlib
+import importlib.util
 import json
 import os
 import shlex
@@ -41,6 +42,9 @@ DEFAULT_EVENTS_PATH = Path.home() / ".local" / "state" / "pure" / "watchdog-even
 DEFAULT_ALLOWED_BRIDGE_LEVELS = ("warn", "bad", "critical", "error")
 BRIDGE_SEEN_IDS_MAX = 200
 ALERT_TEXT_MAX_LEN = 400
+DEFAULT_LEARN_SIGNAL_COOLDOWN_S = 3600.0
+REPEAT_HEAL_WINDOW_S = 86400.0
+_PURE_REFLECT_EMITTER_CACHE: dict[str, Callable[..., dict[str, Any]]] = {}
 
 STATES = ("HEALTHY", "SUSPECT", "HEALING", "ALERTING", "RECOVERED")
 
@@ -63,6 +67,8 @@ TEMPLATE_CONFIG: dict[str, Any] = {
         "alert_cooldown_s": 900,
         "alert_cmd": "",
         "chief_events_path": "",
+        "learn_signals_path": "",
+        "learn_signal_cooldown_s": 3600,
     },
     "alert_bridges": [],
     "targets": [
@@ -162,10 +168,12 @@ def default_target_state() -> dict[str, Any]:
         "last_heal_ts": 0.0,
         "last_alert_ts": 0.0,
         "last_chief_alert_ts": 0.0,
+        "last_learn_signal_ts": 0.0,
         "last_reason": "init",
         "heal_attempts": 0,
         "alert_count": 0,
         "chief_alert_count": 0,
+        "learn_signal_count": 0,
     }
 
 
@@ -241,6 +249,129 @@ def emit_chief_alert(
         finally:
             os.close(fd)
     return ev
+
+
+def _load_pure_reflect_emitter(reflect_script: Path | None = None) -> Callable[..., dict[str, Any]]:
+    """Lazily load and cache pure-reflect.py's _emit_signal helper (zero subprocess overhead)."""
+    script = (
+        Path(reflect_script)
+        if reflect_script is not None
+        else Path(__file__).resolve().parent / "pure-reflect.py"
+    )
+    key = str(script.resolve())
+    cached = _PURE_REFLECT_EMITTER_CACHE.get(key)
+    if cached is not None:
+        return cached
+    if not script.is_file():
+        raise FileNotFoundError(f"pure-reflect script not found: {script}")
+    spec = importlib.util.spec_from_file_location("_pure_reflect_emitter_hook", str(script))
+    if spec is None or spec.loader is None:
+        raise ImportError(f"cannot load pure-reflect spec from {script}")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    fn = getattr(mod, "_emit_signal", None)
+    if not callable(fn):
+        raise AttributeError(f"_emit_signal helper missing in {script}")
+    _PURE_REFLECT_EMITTER_CACHE[key] = fn
+    return fn
+
+
+def emit_learn_signal(
+    learn_signals_path: Path | None,
+    *,
+    target_name: str,
+    reason: str,
+    now: float,
+    heal_attempts: int = 0,
+    consecutive_failures: int = 0,
+    incident_kind: str = "unhealed",
+    emitter: Callable[..., dict[str, Any]] | None = None,
+) -> dict[str, Any] | None:
+    """Append one redacted repeat_failure signal to learn-signals.jsonl via pure-reflect."""
+    if learn_signals_path is None:
+        return None
+    clean_target = redact(str(target_name or "unknown").strip().replace("\r", " ").replace("\n", " "))[:120]
+    safe_reason = redact(str(reason or "").strip().replace("\r", " ").replace("\n", " "))[:ALERT_TEXT_MAX_LEN]
+    if incident_kind == "repeat_heal":
+        summary = f"Target {clean_target} required repeat self-heal (attempt #{heal_attempts}): {safe_reason}"
+    elif heal_attempts > 0:
+        summary = f"Target {clean_target} remained unhealed after {heal_attempts} heal attempt(s): {safe_reason}"
+    else:
+        summary = (
+            f"Target {clean_target} entered unhealed ALERTING "
+            f"({consecutive_failures} consecutive failure(s)): {safe_reason}"
+        )
+    one_line_rule = f"Investigate recurring/unhealed watchdog target {clean_target} using alert-triage playbook"
+    emit_fn = emitter if emitter is not None else _load_pure_reflect_emitter()
+    return emit_fn(
+        signals_path=learn_signals_path,
+        kind="repeat_failure",
+        evidence_ref=f"watchdog:{clean_target}:{int(now)}",
+        summary=summary,
+        root_cause=safe_reason,
+        one_line_rule=one_line_rule,
+        source="pure-watchdog",
+        target="insights",
+        now=now,
+    )
+
+
+def _maybe_emit_learn_signal(
+    target_name: str,
+    tstate: dict[str, Any],
+    learn_signals_path: Path | None,
+    cooldown_s: float,
+    reason: str,
+    now: float,
+    events_path: Path,
+    *,
+    incident_kind: str = "unhealed",
+    learn_emitter: Callable[..., dict[str, Any]] | None = None,
+) -> None:
+    """Non-blocking, cooldown-gated, error-isolated hook emitting signals for pure-reflect."""
+    if learn_signals_path is None:
+        return
+    last_ts = float(tstate.get("last_learn_signal_ts", 0.0))
+    if cooldown_s > 0 and last_ts > 0 and (now - last_ts) < cooldown_s:
+        return
+    try:
+        res = emit_learn_signal(
+            learn_signals_path,
+            target_name=target_name,
+            reason=reason,
+            now=now,
+            heal_attempts=int(tstate.get("heal_attempts", 0)),
+            consecutive_failures=int(tstate.get("consecutive_failures", 0)),
+            incident_kind=incident_kind,
+            emitter=learn_emitter,
+        )
+        if res is not None and res.get("ok") and not res.get("ignored"):
+            tstate["last_learn_signal_ts"] = now
+            tstate["learn_signal_count"] = int(tstate.get("learn_signal_count", 0)) + 1
+            append_event(
+                events_path,
+                {
+                    "ts": utc_now_iso(now),
+                    "target": target_name,
+                    "action": "learn_signal",
+                    "rc": 0,
+                    "event_id": str(res.get("event_id", "")),
+                    "incident_kind": incident_kind,
+                    "learn_signal_count": int(tstate["learn_signal_count"]),
+                },
+            )
+    except Exception as exc:
+        append_event(
+            events_path,
+            {
+                "ts": utc_now_iso(now),
+                "target": target_name,
+                "action": "learn_signal",
+                "rc": -1,
+                "incident_kind": incident_kind,
+                "reason": f"learn_signal error={redact(str(exc))[:120]}",
+            },
+        )
 
 
 def _run_shell(cmd: str, timeout_s: int = 10, env: dict[str, str] | None = None) -> tuple[int, str, str]:
@@ -365,12 +496,18 @@ def _maybe_run_heal(
     now: float,
     events_path: Path,
     runner: Callable[[str, int], tuple[int, str, str]],
+    *,
+    trigger_reason: str = "",
+    learn_signals_path: Path | None = None,
+    learn_signal_cooldown_s: float = DEFAULT_LEARN_SIGNAL_COOLDOWN_S,
+    learn_emitter: Callable[..., dict[str, Any]] | None = None,
 ) -> None:
     if not heal_cmd:
         return
     last_heal_ts = float(tstate.get("last_heal_ts", 0.0))
     if last_heal_ts > 0 and now - last_heal_ts < cooldown_s:
         return
+    repeat_within_window = last_heal_ts > 0 and (now - last_heal_ts) <= REPEAT_HEAL_WINDOW_S
     tstate["last_heal_ts"] = now
     tstate["heal_attempts"] = int(tstate.get("heal_attempts", 0)) + 1
     try:
@@ -390,6 +527,18 @@ def _maybe_run_heal(
             "attempt": tstate["heal_attempts"],
         },
     )
+    if repeat_within_window:
+        _maybe_emit_learn_signal(
+            target_name,
+            tstate,
+            learn_signals_path,
+            learn_signal_cooldown_s,
+            trigger_reason or reason,
+            now,
+            events_path,
+            incident_kind="repeat_heal",
+            learn_emitter=learn_emitter,
+        )
 
 
 def _maybe_run_alert(
@@ -402,6 +551,9 @@ def _maybe_run_alert(
     events_path: Path,
     runner: Callable[[str, int], tuple[int, str, str]],
     chief_events_path: Path | None = None,
+    learn_signals_path: Path | None = None,
+    learn_signal_cooldown_s: float = DEFAULT_LEARN_SIGNAL_COOLDOWN_S,
+    learn_emitter: Callable[..., dict[str, Any]] | None = None,
 ) -> None:
     safe_reason = redact(reason)
     msg = f"[pure-watchdog] {target_name} ALERTING: {safe_reason}"
@@ -474,6 +626,18 @@ def _maybe_run_alert(
                         "reason": f"chief_alert error={redact(str(exc))[:120]}",
                     },
                 )
+
+    _maybe_emit_learn_signal(
+        target_name,
+        tstate,
+        learn_signals_path,
+        learn_signal_cooldown_s,
+        safe_reason,
+        now,
+        events_path,
+        incident_kind="unhealed",
+        learn_emitter=learn_emitter,
+    )
 
 
 def _is_bridge_alert_allowed(
@@ -708,6 +872,7 @@ def run_cycle(
     check_fn: Callable[[dict[str, Any], float], tuple[bool, str]] = run_check,
     cmd_runner: Callable[[str, int], tuple[int, str, str]] = _run_shell,
     bridge_runner: Callable[[str, int, dict[str, str]], tuple[int, str, str]] | None = None,
+    learn_emitter: Callable[..., dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     lock_path = state_path.with_name(f"{state_path.name}.lock")
     with flock_guard(lock_path, blocking=False) as acquired:
@@ -722,6 +887,10 @@ def run_cycle(
         default_alert_cd = float(defaults.get("alert_cooldown_s", 900.0))
         default_alert_cmd = str(defaults.get("alert_cmd", "")).strip()
         default_chief_events_path = _resolve_optional_path(defaults.get("chief_events_path", ""))
+        default_learn_signals_path = _resolve_optional_path(defaults.get("learn_signals_path", ""))
+        default_learn_signal_cd = max(
+            0.0, float(defaults.get("learn_signal_cooldown_s", DEFAULT_LEARN_SIGNAL_COOLDOWN_S))
+        )
 
         state = load_json(state_path, {"version": 1, "updated_at": "", "targets": {}, "bridges": {}}, allow_corrupt=True)
         targets_state = state.setdefault("targets", {})
@@ -749,6 +918,12 @@ def run_cycle(
                 if "chief_events_path" in target
                 else default_chief_events_path
             )
+            learn_path = (
+                _resolve_optional_path(target.get("learn_signals_path"))
+                if "learn_signals_path" in target
+                else default_learn_signals_path
+            )
+            learn_cd = max(0.0, float(target.get("learn_signal_cooldown_s", default_learn_signal_cd)))
 
             tstate = targets_state.setdefault(name, default_target_state())
             tstate["last_check_ts"] = ts
@@ -783,37 +958,117 @@ def run_cycle(
                     if fails >= debounce:
                         if heal_cmd:
                             _transition(name, tstate, "HEALING", summary, ts, events_path)
-                            _maybe_run_heal(name, tstate, heal_cmd, heal_cd, ts, events_path, cmd_runner)
+                            _maybe_run_heal(
+                                name,
+                                tstate,
+                                heal_cmd,
+                                heal_cd,
+                                ts,
+                                events_path,
+                                cmd_runner,
+                                trigger_reason=summary,
+                                learn_signals_path=learn_path,
+                                learn_signal_cooldown_s=learn_cd,
+                                learn_emitter=learn_emitter,
+                            )
                         else:
                             _transition(name, tstate, "ALERTING", f"unhealed_failure: {summary}", ts, events_path)
                             _maybe_run_alert(
-                                name, tstate, alert_cmd, alert_cd, summary, ts, events_path, cmd_runner, chief_path
+                                name,
+                                tstate,
+                                alert_cmd,
+                                alert_cd,
+                                summary,
+                                ts,
+                                events_path,
+                                cmd_runner,
+                                chief_path,
+                                learn_signals_path=learn_path,
+                                learn_signal_cooldown_s=learn_cd,
+                                learn_emitter=learn_emitter,
                             )
                 elif cur == "SUSPECT":
                     if fails >= debounce:
                         if heal_cmd:
                             _transition(name, tstate, "HEALING", summary, ts, events_path)
-                            _maybe_run_heal(name, tstate, heal_cmd, heal_cd, ts, events_path, cmd_runner)
+                            _maybe_run_heal(
+                                name,
+                                tstate,
+                                heal_cmd,
+                                heal_cd,
+                                ts,
+                                events_path,
+                                cmd_runner,
+                                trigger_reason=summary,
+                                learn_signals_path=learn_path,
+                                learn_signal_cooldown_s=learn_cd,
+                                learn_emitter=learn_emitter,
+                            )
                         else:
                             _transition(name, tstate, "ALERTING", f"unhealed_failure: {summary}", ts, events_path)
                             _maybe_run_alert(
-                                name, tstate, alert_cmd, alert_cd, summary, ts, events_path, cmd_runner, chief_path
+                                name,
+                                tstate,
+                                alert_cmd,
+                                alert_cd,
+                                summary,
+                                ts,
+                                events_path,
+                                cmd_runner,
+                                chief_path,
+                                learn_signals_path=learn_path,
+                                learn_signal_cooldown_s=learn_cd,
+                                learn_emitter=learn_emitter,
                             )
                     else:
                         _transition(name, tstate, "SUSPECT", summary, ts, events_path)
                 elif cur == "HEALING":
                     _transition(name, tstate, "ALERTING", f"still_failing_after_heal: {summary}", ts, events_path)
                     _maybe_run_alert(
-                        name, tstate, alert_cmd, alert_cd, summary, ts, events_path, cmd_runner, chief_path
+                        name,
+                        tstate,
+                        alert_cmd,
+                        alert_cd,
+                        summary,
+                        ts,
+                        events_path,
+                        cmd_runner,
+                        chief_path,
+                        learn_signals_path=learn_path,
+                        learn_signal_cooldown_s=learn_cd,
+                        learn_emitter=learn_emitter,
                     )
                 elif cur == "ALERTING":
                     _transition(name, tstate, "ALERTING", summary, ts, events_path)
                     if ts - float(tstate.get("last_heal_ts", 0.0)) >= heal_cd and heal_cmd:
                         _transition(name, tstate, "HEALING", f"retry_heal: {summary}", ts, events_path)
-                        _maybe_run_heal(name, tstate, heal_cmd, heal_cd, ts, events_path, cmd_runner)
+                        _maybe_run_heal(
+                            name,
+                            tstate,
+                            heal_cmd,
+                            heal_cd,
+                            ts,
+                            events_path,
+                            cmd_runner,
+                            trigger_reason=summary,
+                            learn_signals_path=learn_path,
+                            learn_signal_cooldown_s=learn_cd,
+                            learn_emitter=learn_emitter,
+                        )
                     else:
                         _maybe_run_alert(
-                            name, tstate, alert_cmd, alert_cd, summary, ts, events_path, cmd_runner, chief_path
+                            name,
+                            tstate,
+                            alert_cmd,
+                            alert_cd,
+                            summary,
+                            ts,
+                            events_path,
+                            cmd_runner,
+                            chief_path,
+                            learn_signals_path=learn_path,
+                            learn_signal_cooldown_s=learn_cd,
+                            learn_emitter=learn_emitter,
                         )
                 elif cur == "RECOVERED":
                     _transition(name, tstate, "SUSPECT", summary, ts, events_path)
@@ -873,6 +1128,7 @@ def cmd_status(state_path: Path) -> int:
             f"{name}: state={t.get('state')} fails={t.get('consecutive_failures', 0)} "
             f"heals={t.get('heal_attempts', 0)} alerts={t.get('alert_count', 0)} "
             f"chief_alerts={t.get('chief_alert_count', 0)} "
+            f"learn_signals={t.get('learn_signal_count', 0)} "
             f"reason={t.get('last_reason', '')}"
         )
     for bname in sorted(bridges):
@@ -1241,10 +1497,180 @@ def run_selftest() -> int:
         assert st_b3["bridges"]["remote-ops"]["cursor"] == "108"
         assert st_b3["bridges"]["remote-ops"]["last_ok"] is False
 
+        # 18. Positive + Negative + Mutation Sanity: pure-reflect emitter hook (unhealed, repeat heal, cooldown, redaction, error isolation)
+        learn_sig = root / "learn-signals.jsonl"
+        learn_cur = root / "learn-signals.cursor"
+        learn_ins = root / "INSIGHTS.local.md"
+        learn_prop = root / "learn-proposals.jsonl"
+        learn_chief = root / "learn-chief-events.jsonl"
+        cfg_learn = root / "learn.json"
+        st_learn = root / "learn-state.json"
+        ev_learn = root / "learn-events.jsonl"
+        atomic_write_json(
+            cfg_learn,
+            {
+                "version": 1,
+                "defaults": {
+                    "debounce": 2,
+                    "heal_cooldown_s": 300,
+                    "alert_cooldown_s": 600,
+                    "chief_events_path": str(learn_chief),
+                    "learn_signals_path": str(learn_sig),
+                    "learn_signal_cooldown_s": 1200,
+                },
+                "targets": [
+                    {
+                        "name": "flaky-svc",
+                        "enabled": True,
+                        "checks": [{"type": "probe", "cmd": "printf ok"}],
+                        "heal_cmd": "echo heal",
+                        "alert_cmd": "echo alert",
+                    }
+                ],
+            },
+        )
+        # 18a. Transient blip + single successful self-heal emit ZERO learn signals
+        run_cycle(cfg_learn, st_learn, ev_learn, now=4000.0, check_fn=lambda _c, _t: (False, "blip"), cmd_runner=fake_runner)
+        run_cycle(cfg_learn, st_learn, ev_learn, now=4010.0, check_fn=lambda _c, _t: (True, "ok"), cmd_runner=fake_runner)
+        run_cycle(cfg_learn, st_learn, ev_learn, now=4100.0, check_fn=lambda _c, _t: (False, "d1"), cmd_runner=fake_runner)
+        run_cycle(cfg_learn, st_learn, ev_learn, now=4110.0, check_fn=lambda _c, _t: (False, "d2"), cmd_runner=fake_runner)
+        run_cycle(cfg_learn, st_learn, ev_learn, now=4120.0, check_fn=lambda _c, _t: (True, "healed"), cmd_runner=fake_runner)
+        assert not learn_sig.exists(), "transient blip or single successful heal must not emit learn signals"
+
+        # 18b. Repeat self-heal within 24h emits 1 redacted repeat_failure signal and respects cooldown
+        run_cycle(cfg_learn, st_learn, ev_learn, now=4500.0, check_fn=lambda _c, _t: (False, "f1"), cmd_runner=fake_runner)
+        st_l1 = run_cycle(
+            cfg_learn,
+            st_learn,
+            ev_learn,
+            now=4510.0,
+            check_fn=lambda _c, _t: (False, f"flap webhook={fake_wh} key={fake_sk}"),
+            cmd_runner=fake_runner,
+        )
+        assert st_l1["targets"]["flaky-svc"]["learn_signal_count"] == 1, st_l1
+        assert learn_sig.exists(), "repeat heal must emit learn signal"
+        _assert_mode_0600(learn_sig)
+        raw_sig_txt = learn_sig.read_text(encoding="utf-8")
+        assert "SyntheticWebhookSecretABC" not in raw_sig_txt and fake_sk not in raw_sig_txt
+        assert "[REDACTED:" in raw_sig_txt
+        sig_rec = json.loads(raw_sig_txt.splitlines()[0])
+        assert sig_rec["kind"] == "repeat_failure" and sig_rec["source"] == "pure-watchdog"
+        assert sig_rec["target"] == "insights" and sig_rec["evidence_ref"] == "watchdog:flaky-svc:4510"
+
+        # Still failing -> ALERTING inside learn_signal_cooldown_s (1200s) does NOT emit duplicate
+        st_l2 = run_cycle(
+            cfg_learn,
+            st_learn,
+            ev_learn,
+            now=4520.0,
+            check_fn=lambda _c, _t: (False, "still down"),
+            cmd_runner=fake_runner,
+        )
+        assert st_l2["targets"]["flaky-svc"]["state"] == "ALERTING"
+        assert st_l2["targets"]["flaky-svc"]["learn_signal_count"] == 1
+        assert len(learn_sig.read_text(encoding="utf-8").splitlines()) == 1
+
+        # After cooldown expires (> 4510 + 1200), unhealed ALERTING emits 2nd signal
+        st_l3 = run_cycle(
+            cfg_learn,
+            st_learn,
+            ev_learn,
+            now=5800.0,
+            check_fn=lambda _c, _t: (False, "still down after cooldown"),
+            cmd_runner=fake_runner,
+        )
+        assert st_l3["targets"]["flaky-svc"]["learn_signal_count"] == 2
+        assert len(learn_sig.read_text(encoding="utf-8").splitlines()) == 2
+
+        # End-to-end check: pure-reflect.py process consumes emitted signals cleanly into temp INSIGHTS.local.md
+        rc_pr, out_pr, err_pr = run_cmd(
+            [
+                sys.executable,
+                str(Path(__file__).resolve().parent / "pure-reflect.py"),
+                "process",
+                "--signals",
+                str(learn_sig),
+                "--cursor",
+                str(learn_cur),
+                "--insights",
+                str(learn_ins),
+                "--proposals",
+                str(learn_prop),
+                "--chief-events",
+                str(learn_chief),
+            ],
+            timeout_s=10.0,
+        )
+        assert rc_pr == 0, (rc_pr, out_pr, err_pr)
+        pr_res = json.loads(out_pr)
+        assert pr_res["written"] == 1 and pr_res["deduped"] == 1 and pr_res["rejected"] == 0, pr_res
+        assert learn_ins.exists() and "flaky-svc" in learn_ins.read_text(encoding="utf-8")
+
+        # 18c. Negative + Mutation Sanity: failing pure-reflect emitter never blocks/crashes watchdog or alerts
+        cfg_fail = root / "learn-fail.json"
+        st_fail = root / "learn-fail-state.json"
+        ev_fail = root / "learn-fail-events.jsonl"
+        chief_fail = root / "learn-fail-chief.jsonl"
+        atomic_write_json(
+            cfg_fail,
+            {
+                "version": 1,
+                "defaults": {
+                    "debounce": 1,
+                    "alert_cooldown_s": 600,
+                    "chief_events_path": str(chief_fail),
+                    "learn_signals_path": str(root / "fail-learn-signals.jsonl"),
+                },
+                "targets": [
+                    {
+                        "name": "broken-hook-svc",
+                        "enabled": True,
+                        "checks": [{"type": "probe", "cmd": "printf ok"}],
+                        "heal_cmd": "",
+                        "alert_cmd": "echo alert",
+                    }
+                ],
+            },
+        )
+        fault_hits = 0
+
+        def _broken_emitter(**_kw: Any) -> dict[str, Any]:
+            nonlocal fault_hits
+            fault_hits += 1
+            raise RuntimeError("pure-reflect exploded")
+
+        calls.clear()
+        st_f = run_cycle(
+            cfg_fail,
+            st_fail,
+            ev_fail,
+            now=6000.0,
+            check_fn=lambda _c, _t: (False, "hard down"),
+            cmd_runner=fake_runner,
+            learn_emitter=_broken_emitter,
+        )
+        assert fault_hits == 1, "mutation sanity failed: injected emitter fault did not trigger"
+        assert st_f["targets"]["broken-hook-svc"]["state"] == "ALERTING"
+        assert st_f["targets"]["broken-hook-svc"]["alert_count"] == 1
+        assert st_f["targets"]["broken-hook-svc"]["chief_alert_count"] == 1
+        assert st_f["targets"]["broken-hook-svc"]["learn_signal_count"] == 0
+        assert st_f["targets"]["broken-hook-svc"]["last_learn_signal_ts"] == 0.0
+        assert chief_fail.exists()
+        fail_evs = [json.loads(x) for x in ev_fail.read_text(encoding="utf-8").splitlines() if x.strip()]
+        assert any(e.get("action") == "learn_signal" and e.get("rc") == -1 for e in fail_evs), fail_evs
+
+        # Missing pure-reflect script path raises cleanly in loader
+        try:
+            _load_pure_reflect_emitter(root / "does-not-exist-reflect.py")
+        except FileNotFoundError:
+            pass
+        else:
+            raise AssertionError("missing pure-reflect script must raise FileNotFoundError")
+
         _assert_mode_0600(state_path)
         _assert_mode_0600(events_path)
 
-    print("SELFTEST_OK: 17/17 checks passed")
+    print("SELFTEST_OK: 18/18 checks passed")
     return 0
 
 
