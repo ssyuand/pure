@@ -997,8 +997,54 @@ def run_retention_maintenance(cfg, now_ts=None):
     }
 
 
+def extract_embeds_summary(embeds, max_chars=800, max_embeds=5):
+    """Compactly extract title, description, fields (name/value), and footer text from Discord embeds."""
+    if not isinstance(embeds, list) or not embeds:
+        return ""
+    limit = max(1, int(max_chars))
+    embed_chunks = []
+    for emb in embeds[: max(1, int(max_embeds))]:
+        if not isinstance(emb, dict):
+            continue
+        parts = []
+        title = emb.get("title")
+        if isinstance(title, str):
+            t = re.sub(r"\s+", " ", title).strip()
+            if t:
+                parts.append(t)
+        desc = emb.get("description")
+        if isinstance(desc, str):
+            d = re.sub(r"\s+", " ", desc).strip()
+            if d:
+                parts.append(d)
+        fields = emb.get("fields")
+        if isinstance(fields, list):
+            for fld in fields[:10]:
+                if not isinstance(fld, dict):
+                    continue
+                fn = re.sub(r"\s+", " ", fld["name"]).strip() if isinstance(fld.get("name"), str) else ""
+                fv = re.sub(r"\s+", " ", fld["value"]).strip() if isinstance(fld.get("value"), str) else ""
+                if fn and fv:
+                    parts.append(f"{fn}: {fv}")
+                elif fn or fv:
+                    parts.append(fn or fv)
+        footer = emb.get("footer")
+        if isinstance(footer, dict) and isinstance(footer.get("text"), str):
+            ft = re.sub(r"\s+", " ", footer["text"]).strip()
+            if ft:
+                parts.append(ft)
+        if parts:
+            embed_chunks.append(" | ".join(parts))
+    if not embed_chunks:
+        return ""
+    summary = " || ".join(embed_chunks)
+    if len(summary) > limit:
+        summary = summary[: max(1, limit - 1)].rstrip() + "…"
+    return summary
+
+
 def extract_reply_context(msg, history_file=None, history_by_id=None, max_chars=240):
-    """Extract reply-to context from Discord referenced_message/message_reference + local history media."""
+    """Extract reply-to context from Discord referenced_message/message_reference + local history media/embeds."""
     ref = msg.get("referenced_message")
     ref_meta = msg.get("message_reference") or {}
     ref_id = ""
@@ -1018,21 +1064,34 @@ def extract_reply_context(msg, history_file=None, history_by_id=None, max_chars=
                 hist_rec = r
                 break
 
+    limit = max(1, int(max_chars))
     ref_author = ""
     ref_content = ""
+    ref_embeds = ""
     if isinstance(ref, dict):
-        ra = ref.get("author") or {}
-        ref_author = str(ra.get("global_name") or ra.get("username") or "").strip()
-        ref_content = str(ref.get("content") or "").strip()
+        ra = ref.get("author")
+        if isinstance(ra, dict):
+            ref_author = str(ra.get("global_name") or ra.get("username") or "").strip()
+        if isinstance(ref.get("content"), str):
+            ref_content = ref.get("content").strip()
+        ref_embeds = extract_embeds_summary(ref.get("embeds"), max_chars=limit)
     if hist_rec:
         if not ref_author:
             ref_author = str(hist_rec.get("author") or "").strip()
-        if not ref_content:
-            ref_content = str(hist_rec.get("content") or "").strip()
+        if not ref_content and isinstance(hist_rec.get("content"), str):
+            ref_content = hist_rec.get("content").strip()
+        if not ref_embeds and isinstance(hist_rec.get("embeds_text"), str):
+            ref_embeds = hist_rec.get("embeds_text").strip()
 
     ref_content = re.sub(r"\s+", " ", ref_content).strip()
-    if len(ref_content) > max_chars:
-        ref_content = ref_content[: max(1, max_chars - 1)].rstrip() + "…"
+    ref_embeds = re.sub(r"\s+", " ", ref_embeds).strip()
+    if len(ref_embeds) > limit:
+        ref_embeds = ref_embeds[: max(1, limit - 1)].rstrip() + "…"
+    keep_embeds_key = bool(ref_content and ref_embeds)
+    if not ref_content and ref_embeds:
+        ref_content = ref_embeds
+    if len(ref_content) > limit:
+        ref_content = ref_content[: max(1, limit - 1)].rstrip() + "…"
 
     media = []
     if hist_rec:
@@ -1041,12 +1100,15 @@ def extract_reply_context(msg, history_file=None, history_by_id=None, max_chars=
                 if p and p not in media:
                     media.append(p)
 
-    return {
+    ctx = {
         "id": ref_id,
         "author": ref_author or "unknown",
         "content": ref_content,
         "media": media,
     }
+    if keep_embeds_key:
+        ctx["embeds_text"] = ref_embeds
+    return ctx
 
 
 def normalize_discord_message(msg, media_dir, source="gateway", download_media=True, history_file=None, history_by_id=None):
@@ -1107,6 +1169,9 @@ def normalize_discord_message(msg, media_dir, source="gateway", download_media=T
         "files": files,
         "source": source,
     }
+    embeds_text = extract_embeds_summary(msg.get("embeds"))
+    if embeds_text:
+        record["embeds_text"] = embeds_text
     reply_ctx = extract_reply_context(msg, history_file=history_file, history_by_id=history_by_id)
     if reply_ctx:
         record["reply_to"] = reply_ctx
@@ -6627,6 +6692,8 @@ def lookup_history_preview(message_id, history_file, max_lines=100, max_chars=80
             continue
         txt = re.sub(r"\s+", " ", str(rec.get("content") or "")).strip()
         if not txt:
+            txt = re.sub(r"\s+", " ", str(rec.get("embeds_text") or "")).strip()
+        if not txt:
             if rec.get("audio"):
                 txt = "[voice]"
             elif rec.get("images"):
@@ -8121,15 +8188,23 @@ def cmd_history(args, cfg):
         role = "webhook" if r.get("is_webhook") else ("bot" if r.get("is_bot") else "human")
         author = r.get("author") or "unknown"
         content = (r.get("content") or "").strip()
+        embeds_text = (r.get("embeds_text") or "").strip()
         imgs = r.get("images") or []
         auds = r.get("audio") or []
         fls = r.get("files") or []
         rep = r.get("reply_to") if isinstance(r.get("reply_to"), dict) else None
         line = f"[{ts}] ({role}) {author}: {content}" if content else f"[{ts}] ({role}) {author}:"
         print(line)
+        if embeds_text:
+            print(f"    [embed: {embeds_text[:200]}]")
         if rep:
             r_auth = rep.get("author") or "unknown"
             r_txt = (rep.get("content") or "").strip()
+            r_emb = (rep.get("embeds_text") or "").strip()
+            if r_txt and r_emb:
+                r_txt = f"{r_txt} | {r_emb}"
+            elif not r_txt and r_emb:
+                r_txt = r_emb
             print(f"    [reply-to {rep.get('id', '')} ({r_auth}): {r_txt[:100]}]")
         for p in imgs:
             print(f"    [image: {p}]")
@@ -13255,6 +13330,112 @@ def cmd_selftest():
         assert any(m == "PUT" and "999000111222333888" in u and SEEN_EMOJI_ENC in u for m, u in ns_ops), ns_ops
         assert read_state_snapshot(ns_cfg)["state"] == "IDLE"
 
+        # 42. Discord embed extraction in history entries and reply_to context (positive + negative)
+        emb_dir = os.path.join(td, "embeds_test")
+        os.makedirs(emb_dir, mode=0o700, exist_ok=True)
+        emb_cfg = dict(cfg)
+        emb_cfg.update({
+            "data_dir": emb_dir,
+            "media_dir": os.path.join(emb_dir, "media"),
+            "history_file": os.path.join(emb_dir, "history.jsonl"),
+            "inbox_file": os.path.join(emb_dir, "inbox.jsonl"),
+            "pending_seen_file": os.path.join(emb_dir, "pending-seen.json"),
+            "state_file": os.path.join(emb_dir, "state.json"),
+            "event_log_file": os.path.join(emb_dir, "events.jsonl"),
+        })
+        # Negative 42a: empty/missing/malformed embeds never crash or emit junk
+        for bad_emb in (
+            None,
+            [],
+            {},
+            "not a list",
+            123,
+            [None, "str", 42, [], {}],
+            [{"title": 123, "description": ["bad"], "fields": "bad", "footer": "bad"}],
+            [{"title": "   ", "description": "\n\t", "fields": [{"name": " ", "value": ""}, None, "bad"], "footer": {"text": "  "}}],
+        ):
+            assert extract_embeds_summary(bad_emb) == "", f"expected empty for {bad_emb!r}"
+            bad_rec, _ = normalize_discord_message(
+                {"id": "9100", "channel_id": emb_cfg["channel_id"], "author": {"id": "1", "username": "Bot", "bot": True}, "content": "", "embeds": bad_emb},
+                emb_cfg["media_dir"],
+                download_media=False,
+            )
+            assert "embeds_text" not in bad_rec, bad_rec
+        bad_rep_ctx = extract_reply_context({
+            "referenced_message": {"id": "9100", "author": "bad", "content": "", "embeds": {}},
+        })
+        assert bad_rep_ctx == {"id": "9100", "author": "unknown", "content": "", "media": []}, bad_rep_ctx
+
+        # Positive 42b: gateway bot embed message (title, description, fields, footer) preserved in history & lookup_history_preview
+        usage_msg = {
+            "id": "9101",
+            "channel_id": emb_cfg["channel_id"],
+            "author": {"id": "222", "username": "Chief", "bot": True},
+            "content": "",
+            "timestamp": "2026-12-25T08:00:00+08:00",
+            "embeds": [{
+                "title": "AI 額度狀態",
+                "description": "即時\n  額度快照",
+                "fields": [
+                    {"name": "Gemini Pool", "value": "82% remaining"},
+                    {"name": "", "value": "orphan-value"},
+                ],
+                "footer": {"text": "zero-LLM · agy usage --json"},
+            }],
+        }
+        res_emb_bot = process_gateway_message(usage_msg, emb_cfg, download_media=False, notify_fn=mock_notify, typing_fn=mock_typing)
+        assert res_emb_bot["action"] == "recorded_only_bot", res_emb_bot
+        et = res_emb_bot["record"].get("embeds_text", "")
+        assert all(tok in et for tok in ("AI 額度狀態", "即時 額度快照", "Gemini Pool: 82% remaining", "orphan-value", "zero-LLM · agy usage --json")), et
+        assert len(et) <= 800
+        assert "AI 額度狀態" in lookup_history_preview("9101", emb_cfg["history_file"])
+        # Merge guard: a later partial record without embeds_text does not wipe stored embeds_text
+        merge_history_records([{"id": "9101", "content": "", "author": "Chief"}], emb_cfg["history_file"])
+        hist_9101 = [r for r in read_history(emb_cfg["history_file"]) if r.get("id") == "9101"][0]
+        assert hist_9101.get("embeds_text") == et, hist_9101
+
+        # Positive 42c: oversized multi-embed message strictly bounded to max_chars with ellipsis
+        big_embeds = [{"title": f"T{i}", "description": "x" * 400, "fields": [{"name": "F", "value": "y" * 400}]} for i in range(6)]
+        big_summary = extract_embeds_summary(big_embeds, max_chars=800)
+        assert len(big_summary) == 800 and big_summary.endswith("…"), (len(big_summary), big_summary[-20:])
+
+        # Positive 42d: human reply to embed-only referenced_message populates reply_to.content without duplicate embeds_text
+        res_emb_rep = process_gateway_message({
+            "id": "9102",
+            "channel_id": emb_cfg["channel_id"],
+            "author": {"id": "333", "global_name": "syuan", "username": "syuan", "bot": False},
+            "content": "這個額度怎麼算",
+            "timestamp": "2026-12-25T08:01:00+08:00",
+            "referenced_message": {
+                "id": "9101",
+                "author": {"id": "222", "username": "Chief", "bot": True},
+                "content": "",
+                "embeds": usage_msg["embeds"],
+            },
+        }, emb_cfg, download_media=False, notify_fn=mock_notify, typing_fn=mock_typing)
+        assert res_emb_rep["action"] == "enqueued_inbox", res_emb_rep
+        r_emb_ctx = res_emb_rep["inbox_record"]["reply_to"]
+        assert "AI 額度狀態" in r_emb_ctx["content"] and "Gemini Pool: 82% remaining" in r_emb_ctx["content"], r_emb_ctx
+        assert len(r_emb_ctx["content"]) <= 240 and "embeds_text" not in r_emb_ctx, r_emb_ctx
+
+        # Positive 42e: message_reference-only reply (no referenced_message embeds) falls back to history.jsonl embeds_text
+        fallback_ctx = extract_reply_context(
+            {"message_reference": {"message_id": "9101"}},
+            history_file=emb_cfg["history_file"],
+        )
+        assert fallback_ctx and "AI 額度狀態" in fallback_ctx["content"] and "embeds_text" not in fallback_ctx, fallback_ctx
+
+        # Positive 42f: reply to message with BOTH content and embeds preserves both fields
+        both_ctx = extract_reply_context({
+            "referenced_message": {
+                "id": "9103",
+                "author": {"username": "Chief"},
+                "content": "摘要如下",
+                "embeds": [{"title": "健康檢查", "footer": {"text": "ok"}}],
+            },
+        })
+        assert both_ctx["content"] == "摘要如下" and both_ctx["embeds_text"] == "健康檢查 | ok", both_ctx
+
     print(json.dumps({
         "ok": True,
         "selftest": "PASS",
@@ -13301,6 +13482,7 @@ def cmd_selftest():
             "macos_launchd_label_mapping_and_log_tail_fallback",
             "reconciler_stale_thinking_reaction_healing",
             "send_no_settle_and_status_fallback_guards",
+            "embed_extraction_history_and_reply_to",
         ],
     }, ensure_ascii=False))
     return 0
