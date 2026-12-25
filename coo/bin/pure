@@ -669,6 +669,14 @@ def run_test_suite(*, fast: bool = False, ci: bool = False) -> int:
     else:
         record("chief-auto-compact --selftest", "FAIL", 0, "missing chief-auto-compact")
 
+    for script_name in ("pure-reflect.py", "pure-watchdog.py", "reply-lint.py"):
+        tool = resolve_tool(script_name, prefer_debian=True)
+        label = f"{script_name} --selftest"
+        if tool:
+            exec_step(label, [sys.executable, str(tool), "--selftest"], timeout=60)
+        else:
+            record(label, "FAIL", 0, f"missing {script_name}")
+
     discord = resolve_tool("chief-discord.py", prefer_debian=True)
     if fast:
         record("chief-discord.py --selftest", "SKIP", 0, "skipped (--fast)")
