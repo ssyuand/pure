@@ -46,6 +46,14 @@ Pure v2 consolidates health monitoring, online context backups, idle compaction,
 | `coo/debian/pure-learn.py <--check\|--sync\|--init\|--selftest>` | Zero-dependency markdown doc digest & SHA-256 drift tracker that builds a redacted local overlay (`LEARNED-INDEX.local.md`, `0600` atomic write). |
 | `coo/debian/pure-watchdog.py <--check\|--status\|--init\|--selftest>` | Zero-token 3-layer FSM watchdog (`HEALTHY`/`SUSPECT`/`HEALING`/`ALERTING`/`RECOVERED`) with L1 systemd, L2 effect probes, L3 debounced self-heal/alert cooldown, and atomic `0600` state/event logs. |
 
+### Code-Level Enforcement Guardrails
+
+Runtime rules are enforced directly in code rather than prose alone:
+
+- **Single SSH `ControlMaster` reuse** ([`ssh-guard.sh`](coo/debian/ssh-guard.sh), [`scp-guard.sh`](coo/debian/scp-guard.sh)): intercepts SSH/SCP invocations, dynamically normalizes target host aliases from `~/.ssh/config`, and rejects `ControlMaster=no` / `ControlPath=none` overrides with exit code `2`.
+- **Send-time secret leak gate** ([`chief-discord.py`](coo/debian/chief-discord.py)): `detect_send_secret_leaks()` runs fail-closed before any outbound Discord network or history call, blocking credential-shaped payloads before they leave the host.
+- **CI wiring** ([`coo/bin/pure`](coo/bin/pure)): `pure test --fast --ci` exercises the fast self-test and hygiene gates in CI to prevent drift or accidental secret exposure.
+
 ---
 
 ## Architecture
