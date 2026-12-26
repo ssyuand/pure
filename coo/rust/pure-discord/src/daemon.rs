@@ -5,8 +5,8 @@
 
 use crate::config::Config;
 use crate::discord::{
-    CHANNEL_TOPIC_MIN_INTERVAL_S, HttpTransport, SecretToken, fetch_gateway_url, load_bot_token,
-    sync_channel_topic_if_due, validate_snowflake_id,
+    CHANNEL_TOPIC_MIN_INTERVAL_S, DISCORD_API_BASE, HttpTransport, SecretToken, discord_post,
+    fetch_gateway_url, load_bot_token, sync_channel_topic_if_due, validate_snowflake_id,
 };
 use crate::gateway::{
     AuthMode, DEFAULT_GATEWAY_BASE_URL, GatewayError, GatewayEvent, GatewaySession, GatewayUrl,
@@ -153,6 +153,179 @@ pub enum MessageAction {
     IgnoredUnallowedUser,
     IgnoredEmpty,
     Enqueued(InboxRecord),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InteractionAction {
+    IgnoredChannel,
+    IgnoredBot,
+    IgnoredUnallowedUser,
+    IgnoredUnsupported,
+    Enqueued(InboxRecord),
+}
+
+/// Processes a Discord Gateway `INTERACTION_CREATE` dispatch payload (buttons
+/// `component_type=2` and select menus `component_type=3`):
+/// 1. Enforces strict channel, bot/self, and fail-closed owner/allowlist ACL.
+/// 2. Immediately POSTs `{"type":6}` (`DEFERRED_UPDATE_MESSAGE`) to the interaction
+///    callback endpoint so Discord does not time out.
+/// 3. Appends `[Button: <custom_id>]` or `[Select: <custom_id>] <values>` to
+///    `cfg.inbox_file` (`0600` + `FileLock`).
+/// Never logs or includes the interaction `token` in errors or inbox records.
+pub fn process_interaction_create<T: HttpTransport>(
+    cfg: &Config,
+    bot_token: &SecretToken,
+    transport: &T,
+    data: &JsonValue,
+    bot_user_id: &str,
+) -> Result<InteractionAction, DaemonError> {
+    let Some(obj) = data.as_object() else {
+        return Ok(InteractionAction::IgnoredUnsupported);
+    };
+
+    // 1. Strict channel filter.
+    let expected_ch = cfg.channel_id.trim();
+    let ev_ch = obj
+        .get("channel_id")
+        .and_then(JsonValue::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if expected_ch.is_empty() || ev_ch != expected_ch {
+        return Ok(InteractionAction::IgnoredChannel);
+    }
+
+    // 2. Anti-loop bot & self guard (`member.user` for guild, `user` for DM).
+    let member_obj = obj.get("member").and_then(JsonValue::as_object);
+    let user_obj = member_obj
+        .and_then(|m| m.get("user"))
+        .and_then(JsonValue::as_object)
+        .or_else(|| obj.get("user").and_then(JsonValue::as_object));
+    let is_bot = user_obj
+        .and_then(|u| u.get("bot"))
+        .and_then(JsonValue::as_bool)
+        .unwrap_or(false);
+    let user_id = user_obj
+        .and_then(|u| u.get("id"))
+        .and_then(JsonValue::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if user_id.is_empty()
+        || is_bot
+        || (!bot_user_id.trim().is_empty() && user_id == bot_user_id.trim())
+    {
+        return Ok(InteractionAction::IgnoredBot);
+    }
+
+    // 3. Fail-closed authorization guard.
+    if !cfg.is_authorized_user(user_id) {
+        return Ok(InteractionAction::IgnoredUnallowedUser);
+    }
+
+    // 4. Only handle interaction type 3 (MESSAGE_COMPONENT).
+    let ix_type = obj.get("type").and_then(JsonValue::as_u64_exact).unwrap_or(0);
+    if ix_type != 3 {
+        return Ok(InteractionAction::IgnoredUnsupported);
+    }
+
+    let ix_id = obj
+        .get("id")
+        .and_then(JsonValue::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    let ix_id = validate_snowflake_id(ix_id)
+        .map_err(|_| DaemonError::Gateway("invalid interaction id".into()))?;
+    let ix_token = obj
+        .get("token")
+        .and_then(JsonValue::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.chars().any(|c| c.is_control() || c.is_whitespace()))
+        .ok_or_else(|| DaemonError::Gateway("missing or invalid interaction token".into()))?;
+
+    let ix_data = obj.get("data").and_then(JsonValue::as_object);
+    let component_type = ix_data
+        .and_then(|d| d.get("component_type"))
+        .and_then(JsonValue::as_u64_exact)
+        .unwrap_or(2);
+    let custom_id = ix_data
+        .and_then(|d| d.get("custom_id"))
+        .and_then(JsonValue::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if custom_id.is_empty() {
+        return Ok(InteractionAction::IgnoredUnsupported);
+    }
+
+    let content = match component_type {
+        2 => format!("[Button: {custom_id}]"),
+        3 => {
+            let values: Vec<String> = ix_data
+                .and_then(|d| d.get("values"))
+                .and_then(JsonValue::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(JsonValue::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            if values.is_empty() {
+                format!("[Select: {custom_id}]")
+            } else {
+                format!("[Select: {custom_id}] {}", values.join(", "))
+            }
+        }
+        _ => return Ok(InteractionAction::IgnoredUnsupported),
+    };
+
+    // 5. Immediately ACK Discord with type 6 (DEFERRED_UPDATE_MESSAGE).
+    // Never include `ix_token` in any error message.
+    let cb_url = format!("{DISCORD_API_BASE}/interactions/{ix_id}/{ix_token}/callback");
+    if let Err(err) = discord_post(transport, &cb_url, bot_token, "{\"type\":6}") {
+        let safe_err = err.to_string().replace(ix_token, "[REDACTED]");
+        return Err(DaemonError::Gateway(format!(
+            "interaction callback failed: {}",
+            redact_secrets(&safe_err)
+        )));
+    }
+
+    // 6. Enqueue to inbox.jsonl (0600 + FileLock).
+    let author = member_obj
+        .and_then(|m| {
+            m.get("nick")
+                .and_then(JsonValue::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(|| {
+            user_obj.and_then(|u| {
+                u.get("global_name")
+                    .and_then(JsonValue::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| {
+                        u.get("username")
+                            .and_then(JsonValue::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                    })
+            })
+        })
+        .unwrap_or("syuan")
+        .to_string();
+
+    let record = InboxRecord {
+        id: format!("ix-{ix_id}"),
+        ts: format!("{:.3}", now_unix_secs()),
+        author,
+        content,
+        images: Vec::new(),
+        audio: Vec::new(),
+        files: Vec::new(),
+    };
+    append_inbox_record(&cfg.inbox_file, &record)?;
+    Ok(InteractionAction::Enqueued(record))
 }
 
 fn ensure_private_parent(path: &Path) -> Result<(), DaemonError> {
@@ -1003,6 +1176,30 @@ pub fn run_daemon_loop<T: HttpTransport>(
                                         }
                                     }
                                 }
+                                "INTERACTION_CREATE" => {
+                                    match process_interaction_create(
+                                        cfg,
+                                        token,
+                                        transport,
+                                        &data,
+                                        &session.bot_user_id,
+                                    ) {
+                                        Ok(InteractionAction::Enqueued(_)) => {
+                                            health.messages_in =
+                                                health.messages_in.saturating_add(1);
+                                            health.sync_from_runtime(&session, &hb, ts);
+                                            let _ =
+                                                write_health_telemetry(&cfg.health_file, &health);
+                                        }
+                                        Ok(_) => {}
+                                        Err(err) => {
+                                            health.set_error(&err.to_string());
+                                            health.sync_from_runtime(&session, &hb, ts);
+                                            let _ =
+                                                write_health_telemetry(&cfg.health_file, &health);
+                                        }
+                                    }
+                                }
                                 _ => {}
                             }
                         }
@@ -1661,6 +1858,129 @@ mod tests {
         assert!(health_raw.contains("\"state\":\"STOPPED\""));
         assert!(health_raw.contains("4004"));
         assert!(!health_raw.contains(tok.expose()));
+
+        let _ = fs::remove_dir_all(&cfg.data_dir);
+    }
+
+    #[derive(Default)]
+    struct MockInteractionHttp {
+        calls: std::sync::Mutex<Vec<(HttpMethod, String, Option<String>)>>,
+    }
+
+    impl HttpTransport for MockInteractionHttp {
+        fn request(
+            &self,
+            method: HttpMethod,
+            url: &str,
+            _token: &SecretToken,
+            json_body: Option<&str>,
+            _timeout_secs: u64,
+        ) -> Result<HttpResponse, DiscordError> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push((method, url.to_string(), json_body.map(str::to_string)));
+            Ok(HttpResponse {
+                status: 204,
+                body: String::new(),
+                retry_after: None,
+            })
+        }
+    }
+
+    #[test]
+    fn process_interaction_create_button_select_and_acl() {
+        let owner_id = "987654321098765432";
+        let cfg = temp_cfg("ix-create", "123456789012345678", owner_id);
+        let tok = SecretToken::new("fake_bot_token_12345").unwrap();
+        let http = MockInteractionHttp::default();
+        let secret_ix_token = "super_secret_ix_token_xyz";
+
+        // 1. Wrong channel -> ignored without callback.
+        let wrong_ch = json::parse(&format!(
+            r#"{{"id":"111","token":"{secret_ix_token}","type":3,"channel_id":"999999","member":{{"user":{{"id":"{}"}}}},"data":{{"component_type":2,"custom_id":"approve"}}}}"#,
+            owner_id
+        ))
+        .unwrap();
+        assert_eq!(
+            process_interaction_create(&cfg, &tok, &http, &wrong_ch, "bot999").unwrap(),
+            InteractionAction::IgnoredChannel
+        );
+
+        // 2. Unauthorized user -> ignored without callback.
+        let bad_user = json::parse(&format!(
+            r#"{{"id":"112","token":"{secret_ix_token}","type":3,"channel_id":"{}","member":{{"user":{{"id":"777777777777777777"}}}},"data":{{"component_type":2,"custom_id":"approve"}}}}"#,
+            cfg.channel_id
+        ))
+        .unwrap();
+        assert_eq!(
+            process_interaction_create(&cfg, &tok, &http, &bad_user, "bot999").unwrap(),
+            InteractionAction::IgnoredUnallowedUser
+        );
+
+        // 3. Bot user -> ignored without callback.
+        let bot_user = json::parse(&format!(
+            r#"{{"id":"113","token":"{secret_ix_token}","type":3,"channel_id":"{}","member":{{"user":{{"id":"{}","bot":true}}}},"data":{{"component_type":2,"custom_id":"approve"}}}}"#,
+            cfg.channel_id, owner_id
+        ))
+        .unwrap();
+        assert_eq!(
+            process_interaction_create(&cfg, &tok, &http, &bot_user, "bot999").unwrap(),
+            InteractionAction::IgnoredBot
+        );
+        assert!(http.calls.lock().unwrap().is_empty());
+
+        // 4. Button click (component_type=2) -> POST type=6 + enqueue [Button: ...].
+        let btn = json::parse(&format!(
+            r#"{{"id":"123456789012345678","token":"{secret_ix_token}","type":3,"channel_id":"{}","member":{{"nick":"syuan-nick","user":{{"id":"{}","username":"syuan"}}}},"data":{{"component_type":2,"custom_id":"deploy_now"}}}}"#,
+            cfg.channel_id, owner_id
+        ))
+        .unwrap();
+        let res = process_interaction_create(&cfg, &tok, &http, &btn, "bot999").unwrap();
+        match res {
+            InteractionAction::Enqueued(rec) => {
+                assert_eq!(rec.id, "ix-123456789012345678");
+                assert_eq!(rec.author, "syuan-nick");
+                assert_eq!(rec.content, "[Button: deploy_now]");
+            }
+            other => panic!("expected Enqueued button, got {other:?}"),
+        }
+
+        // 5. Select menu (component_type=3) -> POST type=6 + enqueue [Select: ...] <values>.
+        let sel = json::parse(&format!(
+            r#"{{"id":"123456789012345679","token":"{secret_ix_token}","type":3,"channel_id":"{}","user":{{"id":"{}","global_name":"Syuan"}},"data":{{"component_type":3,"custom_id":"pick_model","values":["a","b"]}}}}"#,
+            cfg.channel_id, owner_id
+        ))
+        .unwrap();
+        let res2 = process_interaction_create(&cfg, &tok, &http, &sel, "bot999").unwrap();
+        match res2 {
+            InteractionAction::Enqueued(rec) => {
+                assert_eq!(rec.id, "ix-123456789012345679");
+                assert_eq!(rec.author, "Syuan");
+                assert_eq!(rec.content, "[Select: pick_model] a, b");
+            }
+            other => panic!("expected Enqueued select, got {other:?}"),
+        }
+
+        let calls = http.calls.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].0, HttpMethod::Post);
+        assert_eq!(
+            calls[0].1,
+            format!("{DISCORD_API_BASE}/interactions/123456789012345678/{secret_ix_token}/callback")
+        );
+        assert_eq!(calls[0].2.as_deref(), Some("{\"type\":6}"));
+        assert_eq!(
+            calls[1].1,
+            format!("{DISCORD_API_BASE}/interactions/123456789012345679/{secret_ix_token}/callback")
+        );
+        assert_eq!(calls[1].2.as_deref(), Some("{\"type\":6}"));
+
+        // Inbox must NEVER contain interaction token.
+        let inbox_raw = fs::read_to_string(&cfg.inbox_file).unwrap();
+        assert!(inbox_raw.contains("[Button: deploy_now]"));
+        assert!(inbox_raw.contains("[Select: pick_model] a, b"));
+        assert!(!inbox_raw.contains(secret_ix_token));
 
         let _ = fs::remove_dir_all(&cfg.data_dir);
     }
