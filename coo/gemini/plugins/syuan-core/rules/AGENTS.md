@@ -40,6 +40,7 @@ Applies to every agent across every workspace on this machine. Project `AGENTS.m
 - **Discord UI & acks**: react to every `#chief` message with varied emoji moods (`chief-discord.py react <msg_id> <e1|mood:...>`); keep buttons and Select Menus (`type=3`) strictly zero-emoji plain text. Use 2–3 buttons only for real decisions, selects for 4+ choices, dynamic modals for quick text tweaks.
 - **Clickable URLs**: output bare `https://...` or `[label](https://...)`; never backtick URLs or omit `https://`.
 - **Public portfolio hygiene**: keep public repos (`ssyuand/pure`, `ssyuand/ssyuand`) recruiter-ready (clean docs, diagrams, real metrics; zero private IPs, secrets, or internal business details). Keep voice and business specifics in local overlays.
+- **Single SSH ControlMaster**: reuse one persistent SSH ControlMaster connection per host (especially win-dev); never pass -o ControlMaster=no or spam short parallel SSH probes that trip rate limits.
 
 ## 4. Multi-Agent Coordination
 - **Active turn-in (tmux workers)**: run `python3 ~/.config/debian/tmux-ai-engine.py report <done|blocked|need_input> "<1-line English summary>"`, then emit a concise English technical turn-in (metrics, paths, commit SHA).
