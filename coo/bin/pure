@@ -677,6 +677,14 @@ def run_test_suite(*, fast: bool = False, ci: bool = False) -> int:
         else:
             record(label, "FAIL", 0, f"missing {script_name}")
 
+    for sh_script in ("ssh-guard.sh", "scp-guard.sh"):
+        tool = resolve_tool(sh_script, prefer_debian=True)
+        label = f"{sh_script} --selftest"
+        if tool:
+            exec_step(label, ["bash", str(tool), "--selftest"], timeout=30)
+        else:
+            record(label, "FAIL", 0, f"missing {sh_script}")
+
     discord = resolve_tool("chief-discord.py", prefer_debian=True)
     if fast:
         record("chief-discord.py --selftest", "SKIP", 0, "skipped (--fast)")

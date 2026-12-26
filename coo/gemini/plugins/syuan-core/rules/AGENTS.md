@@ -32,6 +32,7 @@ Applies to every agent across every workspace on this machine. Project `AGENTS.m
 - **Bug-diagnosis gate & 3-strike breaker**: reproduce red with one exact command before editing; tag probes `[DEBUG-<tag>]` and grep to zero before commit. After 3 failed attempts on one task, stop and escalate with the failing command and 3 hypotheses/errors.
 - **Visual proof**: on any UI/visual change, inspect a real rendered screenshot and attach AFTER (or BEFORE/AFTER) to `#chief` Discord.
 - **Surgical scope, sweeps & real data**: touch only scoped files and clean `/tmp`/`%TEMP%`. Grep all languages, shell, systemd, frontend, and remote scripts before deleting/renaming. Add "must not exist" regression tests for removals; verify prod data signals exist before coding against them (surface gaps, never fabricate).
+- **Code-first rules**: implement enforceable new rules as code guards/wrappers/tests first; never rely on prose docs alone when code can enforce them.
 - **Git-first deploys**: deploy prod strictly from committed, pushed, test-verified git state with dry-run checks and a rollback path.
 
 ## 3. Operational Defaults (Overridable)

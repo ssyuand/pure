@@ -466,6 +466,55 @@ def redact_secrets(text):
     return out
 
 
+SEND_SECRET_PATTERNS = (
+    ("google_aq_key", re.compile(r"(?<![A-Za-z0-9_-])AQ\.[0-9A-Za-z_-]{20,}")),
+    ("api_sk_key", re.compile(r"(?<![A-Za-z0-9_-])sk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{20,}")),
+    ("github_token", re.compile(r"(?<![A-Za-z0-9_])(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{30,})")),
+    ("google_api_key", re.compile(r"(?<![A-Za-z0-9_-])AIza[0-9A-Za-z_-]{20,}")),
+    ("aws_access_key", re.compile(r"(?<![A-Za-z0-9])AKIA[0-9A-Z]{16}(?![A-Za-z0-9])")),
+    ("slack_token", re.compile(r"(?<![A-Za-z0-9_-])xox[baprs]-[A-Za-z0-9-]{10,}")),
+    ("discord_webhook_url", re.compile(r"https://(?:ptb\.|canary\.)?discord(?:app)?\.com/api/webhooks/\d+/[^\s]+")),
+    (
+        "discord_bot_token",
+        re.compile(
+            r"(?<![A-Za-z0-9_])DISCORD_BOT_TOKEN\s*[:=]\s*['\"]?[A-Za-z0-9._-]{8,}"
+            r"|(?<![A-Za-z0-9_])Bot\s+[A-Za-z0-9._-]{24,}"
+            r"|(?<![A-Za-z0-9_-])[MNO][A-Za-z0-9_-]{23,25}\.[A-Za-z0-9_-]{6}\.[A-Za-z0-9_-]{27,}"
+        ),
+    ),
+    ("private_key_block", re.compile("-" * 5 + r"BEGIN\s+(?:[A-Z0-9]+\s+)?PRIVATE KEY" + "-" * 5)),
+)
+
+
+def detect_send_secret_leaks(text, cfg=None):
+    """Fail-closed detector for secret leaks in outbound Discord send payloads.
+
+    Returns a sorted list of matched category labels (never secret values).
+    """
+    raw = str(text or "")
+    if not raw:
+        return []
+    hits = []
+    seen = set()
+    for label, pattern in SEND_SECRET_PATTERNS:
+        if pattern.search(raw) and label not in seen:
+            hits.append(label)
+            seen.add(label)
+    live_secrets = list(_SENSITIVE_VALUES)
+    if isinstance(cfg, dict):
+        for k in ("token", "gemini_api_key", "webhook_url"):
+            v = str(cfg.get(k) or "").strip()
+            if len(v) >= 8:
+                live_secrets.append(v)
+    for sec in live_secrets:
+        if sec and sec in raw:
+            if "configured_secret" not in seen:
+                hits.append("configured_secret")
+                seen.add("configured_secret")
+            break
+    return hits
+
+
 def log_info(msg):
     ts = datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S")
     sys.stderr.write(f"[{ts}] [chief-discord] {redact_secrets(msg)}\n")
@@ -7824,8 +7873,15 @@ def cmd_send(args, cfg, *, send_fn=None):
         print(f"Error: invalid button/select/components spec: {exc}", file=sys.stderr)
         return 1
 
-    text = sys.stdin.read() if use_stdin else " ".join(pos)
-    text = redact_secrets(text).strip()
+    raw_text = sys.stdin.read() if use_stdin else " ".join(pos)
+    secret_hits = detect_send_secret_leaks(raw_text, cfg=cfg)
+    if secret_hits:
+        print(
+            f"Error: send blocked by secret-leak guard ({', '.join(secret_hits)})",
+            file=sys.stderr,
+        )
+        return 2
+    text = redact_secrets(raw_text).strip()
 
     for fp in files:
         if not os.path.isfile(fp):
@@ -13436,6 +13492,80 @@ def cmd_selftest():
         })
         assert both_ctx["content"] == "摘要如下" and both_ctx["embeds_text"] == "健康檢查 | ok", both_ctx
 
+        # 43. Hard send-time secret-leak gate (fail-closed on secrets, zero false positives on zh-TW / SHAs)
+        gate_dir = os.path.join(td, "send_gate")
+        gate_cfg = load_config(
+            data_dir=gate_dir,
+            meta_file=os.path.join(gate_dir, "m"),
+            env_file=os.path.join(gate_dir, "e"),
+            webhook_file=os.path.join(gate_dir, "w"),
+        )
+        gate_token = "cfg" + "tok_" + "9876543210abcdef"
+        gate_cfg["token"] = gate_token
+        gate_cfg["channel_id"] = "777888999"
+        gate_sent = []
+
+        def _gate_send_fn(u, t, chunk, file_paths=None, extra_payload=None):
+            gate_sent.append(chunk)
+            return 200, {
+                "id": f"99900{len(gate_sent)}",
+                "content": chunk,
+                "author": {"id": "1", "username": "Chief", "bot": True},
+                "timestamp": "2026-12-26T00:00:00+00:00",
+            }
+
+        # Positive 43a: normal Traditional Chinese replies, commit SHAs, env var name without value, hyphenated words pass
+        for clean_msg in (
+            "已完成修復並推送 main（commit 45a00d1 / 45a00d179b71fcba15b773d85091c1ffb642f1f5），單元測試 12/12 通過。",
+            "檢查 DISCORD_BOT_TOKEN 未設定時會正確回報錯誤，disk-space 與 task-id 欄位皆正常。",
+            "進度報告：100% 單元測試已通過，連結 https://github.com/ssyuand/pure",
+        ):
+            assert detect_send_secret_leaks(clean_msg, cfg=gate_cfg) == [], clean_msg
+            before_n = len(gate_sent)
+            rc_ok = cmd_send(["--no-settle", clean_msg], gate_cfg, send_fn=_gate_send_fn)
+            assert rc_ok == 0 and len(gate_sent) == before_n + 1, (rc_ok, clean_msg)
+
+        # Negative 43b: dynamically assembled secret shapes MUST be blocked (rc=2, zero send calls, zero secret echo)
+        secret_cases = [
+            ("google_aq_key", "key=" + "AQ." + "AbCdEfGhIjKlMnOpQrStUvWxYz01234567"),
+            ("api_sk_key", "token " + "sk-" + "proj-" + "A1b2C3d4E5f6G7h8I9j0K1l2"),
+            ("github_token", "gh " + "gh" + "p_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"),
+            ("discord_bot_token", "DISCORD_" + "BOT_TOKEN=" + "abc123456789xyz"),
+            ("discord_bot_token", "M" + "a" * 24 + "." + "b" * 6 + "." + "c" * 28),
+            ("discord_webhook_url", "https://discord.com/api/" + "webhooks/123456789012345678/AbCdEfGhIjKlMnOpQrStUv"),
+            ("private_key_block", "leaked key:\n" + "-" * 5 + "BEGIN RSA PRIVATE KEY" + "-" * 5 + "\nMIIE..."),
+            ("configured_secret", f"oops leaked {gate_token} in reply"),
+        ]
+        for expect_label, bad_msg in secret_cases:
+            hits = detect_send_secret_leaks(bad_msg, cfg=gate_cfg)
+            assert expect_label in hits, f"expected {expect_label} in {hits} for {bad_msg!r}"
+            before_n = len(gate_sent)
+            err_buf = io.StringIO()
+            with contextlib.redirect_stderr(err_buf):
+                rc_blk = cmd_send(["--no-settle", bad_msg], gate_cfg, send_fn=_gate_send_fn)
+            stderr_out = err_buf.getvalue()
+            assert rc_blk == 2, f"expected rc=2 for {expect_label}, got {rc_blk}"
+            assert len(gate_sent) == before_n, f"send_fn was called despite secret leak ({expect_label})"
+            assert expect_label in stderr_out, stderr_out
+            assert bad_msg not in stderr_out and gate_token not in stderr_out, stderr_out
+
+        # Negative 43c: --stdin payload starting with raw PEM header is blocked (rc=2, zero send calls)
+        raw_pem = "-" * 5 + "BEGIN PRIVATE KEY" + "-" * 5 + "\nMIIEvAIBADAN\n"
+        before_n = len(gate_sent)
+        err_buf = io.StringIO()
+        orig_stdin = sys.stdin
+        try:
+            sys.stdin = io.StringIO(raw_pem)
+            with contextlib.redirect_stderr(err_buf):
+                rc_pem = cmd_send(["--no-settle", "--stdin"], gate_cfg, send_fn=_gate_send_fn)
+        finally:
+            sys.stdin = orig_stdin
+        assert rc_pem == 2 and len(gate_sent) == before_n and "private_key_block" in err_buf.getvalue(), (
+            rc_pem,
+            err_buf.getvalue(),
+        )
+        assert "MIIEvAIBADAN" not in err_buf.getvalue(), err_buf.getvalue()
+
     print(json.dumps({
         "ok": True,
         "selftest": "PASS",
@@ -13483,6 +13613,7 @@ def cmd_selftest():
             "reconciler_stale_thinking_reaction_healing",
             "send_no_settle_and_status_fallback_guards",
             "embed_extraction_history_and_reply_to",
+            "send_time_secret_leak_gate",
         ],
     }, ensure_ascii=False))
     return 0
