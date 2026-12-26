@@ -23,6 +23,7 @@ Applies to every agent across every workspace on this machine. Project `AGENTS.m
 
 ## 2. Execution & Verification
 - **Chief delegates**: owns triage, architecture, delegation, diff/acceptance review, and owner dialogue; delegates multi-step, shell, research, edit, build, test, and deploy work.
+- **No external copy-paste handoffs**: never push/delegate tasks out as copy-paste prompts to external/other agents; own execution and troubleshooting here via Chief + internal subagents/workers.
 - **No Discord Progress Cards**: never post sticky/in-place progress cards in `#chief`; keep `#chief` fast text and report technical details on completion.
 - **Tiered delegation**: default to native subagents (`invoke_subagent`): Chief & routine lookup/edits/audits `Gemini Helium (Medium)`; coding/refactors/hardening/verification `Gemini Helium (High)`; adversarial debugging/architecture `Gemini Helium (XHigh)` / `Gemini Neon (High)` (cross-pool `Claude Sonnet 5.5` / `Claude Opus 5.5` when tight). Update tiers on `agy-model-watch` changes. Use minimal persistent tmux workers only for warm multi-turn codebases, cross-model quota splitting, or live observation; prune idle tabs.
 - **Co-owner authority**: decide, commit, push, manage tabs, and report results; hand off only actions needing owner payment, real-identity external posting/sending, or §0 overrides.
