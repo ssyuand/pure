@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Read YouTube videos/Shorts cleanly with explicit source attribution.
 
-Tries substantial subtitles first, falls back to evenly-spaced JPEG keyframes
-via ffmpeg when subtitles are missing/stub, and otherwise falls back to metadata
-description only. Always emits JSON stating the exact source used.
+Tries substantial subtitles first, optionally falls back to local audio STT via
+faster-whisper when subtitles are missing/stub, then evenly-spaced JPEG keyframes
+via ffmpeg, and otherwise metadata description only. Always emits JSON stating
+the exact source used.
 """
 
 from __future__ import annotations
@@ -22,12 +23,32 @@ from typing import Any
 
 DEFAULT_LANGS = ["en", "zh-Hant", "zh-Hans", "zh"]
 DEFAULT_MAX_FRAMES = 6
+DEFAULT_STT_MODEL = "base"
 MAX_FILESIZE = "25M"
 MAX_TRANSCRIPT_CHARS = 12000
 MAX_DESCRIPTION_CHARS = 4000
 MIN_REAL_WORDS = 5
 MIN_NON_WS_CHARS = 40
 SUBPROCESS_TIMEOUT = 90
+STT_SUBPROCESS_TIMEOUT = 900
+
+_STT_RUNNER_CODE = """
+import json
+import sys
+from faster_whisper import WhisperModel
+
+audio_path, model_name, result_path = sys.argv[1], sys.argv[2], sys.argv[3]
+model = WhisperModel(model_name, device="cpu", compute_type="int8")
+segments, info = model.transcribe(audio_path, vad_filter=True, beam_size=1)
+text = "\\n".join(seg.text.strip() for seg in segments if seg.text and seg.text.strip())
+payload = {
+    "text": text,
+    "language": str(getattr(info, "language", "") or ""),
+    "language_probability": round(float(getattr(info, "language_probability", 0.0) or 0.0), 3),
+}
+with open(result_path, "w", encoding="utf-8") as fh:
+    json.dump(payload, fh, ensure_ascii=False)
+"""
 
 _TAG_RE = re.compile(r"<[^>]+>")
 _TIMESTAMP_RE = re.compile(r"-->")
@@ -40,6 +61,19 @@ _WORD_RE = re.compile(
 )
 _WS_RE = re.compile(r"\s+")
 _SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9_-]+")
+
+
+def _is_substantial_transcript(text: str) -> bool:
+    """Return True when text clears real-word and non-whitespace floors."""
+    substantive = _STAGE_DIR_RE.sub(" ", text)
+    substantive = _WS_RE.sub(" ", substantive).strip()
+    non_ws_chars = len(_WS_RE.sub("", substantive))
+    word_count = len(_WORD_RE.findall(substantive))
+    return word_count >= MIN_REAL_WORDS and non_ws_chars >= MIN_NON_WS_CHARS
+
+
+def _whisper_venv_python() -> Path:
+    return Path.home() / ".local" / "share" / "whisper-venv" / "bin" / "python"
 
 
 def clean_vtt(raw: str) -> str | None:
@@ -106,12 +140,7 @@ def clean_vtt(raw: str) -> str | None:
         return None
 
     joined = "\n".join(cleaned)
-    substantive = _STAGE_DIR_RE.sub(" ", joined)
-    substantive = _WS_RE.sub(" ", substantive).strip()
-    non_ws_chars = len(_WS_RE.sub("", substantive))
-    word_count = len(_WORD_RE.findall(substantive))
-
-    if word_count < MIN_REAL_WORDS or non_ws_chars < MIN_NON_WS_CHARS:
+    if not _is_substantial_transcript(joined):
         return None
 
     return joined
@@ -152,12 +181,15 @@ def resolve_source(
     transcript: str | None,
     frame_paths: list[str],
     description: str,
+    transcript_source: str = "subtitles",
 ) -> tuple[str, list[str]]:
-    """Apply strict source priority: subtitles > frames > description_only."""
+    """Apply strict source priority: subtitles > audio_stt > frames > description_only."""
     sources_used = ["metadata"]
     if transcript:
-        source = "subtitles"
-        sources_used.append("subtitles")
+        if transcript_source not in ("subtitles", "audio_stt"):
+            raise ValueError(f"unsupported transcript_source: {transcript_source!r}")
+        source = transcript_source
+        sources_used.append(transcript_source)
     elif frame_paths:
         source = "frames"
         sources_used.append("frames")
@@ -408,11 +440,105 @@ def extract_frames(
             shutil.rmtree(target_dir, ignore_errors=True)
 
 
+def transcribe_audio_stt(
+    url: str,
+    warnings: list[str],
+    model: str = DEFAULT_STT_MODEL,
+    whisper_python: Path | None = None,
+) -> str | None:
+    """Download compact audio, transcribe via whisper-venv, and delete temp audio."""
+    py_bin = whisper_python if whisper_python is not None else _whisper_venv_python()
+    if not py_bin.is_file():
+        warnings.append("audio STT unavailable: whisper-venv python not found")
+        return None
+
+    with tempfile.TemporaryDirectory(prefix="yt-read-audio-") as dl_dir:
+        dl_path = Path(dl_dir)
+        out_tmpl = str(dl_path / "audio.%(ext)s")
+        dl_cmd = [
+            "yt-dlp",
+            "--no-playlist",
+            "-f",
+            "worstaudio/worst",
+            "--max-filesize",
+            MAX_FILESIZE,
+            "-o",
+            out_tmpl,
+            url,
+        ]
+        try:
+            dl_proc = _run(dl_cmd, timeout=180)
+        except FileNotFoundError:
+            warnings.append("yt-dlp not found in PATH")
+            return None
+        except subprocess.TimeoutExpired:
+            warnings.append("audio download timed out after 180s")
+            return None
+
+        audio_files = [
+            p
+            for p in sorted(dl_path.iterdir())
+            if p.is_file() and not p.name.endswith((".part", ".ytdl", ".vtt", ".json"))
+        ]
+        if dl_proc.returncode != 0:
+            detail = _summarize_stderr(dl_proc.stderr) or f"exit {dl_proc.returncode}"
+            warnings.append(f"audio download failed: {detail}")
+            if not audio_files:
+                return None
+
+        if not audio_files:
+            warnings.append(f"audio download produced no file (possibly exceeded {MAX_FILESIZE})")
+            return None
+
+        audio_path = audio_files[0]
+        result_path = dl_path / "stt_result.json"
+        stt_cmd = [
+            str(py_bin),
+            "-c",
+            _STT_RUNNER_CODE,
+            str(audio_path),
+            model,
+            str(result_path),
+        ]
+        try:
+            stt_proc = _run(stt_cmd, timeout=STT_SUBPROCESS_TIMEOUT)
+        except subprocess.TimeoutExpired:
+            warnings.append(f"audio STT timed out after {STT_SUBPROCESS_TIMEOUT}s")
+            return None
+        except OSError as exc:
+            warnings.append(f"audio STT invocation failed: {exc}")
+            return None
+
+        if stt_proc.returncode != 0:
+            detail = _summarize_stderr(stt_proc.stderr) or f"exit {stt_proc.returncode}"
+            warnings.append(f"audio STT failed: {detail}")
+            return None
+
+        if not result_path.is_file():
+            warnings.append("audio STT produced no result JSON")
+            return None
+
+        try:
+            payload = json.loads(result_path.read_text(encoding="utf-8", errors="replace"))
+        except (OSError, json.JSONDecodeError) as exc:
+            warnings.append(f"audio STT result parse failed: {exc}")
+            return None
+
+        raw_text = str(payload.get("text") or "").strip() if isinstance(payload, dict) else ""
+        if not raw_text or not _is_substantial_transcript(raw_text):
+            warnings.append("audio STT rejected as empty/stub")
+            return None
+
+        return _cap_text(raw_text, MAX_TRANSCRIPT_CHARS, "transcript", warnings)
+
+
 def build_result(
     url: str,
     max_frames: int = DEFAULT_MAX_FRAMES,
     out_dir: str | None = None,
     no_frames: bool = False,
+    no_stt: bool = False,
+    stt_model: str = DEFAULT_STT_MODEL,
 ) -> tuple[dict[str, Any], int]:
     warnings: list[str] = []
     meta, meta_err = fetch_metadata(url)
@@ -446,6 +572,14 @@ def build_result(
     description = _cap_text(raw_description, MAX_DESCRIPTION_CHARS, "description", warnings)
 
     transcript = fetch_subtitles(url, warnings)
+    transcript_source = "subtitles" if transcript is not None else None
+
+    if transcript is None and not no_stt:
+        stt_text = transcribe_audio_stt(url, warnings, model=stt_model)
+        if stt_text is not None:
+            transcript = stt_text
+            transcript_source = "audio_stt"
+
     frame_paths: list[str] = []
     if transcript is None and not no_frames:
         frame_paths = extract_frames(
@@ -457,7 +591,12 @@ def build_result(
             warnings=warnings,
         )
 
-    source, sources_used = resolve_source(transcript, frame_paths, raw_description)
+    source, sources_used = resolve_source(
+        transcript,
+        frame_paths,
+        raw_description,
+        transcript_source=transcript_source or "subtitles",
+    )
     result = {
         "url": url,
         "title": title,
@@ -554,9 +693,16 @@ Language: zh-Hant
         assert selected is not None and chosen == zh_file, "should skip stub and pick valid VTT"
         assert any("stub" in w for w in sel_warnings), "should warn about rejected stub VTT"
 
-    # 3. Fallback ordering logic: subtitles > frames > description_only.
+    # 3. Fallback ordering logic: subtitles > audio_stt > frames > description_only.
     s1, u1 = resolve_source("real transcript text", ["/tmp/f1.jpg"], "desc")
-    assert s1 == "subtitles" and "frames" not in u1
+    assert s1 == "subtitles" and "frames" not in u1 and "audio_stt" not in u1
+    s1b, u1b = resolve_source(
+        "transcribed audio text",
+        ["/tmp/f1.jpg"],
+        "desc",
+        transcript_source="audio_stt",
+    )
+    assert s1b == "audio_stt" and u1b == ["metadata", "audio_stt", "description"]
     s2, u2 = resolve_source(None, ["/tmp/f1.jpg"], "desc")
     assert s2 == "frames" and u2 == ["metadata", "frames", "description"]
     s3, u3 = resolve_source(None, [], "desc")
@@ -564,19 +710,154 @@ Language: zh-Hant
     s4, u4 = resolve_source(None, [], "")
     assert s4 == "description_only" and u4 == ["metadata"]
 
-    # 3b. Frame timestamp spacing.
+    try:
+        resolve_source("text", [], "desc", transcript_source="invalid_source")
+        raise AssertionError("invalid transcript_source must raise ValueError")
+    except ValueError:
+        pass
+
+    # 3a. build_result orchestration across subtitles, audio_stt, --no-stt, and frames.
+    orig_meta = globals()["fetch_metadata"]
+    orig_subs = globals()["fetch_subtitles"]
+    orig_stt = globals()["transcribe_audio_stt"]
+    orig_frames = globals()["extract_frames"]
+    try:
+        calls: list[str] = []
+        fake_meta = {
+            "id": "demo",
+            "title": "Demo",
+            "uploader": "Ch",
+            "duration": 60,
+            "duration_string": "1:00",
+            "upload_date": "20260101",
+            "description": "Video description",
+        }
+        globals()["fetch_metadata"] = lambda _u: (fake_meta, None)
+        globals()["fetch_subtitles"] = lambda _u, _w: (calls.append("subs") or None)
+        globals()["transcribe_audio_stt"] = lambda _u, _w, model=DEFAULT_STT_MODEL: (
+            calls.append(f"stt:{model}") or "This is a valid transcribed sentence from audio."
+        )
+        globals()["extract_frames"] = lambda **_kw: (calls.append("frames") or ["/tmp/f.jpg"])
+
+        res_stt, rc_stt = build_result("https://example.com/v")
+        assert rc_stt == 0 and res_stt["source"] == "audio_stt"
+        assert res_stt["sources_used"] == ["metadata", "audio_stt", "description"]
+        assert res_stt["transcript"] == "This is a valid transcribed sentence from audio."
+        assert calls == ["subs", f"stt:{DEFAULT_STT_MODEL}"], f"unexpected calls: {calls}"
+
+        calls.clear()
+        res_nostt, rc_nostt = build_result("https://example.com/v", no_stt=True)
+        assert rc_nostt == 0 and res_nostt["source"] == "frames"
+        assert calls == ["subs", "frames"], f"unexpected calls with no_stt: {calls}"
+
+        calls.clear()
+        globals()["transcribe_audio_stt"] = lambda _u, _w, model=DEFAULT_STT_MODEL: (
+            calls.append(f"stt:{model}") or None
+        )
+        res_fall, rc_fall = build_result("https://example.com/v", stt_model="small")
+        assert rc_fall == 0 and res_fall["source"] == "frames"
+        assert calls == ["subs", "stt:small", "frames"], f"unexpected fallback calls: {calls}"
+
+        calls.clear()
+        globals()["fetch_subtitles"] = lambda _u, _w: (
+            calls.append("subs") or "Subtitle transcript line long enough for acceptance."
+        )
+        res_sub, rc_sub = build_result("https://example.com/v")
+        assert rc_sub == 0 and res_sub["source"] == "subtitles"
+        assert calls == ["subs"], f"unexpected calls when subs exist: {calls}"
+    finally:
+        globals()["fetch_metadata"] = orig_meta
+        globals()["fetch_subtitles"] = orig_subs
+        globals()["transcribe_audio_stt"] = orig_stt
+        globals()["extract_frames"] = orig_frames
+
+    # 3b. transcribe_audio_stt gracefully skips missing whisper-venv python.
+    missing_warnings: list[str] = []
+    assert (
+        transcribe_audio_stt(
+            "https://example.com/v",
+            missing_warnings,
+            whisper_python=Path("/nonexistent/whisper-venv/bin/python"),
+        )
+        is None
+    )
+    assert any("whisper-venv" in w for w in missing_warnings)
+
+    # 3c. transcribe_audio_stt cleans up temp audio files and rejects stub output.
+    orig_run = globals()["_run"]
+    seen_dirs: list[Path] = []
+    try:
+        with tempfile.TemporaryDirectory(prefix="yt-read-fakepy-") as fdir:
+            fake_py = Path(fdir) / "python"
+            fake_py.write_text("#!/bin/sh\n", encoding="utf-8")
+
+            def _fake_run_stub(cmd: list[str], timeout: int = SUBPROCESS_TIMEOUT):
+                if cmd[0] == "yt-dlp":
+                    out_arg = cmd[cmd.index("-o") + 1]
+                    audio_file = Path(out_arg.replace("%(ext)s", "webm"))
+                    audio_file.write_bytes(b"fake-audio")
+                    seen_dirs.append(audio_file.parent)
+                    return subprocess.CompletedProcess(cmd, 0, "", "")
+                result_json = Path(cmd[5])
+                result_json.write_text(json.dumps({"text": "too short"}), encoding="utf-8")
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+
+            globals()["_run"] = _fake_run_stub
+            w_stub: list[str] = []
+            assert (
+                transcribe_audio_stt("https://example.com/v", w_stub, whisper_python=fake_py)
+                is None
+            )
+            assert any("empty/stub" in w for w in w_stub)
+            assert seen_dirs and not seen_dirs[-1].exists(), "temp audio dir must be deleted"
+
+            def _fake_run_ok(cmd: list[str], timeout: int = SUBPROCESS_TIMEOUT):
+                if cmd[0] == "yt-dlp":
+                    out_arg = cmd[cmd.index("-o") + 1]
+                    audio_file = Path(out_arg.replace("%(ext)s", "webm"))
+                    audio_file.write_bytes(b"fake-audio")
+                    seen_dirs.append(audio_file.parent)
+                    return subprocess.CompletedProcess(cmd, 0, "", "")
+                result_json = Path(cmd[5])
+                result_json.write_text(
+                    json.dumps(
+                        {
+                            "text": (
+                                "This is a realistic transcribed audio paragraph with enough words."
+                            )
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+
+            globals()["_run"] = _fake_run_ok
+            w_ok: list[str] = []
+            out_ok = transcribe_audio_stt("https://example.com/v", w_ok, whisper_python=fake_py)
+            assert out_ok is not None and "realistic transcribed audio" in out_ok
+            assert not seen_dirs[-1].exists(), "temp audio dir must be deleted after success"
+    finally:
+        globals()["_run"] = orig_run
+
+    # 3d. CLI args for --no-stt and --stt-model.
+    p_default = parse_args(["https://example.com/v"])
+    assert p_default.no_stt is False and p_default.stt_model == DEFAULT_STT_MODEL
+    p_flags = parse_args(["https://example.com/v", "--no-stt", "--stt-model", "small"])
+    assert p_flags.no_stt is True and p_flags.stt_model == "small"
+
+    # 3e. Frame timestamp spacing.
     ts = compute_timestamps(12.0, 3)
     assert ts == [2.0, 6.0, 10.0], f"unexpected timestamps: {ts}"
     assert compute_timestamps(None, 3) == [0.0]
 
-    # 3c. Stderr summarization prefers ERROR over WARNING.
+    # 3f. Stderr summarization prefers ERROR over WARNING.
     sample_err = "WARNING: noisy runtime notice\nERROR: HTTP Error 429: Too Many Requests\n"
     assert _summarize_stderr(sample_err).startswith("ERROR:"), "should surface ERROR line"
 
     # 4. Hygiene check: zero secrets / private IPs / internal names.
     _hygiene_self_check()
 
-    print("SELFTEST_OK checks=4 (vtt_parse, stub_reject, fallback_order, hygiene)")
+    print("SELFTEST_OK checks=5 (vtt_parse, stub_reject, audio_stt_fallback, frame_helpers, hygiene)")
     return 0
 
 
@@ -603,6 +884,16 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         help="Do not download video or extract frames when subtitles are missing",
     )
     parser.add_argument(
+        "--no-stt",
+        action="store_true",
+        help="Do not run local audio STT fallback when subtitles are missing",
+    )
+    parser.add_argument(
+        "--stt-model",
+        default=DEFAULT_STT_MODEL,
+        help=f"faster-whisper model for audio STT fallback (default: {DEFAULT_STT_MODEL})",
+    )
+    parser.add_argument(
         "--selftest",
         action="store_true",
         help="Run built-in unit and hygiene tests",
@@ -612,6 +903,8 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         parser.error("URL is required unless --selftest is given")
     if args.max_frames < 1:
         parser.error("--max-frames must be >= 1")
+    if not args.stt_model or not args.stt_model.strip():
+        parser.error("--stt-model must be non-empty")
     return args
 
 
@@ -624,6 +917,8 @@ def main(argv: list[str] | None = None) -> int:
         max_frames=args.max_frames,
         out_dir=args.out_dir,
         no_frames=args.no_frames,
+        no_stt=args.no_stt,
+        stt_model=args.stt_model.strip(),
     )
     print(json.dumps(result, ensure_ascii=False, indent=2))
     return exit_code
