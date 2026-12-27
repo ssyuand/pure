@@ -3,7 +3,7 @@ Description=Chief Autonomous Proactive Pulse (Dot-style #chief check-in heartbea
 
 [Service]
 Type=oneshot
-ExecStart=/usr/bin/python3 %h/.config/debian/tmux-ai-engine.py proactive-pulse
+ExecStart=%h/.local/bin/pure-patrol proactive-pulse
 Environment=PYTHONUNBUFFERED=1
 StandardOutput=journal
 StandardError=journal

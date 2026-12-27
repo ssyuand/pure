@@ -685,7 +685,14 @@ pub fn collect_host() -> HostStatus {
     }
     let mut patrol_ok = false;
     let mut patrol_issues = 0usize;
-    if let Some(eng) = resolve_tool("tmux-ai-engine.py", true) {
+    if let Some(pp) = resolve_tool("pure-patrol", false) {
+        let ps = pp.to_string_lossy().into_owned();
+        let (_, out_p, _) = run_cmd_timeout(&ps, &["patrol-check", "--no-write"], 5.0, None);
+        if let Some(obj) = parse_json_obj(&out_p) {
+            patrol_ok = obj.get("ok").and_then(JsonValue::as_bool).unwrap_or(false);
+            patrol_issues = obj.get("issues").and_then(JsonValue::as_array).map_or(0, |a| a.len());
+        }
+    } else if let Some(eng) = resolve_tool("tmux-ai-engine.py", true) {
         let es = eng.to_string_lossy().into_owned();
         let (_, out_p, _) = run_cmd_timeout("python3", &[&es, "patrol-check", "--no-write"], 5.0, None);
         if let Some(obj) = parse_json_obj(&out_p) {
@@ -886,7 +893,14 @@ pub fn cmd_doctor(fix: bool) -> i32 {
             true,
         ));
     }
-    if let Some(eng) = resolve_tool("tmux-ai-engine.py", true) {
+    if let Some(pp) = resolve_tool("pure-patrol", false) {
+        checks.push((
+            "patrol-check",
+            pp.to_string_lossy().into_owned(),
+            vec!["patrol-check".into(), "--no-write".into()],
+            true,
+        ));
+    } else if let Some(eng) = resolve_tool("tmux-ai-engine.py", true) {
         checks.push((
             "patrol-check",
             "python3".into(),
@@ -988,6 +1002,7 @@ pub fn cmd_test(fast: bool, ci: bool) -> i32 {
         "pure-reflect",
         "yt-read",
         "agy-safe",
+        "pure-patrol",
     ] {
         let p = home_dir().join(".local/bin").join(bin);
         if is_executable(&p) {

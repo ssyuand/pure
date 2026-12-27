@@ -1,0 +1,998 @@
+//! Zero-dependency fleet patrol & proactive pulse runner (`tmux-ai-engine.py` parity).
+
+pub mod json;
+pub mod sha1;
+
+use json::{JsonValue, to_json_compact, to_json_pretty};
+use pure_fsm::write_atomic_private;
+use sha1::sha1_hex;
+use std::collections::{BTreeMap, BTreeSet};
+use std::env;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+#[cfg(unix)]
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+pub const PATROL_ERROR_MAX_AGE_SEC: f64 = 1800.0;
+pub const UNRESOLVED_REPORT_MAX_AGE_SEC: f64 = 3600.0;
+pub const PROACTIVE_PULSE_HINT: &str = "Autonomous Dot-style check-in pulse: review recent #chief history, docs/STATE.md, content/published.md, and current Taipei time; if genuinely helpful or following up on an open commitment/KPI/pre-stream check, send 1 natural human message in #chief Discord; otherwise stay silent.";
+
+const AI_CMDS: &[&str] = &["agy", "agy-safe", "claude", "codex", "gemini", "opencode", "aider"];
+const SPINNERS: &[char] = &[
+    '⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏', '⣷', '⣯', '⣟', '⡿', '⢿', '⣻', '⣽', '⣾',
+];
+const WORKING_MARKERS: &[&str] = &[
+    "esc to cancel",
+    "ctrl+c to interrupt",
+    "running command...",
+    "thinking...",
+    "working...",
+    "generating...",
+    "searching...",
+    "reading...",
+    "editing...",
+    "planning...",
+];
+const WAITING_MARKERS: &[&str] = &[
+    "allow once",
+    "allow always",
+    "do you want to proceed",
+    "approve this",
+    "enter to select",
+    "↑/↓ to navigate",
+    "select an option",
+    "choose an option",
+    "press enter to confirm",
+    "[y/n]",
+    "(y/n)",
+];
+const AI_CHROME_MARKERS: &[&str] = &[
+    "? for shortcuts",
+    "esc to cancel",
+    "claude code",
+    "openai codex",
+    "press shift+tab to switch agent",
+];
+
+pub fn home_dir() -> PathBuf {
+    env::var("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("/tmp"))
+}
+
+pub fn expand_tilde(raw: &str) -> PathBuf {
+    let s = raw.trim();
+    if let Some(rest) = s.strip_prefix("~/") {
+        return home_dir().join(rest);
+    }
+    if s == "~" {
+        return home_dir();
+    }
+    PathBuf::from(s)
+}
+
+pub fn default_log_dir() -> PathBuf {
+    home_dir().join(".local/state/tmux-ai")
+}
+pub fn default_events_file() -> PathBuf {
+    env::var("CHIEF_EVENTS_FILE")
+        .map(|s| expand_tilde(&s))
+        .unwrap_or_else(|_| default_log_dir().join("chief-events.jsonl"))
+}
+pub fn default_events_cursor() -> PathBuf {
+    env::var("CHIEF_EVENTS_CURSOR")
+        .map(|s| expand_tilde(&s))
+        .unwrap_or_else(|_| default_log_dir().join("chief-events.cursor"))
+}
+pub fn default_patrol_state() -> PathBuf {
+    env::var("CHIEF_PATROL_STATE")
+        .map(|s| expand_tilde(&s))
+        .unwrap_or_else(|_| default_log_dir().join("patrol-state.json"))
+}
+pub fn default_proactive_state() -> PathBuf {
+    env::var("CHIEF_PROACTIVE_STATE")
+        .map(|s| expand_tilde(&s))
+        .unwrap_or_else(|_| default_log_dir().join("proactive-state.json"))
+}
+pub fn default_error_log() -> PathBuf {
+    env::var("CHIEF_ERROR_LOG")
+        .map(|s| expand_tilde(&s))
+        .unwrap_or_else(|_| default_log_dir().join("errors.log"))
+}
+pub fn default_inbox_log() -> PathBuf {
+    default_log_dir().join("inbox.jsonl")
+}
+pub fn default_discord_history() -> PathBuf {
+    env::var("CHIEF_DISCORD_HISTORY")
+        .map(|s| expand_tilde(&s))
+        .unwrap_or_else(|_| home_dir().join(".local/share/chief-discord/history.jsonl"))
+}
+
+// ---------------------------------------------------------------------------
+// Time helpers (Asia/Taipei UTC+8)
+// ---------------------------------------------------------------------------
+
+fn now_ts() -> f64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0.0, |d| d.as_secs_f64())
+}
+
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    (y, m as u32, d as u32)
+}
+
+fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64;
+    let m_i = m as u64;
+    let doy = (153 * (if m_i > 2 { m_i - 3 } else { m_i + 9 }) + 2) / 5 + d as u64 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe as i64 - 719_468
+}
+
+pub fn format_taipei_iso(epoch_s: f64) -> (String, u32) {
+    let tpe_secs = epoch_s.floor() as i64 + 8 * 3600;
+    let days = tpe_secs.div_euclid(86_400);
+    let sod = tpe_secs.rem_euclid(86_400);
+    let (y, m, d) = civil_from_days(days);
+    let hh = (sod / 3600) as u32;
+    let mm = ((sod % 3600) / 60) as u32;
+    let ss = (sod % 60) as u32;
+    (format!("{y:04}-{m:02}-{d:02}T{hh:02}:{mm:02}:{ss:02}+08:00"), hh)
+}
+
+pub fn parse_iso_epoch(ts: &str) -> Option<f64> {
+    let s = ts.trim();
+    if s.len() < 19 { return None; }
+    let b = s.as_bytes();
+    if b[4] != b'-' || b[7] != b'-' || !matches!(b[10], b'T' | b' ') || b[13] != b':' || b[16] != b':' {
+        return None;
+    }
+    let y: i64 = s[0..4].parse().ok()?;
+    let mo: u32 = s[5..7].parse().ok()?;
+    let d: u32 = s[8..10].parse().ok()?;
+    let hh: i64 = s[11..13].parse().ok()?;
+    let mm: i64 = s[14..16].parse().ok()?;
+    let ss: i64 = s[17..19].parse().ok()?;
+    let mut idx = 19usize;
+    let mut frac = 0.0f64;
+    if idx < b.len() && b[idx] == b'.' {
+        idx += 1;
+        let fs = idx;
+        while idx < b.len() && b[idx].is_ascii_digit() { idx += 1; }
+        if idx > fs {
+            frac = format!("0.{}", &s[fs..idx]).parse::<f64>().unwrap_or(0.0);
+        }
+    }
+    let mut tz_off = 0i64;
+    if idx < b.len() {
+        let rest = &s[idx..];
+        if rest != "Z" && rest != "z"
+            && (rest.starts_with('+') || rest.starts_with('-'))
+            && rest.len() >= 6
+            && rest.as_bytes()[3] == b':'
+        {
+            let sign = if rest.starts_with('-') { -1 } else { 1 };
+            let th: i64 = rest[1..3].parse().ok()?;
+            let tm: i64 = rest[4..6].parse().ok()?;
+            tz_off = sign * (th * 3600 + tm * 60);
+        }
+    }
+    Some((days_from_civil(y, mo, d) * 86_400 + hh * 3600 + mm * 60 + ss - tz_off) as f64 + frac)
+}
+
+fn parse_error_log_ts(line: &str) -> Option<f64> {
+    let s = line.trim();
+    if !s.starts_with('[') || s.len() < 21 || s.as_bytes()[20] != b']' {
+        return None;
+    }
+    // Interpret naive local timestamp in Asia/Taipei (UTC+8) when running on UTC+8 host.
+    let inner = &s[1..20];
+    let mut fake = String::with_capacity(25);
+    fake.push_str(inner);
+    fake.push_str("+08:00");
+    parse_iso_epoch(&fake)
+}
+
+fn is_taipei_waking_hour(hour_tpe: u32) -> bool {
+    let h = hour_tpe % 24;
+    (10..24).contains(&h) || h < 2
+}
+
+fn round1(v: f64) -> f64 {
+    let r = (v * 10.0).round() / 10.0;
+    if r == 0.0 { 0.0 } else { r }
+}
+
+// ---------------------------------------------------------------------------
+// File & subprocess helpers
+// ---------------------------------------------------------------------------
+
+fn append_jsonl_0600(path: &Path, val: &JsonValue) -> Result<(), String> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent).map_err(|e| format!("mkdir failed: {e}"))?;
+        #[cfg(unix)]
+        let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+    }
+    let line = format!("{}\n", to_json_compact(val));
+    let mut opts = OpenOptions::new();
+    opts.create(true).write(true).append(true);
+    #[cfg(unix)]
+    opts.mode(0o600);
+    let mut f = opts.open(path).map_err(|e| format!("open {} failed: {e}", path.display()))?;
+    #[cfg(unix)]
+    let _ = f.set_permissions(fs::Permissions::from_mode(0o600));
+    f.write_all(line.as_bytes()).map_err(|e| format!("write failed: {e}"))?;
+    f.sync_all().map_err(|e| format!("fsync failed: {e}"))?;
+    Ok(())
+}
+
+fn run_cmd(prog: &str, args: &[&str]) -> (i32, String) {
+    let mut cmd = Command::new(prog);
+    cmd.args(args).stdout(Stdio::piped()).stderr(Stdio::null());
+    match cmd.output() {
+        Ok(o) => (o.status.code().unwrap_or(1), String::from_utf8_lossy(&o.stdout).into_owned()),
+        Err(_) => (127, String::new()),
+    }
+}
+
+fn strip_ansi(input: &str) -> String {
+    let b = input.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == 0x1b && i + 1 < b.len() && b[i + 1] == b'[' {
+            i += 2;
+            while i < b.len() && !(b[i].is_ascii_alphabetic()) {
+                i += 1;
+            }
+            if i < b.len() { i += 1; }
+            continue;
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn is_chief_pane(sess: &str, win_idx: &str) -> bool {
+    sess == "assistant" && win_idx == "1"
+}
+
+fn is_ignored_session(sess: &str, win_idx: &str) -> bool {
+    sess == "chief-popup" || sess == "janenut" || is_chief_pane(sess, win_idx)
+}
+
+fn has_spinner(s: &str) -> bool {
+    s.chars().any(|c| SPINNERS.contains(&c))
+}
+
+fn classify_pane_output(text: &str) -> &'static str {
+    let lines: Vec<&str> = text.lines().map(str::trim_end).filter(|l| !l.trim().is_empty()).collect();
+    let tail = lines.iter().rev().take(8).rev().copied().collect::<Vec<_>>().join("\n");
+    let work_tail = lines.iter().rev().take(16).rev().copied().collect::<Vec<_>>().join("\n");
+    let last_few = lines.iter().rev().take(6).rev().copied().collect::<Vec<_>>().join("\n");
+    let last_low = last_few.to_ascii_lowercase();
+    let work_low = work_tail.to_ascii_lowercase();
+    let tail_low = tail.to_ascii_lowercase();
+
+    if has_spinner(&work_tail) || WORKING_MARKERS.iter().any(|m| last_low.contains(m)) {
+        return "working";
+    }
+    if tail_low.contains("press up to edit queued message")
+        && (has_spinner(text) || WORKING_MARKERS.iter().any(|m| work_low.contains(m)))
+    {
+        return "working";
+    }
+    if WAITING_MARKERS.iter().any(|m| tail_low.contains(m)) {
+        return "waiting";
+    }
+    "idle"
+}
+
+fn extract_agy_input_box(cap: &str) -> Option<String> {
+    if cap.is_empty() { return None; }
+    let plain = strip_ansi(cap);
+    let lines: Vec<&str> = plain.lines().map(str::trim_end).collect();
+    let rule_idxs: Vec<usize> = lines
+        .iter()
+        .enumerate()
+        .filter(|(_, ln)| {
+            let t = ln.trim();
+            t.chars().count() >= 20 && t.chars().all(|c| c == '─')
+        })
+        .map(|(i, _)| i)
+        .collect();
+    if rule_idxs.len() < 2 { return None; }
+    let (top_i, bot_i) = (rule_idxs[rule_idxs.len() - 2], rule_idxs[rule_idxs.len() - 1]);
+    if bot_i - top_i < 2 || bot_i - top_i > 25 { return None; }
+    let box_lines = &lines[top_i + 1..bot_i];
+    let first = box_lines.iter().map(|l| l.trim_start()).find(|l| !l.is_empty()).unwrap_or("");
+    if !first.starts_with('>') { return None; }
+    let mut cleaned = Vec::new();
+    let mut stripped = false;
+    for ln in box_lines {
+        let mut s = ln.trim_start();
+        if !stripped && s.starts_with('>') {
+            s = s[1..].trim_start();
+            stripped = true;
+        }
+        if !s.is_empty() { cleaned.push(s); }
+    }
+    Some(cleaned.join("\n").trim().to_string())
+}
+
+fn extract_snippet(text: &str) -> String {
+    let mut cleaned = Vec::new();
+    for raw in text.lines() {
+        let ln = raw.trim();
+        if ln.is_empty() { continue; }
+        if ln.chars().all(|c| matches!(c, '─' | '━' | '═' | '-' | '=' | ' ')) { continue; }
+        if matches!(ln, ">" | "❯" | "$") || ln.starts_with("? for shortcuts") || ln.starts_with("esc to cancel") {
+            continue;
+        }
+        if ln.contains("Gemini ") && ln.contains('·') && ln.chars().count() < 60 { continue; }
+        cleaned.push(ln);
+    }
+    let Some(s) = cleaned.last() else { return String::new(); };
+    if s.chars().count() > 64 {
+        format!("{}…", s.chars().take(64).collect::<String>())
+    } else {
+        s.to_string()
+    }
+}
+
+fn build_descendant_ai_map(pane_pids: &[String]) -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    if pane_pids.is_empty() { return map; }
+    let (rc, out) = run_cmd("ps", &["-eo", "pid=,ppid=,comm=,args="]);
+    if rc != 0 { return map; }
+    let mut children: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut info: BTreeMap<String, String> = BTreeMap::new();
+    for ln in out.lines() {
+        let parts: Vec<&str> = ln.split_whitespace().collect();
+        if parts.len() < 3 { continue; }
+        let (pid, ppid, comm) = (parts[0], parts[1], parts[2]);
+        children.entry(ppid.to_string()).or_default().push(pid.to_string());
+        let comm_l = comm.to_ascii_lowercase();
+        let mut found = "";
+        if AI_CMDS.contains(&comm_l.as_str()) {
+            found = comm;
+        } else if parts.len() > 3 {
+            let joined = parts[3..].join(" ");
+            for tok in joined.split_whitespace() {
+                let base = Path::new(tok).file_name().and_then(|n| n.to_str()).unwrap_or("").to_ascii_lowercase();
+                if AI_CMDS.contains(&base.as_str()) && base != "agy-safe" {
+                    found = AI_CMDS.iter().copied().find(|&c| c == base).unwrap_or("");
+                    break;
+                }
+            }
+        }
+        if !found.is_empty() {
+            info.insert(pid.to_string(), found.to_string());
+        }
+    }
+    for root in pane_pids {
+        let mut stack = vec![root.clone()];
+        let mut seen = BTreeSet::new();
+        while let Some(cur) = stack.pop() {
+            if !seen.insert(cur.clone()) { continue; }
+            if let Some(cli) = info.get(&cur) {
+                map.insert(root.clone(), cli.clone());
+                break;
+            }
+            if let Some(kids) = children.get(&cur) {
+                for k in kids { stack.push(k.clone()); }
+            }
+        }
+    }
+    map
+}
+
+// ---------------------------------------------------------------------------
+// Config-driven repos list (zero private repo names in git!)
+// ---------------------------------------------------------------------------
+
+pub fn load_patrol_repos(override_path: Option<&Path>) -> Vec<(String, PathBuf)> {
+    let default_cfg = home_dir().join(".config/pure/patrol.json");
+    let env_cfg = env::var("PATROL_REPOS_FILE").ok().map(|s| expand_tilde(&s));
+    let cfg_path = override_path.or(env_cfg.as_deref()).unwrap_or(&default_cfg);
+    if let Ok(raw) = fs::read_to_string(cfg_path)
+        && let Ok(JsonValue::Object(obj)) = json::parse(&raw)
+        && let Some(arr) = obj.get("repos").and_then(JsonValue::as_array)
+    {
+        let mut repos = Vec::new();
+        for item in arr {
+            if let Some(ro) = item.as_object()
+                && let (Some(name), Some(path)) = (
+                    ro.get("name").and_then(JsonValue::as_str),
+                    ro.get("path").and_then(JsonValue::as_str),
+                )
+                && !name.trim().is_empty()
+                && !path.trim().is_empty()
+            {
+                repos.push((name.trim().to_string(), expand_tilde(path)));
+            }
+        }
+        if !repos.is_empty() {
+            return repos;
+        }
+    }
+    let pure_repo = env::var("PURE_REPO")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| expand_tilde(&s))
+        .unwrap_or_else(|| home_dir().join("pure"));
+    vec![("pure".to_string(), pure_repo)]
+}
+
+#[derive(Debug, Clone)]
+pub struct RepoStatus {
+    pub name: String,
+    pub path: PathBuf,
+    pub dirty: usize,
+    pub unpushed: usize,
+}
+
+fn check_repo_status(name: &str, path: &Path) -> Option<RepoStatus> {
+    if !path.is_dir() { return None; }
+    let ps = path.to_string_lossy().into_owned();
+    let (_, out_st) = run_cmd("git", &["-C", &ps, "status", "--porcelain"]);
+    let dirty = out_st
+        .lines()
+        .map(str::trim)
+        .filter(|ln| {
+            !ln.is_empty()
+                && !(ln.starts_with("?? ") && {
+                    let tail = ln[3..].trim_end_matches('/');
+                    tail == "__pycache__" || tail.ends_with("/__pycache__")
+                })
+        })
+        .count();
+    let (rc_u, out_u) = run_cmd("git", &["-C", &ps, "rev-list", "--count", "@{u}..HEAD"]);
+    let unpushed = if rc_u == 0 { out_u.trim().parse::<usize>().unwrap_or(0) } else { 0 };
+    let real = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    Some(RepoStatus { name: name.to_string(), path: real, dirty, unpushed })
+}
+
+fn filter_recent_error_lines(lines: &[String], now: f64, max_age_s: f64) -> Vec<String> {
+    let mut out = Vec::new();
+    for raw in lines {
+        let s = raw.trim();
+        if s.is_empty() || s.contains("[tmux-hook] command-error in ") {
+            continue;
+        }
+        if let Some(ts) = parse_error_log_ts(s)
+            && (max_age_s <= 0.0 || (now - ts) <= max_age_s)
+        {
+            out.push(s.to_string());
+        }
+    }
+    out
+}
+
+fn latest_unresolved_worker_reports(inbox_path: &Path, now: f64) -> BTreeMap<String, BTreeMap<String, JsonValue>> {
+    let Ok(raw) = fs::read_to_string(inbox_path) else { return BTreeMap::new(); };
+    let mut latest: BTreeMap<String, BTreeMap<String, JsonValue>> = BTreeMap::new();
+    for ln in raw.lines() {
+        let s = ln.trim();
+        if s.is_empty() { continue; }
+        if let Ok(JsonValue::Object(rec)) = json::parse(s)
+            && let Some(pid) = rec.get("pane_id").and_then(JsonValue::as_str).map(str::trim).filter(|p| !p.is_empty())
+        {
+            latest.insert(pid.to_string(), rec);
+        }
+    }
+    let mut out = BTreeMap::new();
+    for (pid, rec) in latest {
+        let st = rec.get("status").and_then(JsonValue::as_str).unwrap_or("").trim().to_ascii_lowercase();
+        let ts = rec.get("ts").and_then(JsonValue::as_f64).unwrap_or(0.0);
+        if matches!(st.as_str(), "blocked" | "need_input") && (now - ts) <= UNRESOLVED_REPORT_MAX_AGE_SEC {
+            out.insert(pid, rec);
+        }
+    }
+    out
+}
+
+pub fn compute_patrol_fingerprint(issues: &[JsonValue]) -> String {
+    if issues.is_empty() { return String::new(); }
+    let mut norm: Vec<String> = Vec::with_capacity(issues.len());
+    for it in issues {
+        let Some(o) = it.as_object() else {
+            let mut m = BTreeMap::new();
+            m.insert("raw".to_string(), JsonValue::String(to_json_compact(it)));
+            norm.push(to_json_compact(&JsonValue::Object(m)));
+            continue;
+        };
+        let kind = o.get("kind").and_then(JsonValue::as_str).unwrap_or("");
+        let mut m = BTreeMap::new();
+        match kind {
+            "errors_log" => {
+                let last_s = o.get("last").and_then(JsonValue::as_str).unwrap_or("").trim();
+                let count = o.get("count").and_then(JsonValue::as_f64).unwrap_or(0.0);
+                m.insert("count".to_string(), JsonValue::Number(count));
+                m.insert("kind".to_string(), JsonValue::String("errors_log".to_string()));
+                m.insert("last_sha1".to_string(), JsonValue::String(sha1_hex(last_s.as_bytes())));
+            }
+            "worker_waiting" | "worker_report" | "stuck_paste" => {
+                m.insert("detail".to_string(), JsonValue::String(o.get("detail").and_then(JsonValue::as_str).unwrap_or("").trim().to_string()));
+                m.insert("kind".to_string(), JsonValue::String(kind.to_string()));
+                m.insert("status".to_string(), JsonValue::String(o.get("status").and_then(JsonValue::as_str).unwrap_or("").to_string()));
+                m.insert("target".to_string(), JsonValue::String(o.get("target").and_then(JsonValue::as_str).unwrap_or("").to_string()));
+            }
+            "repo_unclean" => {
+                m.insert("dirty".to_string(), JsonValue::Number(o.get("dirty").and_then(JsonValue::as_f64).unwrap_or(0.0)));
+                m.insert("kind".to_string(), JsonValue::String("repo_unclean".to_string()));
+                m.insert("repo".to_string(), JsonValue::String(o.get("repo").and_then(JsonValue::as_str).unwrap_or("").to_string()));
+                m.insert("unpushed".to_string(), JsonValue::Number(o.get("unpushed").and_then(JsonValue::as_f64).unwrap_or(0.0)));
+            }
+            "discord_unhealthy" | "service_down" => {
+                let mut reasons: Vec<String> = o.get("reasons").and_then(JsonValue::as_array)
+                    .map(|a| a.iter().filter_map(JsonValue::as_str).map(str::to_string).collect())
+                    .unwrap_or_default();
+                reasons.sort();
+                m.insert("kind".to_string(), JsonValue::String(kind.to_string()));
+                m.insert("reasons".to_string(), JsonValue::Array(reasons.into_iter().map(JsonValue::String).collect()));
+                m.insert("service".to_string(), JsonValue::String(o.get("service").and_then(JsonValue::as_str).unwrap_or("").to_string()));
+                m.insert("state".to_string(), JsonValue::String(o.get("state").and_then(JsonValue::as_str).unwrap_or("").to_string()));
+            }
+            _ => {
+                for (k, v) in o { m.insert(k.clone(), v.clone()); }
+            }
+        }
+        norm.push(to_json_compact(&JsonValue::Object(m)));
+    }
+    norm.sort();
+    sha1_hex(format!("[{}]", norm.join(",")).as_bytes())
+}
+
+// ---------------------------------------------------------------------------
+// patrol-check
+// ---------------------------------------------------------------------------
+
+pub struct PatrolOptions {
+    pub events_file: PathBuf,
+    pub events_cursor: PathBuf,
+    pub state_file: PathBuf,
+    pub error_log: PathBuf,
+    pub repos_file: Option<PathBuf>,
+    pub cooldown_s: Option<f64>,
+    pub no_write: bool,
+}
+
+pub fn run_patrol_check(opts: &PatrolOptions) -> (i32, JsonValue) {
+    let now = now_ts();
+    let fmt = "#{pane_id}\t#{session_name}\t#{window_index}\t#{window_name}\t#{pane_current_command}\t#{pane_current_path}\t#{pane_title}\t#{pane_pid}";
+    let (rc_t, out_t) = run_cmd("tmux", &["list-panes", "-a", "-F", fmt]);
+    let mut rows = Vec::new();
+    let mut pane_pids = Vec::new();
+    if rc_t == 0 {
+        for ln in out_t.lines() {
+            let parts: Vec<&str> = ln.split('\t').collect();
+            if parts.len() < 8 { continue; }
+            if parts[1] == "chief-popup" { continue; }
+            rows.push((
+                parts[0].to_string(),
+                parts[1].to_string(),
+                parts[2].to_string(),
+                parts[3].to_string(),
+                parts[4].to_string(),
+                parts[5].to_string(),
+                parts[6].to_string(),
+                parts[7].to_string(),
+            ));
+            if !parts[7].is_empty() { pane_pids.push(parts[7].to_string()); }
+        }
+    }
+    let desc_map = build_descendant_ai_map(&pane_pids);
+    let unresolved = latest_unresolved_worker_reports(&default_inbox_log(), now);
+    let mut working_paths = Vec::new();
+    let mut issues: Vec<JsonValue> = Vec::new();
+
+    for (pane_id, sess, widx, wname, cmd, ppath, _title, ppid) in rows {
+        let cmd_l = cmd.trim().to_ascii_lowercase();
+        let has_desc = desc_map.contains_key(&ppid);
+        if !(AI_CMDS.contains(&cmd_l.as_str()) || has_desc) { continue; }
+        let (rc_c, cap) = run_cmd("tmux", &["capture-pane", "-p", "-J", "-t", &pane_id, "-S", "-25"]);
+        if rc_c != 0 { continue; }
+        if !AI_CMDS.contains(&cmd_l.as_str()) && !has_desc
+            && !AI_CHROME_MARKERS.iter().any(|m| cap.to_ascii_lowercase().contains(m))
+        {
+            continue;
+        }
+        let st = classify_pane_output(&cap);
+        if st == "working" && !ppath.is_empty() {
+            working_paths.push(fs::canonicalize(&ppath).unwrap_or_else(|_| PathBuf::from(&ppath)));
+        }
+        if is_ignored_session(&sess, &widx) { continue; }
+        let wlabel = if !wname.is_empty() { format!("{sess}:{wname}") } else { format!("{sess}:{widx}") };
+        if st == "waiting" {
+            let mut m = BTreeMap::new();
+            m.insert("kind".to_string(), JsonValue::String("worker_waiting".to_string()));
+            m.insert("target".to_string(), JsonValue::String(wlabel.clone()));
+            m.insert("window".to_string(), JsonValue::String(wlabel.clone()));
+            let snip = extract_snippet(&cap);
+            m.insert("detail".to_string(), JsonValue::String(if snip.is_empty() { "waiting for approval".to_string() } else { snip }));
+            issues.push(JsonValue::Object(m));
+        } else if let Some(rep) = unresolved.get(&pane_id) && st != "working" {
+            let mut m = BTreeMap::new();
+            m.insert("kind".to_string(), JsonValue::String("worker_report".to_string()));
+            m.insert("target".to_string(), JsonValue::String(wlabel.clone()));
+            m.insert("window".to_string(), JsonValue::String(wlabel.clone()));
+            m.insert("status".to_string(), JsonValue::String(rep.get("status").and_then(JsonValue::as_str).unwrap_or("blocked").to_string()));
+            let sum: String = rep.get("summary").and_then(JsonValue::as_str).unwrap_or("").chars().take(100).collect();
+            m.insert("detail".to_string(), JsonValue::String(sum));
+            issues.push(JsonValue::Object(m));
+        }
+        if matches!(st, "idle" | "done")
+            && let Some(b) = extract_agy_input_box(&cap)
+            && b.contains("[Pasted")
+        {
+            let mut m = BTreeMap::new();
+            m.insert("kind".to_string(), JsonValue::String("stuck_paste".to_string()));
+            m.insert("target".to_string(), JsonValue::String(wlabel.clone()));
+            m.insert("window".to_string(), JsonValue::String(wlabel));
+            m.insert("detail".to_string(), JsonValue::String(b.chars().take(100).collect()));
+            issues.push(JsonValue::Object(m));
+        }
+    }
+
+    // errors.log recency check
+    if opts.error_log.is_file()
+        && let Ok(raw) = fs::read_to_string(&opts.error_log)
+    {
+        let lines: Vec<String> = raw.lines().map(str::to_string).collect();
+        let clean = filter_recent_error_lines(&lines, now, PATROL_ERROR_MAX_AGE_SEC);
+        if !clean.is_empty() {
+            let mut m = BTreeMap::new();
+            m.insert("kind".to_string(), JsonValue::String("errors_log".to_string()));
+            m.insert("count".to_string(), JsonValue::Number(clean.len() as f64));
+            let last: String = clean.last().unwrap().chars().take(140).collect();
+            m.insert("last".to_string(), JsonValue::String(last));
+            issues.push(JsonValue::Object(m));
+        }
+    }
+
+    // Discord bridge health
+    let pure_discord = home_dir().join(".local/bin/pure-discord");
+    let mut discord_ok = None;
+    if pure_discord.is_file() {
+        let ds = pure_discord.to_string_lossy().into_owned();
+        let (_, out_d) = run_cmd(&ds, &["health", "--json"]);
+        if let Ok(JsonValue::Object(obj)) = json::parse(out_d.trim()) {
+            let ok = obj.get("ok").and_then(JsonValue::as_bool).unwrap_or(false);
+            let st = obj.get("state").and_then(JsonValue::as_str).unwrap_or("unknown").to_string();
+            let reasons: Vec<JsonValue> = obj.get("reasons").and_then(JsonValue::as_array)
+                .map(|a| a.iter().take(5).cloned().collect())
+                .unwrap_or_default();
+            discord_ok = Some((ok, st, reasons));
+        }
+    }
+    match discord_ok {
+        Some((true, _, _)) => {}
+        Some((false, st, reasons)) => {
+            let mut m = BTreeMap::new();
+            m.insert("kind".to_string(), JsonValue::String("discord_unhealthy".to_string()));
+            m.insert("service".to_string(), JsonValue::String("chief-discord.service".to_string()));
+            m.insert("state".to_string(), JsonValue::String(st));
+            m.insert("reasons".to_string(), JsonValue::Array(reasons));
+            issues.push(JsonValue::Object(m));
+        }
+        None => {
+            let (_, out_s) = run_cmd("systemctl", &["--user", "is-active", "chief-discord.service"]);
+            let ds = out_s.trim();
+            if ds != "active" {
+                let mut m = BTreeMap::new();
+                m.insert("kind".to_string(), JsonValue::String("service_down".to_string()));
+                m.insert("service".to_string(), JsonValue::String("chief-discord.service".to_string()));
+                m.insert("state".to_string(), JsonValue::String(if ds.is_empty() { "unknown".to_string() } else { ds.to_string() }));
+                issues.push(JsonValue::Object(m));
+            }
+        }
+    }
+
+    // Repo cleanliness
+    for (rname, rpath) in load_patrol_repos(opts.repos_file.as_deref()) {
+        let Some(rs) = check_repo_status(&rname, &rpath) else { continue };
+        if rs.dirty == 0 && rs.unpushed == 0 { continue; }
+        let busy = working_paths.iter().any(|wp| wp == &rs.path || wp.starts_with(&rs.path));
+        if !busy {
+            let mut m = BTreeMap::new();
+            m.insert("kind".to_string(), JsonValue::String("repo_unclean".to_string()));
+            m.insert("repo".to_string(), JsonValue::String(rs.name));
+            m.insert("dirty".to_string(), JsonValue::Number(rs.dirty as f64));
+            m.insert("unpushed".to_string(), JsonValue::Number(rs.unpushed as f64));
+            issues.push(JsonValue::Object(m));
+        }
+    }
+
+    if issues.is_empty() {
+        if !opts.no_write && opts.state_file.is_file() {
+            let _ = write_atomic_private(&opts.state_file, br#"{"sig":"","ts":0}"#);
+        }
+        let mut out = BTreeMap::new();
+        out.insert("ok".to_string(), JsonValue::Bool(true));
+        out.insert("issues".to_string(), JsonValue::Array(Vec::new()));
+        return (0, JsonValue::Object(out));
+    }
+
+    let sig = compute_patrol_fingerprint(&issues);
+    let (prev_sig, prev_ts) = fs::read_to_string(&opts.state_file)
+        .ok()
+        .and_then(|r| json::parse(&r).ok())
+        .and_then(|v| {
+            let o = v.as_object()?;
+            Some((
+                o.get("sig").and_then(JsonValue::as_str).unwrap_or("").to_string(),
+                o.get("ts").and_then(JsonValue::as_f64).unwrap_or(0.0),
+            ))
+        })
+        .unwrap_or_default();
+
+    if sig == prev_sig && opts.cooldown_s.is_none_or(|cd| (now - prev_ts) < cd) {
+        let mut out = BTreeMap::new();
+        out.insert("ok".to_string(), JsonValue::Bool(false));
+        out.insert("emitted".to_string(), JsonValue::Bool(false));
+        out.insert("deduped".to_string(), JsonValue::Bool(true));
+        out.insert("fingerprint".to_string(), JsonValue::String(sig));
+        out.insert("issues".to_string(), JsonValue::Array(issues));
+        return (0, JsonValue::Object(out));
+    }
+
+    let (ts_iso, _) = format_taipei_iso(now);
+    if !opts.no_write {
+        let mut ev = BTreeMap::new();
+        ev.insert("event".to_string(), JsonValue::String("PATROL_ALERT".to_string()));
+        ev.insert("ts".to_string(), JsonValue::String(ts_iso));
+        ev.insert("epoch".to_string(), JsonValue::Number((now as i64) as f64));
+        ev.insert("fingerprint".to_string(), JsonValue::String(sig.clone()));
+        ev.insert("issues".to_string(), JsonValue::Array(issues.clone()));
+        let _ = append_jsonl_0600(&opts.events_file, &JsonValue::Object(ev));
+        let mut st = BTreeMap::new();
+        st.insert("sig".to_string(), JsonValue::String(sig));
+        st.insert("ts".to_string(), JsonValue::Number(now));
+        let _ = write_atomic_private(&opts.state_file, to_json_compact(&JsonValue::Object(st)).as_bytes());
+    }
+
+    let mut out = BTreeMap::new();
+    out.insert("ok".to_string(), JsonValue::Bool(false));
+    out.insert("emitted".to_string(), JsonValue::Bool(!opts.no_write));
+    out.insert("issues".to_string(), JsonValue::Array(issues));
+    (0, JsonValue::Object(out))
+}
+
+// ---------------------------------------------------------------------------
+// proactive-pulse
+// ---------------------------------------------------------------------------
+
+fn read_discord_last_timestamps(history_path: &Path) -> (Option<f64>, Option<f64>) {
+    let Ok(raw) = fs::read_to_string(history_path) else { return (None, None); };
+    let mut last_human: Option<f64> = None;
+    let mut last_bot: Option<f64> = None;
+    for ln in raw.lines() {
+        let s = ln.trim();
+        if s.is_empty() { continue; }
+        let Ok(JsonValue::Object(rec)) = json::parse(s) else { continue };
+        let Some(ep) = rec.get("ts").and_then(JsonValue::as_str).and_then(parse_iso_epoch) else { continue };
+        let is_bot = rec.get("is_bot").and_then(JsonValue::as_bool).unwrap_or(false)
+            || rec.get("is_webhook").and_then(JsonValue::as_bool).unwrap_or(false);
+        if is_bot {
+            if last_bot.is_none_or(|b| ep > b) { last_bot = Some(ep); }
+        } else if last_human.is_none_or(|h| ep > h) {
+            last_human = Some(ep);
+        }
+    }
+    (last_human, last_bot)
+}
+
+pub fn evaluate_proactive_pulse(
+    now: f64,
+    last_human_ts: Option<f64>,
+    last_bot_ts: Option<f64>,
+    last_pulse_ts: Option<f64>,
+    min_idle_min: f64,
+    min_gap_min: f64,
+    force: bool,
+) -> (bool, &'static str, JsonValue) {
+    let (ts_iso, hour_tpe) = format_taipei_iso(now);
+    let mins_h = last_human_ts.map(|h| round1(((now - h) / 60.0).max(0.0)));
+    let mins_b = last_bot_ts.map(|b| round1(((now - b) / 60.0).max(0.0)));
+    let eff_bot = match (last_bot_ts, last_pulse_ts) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (a, b) => a.or(b),
+    };
+    let mins_eff = eff_bot.map(|e| round1(((now - e) / 60.0).max(0.0)));
+
+    let make_meta = |emitted: bool, reason: &str| {
+        let mut m = BTreeMap::new();
+        m.insert("ok".to_string(), JsonValue::Bool(true));
+        m.insert("emitted".to_string(), JsonValue::Bool(emitted));
+        m.insert("reason".to_string(), JsonValue::String(reason.to_string()));
+        m.insert("ts".to_string(), JsonValue::String(ts_iso.clone()));
+        m.insert("hour_tpe".to_string(), JsonValue::Number(hour_tpe as f64));
+        m.insert("mins_since_human".to_string(), mins_h.map(JsonValue::Number).unwrap_or(JsonValue::Null));
+        m.insert("mins_since_bot".to_string(), mins_b.map(JsonValue::Number).unwrap_or(JsonValue::Null));
+        m
+    };
+
+    if !force {
+        if !is_taipei_waking_hour(hour_tpe) {
+            return (false, "quiet_hours", JsonValue::Object(make_meta(false, "quiet_hours")));
+        }
+        if mins_h.is_some_and(|m| m < min_idle_min) {
+            return (false, "recent_human_activity", JsonValue::Object(make_meta(false, "recent_human_activity")));
+        }
+        if eff_bot.is_some_and(|eb| last_human_ts.is_none_or(|h| eb >= h))
+            && mins_eff.is_some_and(|me| me < min_gap_min)
+        {
+            return (false, "cooldown_no_spam", JsonValue::Object(make_meta(false, "cooldown_no_spam")));
+        }
+    }
+
+    let reason = if force { "forced" } else { "eligible" };
+    let mut ev = BTreeMap::new();
+    ev.insert("event".to_string(), JsonValue::String("PROACTIVE_PULSE".to_string()));
+    ev.insert("ts".to_string(), JsonValue::String(ts_iso));
+    ev.insert("hour_tpe".to_string(), JsonValue::Number(hour_tpe as f64));
+    ev.insert("mins_since_human".to_string(), mins_h.map(JsonValue::Number).unwrap_or(JsonValue::Null));
+    ev.insert("mins_since_bot".to_string(), mins_b.map(JsonValue::Number).unwrap_or(JsonValue::Null));
+    ev.insert("hint".to_string(), JsonValue::String(PROACTIVE_PULSE_HINT.to_string()));
+    (true, reason, JsonValue::Object(ev))
+}
+
+pub struct PulseOptions {
+    pub events_file: PathBuf,
+    pub history_file: PathBuf,
+    pub state_file: PathBuf,
+    pub min_idle_min: f64,
+    pub min_gap_min: f64,
+    pub force: bool,
+    pub no_write: bool,
+    pub now_epoch: Option<f64>,
+}
+
+pub fn run_proactive_pulse(opts: &PulseOptions) -> JsonValue {
+    let now = opts.now_epoch.unwrap_or_else(now_ts);
+    let (lh, lb) = read_discord_last_timestamps(&opts.history_file);
+    let lp = fs::read_to_string(&opts.state_file)
+        .ok()
+        .and_then(|r| json::parse(&r).ok())
+        .and_then(|v| v.as_object()?.get("last_pulse_ts")?.as_f64());
+
+    let (emitted, reason, ev_or_meta) = evaluate_proactive_pulse(now, lh, lb, lp, opts.min_idle_min, opts.min_gap_min, opts.force);
+    if !emitted {
+        return ev_or_meta;
+    }
+    let eo = ev_or_meta.as_object().unwrap();
+    let ts_iso = eo.get("ts").and_then(JsonValue::as_str).unwrap_or("").to_string();
+    if !opts.no_write {
+        let _ = append_jsonl_0600(&opts.events_file, &ev_or_meta);
+        let mut st = BTreeMap::new();
+        st.insert("last_pulse_ts".to_string(), JsonValue::Number(now));
+        st.insert("ts".to_string(), JsonValue::String(ts_iso.clone()));
+        let _ = write_atomic_private(&opts.state_file, to_json_compact(&JsonValue::Object(st)).as_bytes());
+    }
+    let mut out = BTreeMap::new();
+    out.insert("ok".to_string(), JsonValue::Bool(true));
+    out.insert("emitted".to_string(), JsonValue::Bool(!opts.no_write));
+    out.insert("reason".to_string(), JsonValue::String(reason.to_string()));
+    out.insert("ts".to_string(), JsonValue::String(ts_iso));
+    out.insert("hour_tpe".to_string(), eo.get("hour_tpe").cloned().unwrap_or(JsonValue::Null));
+    out.insert("mins_since_human".to_string(), eo.get("mins_since_human").cloned().unwrap_or(JsonValue::Null));
+    out.insert("mins_since_bot".to_string(), eo.get("mins_since_bot").cloned().unwrap_or(JsonValue::Null));
+    JsonValue::Object(out)
+}
+
+pub fn format_out(v: &JsonValue, pretty: bool) -> String {
+    if pretty { to_json_pretty(v) } else { to_json_compact(v) }
+}
+
+// ---------------------------------------------------------------------------
+// Hermetic --selftest
+// ---------------------------------------------------------------------------
+
+pub fn run_selftest() -> i32 {
+    let fail = |msg: &str| -> i32 {
+        eprintln!("SELFTEST_FAIL: {msg}");
+        1
+    };
+
+    // 1. Waking hours (Taipei 10:00..01:59 waking; 02:00..09:59 quiet)
+    if !is_taipei_waking_hour(0) || !is_taipei_waking_hour(1) || !is_taipei_waking_hour(10) || !is_taipei_waking_hour(23) {
+        return fail("waking hour positive wrong");
+    }
+    if is_taipei_waking_hour(2) || is_taipei_waking_hour(6) || is_taipei_waking_hour(9) {
+        return fail("quiet hour negative wrong");
+    }
+
+    // 2. Proactive pulse gatekeeper
+    let now_14 = parse_iso_epoch("2026-12-27T14:00:00+08:00").unwrap();
+    let now_04 = parse_iso_epoch("2026-12-27T04:00:00+08:00").unwrap();
+    if evaluate_proactive_pulse(now_04, Some(now_04 - 7200.0), None, None, 30.0, 45.0, false).1 != "quiet_hours" {
+        return fail("quiet hours not suppressed");
+    }
+    if evaluate_proactive_pulse(now_14, Some(now_14 - 600.0), None, None, 30.0, 45.0, false).1 != "recent_human_activity" {
+        return fail("recent human not suppressed");
+    }
+    if evaluate_proactive_pulse(now_14, Some(now_14 - 3600.0), Some(now_14 - 1200.0), None, 30.0, 45.0, false).1 != "cooldown_no_spam" {
+        return fail("bot cooldown not suppressed");
+    }
+    let (em, rsn, _) = evaluate_proactive_pulse(now_14, Some(now_14 - 3600.0), Some(now_14 - 3600.0), None, 30.0, 45.0, false);
+    if !em || rsn != "eligible" {
+        return fail("eligible pulse suppressed");
+    }
+    if !evaluate_proactive_pulse(now_04, None, None, None, 30.0, 45.0, true).0 {
+        return fail("force pulse failed");
+    }
+
+    // 3. Patrol fingerprint determinism
+    let mut i1 = BTreeMap::new();
+    i1.insert("kind".to_string(), JsonValue::String("repo_unclean".to_string()));
+    i1.insert("repo".to_string(), JsonValue::String("demo".to_string()));
+    i1.insert("dirty".to_string(), JsonValue::Number(2.0));
+    i1.insert("unpushed".to_string(), JsonValue::Number(1.0));
+    let mut i2 = BTreeMap::new();
+    i2.insert("kind".to_string(), JsonValue::String("errors_log".to_string()));
+    i2.insert("count".to_string(), JsonValue::Number(1.0));
+    i2.insert("last".to_string(), JsonValue::String("boom".to_string()));
+    let fp_a = compute_patrol_fingerprint(&[JsonValue::Object(i1.clone()), JsonValue::Object(i2.clone())]);
+    let fp_b = compute_patrol_fingerprint(&[JsonValue::Object(i2), JsonValue::Object(i1)]);
+    if fp_a.is_empty() || fp_a != fp_b {
+        return fail("fingerprint order-dependent or empty");
+    }
+
+    // 4. Pane classification & stuck paste box
+    if classify_pane_output("Running command...\nesc to cancel") != "working" {
+        return fail("working pane misclassified");
+    }
+    if classify_pane_output("Do you want to proceed?\n[Y/n]") != "waiting" {
+        return fail("waiting pane misclassified");
+    }
+    let rule = "─".repeat(30);
+    let box_cap = format!("{rule}\n> [Pasted text #1]\n{rule}\n");
+    if extract_agy_input_box(&box_cap).as_deref() != Some("[Pasted text #1]") {
+        return fail("input box extraction failed");
+    }
+
+    // 5. Recent error line filtering
+    let lines = vec![
+        "[2026-12-27 13:55:00] real error happened".to_string(),
+        "[2026-12-27 13:56:00] [tmux-hook] command-error in hook".to_string(),
+        "[2026-12-27 10:00:00] stale error".to_string(),
+    ];
+    let kept = filter_recent_error_lines(&lines, now_14, 1800.0);
+    if kept.len() != 1 || !kept[0].contains("real error") {
+        return fail("error log filter wrong");
+    }
+
+    println!("SELFTEST_OK checks=5 (waking_hours, pulse_gate, fingerprint, pane_classify, error_filter)");
+    0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn selftest_ok() {
+        assert_eq!(run_selftest(), 0);
+    }
+}

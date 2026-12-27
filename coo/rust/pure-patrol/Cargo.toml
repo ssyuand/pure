@@ -1,0 +1,9 @@
+[package]
+name = "pure-patrol"
+version = "0.1.0"
+edition = "2024"
+description = "Zero-dependency Rust fleet patrol and proactive pulse runner for pure"
+license = "MIT"
+
+[dependencies]
+pure-fsm = { path = "../pure-fsm" }

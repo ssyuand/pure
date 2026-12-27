@@ -3,7 +3,7 @@ Description=Tmux Fleet Patrol Check (writes anomalies to chief-events.jsonl only
 
 [Service]
 Type=oneshot
-ExecStart=/usr/bin/python3 %h/.config/debian/tmux-ai-engine.py patrol-check
+ExecStart=%h/.local/bin/pure-patrol patrol-check
 Environment=PYTHONUNBUFFERED=1
 StandardOutput=journal
 StandardError=journal
