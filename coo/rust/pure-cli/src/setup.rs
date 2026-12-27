@@ -21,7 +21,7 @@ use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 
 const REQUIRED_TOOLS: [&str; 4] = ["git", "curl", "openssl", "tmux"];
 const OPTIONAL_TOOLS: [&str; 2] = ["fzf", "ffmpeg"];
-const CORE_BINS: [&str; 3] = ["pure", "pure-discord", "pure-hub"];
+const CORE_BINS: [&str; 4] = ["pure", "pure-discord", "pure-hub", "pure-slim"];
 
 const DEBIAN_DOTFILES: [&str; 4] = [
     "tmux.conf",

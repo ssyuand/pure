@@ -1,5 +1,6 @@
 //! Safe off-peak idle context compaction for Chief (`chief-auto-compact` parity).
 
+pub mod rotate;
 pub use pure_common::json;
 
 use json::{JsonValue, push_json_f64, push_json_str};
@@ -15,6 +16,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 pub const DEFAULT_SOCKET: &str = "chief";
 pub const DEFAULT_SESSION: &str = "chief";
 pub const DEFAULT_IDLE_MINS: f64 = 15.0;
+pub const DEFAULT_REGULAR_INTERVAL_MINS: f64 = 240.0;
 pub const URGENT_IDLE_MINS_THRESHOLD: f64 = 3.0;
 pub const DEFAULT_COMPACT_FLAG_FILE: &str = "compact-needed.flag";
 pub const DEFAULT_READY_REGEX: &str = "for shortcuts";
@@ -486,6 +488,7 @@ pub struct CompactStatus {
     pub disk_compact_rc: Option<i32>,
     pub disk_compact_note: Option<String>,
     pub compact_sent: bool,
+    pub last_compact_ts: Option<f64>,
     pub error: Option<String>,
 }
 
@@ -532,7 +535,7 @@ impl CompactStatus {
         );
         push_json_f64(&mut out, self.idle_mins_threshold);
         out.push_str(&format!(
-            ",\"compact_flag_active\":{},\"last_discord_age_mins\":{},\"busy_children\":[{}],\"backup_ok\":{},\"backup_rc\":{},\"disk_compact_ok\":{},\"disk_compact_rc\":{},\"compact_sent\":{}",
+            ",\"compact_flag_active\":{},\"last_discord_age_mins\":{},\"busy_children\":[{}],\"backup_ok\":{},\"backup_rc\":{},\"disk_compact_ok\":{},\"disk_compact_rc\":{},\"compact_sent\":{},\"last_compact_ts\":{}",
             self.compact_flag_active,
             opt_f64(self.last_discord_age_mins),
             kids,
@@ -541,6 +544,7 @@ impl CompactStatus {
             opt_bool(self.disk_compact_ok),
             opt_i32(self.disk_compact_rc),
             self.compact_sent,
+            opt_f64(self.last_compact_ts),
         ));
         if let Some(note) = &self.disk_compact_note {
             out.push_str(",\"disk_compact_note\":");
@@ -559,6 +563,14 @@ fn save_status(path: &Path, status: &CompactStatus) {
     let mut payload = status.to_json();
     payload.push('\n');
     let _ = write_atomic_private(path, payload.as_bytes());
+}
+
+pub fn read_last_compact_ts(status_path: &Path) -> Option<f64> {
+    let raw = fs::read_to_string(status_path).ok()?;
+    let val = json::parse(raw.trim()).ok()?;
+    let obj = val.as_object()?;
+    let v = obj.get("last_compact_ts")?;
+    parse_timestamp_value(v)
 }
 
 pub struct CompactOptions {
@@ -636,6 +648,7 @@ impl CompactOptions {
 
 pub fn execute_auto_compact(opts: &CompactOptions) -> (i32, CompactStatus) {
     let compact_flag_active = compact_flag_is_active(&opts.flag_path);
+    let prev_last_compact_ts = read_last_compact_ts(&opts.status_path);
     let effective_idle_mins = if compact_flag_active {
         opts.idle_mins.min(URGENT_IDLE_MINS_THRESHOLD)
     } else {
@@ -659,8 +672,22 @@ pub fn execute_auto_compact(opts: &CompactOptions) -> (i32, CompactStatus) {
         disk_compact_rc: None,
         disk_compact_note: None,
         compact_sent: false,
+        last_compact_ts: prev_last_compact_ts,
         error: None,
     };
+
+    // Gate 0: regular 4h cooldown when compact-needed.flag is absent
+    if !compact_flag_active
+        && let Some(last_ts) = prev_last_compact_ts
+    {
+        let elapsed_mins = (opts.now_s - last_ts) / 60.0;
+        if (0.0..DEFAULT_REGULAR_INTERVAL_MINS).contains(&elapsed_mins) {
+            status.ok = true;
+            status.reason = "cooldown_not_elapsed".to_string();
+            save_status(&opts.status_path, &status);
+            return (0, status);
+        }
+    }
 
     // Gate 1a: systemd active for default socket
     if !opts.skip_systemd_check && opts.socket == DEFAULT_SOCKET && find_in_path("systemctl").is_some() {
@@ -816,6 +843,9 @@ pub fn execute_auto_compact(opts: &CompactOptions) -> (i32, CompactStatus) {
     status.compact_sent = true;
     let disk_ok = status.disk_compact_ok.unwrap_or(true);
     status.ok = disk_ok;
+    if disk_ok && !opts.dry_run {
+        status.last_compact_ts = Some(opts.now_s);
+    }
     status.reason = if disk_ok {
         "compacted".to_string()
     } else {
@@ -932,8 +962,9 @@ pub fn run_selftest() -> i32 {
         }
     }
 
-    // Negative 1: recent_activity
+    // Negative 1: recent_activity (clear status file so regular 240m cooldown doesn't mask gate)
     let _ = fs::remove_file(&log_file);
+    let _ = fs::remove_file(&status_path);
     fs::write(&inbox, format!("{{\"id\":\"2\",\"ts\":\"{recent_ts}\"}}\n")).unwrap();
     let (rc, st) = execute_auto_compact(&make_opts(root.join("no-proc")));
     let log = fs::read_to_string(&log_file).unwrap_or_default();
@@ -1297,6 +1328,7 @@ mod tests {
 
         // 6. Empty/whitespace flag is treated as inactive
         fs::write(&flag_path, "   \n").unwrap();
+        let _ = fs::remove_file(&status_path);
         let ts_5m_again = format_utc_iso(now_s - 300.0);
         fs::write(&inbox, format!("{{\"id\":\"5\",\"ts\":\"{ts_5m_again}\"}}\n")).unwrap();
         let (rc, st) = execute_auto_compact(&make(Some(fake_agy.to_string_lossy().into_owned()), 15.0));
@@ -1304,6 +1336,77 @@ mod tests {
         assert!(!st.compact_flag_active);
         assert_eq!(st.idle_mins_threshold, 15.0);
         assert_eq!(st.reason, "recent_activity");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn unflagged_respects_240m_cooldown_and_flag_bypasses() {
+        let (root, inbox, flag_path, status_path, _pane, _brc, fake_tmux, fake_backup, now_s) =
+            setup_flag_fixture("cooldown");
+        let fake_agy = root.join("fake-agy");
+        let ts_old = format_utc_iso(now_s - 1800.0);
+        fs::write(&inbox, format!("{{\"id\":\"1\",\"ts\":\"{ts_old}\"}}\n")).unwrap();
+
+        let make = |t: f64| CompactOptions {
+            socket: "test-sock".to_string(),
+            session: "test-sess".to_string(),
+            idle_mins: DEFAULT_IDLE_MINS,
+            dry_run: false,
+            inbox_path: inbox.clone(),
+            flag_path: flag_path.clone(),
+            status_path: status_path.clone(),
+            backup_bin: fake_backup.to_string_lossy().into_owned(),
+            agy_bin: Some(fake_agy.to_string_lossy().into_owned()),
+            tmux_bin: fake_tmux.to_string_lossy().into_owned(),
+            ready_pattern: DEFAULT_READY_REGEX.to_string(),
+            skip_systemd_check: true,
+            proc_root: root.join("no-proc"),
+            now_s: t,
+        };
+
+        // 1. Initial unflagged compact succeeds and persists last_compact_ts
+        let (rc1, st1) = execute_auto_compact(&make(now_s));
+        assert_eq!(rc1, 0);
+        assert_eq!(st1.reason, "compacted");
+        assert_eq!(st1.last_compact_ts, Some(now_s));
+
+        // 2. Unflagged 15m later is skipped with cooldown_not_elapsed and preserves last_compact_ts
+        let (rc2, st2) = execute_auto_compact(&make(now_s + 15.0 * 60.0));
+        assert_eq!(rc2, 0);
+        assert!(st2.ok);
+        assert_eq!(st2.reason, "cooldown_not_elapsed");
+        assert!(!st2.compact_sent);
+        assert_eq!(st2.last_compact_ts, Some(now_s));
+
+        // 3. Unflagged 239m later is still skipped
+        let (rc3, st3) = execute_auto_compact(&make(now_s + 239.0 * 60.0));
+        assert_eq!(rc3, 0);
+        assert_eq!(st3.reason, "cooldown_not_elapsed");
+        assert!(!st3.compact_sent);
+
+        // 4. Flagged 20m later bypasses 240m cooldown and uses URGENT_IDLE_MINS_THRESHOLD (3.0)
+        let ts_5m = format_utc_iso(now_s + 20.0 * 60.0 - 300.0);
+        fs::write(&inbox, format!("{{\"id\":\"2\",\"ts\":\"{ts_5m}\"}}\n")).unwrap();
+        fs::write(&flag_path, "{\"ts\":1798000100,\"reason\":\"lag\"}\n").unwrap();
+        let (rc4, st4) = execute_auto_compact(&make(now_s + 20.0 * 60.0));
+        assert_eq!(rc4, 0);
+        assert_eq!(st4.reason, "compacted");
+        assert!(st4.compact_flag_active);
+        assert_eq!(st4.idle_mins_threshold, URGENT_IDLE_MINS_THRESHOLD);
+        assert!(st4.compact_sent);
+        assert_eq!(st4.last_compact_ts, Some(now_s + 20.0 * 60.0));
+        assert!(!flag_path.exists());
+
+        // 5. Unflagged 240m after last_compact_ts runs normally again
+        let t_after = now_s + 260.0 * 60.0;
+        let ts_old2 = format_utc_iso(t_after - 1800.0);
+        fs::write(&inbox, format!("{{\"id\":\"3\",\"ts\":\"{ts_old2}\"}}\n")).unwrap();
+        let (rc5, st5) = execute_auto_compact(&make(t_after));
+        assert_eq!(rc5, 0);
+        assert_eq!(st5.reason, "compacted");
+        assert!(st5.compact_sent);
+        assert_eq!(st5.last_compact_ts, Some(t_after));
 
         let _ = fs::remove_dir_all(&root);
     }

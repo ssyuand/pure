@@ -1,0 +1,13 @@
+[package]
+name = "pure-slim"
+version = "0.1.0"
+edition = "2024"
+description = "Zero-dependency Rust output compressor with 0600 raw spill files"
+license = "MIT"
+
+[[bin]]
+name = "pure-slim"
+path = "src/main.rs"
+
+[dependencies]
+pure-common = { path = "../pure-common" }

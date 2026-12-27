@@ -1,9 +1,9 @@
 [Unit]
-Description=Periodic idle context compaction for Chief (every 4 hours, Asia/Taipei)
+Description=Idle context compaction check for Chief (every 15 min; 4h regular cooldown, immediate on compact-needed.flag)
 
 [Timer]
-OnCalendar=*-*-* 00/4:00:00 Asia/Taipei
-RandomizedDelaySec=10m
+OnCalendar=*:0/15
+RandomizedDelaySec=2m
 Persistent=true
 
 [Install]
