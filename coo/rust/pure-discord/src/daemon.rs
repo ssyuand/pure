@@ -1436,6 +1436,465 @@ impl HealthTelemetry {
     }
 }
 
+pub const HEALTH_ACK_MAX_AGE_S: f64 = 90.0;
+pub const HEALTH_INBOX_MAX_LAG_S: f64 = 180.0;
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct InboxStats {
+    pub exists: bool,
+    pub size_bytes: u64,
+    pub cursor_offset: u64,
+    pub total_lines: u64,
+    pub unread_count: u64,
+    pub oldest_unread_age_s: f64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct HealthReport {
+    pub ok: bool,
+    pub reasons: Vec<String>,
+    pub service: String,
+    pub state: String,
+    pub pid: Option<u32>,
+    pub pid_alive: bool,
+    pub uptime_s: Option<f64>,
+    pub heartbeat_ms: Option<u64>,
+    pub ack_age_s: Option<f64>,
+    pub missed_acks: u32,
+    pub reconnects: u64,
+    pub seq: Option<u64>,
+    pub session_active: bool,
+    pub inbox: InboxStats,
+    pub health_file: String,
+}
+
+impl HealthReport {
+    pub fn to_json(&self) -> String {
+        let mut out = String::with_capacity(512);
+        out.push_str("{\"ok\":");
+        out.push_str(if self.ok { "true" } else { "false" });
+        out.push_str(",\"status\":");
+        push_json_str(&mut out, if self.ok { "PASS" } else { "FAIL" });
+        out.push_str(",\"reasons\":[");
+        for (i, r) in self.reasons.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            push_json_str(&mut out, r);
+        }
+        out.push_str("],\"service\":");
+        push_json_str(&mut out, &self.service);
+        out.push_str(",\"state\":");
+        push_json_str(&mut out, &self.state);
+        out.push_str(",\"pid\":");
+        match self.pid {
+            Some(p) => out.push_str(&p.to_string()),
+            None => out.push_str("null"),
+        }
+        out.push_str(",\"pid_alive\":");
+        out.push_str(if self.pid_alive { "true" } else { "false" });
+        out.push_str(",\"uptime_s\":");
+        match self.uptime_s {
+            Some(v) => push_json_f64(&mut out, (v * 10.0).round() / 10.0),
+            None => out.push_str("null"),
+        }
+        out.push_str(",\"heartbeat_ms\":");
+        match self.heartbeat_ms {
+            Some(v) => out.push_str(&v.to_string()),
+            None => out.push_str("null"),
+        }
+        out.push_str(",\"ack_age_s\":");
+        match self.ack_age_s {
+            Some(v) => push_json_f64(&mut out, (v * 10.0).round() / 10.0),
+            None => out.push_str("null"),
+        }
+        out.push_str(&format!(
+            ",\"missed_acks\":{},\"reconnects\":{},\"seq\":",
+            self.missed_acks, self.reconnects
+        ));
+        match self.seq {
+            Some(v) => out.push_str(&v.to_string()),
+            None => out.push_str("null"),
+        }
+        out.push_str(",\"session_active\":");
+        out.push_str(if self.session_active { "true" } else { "false" });
+        out.push_str(&format!(
+            ",\"inbox\":{{\"exists\":{},\"size_bytes\":{},\"cursor_offset\":{},\"total_lines\":{},\"unread_count\":{},\"oldest_unread_age_s\":",
+            if self.inbox.exists { "true" } else { "false" },
+            self.inbox.size_bytes,
+            self.inbox.cursor_offset,
+            self.inbox.total_lines,
+            self.inbox.unread_count,
+        ));
+        push_json_f64(&mut out, (self.inbox.oldest_unread_age_s * 10.0).round() / 10.0);
+        out.push_str("},\"health_file\":");
+        push_json_str(&mut out, &self.health_file);
+        out.push('}');
+        out
+    }
+
+    pub fn format_human(&self) -> String {
+        let status = if self.ok { "PASS" } else { "FAIL" };
+        let pid_s = self.pid.map_or_else(|| "None".to_string(), |p| p.to_string());
+        let hb_s = self
+            .heartbeat_ms
+            .map_or_else(|| "n/a".to_string(), |v| format!("{v}ms"));
+        let ack_s = self
+            .ack_age_s
+            .map_or_else(|| "n/a".to_string(), |v| format!("{v:.0}s"));
+        let up_s = self
+            .uptime_s
+            .map_or_else(|| "n/a".to_string(), |v| format!("{v:.0}s"));
+        let mut out = format!(
+            "[{status}] service={} state={} pid={pid_s} uptime={up_s} hb={hb_s} ack_age={ack_s} missed={} reconnects={} unread={} (lag={:.0}s)\n",
+            self.service,
+            self.state,
+            self.missed_acks,
+            self.reconnects,
+            self.inbox.unread_count,
+            self.inbox.oldest_unread_age_s
+        );
+        for r in &self.reasons {
+            out.push_str(&format!("  - {r}\n"));
+        }
+        out
+    }
+}
+
+/// Converts a Gregorian calendar date to days since Unix epoch (Howard Hinnant's algorithm).
+fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
+    let yr = if m <= 2 { y - 1 } else { y };
+    let era = if yr >= 0 { yr } else { yr - 399 } / 400;
+    let yoe = (yr - era * 400) as u64;
+    let mp = if m > 2 { m - 3 } else { m + 9 } as u64;
+    let doy = (153 * mp + 2) / 5 + (d as u64) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + (doe as i64) - 719_468
+}
+
+/// Parses an ISO-8601 / RFC-3339 timestamp (or numeric epoch string) into Unix seconds.
+pub fn parse_iso8601_to_epoch(raw: &str) -> Option<f64> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if let Ok(v) = s.parse::<f64>()
+        && v.is_finite()
+    {
+        return Some(v);
+    }
+    let sep = s.find(['T', 't', ' '])?;
+    let (date_part, rest) = s.split_at(sep);
+    let mut d_it = date_part.split('-');
+    let year: i64 = d_it.next()?.parse().ok()?;
+    let month: u32 = d_it.next()?.parse().ok()?;
+    let day: u32 = d_it.next()?.parse().ok()?;
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || d_it.next().is_some() {
+        return None;
+    }
+    let time_tz = &rest[1..];
+    let (time_part, tz_offset_s) = if let Some(t) = time_tz.strip_suffix(['Z', 'z']) {
+        (t, 0i64)
+    } else if let Some(pos) = time_tz.rfind(['+', '-']) {
+        let sign = if &time_tz[pos..pos + 1] == "-" { -1i64 } else { 1i64 };
+        let tz = &time_tz[pos + 1..];
+        let mut t_it = tz.split(':');
+        let th: i64 = t_it.next()?.parse().ok()?;
+        let tm: i64 = t_it.next().unwrap_or("0").parse().ok()?;
+        (&time_tz[..pos], sign * (th * 3600 + tm * 60))
+    } else {
+        (time_tz, 0i64)
+    };
+    let (hms, frac_s) = match time_part.split_once('.') {
+        Some((main, frac)) => {
+            let digits: String = frac.chars().take_while(|c| c.is_ascii_digit()).collect();
+            let f = if digits.is_empty() {
+                0.0
+            } else {
+                format!("0.{digits}").parse::<f64>().unwrap_or(0.0)
+            };
+            (main, f)
+        }
+        None => (time_part, 0.0),
+    };
+    let mut h_it = hms.split(':');
+    let hour: i64 = h_it.next()?.parse().ok()?;
+    let min: i64 = h_it.next()?.parse().ok()?;
+    let sec: i64 = h_it.next().unwrap_or("0").parse().ok()?;
+    if !(0..=23).contains(&hour) || !(0..=59).contains(&min) || !(0..=60).contains(&sec) {
+        return None;
+    }
+    let days = days_from_civil(year, month, day);
+    let secs = days * 86_400 + hour * 3600 + min * 60 + sec - tz_offset_s;
+    Some((secs as f64) + frac_s)
+}
+
+#[cfg(unix)]
+pub fn is_pid_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    let proc_dir = format!("/proc/{pid}");
+    if Path::new(&proc_dir).exists() {
+        return true;
+    }
+    // Fallback via kill(pid, 0) for non-/proc Unix hosts (macOS).
+    unsafe extern "C" {
+        fn kill(pid: c_int, sig: c_int) -> c_int;
+    }
+    // SAFETY: signal 0 only checks process existence without sending a signal.
+    unsafe { kill(pid as c_int, 0) == 0 }
+}
+
+#[cfg(not(unix))]
+pub fn is_pid_alive(pid: u32) -> bool {
+    pid > 0
+}
+
+pub fn query_service_active() -> String {
+    let Ok(out) = std::process::Command::new("systemctl")
+        .args(["--user", "is-active", "chief-discord.service"])
+        .output()
+    else {
+        return "unknown".to_string();
+    };
+    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if s.is_empty() {
+        format!("rc={}", out.status.code().unwrap_or(-1))
+    } else {
+        s
+    }
+}
+
+pub fn get_inbox_stats(inbox_file: &Path, cursor_file: &Path, now_ts: f64) -> InboxStats {
+    let mut stats = InboxStats {
+        exists: false,
+        size_bytes: 0,
+        cursor_offset: 0,
+        total_lines: 0,
+        unread_count: 0,
+        oldest_unread_age_s: 0.0,
+    };
+    let Ok(meta) = fs::metadata(inbox_file) else {
+        return stats;
+    };
+    if !meta.is_file() {
+        return stats;
+    }
+    stats.exists = true;
+    stats.size_bytes = meta.len();
+
+    #[cfg(unix)]
+    let file_inode: Option<u64> = {
+        use std::os::unix::fs::MetadataExt;
+        Some(meta.ino())
+    };
+    #[cfg(not(unix))]
+    let file_inode: Option<u64> = None;
+
+    let mut cur_inode: Option<u64> = None;
+    let mut cur_offset: u64 = 0;
+    if let Ok(raw_cur) = fs::read_to_string(cursor_file)
+        && let Ok(val) = crate::json::parse(&raw_cur)
+        && let Some(obj) = val.as_object()
+    {
+        cur_inode = obj.get("inode").and_then(JsonValue::as_f64).map(|v| v as u64);
+        cur_offset = obj
+            .get("offset")
+            .and_then(JsonValue::as_f64)
+            .map(|v| v.max(0.0) as u64)
+            .unwrap_or(0);
+    }
+
+    let start_offset = if cur_inode.is_some() && cur_inode == file_inode && cur_offset <= meta.len() {
+        cur_offset
+    } else {
+        0
+    };
+    stats.cursor_offset = start_offset;
+
+    let Ok(bytes) = fs::read(inbox_file) else {
+        return stats;
+    };
+    let mtime_s = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(now_ts, |d| d.as_secs_f64());
+
+    let mut oldest_ts: Option<f64> = None;
+    let mut pos: u64 = 0;
+    for raw_ln in bytes.split_inclusive(|b| *b == b'\n') {
+        let line_pos = pos;
+        pos = pos.saturating_add(raw_ln.len() as u64);
+        let s = String::from_utf8_lossy(raw_ln);
+        let trimmed = s.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        stats.total_lines = stats.total_lines.saturating_add(1);
+        if line_pos >= start_offset {
+            stats.unread_count = stats.unread_count.saturating_add(1);
+            if oldest_ts.is_none() {
+                let ts = crate::json::parse(trimmed)
+                    .ok()
+                    .and_then(|v| {
+                        v.as_object()
+                            .and_then(|o| o.get("ts"))
+                            .and_then(JsonValue::as_str)
+                            .and_then(parse_iso8601_to_epoch)
+                    })
+                    .unwrap_or(mtime_s);
+                oldest_ts = Some(ts);
+            }
+        }
+    }
+    if let Some(ots) = oldest_ts {
+        stats.oldest_unread_age_s = ((now_ts - ots).max(0.0) * 10.0).round() / 10.0;
+    }
+    stats
+}
+
+/// Evaluates `chief-discord` daemon & inbox health (byte-parity with Python `evaluate_health()`).
+pub fn evaluate_health(
+    cfg: &Config,
+    now_ts: f64,
+    service_state: Option<&str>,
+    check_pid: bool,
+) -> HealthReport {
+    let svc = service_state
+        .map(str::to_string)
+        .unwrap_or_else(query_service_active);
+    let cursor_path = std::env::var("CHIEF_DISCORD_INBOX_CURSOR")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| cfg.data_dir.join("inbox.cursor"));
+    let inbox = get_inbox_stats(&cfg.inbox_file, &cursor_path, now_ts);
+
+    let mut reasons: Vec<String> = Vec::new();
+    if svc != "active" {
+        reasons.push(format!("service={svc}"));
+    }
+
+    let mut pid: Option<u32> = None;
+    let mut pid_alive = false;
+    let mut state = "MISSING".to_string();
+    let mut uptime_s: Option<f64> = None;
+    let mut heartbeat_ms: Option<u64> = None;
+    let mut ack_age_s: Option<f64> = None;
+    let mut missed_acks: u32 = 0;
+    let mut reconnects: u64 = 0;
+    let mut seq: Option<u64> = None;
+    let mut session_active = false;
+
+    let telem_opt = fs::read_to_string(&cfg.health_file)
+        .ok()
+        .and_then(|s| crate::json::parse(&s).ok());
+    match telem_opt.as_ref().and_then(JsonValue::as_object) {
+        None => reasons.push("health.json missing or unreadable".to_string()),
+        Some(obj) => {
+            pid = obj
+                .get("pid")
+                .and_then(JsonValue::as_f64)
+                .filter(|v| *v > 0.0)
+                .map(|v| v as u32);
+            pid_alive = match pid {
+                Some(p) if check_pid => is_pid_alive(p),
+                Some(_) => true,
+                None => false,
+            };
+            if !pid_alive {
+                let ps = pid.map_or_else(|| "None".to_string(), |p| p.to_string());
+                reasons.push(format!("daemon pid {ps} not alive"));
+            }
+            state = obj
+                .get("state")
+                .and_then(JsonValue::as_str)
+                .map(str::to_string)
+                .unwrap_or_else(|| "UNKNOWN".to_string());
+            if state != "READY" {
+                reasons.push(format!("gateway state={state}"));
+            }
+            missed_acks = obj
+                .get("missed_acks")
+                .and_then(JsonValue::as_f64)
+                .map(|v| v.max(0.0) as u32)
+                .unwrap_or(0);
+            if missed_acks >= MAX_MISSED_HEARTBEAT_ACKS {
+                reasons.push(format!("missed_acks={missed_acks}"));
+            }
+            heartbeat_ms = obj
+                .get("heartbeat_ms")
+                .and_then(JsonValue::as_f64)
+                .map(|v| v.max(0.0) as u64);
+            reconnects = obj
+                .get("reconnects")
+                .and_then(JsonValue::as_f64)
+                .map(|v| v.max(0.0) as u64)
+                .unwrap_or(0);
+            seq = obj
+                .get("seq")
+                .and_then(JsonValue::as_f64)
+                .map(|v| v.max(0.0) as u64);
+            session_active = obj
+                .get("session_active")
+                .and_then(JsonValue::as_bool)
+                .unwrap_or(false);
+            if let Some(started) = obj
+                .get("started_ts")
+                .and_then(JsonValue::as_f64)
+                .filter(|v| *v > 0.0)
+            {
+                uptime_s = Some(((now_ts - started).max(0.0) * 10.0).round() / 10.0);
+            }
+            match obj.get("last_ack_ts").and_then(JsonValue::as_f64) {
+                Some(last_ack) => {
+                    let age = ((now_ts - last_ack).max(0.0) * 10.0).round() / 10.0;
+                    ack_age_s = Some(age);
+                    if age > HEALTH_ACK_MAX_AGE_S {
+                        reasons.push(format!(
+                            "stale heartbeat ACK ({age:.0}s > {}s)",
+                            HEALTH_ACK_MAX_AGE_S as u64
+                        ));
+                    }
+                }
+                None => {
+                    if uptime_s.is_none_or(|u| u > 15.0) {
+                        reasons.push("no heartbeat ACK received yet".to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    if inbox.unread_count > 0 && inbox.oldest_unread_age_s > HEALTH_INBOX_MAX_LAG_S {
+        reasons.push(format!(
+            "unread inbox lag ({} msg, oldest {:.0}s > {}s)",
+            inbox.unread_count, inbox.oldest_unread_age_s, HEALTH_INBOX_MAX_LAG_S as u64
+        ));
+    }
+
+    HealthReport {
+        ok: reasons.is_empty(),
+        reasons,
+        service: svc,
+        state,
+        pid,
+        pid_alive,
+        uptime_s,
+        heartbeat_ms,
+        ack_age_s,
+        missed_acks,
+        reconnects,
+        seq,
+        session_active,
+        inbox,
+        health_file: cfg.health_file.display().to_string(),
+    }
+}
+
 /// Atomically writes `health.json` with mode `0600` (redacting any secrets in `last_error`).
 pub fn write_health_telemetry(path: &Path, telemetry: &HealthTelemetry) -> Result<(), DaemonError> {
     let mut payload = telemetry.to_json();
@@ -3038,6 +3497,61 @@ mod tests {
         assert_eq!(prune_stale_media_files(&mdir, now_s + DEFAULT_MEDIA_MAX_AGE_S + 10.0, DEFAULT_MEDIA_MAX_AGE_S), 1);
         assert!(!fresh.exists());
         assert!(hidden.exists());
+
+        let _ = fs::remove_dir_all(&cfg.data_dir);
+    }
+
+    #[test]
+    fn health_evaluation_and_iso8601_parity() {
+        // Known RFC3339 timestamp check.
+        let ep = parse_iso8601_to_epoch("2026-12-27T15:00:00.500000+00:00").unwrap();
+        assert!((ep - 1_798_383_600.5).abs() < 0.01);
+        let ep_tz = parse_iso8601_to_epoch("2026-12-27T23:00:00+08:00").unwrap();
+        assert!((ep_tz - 1_798_383_600.0).abs() < 0.01);
+        assert!(parse_iso8601_to_epoch("not-a-timestamp").is_none());
+
+        let cfg = temp_cfg("health-eval", "555666", "111222");
+        let now = 2_000_000.0;
+        // Missing health.json + inactive service -> FAIL.
+        let r_bad = evaluate_health(&cfg, now, Some("inactive"), false);
+        assert!(!r_bad.ok);
+        assert!(r_bad.reasons.iter().any(|r| r.contains("service=inactive")));
+        assert!(r_bad.reasons.iter().any(|r| r.contains("health.json missing")));
+
+        // Healthy READY telemetry + caught-up cursor -> PASS.
+        let mut h = HealthTelemetry::new(now - 60.0);
+        h.state = "READY".to_string();
+        h.last_ack_ts = Some(now - 10.0);
+        h.heartbeat_ms = Some(123);
+        h.session_active = true;
+        write_health_telemetry(&cfg.health_file, &h).unwrap();
+        let r_ok = evaluate_health(&cfg, now, Some("active"), true);
+        assert!(r_ok.ok, "reasons={:?}", r_ok.reasons);
+        assert!(r_ok.to_json().contains("\"status\":\"PASS\""));
+
+        // Stale heartbeat ACK -> FAIL.
+        h.last_ack_ts = Some(now - 120.0);
+        write_health_telemetry(&cfg.health_file, &h).unwrap();
+        let r_stale = evaluate_health(&cfg, now, Some("active"), false);
+        assert!(!r_stale.ok);
+        assert!(r_stale.reasons.iter().any(|r| r.contains("stale heartbeat ACK")));
+
+        // Unread inbox lag > 180s -> FAIL.
+        h.last_ack_ts = Some(now - 5.0);
+        write_health_telemetry(&cfg.health_file, &h).unwrap();
+        let rec = InboxRecord {
+            id: "1".to_string(),
+            ts: format!("{}", now - 300.0),
+            author: "syuan".to_string(),
+            content: "hello".to_string(),
+            images: vec![],
+            audio: vec![],
+            files: vec![],
+        };
+        append_inbox_record(&cfg.inbox_file, &rec).unwrap();
+        let r_lag = evaluate_health(&cfg, now, Some("active"), false);
+        assert!(!r_lag.ok);
+        assert!(r_lag.reasons.iter().any(|r| r.contains("unread inbox lag")));
 
         let _ = fs::remove_dir_all(&cfg.data_dir);
     }

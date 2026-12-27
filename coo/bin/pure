@@ -232,7 +232,8 @@ def collect_discord() -> dict[str, Any]:
         rc_svc, out_svc, _ = run_cmd(["systemctl", "--user", "is-active", "chief-discord.service"], timeout=3)
         is_active = rc_svc == 0 and out_svc.strip() == "active"
         svc_label = out_svc.strip() or f"rc={rc_svc}"
-    tool = resolve_tool("chief-discord.py", prefer_debian=True)
+    rust_discord = Path.home() / ".local" / "bin" / "pure-discord"
+    tool = rust_discord if (rust_discord.is_file() and os.access(rust_discord, os.X_OK)) else resolve_tool("chief-discord.py", prefer_debian=True)
     health: dict[str, Any] = {}
     if tool:
         rc_h, out_h, _ = run_cmd([str(tool), "health", "--json"], timeout=4)
@@ -497,7 +498,8 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     checks: list[tuple[str, list[str], bool]] = []
     tmux_hub = resolve_tool("tmux-hub", prefer_debian=True)
     sync_rules = resolve_tool("sync-agent-rules.sh", prefer_debian=True)
-    discord_cli = resolve_tool("chief-discord.py", prefer_debian=True)
+    rust_discord = Path.home() / ".local" / "bin" / "pure-discord"
+    discord_cli = rust_discord if (rust_discord.is_file() and os.access(rust_discord, os.X_OK)) else resolve_tool("chief-discord.py", prefer_debian=True)
     engine = resolve_tool("tmux-ai-engine.py", prefer_debian=True)
 
     if tmux_hub:

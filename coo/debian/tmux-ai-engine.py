@@ -3600,11 +3600,18 @@ def cmd_patrol_check(args):
 
     discord_health = None
     discord_state = "unknown"
+    pure_discord_bin = os.path.expanduser("~/.local/bin/pure-discord")
     chief_discord_py = os.path.join(os.path.dirname(os.path.abspath(__file__)), "chief-discord.py")
-    if os.path.isfile(chief_discord_py):
+    if os.path.isfile(pure_discord_bin) and os.access(pure_discord_bin, os.X_OK):
+        dh_cmd = [pure_discord_bin, "health", "--json"]
+    elif os.path.isfile(chief_discord_py):
+        dh_cmd = [sys.executable, chief_discord_py, "health", "--json"]
+    else:
+        dh_cmd = None
+    if dh_cmd is not None:
         try:
             r_dh = subprocess.run(
-                [sys.executable, chief_discord_py, "health", "--json"],
+                dh_cmd,
                 capture_output=True, text=True, timeout=4.0,
             )
             if r_dh.stdout.strip():

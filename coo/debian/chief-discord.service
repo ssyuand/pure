@@ -5,10 +5,9 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-ExecStart=/usr/bin/python3 %h/.config/debian/chief-discord.py daemon
+ExecStart=%h/.local/bin/pure-discord daemon
 Restart=always
 RestartSec=5
-Environment=PYTHONUNBUFFERED=1
 StandardOutput=journal
 StandardError=journal
 

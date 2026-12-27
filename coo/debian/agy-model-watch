@@ -30,6 +30,7 @@ DEFAULT_STATE_PATH = os.path.expanduser("~/.local/state/pure/known-models.json")
 RELEASES_URL = "https://antigravity.google/api/releases.json"
 DOCS_BASE_URL = "https://antigravity.google"
 DOCS_MODELS_URL = "https://antigravity.google/docs/models"
+DISCORD_RUST_BIN = os.path.expanduser("~/.local/bin/pure-discord")
 DISCORD_BIN = os.path.expanduser("~/.config/debian/chief-discord.py")
 
 RELEASES_TIMEOUT = 8
@@ -308,10 +309,16 @@ def format_notification(
 
 
 def send_discord_notification(message: str) -> None:
-    if not os.path.isfile(DISCORD_BIN):
-        raise RuntimeError(f"chief-discord.py not found at {DISCORD_BIN}")
+    if os.path.isfile(DISCORD_RUST_BIN) and os.access(DISCORD_RUST_BIN, os.X_OK):
+        cmd = [DISCORD_RUST_BIN, "send", "--stdin"]
+        label = "pure-discord"
+    elif os.path.isfile(DISCORD_BIN):
+        cmd = [sys.executable, DISCORD_BIN, "send", "--stdin"]
+        label = "chief-discord.py"
+    else:
+        raise RuntimeError(f"neither {DISCORD_RUST_BIN} nor {DISCORD_BIN} found")
     proc = subprocess.run(
-        [sys.executable, DISCORD_BIN, "send", "--stdin"],
+        cmd,
         input=message,
         text=True,
         stdout=subprocess.PIPE,
@@ -320,7 +327,7 @@ def send_discord_notification(message: str) -> None:
     )
     if proc.returncode != 0:
         err_snip = (proc.stderr or proc.stdout or "").strip().replace("\n", " ")[:200]
-        raise RuntimeError(f"chief-discord.py send failed (rc={proc.returncode}): {err_snip}")
+        raise RuntimeError(f"{label} send failed (rc={proc.returncode}): {err_snip}")
 
 
 def run_init(

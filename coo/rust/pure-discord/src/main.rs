@@ -1,7 +1,7 @@
 use pure_discord::config::Config;
 use pure_discord::daemon::{
-    DaemonOptions, STOP_REQUESTED, install_signal_handlers, run_daemon_dry_run, run_daemon_loop,
-    update_pending_seen_status, write_typing_stop_signal,
+    DaemonOptions, STOP_REQUESTED, evaluate_health, install_signal_handlers, run_daemon_dry_run,
+    run_daemon_loop, update_pending_seen_status, write_typing_stop_signal,
 };
 use pure_discord::discord::{
     CHANNEL_TOPIC_MIN_INTERVAL_S, CurlTransport, MAX_CHUNK_CHARS, build_send_payload,
@@ -24,6 +24,7 @@ fn print_usage() {
          pure-discord status <working|warn|done> [--reason TEXT]\n  \
          pure-discord reconcile\n  \
          pure-discord verify\n  \
+         pure-discord health [--json]\n  \
          pure-discord send [--reply-to ID] [--dry-run] (<TEXT...> | --stdin)\n  \
          pure-discord react <MSG_ID> <EMOJI> [EMOJI...]\n  \
          pure-discord topic [--dry-run] [--min-interval SECS]\n  \
@@ -43,6 +44,9 @@ enum Command {
     },
     Reconcile,
     Verify,
+    Health {
+        as_json: bool,
+    },
     Send {
         reply_to: Option<String>,
         use_stdin: bool,
@@ -136,6 +140,16 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
                 return Err(format!("unexpected argument '{}' for verify", rest[0]));
             }
             Ok(Command::Verify)
+        }
+        "health" => {
+            let mut as_json = false;
+            for arg in rest {
+                match arg.as_str() {
+                    "--json" => as_json = true,
+                    other => return Err(format!("unknown flag '{other}' for health")),
+                }
+            }
+            Ok(Command::Health { as_json })
         }
         "send" => {
             let mut reply_to: Option<String> = None;
@@ -394,6 +408,19 @@ fn main() -> ExitCode {
                 ExitCode::from(1)
             }
         },
+        Command::Health { as_json } => {
+            let report = evaluate_health(&cfg, now_unix_secs(), None, true);
+            if as_json {
+                println!("{}", report.to_json());
+            } else {
+                print!("{}", report.format_human());
+            }
+            if report.ok {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(1)
+            }
+        }
         Command::Send {
             reply_to,
             use_stdin,
@@ -597,6 +624,14 @@ mod tests {
         );
         assert_eq!(parse_args(&s(&["reconcile"])).unwrap(), Command::Reconcile);
         assert_eq!(parse_args(&s(&["verify"])).unwrap(), Command::Verify);
+        assert_eq!(
+            parse_args(&s(&["health", "--json"])).unwrap(),
+            Command::Health { as_json: true }
+        );
+        assert_eq!(
+            parse_args(&s(&["health"])).unwrap(),
+            Command::Health { as_json: false }
+        );
 
         assert_eq!(
             parse_args(&s(&["send", "--reply-to", "12345", "hello", "world"])).unwrap(),
