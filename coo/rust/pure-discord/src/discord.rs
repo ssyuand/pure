@@ -9,6 +9,7 @@
 //! temp files, `Debug`/`Display` output, or error messages.
 
 use crate::config::{Config, non_empty_env, read_kv_key};
+use crate::gateway::{GatewayScheme, GatewayStream, GatewayUrl};
 use crate::json::{self, JsonValue, push_json_f64, push_json_str, safe_ts};
 use crate::lock::FileLock;
 use crate::store::{
@@ -23,7 +24,8 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering, compiler_fence};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 #[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -825,11 +827,41 @@ impl HttpMethod {
     }
 }
 
+const MAX_HTTP_BODY_BYTES: usize = 4 * 1024 * 1024;
+const MAX_HTTP_HEADER_BYTES: usize = 64 * 1024;
+const MAX_RATELIMIT_WAIT_S: f64 = 30.0;
+const CF_BACKOFF_BASE_S: f64 = 2.0;
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct RateLimitHeaders {
+    pub bucket: Option<String>,
+    pub remaining: Option<u32>,
+    pub reset_after_s: Option<f64>,
+    pub retry_after_s: Option<f64>,
+    pub is_global: bool,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct HttpResponse {
     pub status: u16,
     pub body: String,
     pub retry_after: Option<f64>,
+    pub ratelimit: RateLimitHeaders,
+    pub is_cloudflare_429: bool,
+}
+
+impl HttpResponse {
+    pub fn simple(status: u16, body: impl Into<String>) -> Self {
+        let body = body.into();
+        let is_cloudflare_429 = is_cloudflare_rate_limit(status, &body);
+        Self {
+            status,
+            body,
+            retry_after: None,
+            ratelimit: RateLimitHeaders::default(),
+            is_cloudflare_429,
+        }
+    }
 }
 
 pub trait HttpTransport {
@@ -841,6 +873,255 @@ pub trait HttpTransport {
         json_body: Option<&str>,
         timeout_secs: u64,
     ) -> Result<HttpResponse, DiscordError>;
+}
+
+impl<T: HttpTransport> HttpTransport for Arc<T> {
+    fn request(
+        &self,
+        method: HttpMethod,
+        url: &str,
+        token: &SecretToken,
+        json_body: Option<&str>,
+        timeout_secs: u64,
+    ) -> Result<HttpResponse, DiscordError> {
+        (**self).request(method, url, token, json_body, timeout_secs)
+    }
+}
+
+/// Detects non-JSON Cloudflare HTML `429` or Error `1015` rate-limit responses.
+pub fn is_cloudflare_rate_limit(status: u16, body: &str) -> bool {
+    if status != 429 {
+        return false;
+    }
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let low = trimmed.to_ascii_lowercase();
+    let looks_html = low.starts_with("<!doctype")
+        || low.starts_with("<html")
+        || low.contains("<html")
+        || low.contains("<body");
+    if looks_html {
+        return true;
+    }
+    low.contains("error 1015")
+        || low.contains("cloudflare")
+        || (!trimmed.starts_with('{') && low.contains("you are being rate limited"))
+}
+
+/// Normalizes a Discord REST URL into a per-route rate-limit bucket key.
+/// Collapses reaction emoji segments and message IDs while preserving channel IDs.
+pub fn rate_limit_route_key(method: HttpMethod, url: &str) -> String {
+    let without_query = url.split(['?', '#']).next().unwrap_or(url);
+    let path = if let Some(idx) = without_query.find("/api/v") {
+        let rest = &without_query[idx + 5..]; // starts with "v10/..."
+        rest.find('/').map_or("/", |p| &rest[p..])
+    } else if let Some(rest) = without_query.strip_prefix("https://").or_else(|| without_query.strip_prefix("http://")) {
+        rest.find('/').map_or("/", |p| &rest[p..])
+    } else {
+        without_query
+    };
+
+    let segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    let mut norm: Vec<&str> = Vec::with_capacity(segs.len());
+    let mut i = 0;
+    while i < segs.len() {
+        let seg = segs[i];
+        norm.push(seg);
+        if seg == "reactions" {
+            // Collapse everything under /reactions/... into one bucket per channel.
+            break;
+        }
+        if seg == "messages"
+            && let Some(next) = segs.get(i + 1)
+            && !next.is_empty()
+            && next.bytes().all(|b| b.is_ascii_digit())
+        {
+            norm.push(":id");
+            i += 2;
+            continue;
+        }
+        i += 1;
+    }
+    format!("{}:/{}", method.as_str(), norm.join("/"))
+}
+
+#[derive(Debug, Clone, Copy)]
+struct BucketState {
+    remaining: u32,
+    reset_at_s: f64,
+}
+
+#[derive(Debug, Default)]
+struct RateLimitState {
+    bucket_by_route: BTreeMap<String, String>,
+    buckets: BTreeMap<String, BucketState>,
+    global_reset_at_s: f64,
+    cf_consecutive: u32,
+}
+
+/// Thread-safe in-memory tracker for Discord dynamic `X-RateLimit-Bucket` headers,
+/// global backoff, and Cloudflare HTML `429`/`1015` exponential backoff.
+#[derive(Debug, Default)]
+pub struct RateLimitTracker {
+    state: Mutex<RateLimitState>,
+}
+
+impl RateLimitTracker {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Returns seconds to wait before issuing `route` (0.0 when clear, capped at 30s).
+    pub fn check_wait_s(&self, route: &str, now_s: f64) -> f64 {
+        let Ok(guard) = self.state.lock() else {
+            return 0.0;
+        };
+        let mut wait = 0.0f64;
+        if guard.global_reset_at_s > now_s {
+            wait = wait.max(guard.global_reset_at_s - now_s);
+        }
+        if let Some(bucket_id) = guard.bucket_by_route.get(route)
+            && let Some(bs) = guard.buckets.get(bucket_id)
+            && bs.remaining == 0
+            && bs.reset_at_s > now_s
+        {
+            wait = wait.max(bs.reset_at_s - now_s);
+        }
+        wait.clamp(0.0, MAX_RATELIMIT_WAIT_S)
+    }
+
+    /// Records response rate-limit headers and returns bounded backoff delay (if 429/CF).
+    pub fn record_response(
+        &self,
+        route: &str,
+        status: u16,
+        headers: &RateLimitHeaders,
+        body: &str,
+        now_s: f64,
+    ) -> f64 {
+        let Ok(mut guard) = self.state.lock() else {
+            return 0.0;
+        };
+        if let Some(ref bucket_id) = headers.bucket {
+            // Bound map size against unexpected dynamic routes.
+            if guard.bucket_by_route.len() > 256 {
+                guard.bucket_by_route.clear();
+            }
+            if guard.buckets.len() > 256 {
+                guard.buckets.retain(|_, bs| bs.reset_at_s > now_s);
+            }
+            guard
+                .bucket_by_route
+                .insert(route.to_string(), bucket_id.clone());
+            if let Some(rem) = headers.remaining {
+                let reset_after = headers
+                    .reset_after_s
+                    .filter(|v| v.is_finite() && *v >= 0.0)
+                    .unwrap_or(0.0);
+                guard.buckets.insert(
+                    bucket_id.clone(),
+                    BucketState {
+                        remaining: rem,
+                        reset_at_s: now_s + reset_after,
+                    },
+                );
+            }
+        }
+
+        if status != 429 {
+            guard.cf_consecutive = 0;
+            return 0.0;
+        }
+
+        if is_cloudflare_rate_limit(status, body) {
+            let exp = guard.cf_consecutive.min(4);
+            guard.cf_consecutive = guard.cf_consecutive.saturating_add(1);
+            let computed = (CF_BACKOFF_BASE_S * (1u32 << exp) as f64).min(MAX_RATELIMIT_WAIT_S);
+            let delay = headers
+                .retry_after_s
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .map_or(computed, |ra| ra.max(computed))
+                .min(MAX_RATELIMIT_WAIT_S);
+            guard.global_reset_at_s = guard.global_reset_at_s.max(now_s + delay);
+            return delay;
+        }
+
+        guard.cf_consecutive = 0;
+        let delay = headers
+            .retry_after_s
+            .or(headers.reset_after_s)
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(1.0)
+            .min(MAX_RATELIMIT_WAIT_S);
+        if headers.is_global {
+            guard.global_reset_at_s = guard.global_reset_at_s.max(now_s + delay);
+        }
+        delay
+    }
+}
+
+fn now_unix_f64() -> f64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0.0, |d| d.as_secs_f64())
+}
+
+fn parse_ratelimit_headers(header_text: &str, body_text: &str) -> RateLimitHeaders {
+    let mut rl = RateLimitHeaders::default();
+    for line in header_text.lines() {
+        let Some((k, v)) = line.split_once(':') else {
+            continue;
+        };
+        let key = k.trim().to_ascii_lowercase();
+        let val = v.trim();
+        match key.as_str() {
+            "x-ratelimit-bucket" if !val.is_empty() => rl.bucket = Some(val.to_string()),
+            "x-ratelimit-remaining" => {
+                if let Ok(n) = val.parse::<u32>() {
+                    rl.remaining = Some(n);
+                }
+            }
+            "x-ratelimit-reset-after" => {
+                if let Ok(f) = val.parse::<f64>()
+                    && f.is_finite()
+                    && f >= 0.0
+                {
+                    rl.reset_after_s = Some(f);
+                }
+            }
+            "retry-after" => {
+                if let Ok(f) = val.parse::<f64>()
+                    && f.is_finite()
+                    && f > 0.0
+                {
+                    rl.retry_after_s = Some(rl.retry_after_s.map_or(f, |cur| cur.max(f)));
+                }
+            }
+            "x-ratelimit-global" if val.eq_ignore_ascii_case("true") => {
+                rl.is_global = true;
+            }
+            _ => {}
+        }
+    }
+
+    if !body_text.trim().is_empty()
+        && body_text.trim_start().starts_with('{')
+        && let Ok(parsed) = json::parse(body_text)
+        && let Some(obj) = parsed.as_object()
+    {
+        if let Some(ra) = obj.get("retry_after").and_then(JsonValue::as_f64)
+            && ra.is_finite()
+            && ra > 0.0
+        {
+            rl.retry_after_s = Some(rl.retry_after_s.map_or(ra, |cur| cur.max(ra)));
+        }
+        if obj.get("global").and_then(JsonValue::as_bool) == Some(true) {
+            rl.is_global = true;
+        }
+    }
+    rl
 }
 
 /// RAII private (`0600`) temp file holding ONLY the redacted JSON body (never the bot token).
@@ -1055,6 +1336,8 @@ pub fn parse_curl_output(raw: &[u8]) -> Result<HttpResponse, DiscordError> {
     };
 
     let body = String::from_utf8_lossy(rest).into_owned();
+    let ratelimit = parse_ratelimit_headers(&final_headers, &body);
+    let is_cloudflare_429 = is_cloudflare_rate_limit(status, &body);
     let retry_after = if status == 429 {
         extract_retry_after(&final_headers, &body)
     } else {
@@ -1065,7 +1348,471 @@ pub fn parse_curl_output(raw: &[u8]) -> Result<HttpResponse, DiscordError> {
         status,
         body,
         retry_after,
+        ratelimit,
+        is_cloudflare_429,
     })
+}
+
+struct ParsedHttpUrl {
+    is_https: bool,
+    host: String,
+    port: u16,
+    host_header: String,
+    path_and_query: String,
+}
+
+fn parse_http_url(url: &str, require_https: bool) -> Result<ParsedHttpUrl, DiscordError> {
+    if url.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(DiscordError::InvalidUrl(
+            "url contains whitespace or control chars".into(),
+        ));
+    }
+    let (is_https, rest, default_port) = if let Some(r) = url.strip_prefix("https://") {
+        (true, r, 443u16)
+    } else if !require_https
+        && let Some(r) = url.strip_prefix("http://")
+    {
+        (false, r, 80u16)
+    } else {
+        return Err(DiscordError::InvalidUrl(
+            "only https:// URLs are allowed".into(),
+        ));
+    };
+
+    let (authority, path_and_query) = match rest.find(['/', '?']) {
+        Some(idx) => {
+            let tail = &rest[idx..];
+            let pq = if tail.starts_with('?') {
+                format!("/{tail}")
+            } else {
+                tail.to_string()
+            };
+            (&rest[..idx], pq)
+        }
+        None => (rest, "/".to_string()),
+    };
+    if authority.is_empty() || authority.contains('@') {
+        return Err(DiscordError::InvalidUrl("invalid authority in url".into()));
+    }
+    let (host, port) = match authority.split_once(':') {
+        Some((h, p_str)) => {
+            let p: u16 = p_str
+                .parse()
+                .map_err(|_| DiscordError::InvalidUrl("invalid port".into()))?;
+            if p == 0 {
+                return Err(DiscordError::InvalidUrl("port must be non-zero".into()));
+            }
+            (h, p)
+        }
+        None => (authority, default_port),
+    };
+    if !is_https && host != "127.0.0.1" {
+        return Err(DiscordError::InvalidUrl(
+            "plaintext http:// is restricted strictly to 127.0.0.1 loopback".into(),
+        ));
+    }
+    let host_header = if port == default_port {
+        host.to_string()
+    } else {
+        format!("{host}:{port}")
+    };
+    Ok(ParsedHttpUrl {
+        is_https,
+        host: host.to_string(),
+        port,
+        host_header,
+        path_and_query,
+    })
+}
+
+fn find_crlf_pos(buf: &[u8]) -> Option<usize> {
+    buf.windows(2).position(|w| w == b"\r\n")
+}
+
+fn decode_chunked_body_from(
+    stream: &mut GatewayStream,
+    buf: &mut Vec<u8>,
+    deadline: std::time::Instant,
+) -> Result<Vec<u8>, DiscordError> {
+    let mut out = Vec::new();
+    let mut tmp = [0u8; 4096];
+    loop {
+        let size_end = loop {
+            if let Some(pos) = find_crlf_pos(buf) {
+                break pos;
+            }
+            read_more_http(stream, buf, &mut tmp, deadline)?;
+        };
+        let size_line = String::from_utf8_lossy(&buf[..size_end]);
+        let hex = size_line.split(';').next().unwrap_or("").trim();
+        let chunk_len = usize::from_str_radix(hex, 16)
+            .map_err(|_| DiscordError::Transport("invalid chunked transfer size".into()))?;
+        buf.drain(..size_end + 2);
+        if chunk_len == 0 {
+            // Drain trailing CRLF (or trailer headers ending with CRLF).
+            loop {
+                if buf.starts_with(b"\r\n") {
+                    buf.drain(..2);
+                    return Ok(out);
+                }
+                if let Some(end) = find_header_end(buf) {
+                    buf.drain(..end.0 + end.1);
+                    return Ok(out);
+                }
+                read_more_http(stream, buf, &mut tmp, deadline)?;
+            }
+        }
+        if out.len().saturating_add(chunk_len) > MAX_HTTP_BODY_BYTES {
+            return Err(DiscordError::Transport("HTTP response body too large".into()));
+        }
+        while buf.len() < chunk_len + 2 {
+            read_more_http(stream, buf, &mut tmp, deadline)?;
+        }
+        out.extend_from_slice(&buf[..chunk_len]);
+        buf.drain(..chunk_len + 2);
+    }
+}
+
+fn read_more_http(
+    stream: &mut GatewayStream,
+    buf: &mut Vec<u8>,
+    tmp: &mut [u8],
+    deadline: std::time::Instant,
+) -> Result<(), DiscordError> {
+    let now = std::time::Instant::now();
+    if now >= deadline {
+        return Err(DiscordError::Transport("keep-alive HTTP timeout".into()));
+    }
+    let rem = deadline.saturating_duration_since(now);
+    let ready = stream
+        .wait_readable(rem)
+        .map_err(|e| DiscordError::Transport(format!("keep-alive poll failed: {e}")))?;
+    if !ready {
+        return Err(DiscordError::Transport("keep-alive HTTP timeout".into()));
+    }
+    let n = stream
+        .read_some(tmp)
+        .map_err(|e| DiscordError::Transport(format!("keep-alive read failed: {e}")))?;
+    if n == 0 {
+        return Err(DiscordError::Transport("keep-alive EOF".into()));
+    }
+    buf.extend_from_slice(&tmp[..n]);
+    Ok(())
+}
+
+struct KeepAliveConn {
+    host: String,
+    port: u16,
+    is_https: bool,
+    stream: GatewayStream,
+    read_buf: Vec<u8>,
+    requests_sent: u64,
+}
+
+impl KeepAliveConn {
+    fn connect(parsed: &ParsedHttpUrl, timeout: Duration) -> Result<Self, DiscordError> {
+        let gw_url = GatewayUrl {
+            scheme: if parsed.is_https {
+                GatewayScheme::Wss
+            } else {
+                GatewayScheme::WsLoopback
+            },
+            host: parsed.host.clone(),
+            port: parsed.port,
+            path_and_query: parsed.path_and_query.clone(),
+        };
+        let stream = GatewayStream::connect(&gw_url, timeout)
+            .map_err(|e| DiscordError::Transport(format!("keep-alive connect failed: {e}")))?;
+        Ok(Self {
+            host: parsed.host.clone(),
+            port: parsed.port,
+            is_https: parsed.is_https,
+            stream,
+            read_buf: Vec::with_capacity(4096),
+            requests_sent: 0,
+        })
+    }
+
+    fn matches(&self, parsed: &ParsedHttpUrl) -> bool {
+        self.is_https == parsed.is_https && self.host == parsed.host && self.port == parsed.port
+    }
+
+    fn send_and_read(
+        &mut self,
+        method: HttpMethod,
+        parsed: &ParsedHttpUrl,
+        token: &SecretToken,
+        json_body: Option<&str>,
+        timeout: Duration,
+    ) -> Result<(HttpResponse, bool), DiscordError> {
+        let body_bytes = json_body.map(str::as_bytes).unwrap_or(&[]);
+        let mut req = Vec::with_capacity(body_bytes.len() + token.expose().len() + 256);
+        req.extend_from_slice(method.as_str().as_bytes());
+        req.push(b' ');
+        req.extend_from_slice(parsed.path_and_query.as_bytes());
+        req.extend_from_slice(b" HTTP/1.1\r\nHost: ");
+        req.extend_from_slice(parsed.host_header.as_bytes());
+        req.extend_from_slice(b"\r\nAuthorization: Bot ");
+        req.extend_from_slice(token.expose().as_bytes());
+        req.extend_from_slice(b"\r\nUser-Agent: ");
+        req.extend_from_slice(DISCORD_USER_AGENT.as_bytes());
+        req.extend_from_slice(b"\r\nConnection: keep-alive\r\n");
+        if json_body.is_some() {
+            req.extend_from_slice(b"Content-Type: application/json\r\nContent-Length: ");
+            req.extend_from_slice(body_bytes.len().to_string().as_bytes());
+            req.extend_from_slice(b"\r\n\r\n");
+            req.extend_from_slice(body_bytes);
+        } else if !matches!(method, HttpMethod::Get | HttpMethod::Delete) {
+            req.extend_from_slice(b"Content-Length: 0\r\n\r\n");
+        } else {
+            req.extend_from_slice(b"\r\n");
+        }
+        let req_buf = ZeroizingBytes(req);
+        self.stream
+            .write_all(&req_buf.0)
+            .map_err(|e| DiscordError::Transport(scrub_secret(&format!("keep-alive write failed: {e}"), Some(token))))?;
+        drop(req_buf);
+        self.requests_sent = self.requests_sent.saturating_add(1);
+
+        let deadline = std::time::Instant::now() + timeout;
+        let mut tmp = [0u8; 4096];
+        let (status, hdr_str) = loop {
+            let (hdr_end, sep_len) = loop {
+                if let Some(found) = find_header_end(&self.read_buf) {
+                    break found;
+                }
+                if self.read_buf.len() > MAX_HTTP_HEADER_BYTES {
+                    return Err(DiscordError::Transport("HTTP response headers too large".into()));
+                }
+                read_more_http(&mut self.stream, &mut self.read_buf, &mut tmp, deadline)?;
+            };
+            let hdr = String::from_utf8_lossy(&self.read_buf[..hdr_end]).into_owned();
+            self.read_buf.drain(..hdr_end + sep_len);
+            let first = hdr.lines().next().unwrap_or("");
+            let code = parse_status_line(first).ok_or_else(|| {
+                DiscordError::Transport("malformed HTTP status line on keep-alive stream".into())
+            })?;
+            if (100..200).contains(&code) {
+                continue;
+            }
+            break (code, hdr);
+        };
+
+        let mut content_length: Option<usize> = None;
+        let mut is_chunked = false;
+        let mut should_close = false;
+        for line in hdr_str.lines().skip(1) {
+            let Some((k, v)) = line.split_once(':') else {
+                continue;
+            };
+            let key = k.trim().to_ascii_lowercase();
+            let val = v.trim();
+            match key.as_str() {
+                "content-length" => {
+                    if let Ok(n) = val.parse::<usize>() {
+                        content_length = Some(n);
+                    }
+                }
+                "transfer-encoding" => {
+                    if val.to_ascii_lowercase().contains("chunked") {
+                        is_chunked = true;
+                    }
+                }
+                "connection"
+                    if val
+                        .split(',')
+                        .any(|t| t.trim().eq_ignore_ascii_case("close")) =>
+                {
+                    should_close = true;
+                }
+                _ => {}
+            }
+        }
+
+        let body_bytes = if matches!(status, 204 | 304) {
+            Vec::new()
+        } else if is_chunked {
+            decode_chunked_body_from(&mut self.stream, &mut self.read_buf, deadline)?
+        } else if let Some(cl) = content_length {
+            if cl > MAX_HTTP_BODY_BYTES {
+                return Err(DiscordError::Transport("HTTP response body too large".into()));
+            }
+            while self.read_buf.len() < cl {
+                read_more_http(&mut self.stream, &mut self.read_buf, &mut tmp, deadline)?;
+            }
+            self.read_buf.drain(..cl).collect()
+        } else {
+            // No Content-Length or chunked: read until EOF and close socket.
+            should_close = true;
+            let mut out = std::mem::take(&mut self.read_buf);
+            while read_more_http(&mut self.stream, &mut out, &mut tmp, deadline).is_ok() {
+                if out.len() > MAX_HTTP_BODY_BYTES {
+                    return Err(DiscordError::Transport("HTTP response body too large".into()));
+                }
+            }
+            out
+        };
+
+        let body = String::from_utf8_lossy(&body_bytes).into_owned();
+        let ratelimit = parse_ratelimit_headers(&hdr_str, &body);
+        let is_cloudflare_429 = is_cloudflare_rate_limit(status, &body);
+        let retry_after = if status == 429 {
+            extract_retry_after(&hdr_str, &body)
+        } else {
+            None
+        };
+
+        Ok((
+            HttpResponse {
+                status,
+                body,
+                retry_after,
+                ratelimit,
+                is_cloudflare_429,
+            },
+            should_close,
+        ))
+    }
+}
+
+/// Persistent HTTP/1.1 keep-alive HTTPS client backed by `openssl s_client` (zero external crates).
+///
+/// Reuses a single encrypted TLS connection across hot paths (`typing`, `reaction`, `message`),
+/// tracks dynamic `X-RateLimit-Bucket` / `X-RateLimit-Reset-After` headers and Cloudflare
+/// HTML `429`/`1015` backoff, auto-reconnects cleanly on EOF/reset, and falls back to
+/// `CurlTransport` if persistent TLS is unavailable.
+pub struct KeepAliveTransport {
+    require_https: bool,
+    conn: Mutex<Option<KeepAliveConn>>,
+    pub ratelimit: RateLimitTracker,
+    fallback: CurlTransport,
+    connects: AtomicU64,
+    reuses: AtomicU64,
+}
+
+impl Default for KeepAliveTransport {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl KeepAliveTransport {
+    pub fn new() -> Self {
+        Self {
+            require_https: true,
+            conn: Mutex::new(None),
+            ratelimit: RateLimitTracker::new(),
+            fallback: CurlTransport::new(),
+            connects: AtomicU64::new(0),
+            reuses: AtomicU64::new(0),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn allow_loopback_http_for_test() -> Self {
+        Self {
+            require_https: false,
+            conn: Mutex::new(None),
+            ratelimit: RateLimitTracker::new(),
+            fallback: CurlTransport::allow_loopback_http_for_test(),
+            connects: AtomicU64::new(0),
+            reuses: AtomicU64::new(0),
+        }
+    }
+
+    pub fn connect_count(&self) -> u64 {
+        self.connects.load(Ordering::Relaxed)
+    }
+
+    pub fn reuse_count(&self) -> u64 {
+        self.reuses.load(Ordering::Relaxed)
+    }
+}
+
+impl HttpTransport for KeepAliveTransport {
+    fn request(
+        &self,
+        method: HttpMethod,
+        url: &str,
+        token: &SecretToken,
+        json_body: Option<&str>,
+        timeout_secs: u64,
+    ) -> Result<HttpResponse, DiscordError> {
+        let parsed = parse_http_url(url, self.require_https)?;
+        let route = rate_limit_route_key(method, url);
+        let wait_s = self.ratelimit.check_wait_s(&route, now_unix_f64());
+        if wait_s > 0.0 {
+            std::thread::sleep(Duration::from_secs_f64(wait_s.min(5.0)));
+        }
+
+        let timeout = Duration::from_secs(timeout_secs.max(1));
+        let mut last_err: Option<DiscordError> = None;
+
+        for attempt in 0..2 {
+            let mut guard = self
+                .conn
+                .lock()
+                .map_err(|_| DiscordError::Transport("keep-alive mutex poisoned".into()))?;
+            let need_connect = !matches!(guard.as_ref(), Some(c) if c.matches(&parsed));
+            if need_connect {
+                match KeepAliveConn::connect(&parsed, timeout) {
+                    Ok(c) => {
+                        self.connects.fetch_add(1, Ordering::Relaxed);
+                        *guard = Some(c);
+                    }
+                    Err(e) => {
+                        last_err = Some(e);
+                        *guard = None;
+                        break;
+                    }
+                }
+            } else {
+                self.reuses.fetch_add(1, Ordering::Relaxed);
+            }
+
+            let conn = guard.as_mut().expect("keep-alive conn initialized");
+            let was_warm = !need_connect;
+            match conn.send_and_read(method, &parsed, token, json_body, timeout) {
+                Ok((resp, should_close)) => {
+                    if should_close {
+                        *guard = None;
+                    }
+                    drop(guard);
+                    self.ratelimit.record_response(
+                        &route,
+                        resp.status,
+                        &resp.ratelimit,
+                        &resp.body,
+                        now_unix_f64(),
+                    );
+                    return Ok(resp);
+                }
+                Err(e) => {
+                    *guard = None;
+                    drop(guard);
+                    last_err = Some(e);
+                    if was_warm && attempt == 0 {
+                        continue;
+                    }
+                    break;
+                }
+            }
+        }
+
+        // Safe fallback to curl transport if persistent TLS pipe failed.
+        let resp = self
+            .fallback
+            .request(method, url, token, json_body, timeout_secs)
+            .map_err(|fallback_err| last_err.unwrap_or(fallback_err))?;
+        self.ratelimit.record_response(
+            &route,
+            resp.status,
+            &resp.ratelimit,
+            &resp.body,
+            now_unix_f64(),
+        );
+        Ok(resp)
+    }
 }
 
 impl HttpTransport for CurlTransport {
@@ -1399,15 +2146,42 @@ where
     }
 }
 
+/// Rolling recency cap for cross-mood/cross-intake emoji anti-repeat in `reaction-state.json`.
+pub const REACTION_RECENCY_CAP: usize = 5;
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct ReactionState {
+    pub moods: BTreeMap<String, String>,
+    pub recent: Vec<String>,
+}
+
+impl ReactionState {
+    pub fn record_pick(&mut self, key: &str, emoji: &str) {
+        let k = key.trim().to_ascii_lowercase();
+        let em = emoji.trim().to_string();
+        if !k.is_empty() && !em.is_empty() {
+            self.moods.insert(k, em.clone());
+        }
+        if !em.is_empty() {
+            self.recent.retain(|e| e != &em);
+            self.recent.push(em);
+            if self.recent.len() > REACTION_RECENCY_CAP {
+                let drop_n = self.recent.len() - REACTION_RECENCY_CAP;
+                self.recent.drain(0..drop_n);
+            }
+        }
+    }
+}
+
 /// Returns the persisted per-mood anti-repeat state file path (`reaction-state.json`).
 pub fn reaction_state_path(cfg: &Config) -> PathBuf {
     cfg.data_dir.join("reaction-state.json")
 }
 
-/// Reads `reaction-state.json` safely, degrading to an empty map if missing, unreadable,
-/// corrupt, or containing non-object JSON. Non-string entries are skipped.
-pub fn read_reaction_state(path: &Path) -> BTreeMap<String, String> {
-    let mut state = BTreeMap::new();
+/// Reads full `reaction-state.json` (backward-compatible with legacy `{"mood": "emoji"}` objects
+/// plus optional `"_recent": [...]` rolling buffer capped at 5).
+pub fn read_reaction_state_full(path: &Path) -> ReactionState {
+    let mut state = ReactionState::default();
     let Ok(raw) = fs::read_to_string(path) else {
         return state;
     };
@@ -1418,14 +2192,71 @@ pub fn read_reaction_state(path: &Path) -> BTreeMap<String, String> {
         return state;
     };
     for (k, v) in map {
+        if k == "_recent" {
+            if let Some(arr) = v.as_array() {
+                for item in arr {
+                    if let Some(em) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                        state.recent.push(em.to_string());
+                    }
+                }
+                if state.recent.len() > REACTION_RECENCY_CAP {
+                    let drop_n = state.recent.len() - REACTION_RECENCY_CAP;
+                    state.recent.drain(0..drop_n);
+                }
+            }
+            continue;
+        }
         if let Some(emoji) = v.as_str()
             && !k.trim().is_empty()
             && !emoji.trim().is_empty()
         {
-            state.insert(k.trim().to_ascii_lowercase(), emoji.trim().to_string());
+            state
+                .moods
+                .insert(k.trim().to_ascii_lowercase(), emoji.trim().to_string());
         }
     }
     state
+}
+
+/// Reads `reaction-state.json` mood map safely, degrading to an empty map if missing,
+/// unreadable, corrupt, or non-object. Excludes `"_recent"` metadata array.
+pub fn read_reaction_state(path: &Path) -> BTreeMap<String, String> {
+    read_reaction_state_full(path).moods
+}
+
+/// Atomically writes full `reaction-state.json` (mode `0600`). Caller must hold `FileLock::acquire(path)`.
+pub fn write_reaction_state_full_unlocked(
+    path: &Path,
+    state: &ReactionState,
+) -> Result<(), DiscordError> {
+    let mut out = String::with_capacity(state.moods.len().saturating_mul(24) + 64);
+    out.push('{');
+    let mut first = true;
+    for (k, v) in &state.moods {
+        if !first {
+            out.push_str(", ");
+        }
+        first = false;
+        push_json_str(&mut out, k);
+        out.push_str(": ");
+        push_json_str(&mut out, v);
+    }
+    if !state.recent.is_empty() {
+        if !first {
+            out.push_str(", ");
+        }
+        push_json_str(&mut out, "_recent");
+        out.push_str(": [");
+        for (idx, em) in state.recent.iter().enumerate() {
+            if idx > 0 {
+                out.push_str(", ");
+            }
+            push_json_str(&mut out, em);
+        }
+        out.push(']');
+    }
+    out.push_str("}\n");
+    write_atomic_private(path, out.as_bytes()).map_err(|e| DiscordError::Storage(e.to_string()))
 }
 
 /// Atomically writes `reaction-state.json` (mode `0600`). Caller must hold `FileLock::acquire(path)`.
@@ -1433,18 +2264,72 @@ pub fn write_reaction_state_unlocked(
     path: &Path,
     state: &BTreeMap<String, String>,
 ) -> Result<(), DiscordError> {
-    let mut out = String::with_capacity(state.len().saturating_mul(24) + 4);
-    out.push('{');
-    for (idx, (k, v)) in state.iter().enumerate() {
-        if idx > 0 {
-            out.push_str(", ");
+    let full = ReactionState {
+        moods: state.clone(),
+        recent: Vec::new(),
+    };
+    write_reaction_state_full_unlocked(path, &full)
+}
+
+/// Selects an emoji from `pool` avoiding both the key's previous pick and the cross-mood
+/// rolling recency buffer (`_recent`, cap 5). Updates `state` in place.
+pub fn pick_from_pool_with_state<'a>(
+    key: &str,
+    pool: &[&'a str],
+    seed: usize,
+    state: &mut ReactionState,
+) -> &'a str {
+    let k = key.trim().to_ascii_lowercase();
+    let prev = state.moods.get(&k).map(String::as_str);
+    let len = pool.len();
+    let start = seed % len;
+
+    // 1. Prefer candidate matching neither prev pick nor rolling recent buffer.
+    let mut chosen: Option<&'a str> = None;
+    for off in 0..len {
+        let cand = pool[(start + off) % len];
+        if prev != Some(cand) && !state.recent.iter().any(|r| r == cand) {
+            chosen = Some(cand);
+            break;
         }
-        push_json_str(&mut out, k);
-        out.push_str(": ");
-        push_json_str(&mut out, v);
     }
-    out.push_str("}\n");
-    write_atomic_private(path, out.as_bytes()).map_err(|e| DiscordError::Storage(e.to_string()))
+    // 2. Fallback: pick least-recently-used candidate that is not prev pick.
+    if chosen.is_none() {
+        let mut best: Option<(usize, &'a str)> = None;
+        for off in 0..len {
+            let cand = pool[(start + off) % len];
+            if len > 1 && prev == Some(cand) {
+                continue;
+            }
+            let recency_idx = state
+                .recent
+                .iter()
+                .position(|r| r == cand)
+                .unwrap_or(0);
+            if best.is_none_or(|(b_idx, _)| recency_idx < b_idx) {
+                best = Some((recency_idx, cand));
+            }
+        }
+        chosen = best.map(|(_, c)| c);
+    }
+    let final_pick = chosen.unwrap_or(pool[start]);
+    state.record_pick(&k, final_pick);
+    final_pick
+}
+
+/// Thread-safe helper that persists a pool pick under `<data_dir>/reaction-state.json`.
+pub fn pick_from_pool_persisted<'a>(
+    data_dir: &Path,
+    key: &str,
+    pool: &[&'a str],
+    seed: usize,
+) -> &'a str {
+    let path = data_dir.join("reaction-state.json");
+    let _lock = FileLock::acquire(&path).ok();
+    let mut state = read_reaction_state_full(&path);
+    let picked = pick_from_pool_with_state(key, pool, seed, &mut state);
+    let _ = write_reaction_state_full_unlocked(&path, &state);
+    picked
 }
 
 fn parse_mood_name(raw: &str) -> Option<String> {
@@ -1461,21 +2346,12 @@ fn parse_mood_name(raw: &str) -> Option<String> {
 fn resolve_mood_with_state(
     mood: &str,
     seed: usize,
-    state: &mut BTreeMap<String, String>,
+    state: &mut ReactionState,
 ) -> Result<String, DiscordError> {
     for (name, candidates) in REACTION_MOODS {
         if name == mood {
-            let mut idx = seed % candidates.len();
-            if candidates.len() > 1
-                && state
-                    .get(name)
-                    .is_some_and(|prev| prev.as_str() == candidates[idx])
-            {
-                idx = (idx + 1) % candidates.len();
-            }
-            let chosen = candidates[idx].to_string();
-            state.insert(name.to_string(), chosen.clone());
-            return Ok(chosen);
+            let chosen = pick_from_pool_with_state(name, candidates, seed, state);
+            return Ok(chosen.to_string());
         }
     }
     Err(DiscordError::InvalidReaction(format!(
@@ -1485,9 +2361,9 @@ fn resolve_mood_with_state(
 
 /// Resolves and sends one or more reactions (`PUT .../reactions/{emoji}/@me`) to a message.
 ///
-/// For `mood:<name>` tokens, rotates past the last persisted pick in
-/// `cfg.data_dir/reaction-state.json` (mode `0600`, atomic under `FileLock`) so consecutive
-/// calls avoid repeating the same emoji.
+/// For `mood:<name>` tokens, rotates past both the mood's last persisted pick and the rolling
+/// `_recent` buffer (cap 5) in `cfg.data_dir/reaction-state.json` (mode `0600`, atomic under
+/// `FileLock`).
 pub fn send_reactions<T: HttpTransport>(
     cfg: &Config,
     token: &SecretToken,
@@ -1514,7 +2390,7 @@ pub fn send_reactions<T: HttpTransport>(
         let state_path = reaction_state_path(cfg);
         let _lock =
             FileLock::acquire(&state_path).map_err(|e| DiscordError::Storage(e.to_string()))?;
-        let mut mood_state = read_reaction_state(&state_path);
+        let mut mood_state = read_reaction_state_full(&state_path);
         let mut changed = false;
         for (idx, tok) in raw_emojis.iter().enumerate() {
             let emoji = if let Some(mood) = parse_mood_name(tok) {
@@ -1529,7 +2405,7 @@ pub fn send_reactions<T: HttpTransport>(
             }
         }
         if changed {
-            write_reaction_state_unlocked(&state_path, &mood_state)?;
+            write_reaction_state_full_unlocked(&state_path, &mood_state)?;
         }
     } else {
         for (idx, tok) in raw_emojis.iter().enumerate() {
@@ -1648,11 +2524,7 @@ mod tests {
                 calls: RefCell::new(Vec::new()),
                 responder: Box::new(move |_m, _u, _b| {
                     let n = counter.fetch_add(1, Ordering::Relaxed);
-                    Ok(HttpResponse {
-                        status: 200,
-                        body: format!("{{\"id\":\"{prefix}{n}\"}}"),
-                        retry_after: None,
-                    })
+                    Ok(HttpResponse::simple(200, format!("{{\"id\":\"{prefix}{n}\"}}")))
                 }),
             }
         }
@@ -2167,11 +3039,7 @@ mod tests {
                 assert_eq!(method, HttpMethod::Get);
                 assert_eq!(url, "https://discord.com/api/v10/gateway/bot");
                 assert!(body.is_none());
-                Ok(HttpResponse {
-                    status: 200,
-                    body: r#"{"url":"wss://gateway.discord.gg/"}"#.to_string(),
-                    retry_after: None,
-                })
+                Ok(HttpResponse::simple(200, r#"{"url":"wss://gateway.discord.gg/"}"#))
             }),
         };
         let gw = fetch_gateway_url(&ok_transport, &tok).unwrap();
@@ -2181,11 +3049,7 @@ mod tests {
         let bad_scheme = MockTransport {
             calls: RefCell::new(Vec::new()),
             responder: Box::new(|_, _, _| {
-                Ok(HttpResponse {
-                    status: 200,
-                    body: r#"{"url":"ws://evil.example.com"}"#.to_string(),
-                    retry_after: None,
-                })
+                Ok(HttpResponse::simple(200, r#"{"url":"ws://evil.example.com"}"#))
             }),
         };
         assert!(fetch_gateway_url(&bad_scheme, &tok).is_err());
@@ -2194,11 +3058,7 @@ mod tests {
         let missing_url = MockTransport {
             calls: RefCell::new(Vec::new()),
             responder: Box::new(|_, _, _| {
-                Ok(HttpResponse {
-                    status: 200,
-                    body: r#"{"shards":1}"#.to_string(),
-                    retry_after: None,
-                })
+                Ok(HttpResponse::simple(200, r#"{"shards":1}"#))
             }),
         };
         assert!(fetch_gateway_url(&missing_url, &tok).is_err());
@@ -2335,6 +3195,159 @@ mod tests {
         assert!(matches!(err_mixed, Err(DiscordError::InvalidReaction(_))));
         assert_eq!(fs::read_to_string(&state_path).unwrap(), initial);
         assert!(mock.calls.borrow().is_empty());
+
+        let _ = fs::remove_dir_all(&cfg.data_dir);
+    }
+
+    #[test]
+    fn keepalive_transport_reuses_socket_handles_chunked_and_reconnects_on_eof() {
+        use std::sync::atomic::AtomicUsize;
+
+        let tok = fake_token();
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let accepted_srv = Arc::clone(&accepted);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = thread::spawn(move || {
+            // Connection 1: serve 2 warm requests (one fixed-length, one chunked), then close!
+            let (mut s1, _) = listener.accept().unwrap();
+            accepted_srv.fetch_add(1, Ordering::SeqCst);
+            s1.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            let mut buf = [0u8; 4096];
+
+            // Request 1
+            let n1 = s1.read(&mut buf).unwrap();
+            assert!(String::from_utf8_lossy(&buf[..n1]).contains("Connection: keep-alive"));
+            s1.write_all(
+                b"HTTP/1.1 200 OK\r\nX-RateLimit-Bucket: bkt-a\r\nX-RateLimit-Remaining: 1\r\nX-RateLimit-Reset-After: 0.5\r\nContent-Length: 10\r\n\r\n{\"id\":\"1\"}",
+            )
+            .unwrap();
+
+            // Request 2 (same socket, chunked response!)
+            let n2 = s1.read(&mut buf).unwrap();
+            assert!(n2 > 0);
+            s1.write_all(
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nX-RateLimit-Bucket: bkt-a\r\nX-RateLimit-Remaining: 0\r\nX-RateLimit-Reset-After: 0.05\r\n\r\n5\r\n{\"ok\"\r\n5\r\n:true\r\n1\r\n}\r\n0\r\n\r\n",
+            )
+            .unwrap();
+            s1.flush().unwrap();
+            drop(s1);
+
+            // Connection 2: client must transparently reconnect after EOF on warm socket.
+            let (mut s2, _) = listener.accept().unwrap();
+            accepted_srv.fetch_add(1, Ordering::SeqCst);
+            let n3 = s2.read(&mut buf).unwrap();
+            assert!(n3 > 0);
+            s2.write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+                .unwrap();
+        });
+
+        let ka = KeepAliveTransport::allow_loopback_http_for_test();
+        let url1 = format!("http://127.0.0.1:{}/api/v10/channels/1/typing", addr.port());
+        let url2 = format!("http://127.0.0.1:{}/api/v10/channels/1/typing", addr.port());
+
+        let r1 = ka.request(HttpMethod::Post, &url1, &tok, Some("{}"), 5).unwrap();
+        assert_eq!(r1.status, 200);
+        assert_eq!(r1.body, "{\"id\":\"1\"}");
+        assert_eq!(r1.ratelimit.bucket.as_deref(), Some("bkt-a"));
+        assert_eq!(r1.ratelimit.remaining, Some(1));
+        assert_eq!(ka.connect_count(), 1);
+        assert_eq!(ka.reuse_count(), 0);
+
+        let r2 = ka.request(HttpMethod::Post, &url2, &tok, Some("{}"), 5).unwrap();
+        assert_eq!(r2.status, 200);
+        assert_eq!(r2.body, "{\"ok\":true}");
+        assert_eq!(ka.connect_count(), 1, "second request MUST reuse warm socket");
+        assert_eq!(ka.reuse_count(), 1);
+
+        // Third request hits EOF on dropped socket -> reconnects transparently.
+        let r3 = ka.request(HttpMethod::Delete, &url1, &tok, None, 5).unwrap();
+        assert_eq!(r3.status, 204);
+        assert!(r3.body.is_empty());
+        assert_eq!(accepted.load(Ordering::SeqCst), 2);
+        assert_eq!(ka.connect_count(), 2);
+
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn ratelimit_tracker_buckets_and_cloudflare_html_1015_backoff() {
+        let tracker = RateLimitTracker::new();
+        let r_react1 = rate_limit_route_key(
+            HttpMethod::Put,
+            "https://discord.com/api/v10/channels/123/messages/456/reactions/%F0%9F%91%8C/@me",
+        );
+        let r_react2 = rate_limit_route_key(
+            HttpMethod::Put,
+            "https://discord.com/api/v10/channels/123/messages/789/reactions/%E2%9C%A8/@me",
+        );
+        assert_eq!(r_react1, r_react2);
+        assert_eq!(r_react1, "PUT:/channels/123/messages/:id/reactions");
+
+        // Record bucket remaining=0 reset_after=2.5s.
+        let h = RateLimitHeaders {
+            bucket: Some("bucket-rx".to_string()),
+            remaining: Some(0),
+            reset_after_s: Some(2.5),
+            retry_after_s: None,
+            is_global: false,
+        };
+        assert_eq!(tracker.record_response(&r_react1, 204, &h, "", 100.0), 0.0);
+        assert!((tracker.check_wait_s(&r_react2, 100.5) - 2.0).abs() < 0.01);
+        assert_eq!(tracker.check_wait_s(&r_react2, 103.0), 0.0);
+
+        // Cloudflare HTML 429 / Error 1015 detection & exponential backoff.
+        assert!(is_cloudflare_rate_limit(429, "<!DOCTYPE html><html>Error 1015</html>"));
+        assert!(is_cloudflare_rate_limit(429, "You are being rate limited - Cloudflare"));
+        assert!(!is_cloudflare_rate_limit(429, "{\"message\":\"rate limited\",\"retry_after\":1.0}"));
+        assert!(!is_cloudflare_rate_limit(500, "<html>500</html>"));
+
+        let empty_h = RateLimitHeaders::default();
+        let b1 = tracker.record_response(&r_react1, 429, &empty_h, "<html>Error 1015</html>", 200.0);
+        let b2 = tracker.record_response(&r_react1, 429, &empty_h, "<html>Error 1015</html>", 201.0);
+        let b3 = tracker.record_response(&r_react1, 429, &empty_h, "<html>Error 1015</html>", 202.0);
+        assert_eq!(b1, 2.0);
+        assert_eq!(b2, 4.0);
+        assert_eq!(b3, 8.0);
+        assert!(tracker.check_wait_s("POST:/channels/999/typing", 202.5) > 0.0);
+
+        // Non-429 resets CF exponential counter.
+        tracker.record_response(&r_react1, 200, &empty_h, "{}", 211.0);
+        let b_reset = tracker.record_response(&r_react1, 429, &empty_h, "<html>1015</html>", 212.0);
+        assert_eq!(b_reset, 2.0);
+    }
+
+    #[test]
+    fn reaction_state_rolling_recency_buffer_avoids_cross_mood_repeats() {
+        let cfg = temp_cfg("mood-recency", "555666");
+        let path = reaction_state_path(&cfg);
+
+        // Backward compat: legacy object without `_recent` reads cleanly.
+        fs::write(&path, "{\"ack\": \"🫡\", \"win\": \"🏆\"}\n").unwrap();
+        let mut st = read_reaction_state_full(&path);
+        assert_eq!(st.moods.get("ack").map(String::as_str), Some("🫡"));
+        assert!(st.recent.is_empty());
+
+        // Seed shared emoji across moods; pick_from_pool_with_state skips `_recent`.
+        st.record_pick("fire", "⚡");
+        st.record_pick("ok", "👌");
+        st.record_pick("smirk", "😎");
+        let pick_cool = pick_from_pool_with_state("cool", &["😎", "🥶", "🧊", "🥂", "⚡"], 0, &mut st);
+        assert_eq!(pick_cool, "🥶", "must skip 😎 and ⚡ present in _recent");
+
+        // Cap at REACTION_RECENCY_CAP (5).
+        st.record_pick("a", "🎯");
+        st.record_pick("b", "💪");
+        st.record_pick("c", "✨");
+        assert_eq!(st.recent.len(), REACTION_RECENCY_CAP);
+        assert!(!st.recent.contains(&"⚡".to_string()));
+
+        write_reaction_state_full_unlocked(&path, &st).unwrap();
+        let reread = read_reaction_state_full(&path);
+        assert_eq!(reread.recent, st.recent);
+        // Legacy map reader skips `_recent` array.
+        assert!(!read_reaction_state(&path).contains_key("_recent"));
 
         let _ = fs::remove_dir_all(&cfg.data_dir);
     }

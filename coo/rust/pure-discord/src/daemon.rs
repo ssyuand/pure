@@ -5,9 +5,10 @@
 
 use crate::config::Config;
 use crate::discord::{
-    CHANNEL_TOPIC_MIN_INTERVAL_S, CurlTransport, DISCORD_API_BASE, HttpTransport, SecretToken,
-    delete_reaction, discord_post, fetch_gateway_url, load_bot_token, send_reactions,
-    sync_channel_topic_if_due, trigger_typing_once, validate_snowflake_id,
+    CHANNEL_TOPIC_MIN_INTERVAL_S, DISCORD_API_BASE, HttpTransport, KeepAliveTransport,
+    SecretToken, build_send_payload, delete_reaction, discord_post, fetch_gateway_url,
+    load_bot_token, pick_from_pool_persisted, send_reactions, sync_channel_topic_if_due,
+    trigger_typing_once, validate_snowflake_id,
 };
 use crate::gateway::{
     AuthMode, DEFAULT_GATEWAY_BASE_URL, GatewayError, GatewayEvent, GatewaySession, GatewayUrl,
@@ -26,7 +27,8 @@ use std::fmt;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 #[cfg(unix)]
@@ -565,10 +567,16 @@ const SEEN_EMOJI_WORKING: &str = "⚙️";
 const SEEN_EMOJI_WARN: &str = "⚠️";
 const SEEN_EMOJI_IMAGE: &str = "🖼️";
 const SEEN_EMOJI_AUDIO: &str = "🎧";
+const SEEN_EMOJI_FILE: &str = "📎";
 const PENDING_SEEN_MAX_AGE_S: f64 = 3600.0;
 const PENDING_SEEN_MAX_ITEMS: usize = 12;
 pub const STALE_THINKING_REACTION_TIMEOUT_S: f64 = 90.0;
-const TYPING_FOLLOWUP_DELAY_SECS: u64 = 7;
+pub const TYPING_REFRESH_INTERVAL_SECS: u64 = 7;
+pub const TYPING_MAX_DURATION_SECS: u64 = 90;
+pub const DEFAULT_SILENCE_GUARD_SECS: u64 = 12;
+pub const SILENCE_NUDGE_COOLDOWN_S: f64 = 60.0;
+
+static ACTIVE_MESSAGE_GEN: AtomicU64 = AtomicU64::new(0);
 
 fn is_status_emoji(emoji: &str) -> bool {
     matches!(
@@ -723,27 +731,272 @@ pub fn should_auto_typing(
     }
 }
 
+/// Drives a self-healing typing refresh loop: fires immediately, then refreshes every
+/// `interval_s` until `should_stop()` returns true or `max_duration_s` elapses.
+pub fn run_typing_loop<F, S, W>(
+    interval: Duration,
+    max_duration: Duration,
+    slice: Duration,
+    mut fire_typing: F,
+    mut should_stop: S,
+    mut sleep_fn: W,
+) -> usize
+where
+    F: FnMut(),
+    S: FnMut() -> bool,
+    W: FnMut(Duration),
+{
+    let mut fired = 0usize;
+    let mut elapsed = Duration::ZERO;
+    let mut next_fire = Duration::ZERO;
+    let step = slice.max(Duration::from_millis(1));
+    loop {
+        if should_stop() {
+            break;
+        }
+        if elapsed >= next_fire {
+            fire_typing();
+            fired = fired.saturating_add(1);
+            next_fire = elapsed.saturating_add(interval.max(Duration::from_millis(1)));
+        }
+        if elapsed >= max_duration {
+            break;
+        }
+        let rem_max = max_duration.saturating_sub(elapsed);
+        let rem_fire = next_fire.saturating_sub(elapsed);
+        let wait = step.min(rem_max).min(rem_fire).max(Duration::from_millis(1));
+        sleep_fn(wait);
+        elapsed = elapsed.saturating_add(wait);
+    }
+    fired
+}
+
 fn spawn_typing_indicator(
     cfg: &Config,
     token: &SecretToken,
+    transport: &Arc<KeepAliveTransport>,
     record: &InboxRecord,
     is_test_gateway: bool,
+    msg_gen: u64,
+    arrival_ts: f64,
 ) {
     let env_val = std::env::var("PURE_DISCORD_AUTO_TYPING").ok();
     if !should_auto_typing(record, is_test_gateway, env_val.as_deref()) {
         return;
     }
-    let started_ts = now_unix_secs();
     let cfg_clone = cfg.clone();
     let tok_clone = token.clone();
+    let tr_clone = Arc::clone(transport);
     let _ = std::thread::Builder::new()
         .name("pure-typing".to_string())
         .spawn(move || {
-            let transport = CurlTransport::new();
-            let _ = trigger_typing_once(&cfg_clone, &tok_clone, &transport);
-            std::thread::sleep(Duration::from_secs(TYPING_FOLLOWUP_DELAY_SECS));
-            if read_typing_stop_signal(&cfg_clone.data_dir) < started_ts {
-                let _ = trigger_typing_once(&cfg_clone, &tok_clone, &transport);
+            let interval = Duration::from_secs(TYPING_REFRESH_INTERVAL_SECS);
+            let max_dur = Duration::from_secs(TYPING_MAX_DURATION_SECS);
+            let slice = Duration::from_millis(500);
+            run_typing_loop(
+                interval,
+                max_dur,
+                slice,
+                || {
+                    let _ = trigger_typing_once(&cfg_clone, &tok_clone, &tr_clone);
+                },
+                || {
+                    STOP_REQUESTED.load(Ordering::SeqCst)
+                        || ACTIVE_MESSAGE_GEN.load(Ordering::SeqCst) != msg_gen
+                        || read_typing_stop_signal(&cfg_clone.data_dir) >= arrival_ts
+                },
+                std::thread::sleep,
+            );
+        });
+}
+
+/// Parses `PURE_DISCORD_SILENCE_GUARD_SECS` (default `12`, `0` disables; disabled on
+/// test gateways unless explicitly opted in).
+pub fn parse_silence_guard_secs(is_test_gateway: bool, env_val: Option<&str>) -> Option<u64> {
+    match env_val.map(str::trim) {
+        Some("0") | Some("false") | Some("FALSE") | Some("off") | Some("OFF") => None,
+        Some(raw) if !raw.is_empty() => raw.parse::<u64>().ok().and_then(|v| {
+            if v == 0 { None } else { Some(v.clamp(1, 300)) }
+        }),
+        _ => {
+            if is_test_gateway {
+                None
+            } else {
+                Some(DEFAULT_SILENCE_GUARD_SECS)
+            }
+        }
+    }
+}
+
+fn read_last_silence_nudge_ts(data_dir: &Path) -> f64 {
+    let path = data_dir.join("last-silence-nudge.ts");
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|s| s.trim().parse::<f64>().ok())
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .unwrap_or(0.0)
+}
+
+fn write_last_silence_nudge_ts(data_dir: &Path, now_ts: f64) {
+    let path = data_dir.join("last-silence-nudge.ts");
+    let body = format!("{:.6}\n", safe_ts(now_ts));
+    let _ = write_atomic_private(&path, body.as_bytes());
+}
+
+fn clean_live_reason(raw: &str) -> Option<String> {
+    let collapsed: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let trimmed = collapsed.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let low = trimmed.to_ascii_lowercase();
+    if low.starts_with("presence:")
+        || matches!(
+            low.as_str(),
+            "settled"
+                | "status:working"
+                | "status:done"
+                | "status:warn"
+                | "status:idle"
+                | "received"
+                | "working"
+                | "done"
+                | "idle"
+                | "ok"
+        )
+    {
+        return None;
+    }
+    let redacted = redact_secrets(trimmed);
+    let mut out = String::new();
+    for ch in redacted.chars().take(60) {
+        out.push(ch);
+    }
+    let final_s = out.trim().to_string();
+    if final_s.is_empty() { None } else { Some(final_s) }
+}
+
+/// Composes 1 short natural Traditional Chinese status line referencing real live state.
+/// Returns `None` when idle or when no meaningful live reason exists (never emits Siri filler).
+pub fn compose_silence_nudge(snap: &pure_fsm::ChatSnapshot) -> Option<String> {
+    let task_reason = snap
+        .active_tasks
+        .values()
+        .max_by(|a, b| a.ts.total_cmp(&b.ts))
+        .and_then(|t| clean_live_reason(&t.reason));
+    let snap_reason = clean_live_reason(&snap.reason);
+
+    match snap.state {
+        ChatState::Working => {
+            let reason = task_reason.or(snap_reason)?;
+            Some(format!("還在跑「{reason}」，弄好馬上回你。"))
+        }
+        ChatState::NeedInput => {
+            let reason = snap_reason.or(task_reason)?;
+            Some(format!("先等你確認：{reason}"))
+        }
+        ChatState::Warn => {
+            let reason = snap_reason.or(task_reason)?;
+            Some(format!("剛撞到狀況（{reason}），正在查。"))
+        }
+        ChatState::Received => {
+            let reason = task_reason.or(snap_reason)?;
+            Some(format!("還在看「{reason}」，等我一下。"))
+        }
+        ChatState::Idle | ChatState::Done => {
+            task_reason.map(|reason| format!("還在跑「{reason}」，弄好馬上回你。"))
+        }
+    }
+}
+
+/// Pure testable decision helper for the 12s real-state silence guard.
+pub fn evaluate_silence_nudge(
+    snap: &pure_fsm::ChatSnapshot,
+    arrival_ts: f64,
+    typing_stop_ts: f64,
+    last_nudge_ts: f64,
+    now_ts: f64,
+    cooldown_s: f64,
+) -> Option<String> {
+    if typing_stop_ts >= arrival_ts {
+        return None;
+    }
+    if last_nudge_ts > 0.0 && (now_ts - last_nudge_ts) < cooldown_s {
+        return None;
+    }
+    compose_silence_nudge(snap)
+}
+
+fn spawn_silence_guard(
+    cfg: &Config,
+    token: &SecretToken,
+    transport: &Arc<KeepAliveTransport>,
+    record: &InboxRecord,
+    is_test_gateway: bool,
+    msg_gen: u64,
+    arrival_ts: f64,
+) {
+    let env_val = std::env::var("PURE_DISCORD_SILENCE_GUARD_SECS").ok();
+    let Some(guard_secs) = parse_silence_guard_secs(is_test_gateway, env_val.as_deref()) else {
+        return;
+    };
+    if record.files.is_empty()
+        && record.images.is_empty()
+        && record.audio.is_empty()
+        && is_quiet_wrapup_message(&record.content)
+    {
+        return;
+    }
+    let msg_id = record.id.trim().to_string();
+    if msg_id.is_empty() {
+        return;
+    }
+    let cfg_clone = cfg.clone();
+    let tok_clone = token.clone();
+    let tr_clone = Arc::clone(transport);
+    let _ = std::thread::Builder::new()
+        .name("pure-silence-guard".to_string())
+        .spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(guard_secs);
+            while Instant::now() < deadline {
+                if STOP_REQUESTED.load(Ordering::SeqCst)
+                    || ACTIVE_MESSAGE_GEN.load(Ordering::SeqCst) != msg_gen
+                    || read_typing_stop_signal(&cfg_clone.data_dir) >= arrival_ts
+                {
+                    return;
+                }
+                let rem = deadline.saturating_duration_since(Instant::now());
+                std::thread::sleep(rem.min(Duration::from_millis(500)));
+            }
+            if STOP_REQUESTED.load(Ordering::SeqCst)
+                || ACTIVE_MESSAGE_GEN.load(Ordering::SeqCst) != msg_gen
+            {
+                return;
+            }
+            let now_ts = now_unix_secs();
+            let stop_ts = read_typing_stop_signal(&cfg_clone.data_dir);
+            let last_nudge = read_last_silence_nudge_ts(&cfg_clone.data_dir);
+            let snap = read_snapshot_or_default(&cfg_clone.state_snapshot_file);
+            let Some(nudge) = evaluate_silence_nudge(
+                &snap,
+                arrival_ts,
+                stop_ts,
+                last_nudge,
+                now_ts,
+                SILENCE_NUDGE_COOLDOWN_S,
+            ) else {
+                return;
+            };
+            let Ok(channel_id) = validate_snowflake_id(&cfg_clone.channel_id) else {
+                return;
+            };
+            let Ok(payload) = build_send_payload(&nudge, Some(&msg_id)) else {
+                return;
+            };
+            let url = format!("{DISCORD_API_BASE}/channels/{channel_id}/messages");
+            // Persist cooldown before sending? Only persist on success so transient failures can retry next message.
+            if discord_post(&tr_clone, &url, &tok_clone, &payload).is_ok() {
+                write_last_silence_nudge_ts(&cfg_clone.data_dir, now_ts);
             }
         });
 }
@@ -786,12 +1039,12 @@ pub fn update_pending_seen_status<T: HttpTransport>(
 
     let mut updated = 0usize;
     if is_done {
+        // Only clear transient status emojis (`💭`/`⚙️`/`⚠️`); leave semantic intake mood
+        // emojis and media receipt emojis intact so messages never go blank after reply.
         for (mid, _, old_em) in &items {
             if is_status_emoji(old_em) {
                 let _ = delete_reaction(cfg, token, transport, mid, old_em);
                 updated = updated.saturating_add(1);
-            } else {
-                let _ = delete_reaction(cfg, token, transport, mid, old_em);
             }
         }
         let _ = fs::remove_file(&path);
@@ -937,20 +1190,105 @@ pub fn is_quiet_wrapup_message(text: &str) -> bool {
     QUIET_WRAPUP.iter().any(|w| low == *w)
 }
 
-/// Exact parity with `chief-discord.py`'s `select_seen_emoji()`:
-/// `🎧` audio, `🖼️` image, `👌` quiet wrap-up, `💭` active text (transitions via `chief-discord.py`).
-pub fn select_seen_emoji(record: &InboxRecord) -> &'static str {
+const INTAKE_QUIET_POOL: &[&str] = &["👌", "🫡", "👍", "🤝", "✌️", "✅", "🙌"];
+const INTAKE_BUG_POOL: &[&str] = &["🔧", "🫣", "😅"];
+const INTAKE_ACTION_POOL: &[&str] = &["⚡", "🎯", "💪"];
+const INTAKE_PRAISE_POOL: &[&str] = &["✨", "🙌", "😎"];
+const INTAKE_CASUAL_POOL: &[&str] = &["👀", "👂", "😼", "🫡"];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IntakeKind {
+    Audio,
+    Image,
+    File,
+    Thinking,
+    Bug,
+    Action,
+    Praise,
+    QuietAck,
+    Casual,
+}
+
+/// Semantic intake classifier: reserves `💭` strictly for genuine thinking/analysis/questions.
+pub fn classify_intake_kind(record: &InboxRecord) -> IntakeKind {
     if !record.audio.is_empty() {
-        return SEEN_EMOJI_AUDIO;
+        return IntakeKind::Audio;
     }
     if !record.images.is_empty() {
-        return SEEN_EMOJI_IMAGE;
+        return IntakeKind::Image;
     }
-    let quiet = record.files.is_empty() && is_quiet_wrapup_message(&record.content);
-    if quiet {
-        SEEN_EMOJI_TEXT
-    } else {
-        SEEN_EMOJI_THINKING
+    if !record.files.is_empty() {
+        return IntakeKind::File;
+    }
+    let text = record.content.trim();
+    let low = text.to_ascii_lowercase();
+
+    if ["棒", "讚", "厲害", "很好", "滿意", "對對對"]
+        .iter()
+        .any(|k| text.contains(k))
+    {
+        return IntakeKind::Praise;
+    }
+    if is_quiet_wrapup_message(text) {
+        return IntakeKind::QuietAck;
+    }
+    if ["怎麼", "為啥", "設計", "架構", "分析", "研究", "?", "？"]
+        .iter()
+        .any(|k| text.contains(k))
+    {
+        return IntakeKind::Thinking;
+    }
+    if ["壞了", "bug", "卡", "慢", "錯", "失敗", "又"]
+        .iter()
+        .any(|k| low.contains(k) || text.contains(k))
+    {
+        return IntakeKind::Bug;
+    }
+    if ["去做", "快", "加快", "優化", "修", "改", "寫", "推", "rust"]
+        .iter()
+        .any(|k| low.contains(k) || text.contains(k))
+    {
+        return IntakeKind::Action;
+    }
+    IntakeKind::Casual
+}
+
+/// Deterministic primary emoji for each semantic intake category.
+pub fn select_seen_emoji(record: &InboxRecord) -> &'static str {
+    match classify_intake_kind(record) {
+        IntakeKind::Audio => SEEN_EMOJI_AUDIO,
+        IntakeKind::Image => SEEN_EMOJI_IMAGE,
+        IntakeKind::File => SEEN_EMOJI_FILE,
+        IntakeKind::Thinking => SEEN_EMOJI_THINKING,
+        IntakeKind::Bug => INTAKE_BUG_POOL[0],
+        IntakeKind::Action => INTAKE_ACTION_POOL[0],
+        IntakeKind::Praise => INTAKE_PRAISE_POOL[0],
+        IntakeKind::QuietAck => INTAKE_QUIET_POOL[0],
+        IntakeKind::Casual => INTAKE_CASUAL_POOL[0],
+    }
+}
+
+/// Rotates semantic intake emojis via `reaction-state.json` rolling `_recent` buffer
+/// so consecutive messages never spam the same emoji.
+pub fn pick_intake_emoji(record: &InboxRecord, data_dir: &Path, seed: usize) -> &'static str {
+    match classify_intake_kind(record) {
+        IntakeKind::Audio => SEEN_EMOJI_AUDIO,
+        IntakeKind::Image => SEEN_EMOJI_IMAGE,
+        IntakeKind::File => SEEN_EMOJI_FILE,
+        IntakeKind::Thinking => SEEN_EMOJI_THINKING,
+        IntakeKind::Bug => pick_from_pool_persisted(data_dir, "_intake_bug", INTAKE_BUG_POOL, seed),
+        IntakeKind::Action => {
+            pick_from_pool_persisted(data_dir, "_intake_action", INTAKE_ACTION_POOL, seed)
+        }
+        IntakeKind::Praise => {
+            pick_from_pool_persisted(data_dir, "_intake_praise", INTAKE_PRAISE_POOL, seed)
+        }
+        IntakeKind::QuietAck => {
+            pick_from_pool_persisted(data_dir, "_intake_quiet", INTAKE_QUIET_POOL, seed)
+        }
+        IntakeKind::Casual => {
+            pick_from_pool_persisted(data_dir, "_intake_casual", INTAKE_CASUAL_POOL, seed)
+        }
     }
 }
 
@@ -1316,27 +1654,13 @@ fn spawn_attachment_downloads(cfg: &Config, data: &JsonValue, msg_id: &str, is_t
         });
 }
 
-const QUIET_ACK_ROTATION: &[&str] = &["👌", "🫡", "👍", "🤝", "✌️", "✅", "🙌"];
-
-fn pick_rotating_quiet_emoji(data_dir: &Path) -> &'static str {
-    let state_path = data_dir.join("last-quiet-emoji.txt");
-    let prev = fs::read_to_string(&state_path).unwrap_or_default();
-    let prev = prev.trim();
-    let next_idx = QUIET_ACK_ROTATION
-        .iter()
-        .position(|&e| e == prev)
-        .map(|i| (i + 1) % QUIET_ACK_ROTATION.len())
-        .unwrap_or(0);
-    let chosen = QUIET_ACK_ROTATION[next_idx];
-    let _ = write_atomic_private(&state_path, format!("{chosen}\n").as_bytes());
-    chosen
-}
-
 fn spawn_instant_auto_react(
     cfg: &Config,
     token: &SecretToken,
+    transport: &Arc<KeepAliveTransport>,
     record: &InboxRecord,
     is_test_gateway: bool,
+    msg_gen: u64,
 ) {
     let env_val = std::env::var("PURE_DISCORD_AUTO_REACT").ok();
     if !should_auto_react(is_test_gateway, env_val.as_deref()) {
@@ -1346,25 +1670,17 @@ fn spawn_instant_auto_react(
     if msg_id.is_empty() {
         return;
     }
-    let emoji = if record.audio.is_empty()
-        && record.images.is_empty()
-        && record.files.is_empty()
-        && is_quiet_wrapup_message(&record.content)
-    {
-        pick_rotating_quiet_emoji(&cfg.data_dir)
-    } else {
-        select_seen_emoji(record)
-    };
+    let emoji = pick_intake_emoji(record, &cfg.data_dir, msg_gen as usize);
     let pending_path = cfg.data_dir.join("pending-seen.json");
     let _ = save_pending_seen(&pending_path, &msg_id, emoji, now_unix_secs());
     let cfg_clone = cfg.clone();
     let tok_clone = token.clone();
+    let tr_clone = Arc::clone(transport);
     let emoji_owned = emoji.to_string();
     let _ = std::thread::Builder::new()
         .name("pure-seen-put".to_string())
         .spawn(move || {
-            let transport = CurlTransport::new();
-            let _ = send_reactions(&cfg_clone, &tok_clone, &transport, &msg_id, &[emoji_owned], 0);
+            let _ = send_reactions(&cfg_clone, &tok_clone, &tr_clone, &msg_id, &[emoji_owned], 0);
         });
 }
 
@@ -2250,6 +2566,7 @@ pub fn run_daemon_loop<T: HttpTransport>(
     let mut health = HealthTelemetry::new(now_unix_secs());
     let io_timeout = Duration::from_secs(opts.io_timeout_secs.max(1));
     let poll_slice = Duration::from_millis(opts.poll_slice_ms.max(10));
+    let hot_transport = Arc::new(KeepAliveTransport::new());
 
     health.sync_from_runtime(&session, &hb, now_unix_secs());
     let _ = write_health_telemetry(&cfg.health_file, &health);
@@ -2512,17 +2829,35 @@ pub fn run_daemon_loop<T: HttpTransport>(
                                     match process_message_create(cfg, &data, &session.bot_user_id) {
                                         Ok(MessageAction::Enqueued(rec)) => {
                                             let is_test_gw = opts.gateway_url_override.is_some();
+                                            let msg_gen = ACTIVE_MESSAGE_GEN
+                                                .fetch_add(1, Ordering::SeqCst)
+                                                .saturating_add(1);
+                                            let arrival_ts = now_unix_secs();
                                             spawn_instant_auto_react(
                                                 cfg,
                                                 token,
+                                                &hot_transport,
                                                 &rec,
                                                 is_test_gw,
+                                                msg_gen,
                                             );
                                             spawn_typing_indicator(
                                                 cfg,
                                                 token,
+                                                &hot_transport,
                                                 &rec,
                                                 is_test_gw,
+                                                msg_gen,
+                                                arrival_ts,
+                                            );
+                                            spawn_silence_guard(
+                                                cfg,
+                                                token,
+                                                &hot_transport,
+                                                &rec,
+                                                is_test_gw,
+                                                msg_gen,
+                                                arrival_ts,
                                             );
                                             spawn_attachment_downloads(
                                                 cfg,
@@ -2687,17 +3022,12 @@ mod tests {
                 json_body.map(str::to_string),
             ));
             if url.ends_with("/gateway/bot") {
-                return Ok(HttpResponse {
-                    status: 200,
-                    body: format!("{{\"url\":\"{}\"}}", self.gw_url),
-                    retry_after: None,
-                });
+                return Ok(HttpResponse::simple(
+                    200,
+                    format!("{{\"url\":\"{}\"}}", self.gw_url),
+                ));
             }
-            Ok(HttpResponse {
-                status: 200,
-                body: "{}".to_string(),
-                retry_after: None,
-            })
+            Ok(HttpResponse::simple(200, "{}"))
         }
     }
 
@@ -3249,11 +3579,7 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push((method, url.to_string(), json_body.map(str::to_string)));
-            Ok(HttpResponse {
-                status: 204,
-                body: String::new(),
-                retry_after: None,
-            })
+            Ok(HttpResponse::simple(204, ""))
         }
     }
 
@@ -3368,15 +3694,19 @@ mod tests {
             }
         };
 
-        // Exact parity with chief-discord.py 3-stage receipt selection.
+        // Semantic intake classifier: reserves 💭 strictly for thinking/analysis/questions.
         assert_eq!(select_seen_emoji(&mk("1", "聽一下", vec![], vec!["a.ogg"], vec![])), "🎧");
         assert_eq!(select_seen_emoji(&mk("2", "看這張", vec!["a.png"], vec![], vec![])), "🖼️");
+        assert_eq!(select_seen_emoji(&mk("2b", "附檔", vec![], vec![], vec!["doc.pdf"])), "📎");
         assert_eq!(select_seen_emoji(&mk("3", "好", vec![], vec![], vec![])), "👌");
         assert_eq!(select_seen_emoji(&mk("4", "OK!", vec![], vec![], vec![])), "👌");
         assert_eq!(select_seen_emoji(&mk("5", "收到。", vec![], vec![], vec![])), "👌");
-        assert_eq!(select_seen_emoji(&mk("6", "直播守衛根本沒必要", vec![], vec![], vec![])), "💭");
-        assert_eq!(select_seen_emoji(&mk("7", "好", vec![], vec![], vec!["doc.pdf"])), "💭");
-        assert_eq!(select_seen_emoji(&mk("8", "好?", vec![], vec![], vec![])), "💭");
+        assert_eq!(select_seen_emoji(&mk("6", "直播架構怎麼設計？", vec![], vec![], vec![])), "💭");
+        assert_eq!(select_seen_emoji(&mk("7", "好?", vec![], vec![], vec![])), "💭");
+        assert_eq!(select_seen_emoji(&mk("8", "這裡壞了卡住", vec![], vec![], vec![])), "🔧");
+        assert_eq!(select_seen_emoji(&mk("9", "快去優化 Rust", vec![], vec![], vec![])), "⚡");
+        assert_eq!(select_seen_emoji(&mk("10", "效果我很滿意太棒了", vec![], vec![], vec![])), "✨");
+        assert_eq!(select_seen_emoji(&mk("11", "哈囉晚安", vec![], vec![], vec![])), "👀");
 
         // pending-seen.json persistence (0600, exact schema, dedup, TTL pruning, cap=12).
         let dir = temp_cfg("pending-seen", "1", "2").data_dir;
@@ -3496,7 +3826,7 @@ mod tests {
         assert_eq!(n_warn, 1);
         assert_eq!(read_pending_seen_items(&pfile, 1020.0)[0].2, "⚠️");
 
-        // 3. Transition done -> clears ⚠️ and removes 🖼️ receipt without stamping 👌, removes pending-seen.json, writes typing-stop.ts.
+        // 3. Transition done -> clears transient ⚠️ ONLY; preserves 🖼️ receipt without stamping 👌, removes pending-seen.json, writes typing-stop.ts.
         http.calls.borrow_mut().clear();
         let n_done = update_pending_seen_status(&cfg, &tok, &http, "done", 1030.0).unwrap();
         assert_eq!(n_done, 1);
@@ -3510,10 +3840,7 @@ mod tests {
             .collect();
         assert_eq!(
             done_calls,
-            vec![
-                (HttpMethod::Delete, "%E2%9A%A0%EF%B8%8F/@me".to_string()),
-                (HttpMethod::Delete, "%F0%9F%96%BC%EF%B8%8F/@me".to_string()),
-            ]
+            vec![(HttpMethod::Delete, "%E2%9A%A0%EF%B8%8F/@me".to_string())]
         );
 
         // 3b. Explicit react clears only the targeted message's 💭 and leaves others intact.
@@ -3539,12 +3866,71 @@ mod tests {
         assert_eq!(rem[0].0, "91502");
         let _ = fs::remove_file(&pfile);
 
-        // 3c. Quiet-wrapup rotation never repeats the same emoji back-to-back.
-        let r1 = pick_rotating_quiet_emoji(&cfg.data_dir);
-        let r2 = pick_rotating_quiet_emoji(&cfg.data_dir);
-        let r3 = pick_rotating_quiet_emoji(&cfg.data_dir);
+        // 3c. Semantic intake rotation never repeats the same emoji back-to-back across categories.
+        let mk_txt = |c: &str| InboxRecord {
+            id: "1".to_string(),
+            ts: "0".to_string(),
+            author: "syuan".to_string(),
+            content: c.to_string(),
+            images: vec![],
+            audio: vec![],
+            files: vec![],
+        };
+        let r1 = pick_intake_emoji(&mk_txt("好"), &cfg.data_dir, 0);
+        let r2 = pick_intake_emoji(&mk_txt("ok"), &cfg.data_dir, 0);
+        let r3 = pick_intake_emoji(&mk_txt("收到"), &cfg.data_dir, 0);
         assert_ne!(r1, r2);
         assert_ne!(r2, r3);
+        let b1 = pick_intake_emoji(&mk_txt("壞了"), &cfg.data_dir, 0);
+        let b2 = pick_intake_emoji(&mk_txt("bug 卡住"), &cfg.data_dir, 0);
+        assert_ne!(b1, b2);
+
+        // 3d. Self-healing 7s typing loop: fires immediately, refreshes every 7s, stops on signal or max cap.
+        let mut fires_cap = 0usize;
+        let total_cap = run_typing_loop(
+            Duration::from_secs(7),
+            Duration::from_secs(21),
+            Duration::from_secs(1),
+            || fires_cap += 1,
+            || false,
+            |_| {},
+        );
+        assert_eq!(fires_cap, 4); // t=0, 7, 14, 21
+        assert_eq!(total_cap, 4);
+        let mut polls = 0usize;
+        let stopped_early = run_typing_loop(
+            Duration::from_secs(7),
+            Duration::from_secs(90),
+            Duration::from_secs(1),
+            || {},
+            || {
+                polls += 1;
+                polls >= 3
+            },
+            |_| {},
+        );
+        assert_eq!(stopped_early, 1);
+
+        // 3e. Silence-guard env parsing, natural Chinese composition, cooldown, and idle-skip.
+        assert_eq!(parse_silence_guard_secs(false, None), Some(12));
+        assert_eq!(parse_silence_guard_secs(true, None), None);
+        assert_eq!(parse_silence_guard_secs(false, Some("0")), None);
+        assert_eq!(parse_silence_guard_secs(true, Some("15")), Some(15));
+        let mut snap = pure_fsm::ChatSnapshot::default();
+        assert_eq!(compose_silence_nudge(&snap), None, "idle without reason must skip filler");
+        snap.state = ChatState::Working;
+        snap.reason = "status:working".to_string();
+        assert_eq!(compose_silence_nudge(&snap), None, "generic reason must skip filler");
+        snap.reason = "編譯 pure-discord".to_string();
+        let nudge = evaluate_silence_nudge(&snap, 100.0, 90.0, 0.0, 115.0, 60.0).unwrap();
+        assert!(nudge.contains("編譯 pure-discord"));
+        assert!(!nudge.contains("收到正在處理中"));
+        // Answered (typing_stop_ts >= arrival_ts) -> suppressed.
+        assert_eq!(evaluate_silence_nudge(&snap, 100.0, 105.0, 0.0, 115.0, 60.0), None);
+        // Inside 60s cooldown -> suppressed.
+        assert_eq!(evaluate_silence_nudge(&snap, 100.0, 90.0, 80.0, 115.0, 60.0), None);
+        // Past 60s cooldown -> fires.
+        assert!(evaluate_silence_nudge(&snap, 100.0, 90.0, 50.0, 115.0, 60.0).is_some());
 
         // 4. Stale 💭 reconciliation: skip when Working, skip when fresh, heal when Idle & >=90s.
         save_pending_seen(&pfile, "92001", "💭", 2000.0).unwrap();

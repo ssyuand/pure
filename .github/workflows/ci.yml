@@ -20,79 +20,84 @@ concurrency:
 
 jobs:
   verify:
-    name: Unified pure test --ci suite
+    name: Pure Rust workspace (tests, clippy, hygiene, selftests)
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
 
-      - uses: actions/setup-python@v5
+      - uses: dtolnay/rust-toolchain@stable
         with:
-          python-version: "3.12"
+          components: clippy
 
       - name: Install ffmpeg (voice pipeline self-tests)
         run: |
           command -v ffmpeg >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends ffmpeg; }
           ffmpeg -version | head -1
 
-      - name: Run unified Pure v2 CI suite (pure test --ci)
+      - name: Cargo workspace tests (offline, zero external crates)
+        working-directory: coo/rust
+        run: cargo test --offline --workspace
+
+      - name: Cargo clippy (-D warnings, excluding pure-fsm compile_fail doc/test crate)
+        working-directory: coo/rust
+        run: cargo clippy --offline --workspace --exclude pure-fsm --all-targets --no-deps -- -D warnings
+
+      - name: Build release core binaries & run hygiene + selftests
         env:
           PURE_REPO: ${{ github.workspace }}
-        run: python3 coo/bin/pure test --ci
+        run: |
+          cargo build --offline --release --manifest-path coo/rust/Cargo.toml -p pure-cli -p pure-discord -p pure-hub -p pure-guards -p pure-engine -p pure-portal
+          ./coo/rust/target/release/pure hygiene
+          ./coo/rust/target/release/pure-discord verify
+          ./coo/rust/target/release/pure-guards --selftest
+          ./coo/rust/target/release/pure-engine --selftest
+          ./coo/rust/target/release/pure-portal --selftest
+          ./coo/rust/target/release/pure-hub --selftest
+
+      - name: Verify retired legacy scripts are absent
+        run: |
+          for f in \
+            .github/scripts/hygiene-check.sh \
+            coo/debian/project-mail.py \
+            coo/debian/pure-learn.py \
+            coo/debian/pure-reflect.py \
+            coo/debian/pure-watchdog.py \
+            coo/debian/reply-lint.py \
+            coo/debian/tmux-ai-engine.py \
+            coo/debian/tmux-mcp.py \
+            coo/debian/yt-read.py \
+            coo/debian/scp-guard.sh \
+            coo/debian/ssh-guard.sh; do
+            test ! -e "$f" || { echo "FAIL: retired legacy script still exists: $f"; exit 1; }
+          done
 
   verify-macos:
-    name: macOS (bash 3.2 syntax, plists, self-tests)
+    name: macOS (Rust workspace, bash 3.2 syntax, plists)
     runs-on: macos-latest
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
 
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
+      - uses: dtolnay/rust-toolchain@stable
 
-      - name: Install ffmpeg (voice pipeline self-tests)
+      - name: Cargo workspace tests (offline, zero external crates)
+        working-directory: coo/rust
+        run: cargo test --offline --workspace
+
+      - name: Build pure CLI & run hygiene scan
+        env:
+          PURE_REPO: ${{ github.workspace }}
         run: |
-          command -v ffmpeg >/dev/null || brew install ffmpeg
-          ffmpeg -version | head -1
-
-      - name: Python syntax (py_compile)
-        run: python3 -m py_compile coo/debian/chief-discord.py coo/debian/tmux-ai-engine.py coo/debian/tmux-mcp.py coo/debian/agy-safe
+          cargo build --offline --release --manifest-path coo/rust/Cargo.toml -p pure-cli -p pure-guards
+          ./coo/rust/target/release/pure hygiene
+          ./coo/rust/target/release/pure-guards --selftest
 
       - name: Shell syntax (macOS /bin/bash 3.2)
         run: |
-          for f in launch.sh coo/debian/tmux-hub coo/debian/sync-agent-rules.sh coo/debian/chief-guard coo/debian/bashrc coo/bin/pure-sync .github/scripts/hygiene-check.sh; do
+          for f in launch.sh coo/debian/sync-agent-rules.sh coo/debian/bashrc coo/bin/pure-sync; do
             /bin/bash -n "$f" && echo "ok  $f"
           done
 
-      - name: Public hygiene scan (macOS /bin/bash 3.2 runtime)
-        run: /bin/bash .github/scripts/hygiene-check.sh
-
       - name: launchd plist templates (plutil -lint)
         run: plutil -lint coo/macos/*.plist
-
-      - name: agy-safe wrapper self-tests (offline, hermetic)
-        run: python3 coo/debian/agy-safe --selftest
-
-      - name: Discord bridge self-tests (offline, hermetic HOME)
-        run: |
-          export HOME="$(mktemp -d)"
-          python3 coo/debian/chief-discord.py --selftest | tee selftest.log
-          python3 - <<'PY'
-          import json
-          last = [l for l in open("selftest.log", encoding="utf-8") if l.lstrip().startswith("{")][-1]
-          d = json.loads(last)
-          assert d.get("selftest") == "PASS", d
-          print(f"SELFTEST PASS {len(d['checks'])}/{len(d['checks'])} checks")
-          PY
-
-      - name: sync-agent-rules backs up existing files (temp HOME, bash 3.2)
-        run: |
-          export HOME="$(mktemp -d)"
-          mkdir -p "$HOME/.claude"
-          echo "my own rules" > "$HOME/.claude/CLAUDE.md"
-          export AGENT_RULES_MASTER="$PWD/coo/gemini/plugins/syuan-core/rules/AGENTS.md"
-          /bin/bash coo/debian/sync-agent-rules.sh
-          bak="$(ls "$HOME"/.claude/CLAUDE.md.bak.* | head -1)"
-          [ "$(cat "$bak")" = "my own rules" ]
-          /bin/bash coo/debian/sync-agent-rules.sh --check

@@ -1,4 +1,4 @@
-use pure_cli::{cmd_doctor, cmd_hygiene, cmd_test, gather_status, resolve_tool, run_selftest};
+use pure_cli::{cmd_doctor, cmd_hygiene, cmd_setup, cmd_test, gather_status, resolve_tool, run_selftest};
 use std::env;
 use std::process::{Command, ExitCode};
 
@@ -12,6 +12,7 @@ fn print_usage() {
          pure doctor [--fix]\n  \
          pure test [--fast] [--ci]\n  \
          pure hygiene [FILE...]\n  \
+         pure setup [--check|--dry-run]\n  \
          pure chief <attach|status|logs|backup|restore|compact|restart> [OPTS]\n  \
          pure models <status|check|list>\n  \
          pure logs [--clear-stale] [--rotate] [--tail N]\n  \
@@ -62,6 +63,7 @@ fn main() -> ExitCode {
             ExitCode::from(cmd_test(fast, ci) as u8)
         }
         "hygiene" => ExitCode::from(cmd_hygiene(&args[1..]) as u8),
+        "setup" => ExitCode::from(cmd_setup(&args[1..]) as u8),
         "chief" => {
             let Some(action) = args.get(1).map(String::as_str) else {
                 print_usage();

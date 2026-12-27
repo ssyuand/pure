@@ -1,7 +1,9 @@
 //! Unified control-plane CLI for Pure v2 (`pure` parity, cold Catppuccin Mocha palette).
 
 pub mod hygiene;
+pub mod setup;
 pub use hygiene::cmd_hygiene;
+pub use setup::cmd_setup;
 pub use pure_common::json;
 
 use json::{JsonValue, push_json_str};
@@ -1041,12 +1043,39 @@ pub fn cmd_test(fast: bool, ci: bool) -> i32 {
         }
     }
 
-    // 3. Remaining shell & Python checks
-    if fast {
-        results.push(("chief-discord.py --selftest".into(), "SKIP", 0, "skipped (--fast)".into()));
-    } else if let Some(p) = resolve_tool("chief-discord.py", true) {
-        let ps = p.to_string_lossy().into_owned();
-        exec_step(&mut results, "chief-discord.py --selftest".into(), "python3", &[&ps, "--selftest"], 180.0, None);
+    // 3. Retired legacy-script regression guard (must NOT exist) + pure hygiene
+    let retired_scripts = [
+        ".github/scripts/hygiene-check.sh",
+        "coo/debian/project-mail.py",
+        "coo/debian/pure-learn.py",
+        "coo/debian/pure-reflect.py",
+        "coo/debian/pure-watchdog.py",
+        "coo/debian/reply-lint.py",
+        "coo/debian/tmux-ai-engine.py",
+        "coo/debian/tmux-mcp.py",
+        "coo/debian/yt-read.py",
+        "coo/debian/scp-guard.sh",
+        "coo/debian/ssh-guard.sh",
+    ];
+    let present: Vec<&str> = retired_scripts
+        .iter()
+        .copied()
+        .filter(|rel| repo.join(rel).exists())
+        .collect();
+    if present.is_empty() {
+        results.push((
+            "retired legacy scripts".into(),
+            "PASS",
+            0,
+            format!("0/{} present", retired_scripts.len()),
+        ));
+    } else {
+        results.push((
+            "retired legacy scripts".into(),
+            "FAIL",
+            0,
+            format!("still present: {}", present.join(", ")),
+        ));
     }
     let pure_bin = env::current_exe()
         .ok()

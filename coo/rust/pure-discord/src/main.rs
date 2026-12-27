@@ -5,7 +5,7 @@ use pure_discord::daemon::{
     write_typing_stop_signal,
 };
 use pure_discord::discord::{
-    CHANNEL_TOPIC_MIN_INTERVAL_S, CurlTransport, MAX_CHUNK_CHARS, build_send_payload,
+    CHANNEL_TOPIC_MIN_INTERVAL_S, KeepAliveTransport, MAX_CHUNK_CHARS, build_send_payload,
     chunk_message, load_bot_token, resolve_reaction_token, send_message_chunks, send_reactions,
     sync_channel_topic_if_due, validate_snowflake_id,
 };
@@ -369,7 +369,7 @@ fn main() -> ExitCode {
         Command::Status { status_key, reason } => match apply_status(&cfg, &status_key, &reason) {
             Ok(res) => {
                 if let Some(token) = load_bot_token(&cfg) {
-                    let transport = CurlTransport::new();
+                    let transport = KeepAliveTransport::new();
                     let _ = update_pending_seen_status(
                         &cfg,
                         &token,
@@ -476,7 +476,7 @@ fn main() -> ExitCode {
                 eprintln!("error: DISCORD_BOT_TOKEN not configured");
                 return ExitCode::from(1);
             };
-            let transport = CurlTransport::new();
+            let transport = KeepAliveTransport::new();
             match send_message_chunks(
                 &cfg,
                 &token,
@@ -505,7 +505,7 @@ fn main() -> ExitCode {
                 eprintln!("error: DISCORD_BOT_TOKEN not configured");
                 return ExitCode::from(1);
             };
-            let transport = CurlTransport::new();
+            let transport = KeepAliveTransport::new();
             match send_reactions(
                 &cfg,
                 &token,
@@ -537,7 +537,7 @@ fn main() -> ExitCode {
             } else {
                 load_bot_token(&cfg)
             };
-            let transport = CurlTransport::new();
+            let transport = KeepAliveTransport::new();
             let outcome = sync_channel_topic_if_due(
                 &cfg,
                 &snap,
@@ -555,7 +555,7 @@ fn main() -> ExitCode {
             }
         }
         Command::Daemon { dry_run } => {
-            let transport = CurlTransport::new();
+            let transport = KeepAliveTransport::new();
             if dry_run {
                 match run_daemon_dry_run(&cfg, &transport) {
                     Ok(report) => {

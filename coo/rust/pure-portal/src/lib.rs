@@ -193,9 +193,14 @@ pub fn run_pure_sync() -> i32 {
     if !Command::new("git").args(["-C", &ds, "merge", "--ff-only", "origin/main"]).status().is_ok_and(|s| s.success()) {
         return 1;
     }
-    let launch = dir.join("launch.sh");
-    if launch.is_file() {
-        let _ = Command::new(&launch).arg("--dotfiles").current_dir(&dir).status();
+    let pure_bin = home_dir().join(".local/bin/pure");
+    if pure_bin.is_file() {
+        let _ = Command::new(&pure_bin).arg("setup").current_dir(&dir).status();
+    } else {
+        let launch = dir.join("launch.sh");
+        if launch.is_file() {
+            let _ = Command::new(&launch).arg("--dotfiles").current_dir(&dir).status();
+        }
     }
     log(&format!("synced: {} -> {}", &local[..local.len().min(7)], &remote[..remote.len().min(7)]));
     0

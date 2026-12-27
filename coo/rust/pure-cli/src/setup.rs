@@ -1,0 +1,668 @@
+//! Native zero-dependency Rust user setup & dotfile sync (`pure setup [--check|--dry-run]`).
+//!
+//! Replaces the non-root user flow of `launch.sh`:
+//! - Verifies prerequisites (`git`, `curl`, `openssl`, `tmux`, optional `fzf`, `ffmpeg`).
+//! - Ensures user directories (`~/.local/bin`, `~/.config/debian`, `~/.config/systemd/user`,
+//!   `~/.local/state/{assistant,tmux-ai}` mode `0700`).
+//! - Syncs dotfiles, user systemd units, and Gemini skills with backups under
+//!   `~/.config/debian/.backups/` before overwriting changed files.
+//! - Ensures `~/.bashrc` sources `.config/debian/bashrc`.
+//! - Reports installed Rust binaries & `tmux-hub -> pure-hub` link status.
+//! - Never restarts `chief-core.service` or touches `~/.config/debian/chief-portal`.
+
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+#[cfg(unix)]
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+
+const REQUIRED_TOOLS: [&str; 4] = ["git", "curl", "openssl", "tmux"];
+const OPTIONAL_TOOLS: [&str; 2] = ["fzf", "ffmpeg"];
+const CORE_BINS: [&str; 3] = ["pure", "pure-discord", "pure-hub"];
+
+const DEBIAN_DOTFILES: [&str; 4] = [
+    "tmux.conf",
+    "chief-tmux.conf",
+    "bashrc",
+    "assistant-brief.md",
+];
+
+const USER_SYSTEMD_UNITS: [&str; 13] = [
+    "chief-discord.service",
+    "tmux-fleet-patrol.service",
+    "tmux-fleet-patrol.timer",
+    "chief-proactive.service",
+    "chief-proactive.timer",
+    "agy-model-watch.service",
+    "agy-model-watch.timer",
+    "chief-context-backup.service",
+    "chief-context-backup.timer",
+    "chief-auto-compact.service",
+    "chief-auto-compact.timer",
+    "pure-reflect.service",
+    "pure-reflect.path",
+];
+
+const ENABLE_TIMERS: [&str; 3] = [
+    "agy-model-watch.timer",
+    "chief-context-backup.timer",
+    "chief-auto-compact.timer",
+];
+
+#[derive(Debug, Clone)]
+pub struct SetupOptions {
+    pub check: bool,
+    pub dry_run: bool,
+    pub repo_dir: PathBuf,
+    pub home_dir: PathBuf,
+    pub path_env: Option<String>,
+}
+
+impl SetupOptions {
+    pub fn from_env(check: bool, dry_run: bool) -> Self {
+        Self {
+            check,
+            dry_run,
+            repo_dir: crate::detect_pure_repo(),
+            home_dir: crate::home_dir(),
+            path_env: env::var("PATH").ok(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SetupItem {
+    pub category: &'static str,
+    pub status: &'static str, // "OK" | "SYNC" | "DRIFT" | "WARN" | "FAIL"
+    pub detail: String,
+}
+
+fn find_in_path(tool: &str, path_env: Option<&str>) -> bool {
+    let Some(raw) = path_env else {
+        return false;
+    };
+    for dir in raw.split(':') {
+        if dir.is_empty() {
+            continue;
+        }
+        let cand = Path::new(dir).join(tool);
+        if is_exec(&cand) {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_exec(path: &Path) -> bool {
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+fn ensure_dir(path: &Path, mode: u32, mutate: bool) -> Result<&'static str, String> {
+    if path.is_dir() {
+        return Ok("OK");
+    }
+    if !mutate {
+        return Ok("DRIFT");
+    }
+    #[cfg(unix)]
+    {
+        let mut builder = fs::DirBuilder::new();
+        builder.recursive(true).mode(mode);
+        builder
+            .create(path)
+            .map_err(|e| format!("mkdir {} failed: {e}", path.display()))?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = mode;
+        fs::create_dir_all(path).map_err(|e| format!("mkdir {} failed: {e}", path.display()))?;
+    }
+    Ok("SYNC")
+}
+
+fn backup_and_install(
+    src: &Path,
+    dst: &Path,
+    backup_dir: &Path,
+    mode: u32,
+    mutate: bool,
+) -> Result<&'static str, String> {
+    let src_bytes = fs::read(src).map_err(|e| format!("read {} failed: {e}", src.display()))?;
+    if let Ok(dst_bytes) = fs::read(dst)
+        && dst_bytes == src_bytes
+    {
+        return Ok("OK");
+    }
+    if !mutate {
+        return Ok("DRIFT");
+    }
+    if let Some(parent) = dst.parent()
+        && !parent.exists()
+    {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("mkdir {} failed: {e}", parent.display()))?;
+    }
+    if dst.exists() {
+        fs::create_dir_all(backup_dir)
+            .map_err(|e| format!("mkdir {} failed: {e}", backup_dir.display()))?;
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let name = dst
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("dotfile");
+        let bak = backup_dir.join(format!("{name}.bak.{ts}"));
+        fs::copy(dst, &bak).map_err(|e| format!("backup {} failed: {e}", dst.display()))?;
+    }
+    fs::write(dst, &src_bytes).map_err(|e| format!("write {} failed: {e}", dst.display()))?;
+    #[cfg(unix)]
+    {
+        fs::set_permissions(dst, fs::Permissions::from_mode(mode))
+            .map_err(|e| format!("chmod {} failed: {e}", dst.display()))?;
+    }
+    #[cfg(not(unix))]
+    let _ = mode;
+    Ok("SYNC")
+}
+
+pub fn check_prereqs(path_env: Option<&str>) -> Vec<SetupItem> {
+    let mut items = Vec::new();
+    for tool in REQUIRED_TOOLS {
+        let ok = find_in_path(tool, path_env);
+        items.push(SetupItem {
+            category: "prereq",
+            status: if ok { "OK" } else { "FAIL" },
+            detail: if ok {
+                format!("{tool} available")
+            } else {
+                format!("missing required tool: {tool}")
+            },
+        });
+    }
+    for tool in OPTIONAL_TOOLS {
+        let ok = find_in_path(tool, path_env);
+        items.push(SetupItem {
+            category: "prereq",
+            status: if ok { "OK" } else { "WARN" },
+            detail: if ok {
+                format!("{tool} available (optional)")
+            } else {
+                format!("missing optional tool: {tool}")
+            },
+        });
+    }
+    items
+}
+
+pub fn run_setup(opts: &SetupOptions) -> Result<(Vec<SetupItem>, i32), String> {
+    let mutate = !opts.check && !opts.dry_run;
+    let mut items = check_prereqs(opts.path_env.as_deref());
+
+    let local_bin = opts.home_dir.join(".local/bin");
+    let debian_dir = opts.home_dir.join(".config/debian");
+    let backup_dir = debian_dir.join(".backups");
+    let systemd_user = opts.home_dir.join(".config/systemd/user");
+    let state_assistant = opts.home_dir.join(".local/state/assistant");
+    let state_tmux = opts.home_dir.join(".local/state/tmux-ai");
+
+    for (dir, mode, label) in [
+        (&local_bin, 0o755, "~/.local/bin"),
+        (&debian_dir, 0o755, "~/.config/debian"),
+        (&systemd_user, 0o755, "~/.config/systemd/user"),
+        (&state_assistant, 0o700, "~/.local/state/assistant"),
+        (&state_tmux, 0o700, "~/.local/state/tmux-ai"),
+    ] {
+        let st = ensure_dir(dir, mode, mutate)?;
+        items.push(SetupItem {
+            category: "dir",
+            status: if st == "DRIFT" && opts.check {
+                "WARN"
+            } else {
+                st
+            },
+            detail: format!("{label} ({st})"),
+        });
+    }
+
+    // Core Rust binaries check
+    for bin in CORE_BINS {
+        let p = local_bin.join(bin);
+        let ok = is_exec(&p);
+        items.push(SetupItem {
+            category: "bin",
+            status: if ok { "OK" } else { "FAIL" },
+            detail: if ok {
+                format!("~/.local/bin/{bin} installed")
+            } else {
+                format!("missing core binary: ~/.local/bin/{bin}")
+            },
+        });
+    }
+
+    // Ensure tmux-hub symlink points to pure-hub when pure-hub is installed
+    let pure_hub = local_bin.join("pure-hub");
+    let tmux_hub_link = local_bin.join("tmux-hub");
+    if is_exec(&pure_hub) {
+        let link_ok = fs::symlink_metadata(&tmux_hub_link)
+            .is_ok_and(|m| m.file_type().is_symlink())
+            && fs::read_link(&tmux_hub_link)
+                .is_ok_and(|t| t == Path::new("pure-hub") || t == pure_hub);
+        if link_ok {
+            items.push(SetupItem {
+                category: "bin",
+                status: "OK",
+                detail: "~/.local/bin/tmux-hub -> pure-hub".into(),
+            });
+        } else if mutate {
+            let _ = fs::remove_file(&tmux_hub_link);
+            #[cfg(unix)]
+            std::os::unix::fs::symlink("pure-hub", &tmux_hub_link)
+                .map_err(|e| format!("symlink tmux-hub failed: {e}"))?;
+            items.push(SetupItem {
+                category: "bin",
+                status: "SYNC",
+                detail: "linked ~/.local/bin/tmux-hub -> pure-hub".into(),
+            });
+        } else {
+            items.push(SetupItem {
+                category: "bin",
+                status: "DRIFT",
+                detail: "~/.local/bin/tmux-hub not linked to pure-hub".into(),
+            });
+        }
+    }
+
+    // Dotfiles under coo/debian
+    let src_debian = opts.repo_dir.join("coo/debian");
+    for f in DEBIAN_DOTFILES {
+        let src = src_debian.join(f);
+        if !src.is_file() {
+            continue;
+        }
+        let dst = debian_dir.join(f);
+        let st = backup_and_install(&src, &dst, &backup_dir, 0o644, mutate)?;
+        items.push(SetupItem {
+            category: "dotfile",
+            status: st,
+            detail: format!("~/.config/debian/{f}"),
+        });
+    }
+
+    // User systemd units (Linux)
+    #[cfg(target_os = "linux")]
+    for u in USER_SYSTEMD_UNITS {
+        let src = src_debian.join(u);
+        if !src.is_file() {
+            continue;
+        }
+        let dst = systemd_user.join(u);
+        let st = backup_and_install(&src, &dst, &backup_dir, 0o644, mutate)?;
+        items.push(SetupItem {
+            category: "unit",
+            status: st,
+            detail: format!("~/.config/systemd/user/{u}"),
+        });
+    }
+
+    // ~/.tmux.conf and ~/.gitconfig (only install .gitconfig when absent)
+    let src_tmux = opts.repo_dir.join("coo/.tmux.conf");
+    if src_tmux.is_file() {
+        let st = backup_and_install(
+            &src_tmux,
+            &opts.home_dir.join(".tmux.conf"),
+            &backup_dir,
+            0o644,
+            mutate,
+        )?;
+        items.push(SetupItem {
+            category: "dotfile",
+            status: st,
+            detail: "~/.tmux.conf".into(),
+        });
+    }
+    let src_gitcfg = opts.repo_dir.join("coo/.gitconfig");
+    let dst_gitcfg = opts.home_dir.join(".gitconfig");
+    if src_gitcfg.is_file() && !dst_gitcfg.exists() {
+        let st = backup_and_install(&src_gitcfg, &dst_gitcfg, &backup_dir, 0o644, mutate)?;
+        items.push(SetupItem {
+            category: "dotfile",
+            status: st,
+            detail: "~/.gitconfig (initial)".into(),
+        });
+    }
+
+    // Gemini plugin manifest and skills
+    let src_plugin = opts
+        .repo_dir
+        .join("coo/gemini/plugins/syuan-core/plugin.json");
+    if src_plugin.is_file() {
+        let dst = opts
+            .home_dir
+            .join(".gemini/config/plugins/syuan-core/plugin.json");
+        let st = backup_and_install(&src_plugin, &dst, &backup_dir, 0o644, mutate)?;
+        items.push(SetupItem {
+            category: "skill",
+            status: st,
+            detail: "syuan-core/plugin.json".into(),
+        });
+    }
+    let src_skills = opts.repo_dir.join("coo/gemini/plugins/syuan-core/skills");
+    if src_skills.is_dir()
+        && let Ok(entries) = fs::read_dir(&src_skills)
+    {
+        let mut skill_files: Vec<PathBuf> = entries
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .filter(|p| p.is_file() && p.extension().and_then(|e| e.to_str()) == Some("md"))
+            .collect();
+        skill_files.sort();
+        for sf in skill_files {
+            if let Some(name) = sf.file_name() {
+                let dst = opts
+                    .home_dir
+                    .join(".gemini/config/plugins/syuan-core/skills")
+                    .join(name);
+                let st = backup_and_install(&sf, &dst, &backup_dir, 0o644, mutate)?;
+                items.push(SetupItem {
+                    category: "skill",
+                    status: st,
+                    detail: format!("skills/{}", name.to_string_lossy()),
+                });
+            }
+        }
+    }
+
+    // ~/.bashrc sourcing line
+    let bashrc = opts.home_dir.join(".bashrc");
+    let source_line = "[[ -r \"$HOME/.config/debian/bashrc\" ]] && source \"$HOME/.config/debian/bashrc\"";
+    let bashrc_txt = fs::read_to_string(&bashrc).unwrap_or_default();
+    if bashrc_txt.contains(".config/debian/bashrc") {
+        items.push(SetupItem {
+            category: "shell",
+            status: "OK",
+            detail: "~/.bashrc sources .config/debian/bashrc".into(),
+        });
+    } else if mutate {
+        let mut next = bashrc_txt;
+        if !next.is_empty() && !next.ends_with('\n') {
+            next.push('\n');
+        }
+        next.push('\n');
+        next.push_str(source_line);
+        next.push('\n');
+        fs::write(&bashrc, next).map_err(|e| format!("write ~/.bashrc failed: {e}"))?;
+        items.push(SetupItem {
+            category: "shell",
+            status: "SYNC",
+            detail: "added .config/debian/bashrc source line to ~/.bashrc".into(),
+        });
+    } else {
+        items.push(SetupItem {
+            category: "shell",
+            status: "DRIFT",
+            detail: "~/.bashrc missing .config/debian/bashrc source line".into(),
+        });
+    }
+
+    // Apply live post-sync hooks only when mutating (never touch chief-core.service or chief-portal).
+    if mutate {
+        let sync_rules = local_bin.join("sync-agent-rules");
+        let master = opts
+            .repo_dir
+            .join("coo/gemini/plugins/syuan-core/rules/AGENTS.md");
+        if is_exec(&sync_rules) && master.is_file() {
+            let ok = Command::new(&sync_rules)
+                .env("AGENT_RULES_MASTER", &master)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success());
+            items.push(SetupItem {
+                category: "rules",
+                status: if ok { "OK" } else { "WARN" },
+                detail: if ok {
+                    "sync-agent-rules ok".into()
+                } else {
+                    "sync-agent-rules reported drift".into()
+                },
+            });
+        }
+
+        #[cfg(target_os = "linux")]
+        if find_in_path("systemctl", opts.path_env.as_deref()) {
+            let _ = Command::new("systemctl")
+                .args(["--user", "daemon-reload"])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+            for tmr in ENABLE_TIMERS {
+                if systemd_user.join(tmr).is_file() {
+                    let ok = Command::new("systemctl")
+                        .args(["--user", "enable", "--now", tmr])
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .status()
+                        .is_ok_and(|s| s.success());
+                    items.push(SetupItem {
+                        category: "systemd",
+                        status: if ok { "OK" } else { "WARN" },
+                        detail: format!("enable --now {tmr}"),
+                    });
+                }
+            }
+        }
+
+        // Reload tmux config only if server is already running.
+        let tmux_conf = opts.home_dir.join(".tmux.conf");
+        if find_in_path("tmux", opts.path_env.as_deref()) && tmux_conf.is_file() {
+            let server_up = Command::new("tmux")
+                .arg("info")
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success());
+            if server_up {
+                let ok = Command::new("tmux")
+                    .args(["source-file", &tmux_conf.to_string_lossy()])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .is_ok_and(|s| s.success());
+                items.push(SetupItem {
+                    category: "tmux",
+                    status: if ok { "OK" } else { "WARN" },
+                    detail: "tmux source-file ~/.tmux.conf".into(),
+                });
+            }
+        }
+    }
+
+    let fails = items.iter().filter(|it| it.status == "FAIL").count();
+    Ok((items, if fails > 0 { 1 } else { 0 }))
+}
+
+pub fn cmd_setup(args: &[String]) -> i32 {
+    let mut check = false;
+    let mut dry_run = false;
+    for arg in args {
+        match arg.as_str() {
+            "--check" => check = true,
+            "--dry-run" => dry_run = true,
+            "-h" | "--help" => {
+                println!("usage: pure setup [--check | --dry-run]");
+                return 0;
+            }
+            other => {
+                eprintln!("ERROR: unknown setup flag: {other} (expected --check or --dry-run)");
+                return 2;
+            }
+        }
+    }
+    let opts = SetupOptions::from_env(check, dry_run);
+    let mode = if check {
+        "check"
+    } else if dry_run {
+        "dry-run"
+    } else {
+        "apply"
+    };
+    match run_setup(&opts) {
+        Ok((items, rc)) => {
+            println!("PURE SETUP ({mode})");
+            let (mut ok, mut sync, mut drift, mut warn, mut fail) = (0usize, 0usize, 0usize, 0usize, 0usize);
+            for it in &items {
+                match it.status {
+                    "OK" => ok += 1,
+                    "SYNC" => sync += 1,
+                    "DRIFT" => drift += 1,
+                    "WARN" => warn += 1,
+                    _ => fail += 1,
+                }
+                if it.status != "OK" || check || dry_run {
+                    println!("  [{:<5}] {:<8} {}", it.status, it.category, it.detail);
+                }
+            }
+            println!(
+                "SETUP_{} ok={ok} sync={sync} drift={drift} warn={warn} fail={fail}",
+                if rc == 0 { "OK" } else { "FAIL" }
+            );
+            rc
+        }
+        Err(err) => {
+            eprintln!("ERROR: pure setup failed: {err}");
+            1
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static SETUP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_root(label: &str) -> PathBuf {
+        let seq = SETUP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let dir = env::temp_dir().join(format!(
+            "pure-setup-{label}-{}-{seq}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn seed_repo(repo: &Path) {
+        let deb = repo.join("coo/debian");
+        fs::create_dir_all(&deb).unwrap();
+        fs::write(deb.join("tmux.conf"), "# new tmux conf\n").unwrap();
+        fs::write(deb.join("bashrc"), "# new bashrc\n").unwrap();
+        fs::write(repo.join("coo/.tmux.conf"), "source-file ~/.config/debian/tmux.conf\n").unwrap();
+    }
+
+    fn seed_core_bins(home: &Path) {
+        let lb = home.join(".local/bin");
+        fs::create_dir_all(&lb).unwrap();
+        for b in CORE_BINS {
+            let p = lb.join(b);
+            fs::write(&p, "#!/bin/sh\nexit 0\n").unwrap();
+            #[cfg(unix)]
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+
+    #[test]
+    fn check_reports_missing_prereq_and_missing_bins_read_only() {
+        let root = temp_root("missing");
+        let repo = root.join("repo");
+        let home = root.join("home");
+        seed_repo(&repo);
+        fs::create_dir_all(&home).unwrap();
+
+        let opts = SetupOptions {
+            check: true,
+            dry_run: false,
+            repo_dir: repo,
+            home_dir: home.clone(),
+            path_env: Some("/nonexistent/bin".to_string()),
+        };
+        let (items, rc) = run_setup(&opts).unwrap();
+        assert_eq!(rc, 1);
+        assert!(items.iter().any(|i| i.category == "prereq" && i.status == "FAIL"));
+        assert!(items.iter().any(|i| i.category == "bin" && i.status == "FAIL"));
+        assert!(!home.join(".config/debian/tmux.conf").exists(), "--check must be read-only");
+        assert!(!home.join(".bashrc").exists(), "--check must not create .bashrc");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn dry_run_makes_no_changes_and_apply_backs_up_then_idempotent() {
+        let root = temp_root("apply");
+        let repo = root.join("repo");
+        let home = root.join("home");
+        seed_repo(&repo);
+        seed_core_bins(&home);
+
+        let old_deb = home.join(".config/debian");
+        fs::create_dir_all(&old_deb).unwrap();
+        fs::write(old_deb.join("tmux.conf"), "# old tmux conf\n").unwrap();
+
+        // dry-run reports DRIFT without modifying disk
+        let dry_opts = SetupOptions {
+            check: false,
+            dry_run: true,
+            repo_dir: repo.clone(),
+            home_dir: home.clone(),
+            path_env: Some("/nonexistent/bin".to_string()),
+        };
+        let (dry_items, _) = run_setup(&dry_opts).unwrap();
+        assert!(dry_items.iter().any(|i| i.status == "DRIFT" && i.detail.contains("tmux.conf")));
+        assert_eq!(fs::read_to_string(old_deb.join("tmux.conf")).unwrap(), "# old tmux conf\n");
+        assert!(!old_deb.join(".backups").exists());
+
+        // apply syncs dotfiles, creates backup, links tmux-hub -> pure-hub, updates .bashrc
+        let apply_opts = SetupOptions {
+            check: false,
+            dry_run: false,
+            repo_dir: repo.clone(),
+            home_dir: home.clone(),
+            path_env: Some("/nonexistent/bin".to_string()),
+        };
+        let (ap_items, _) = run_setup(&apply_opts).unwrap();
+        assert!(ap_items.iter().any(|i| i.status == "SYNC" && i.detail.contains("tmux.conf")));
+        assert_eq!(fs::read_to_string(old_deb.join("tmux.conf")).unwrap(), "# new tmux conf\n");
+        assert!(old_deb.join(".backups").is_dir());
+        assert!(fs::read_to_string(home.join(".bashrc")).unwrap().contains(".config/debian/bashrc"));
+        #[cfg(unix)]
+        assert!(fs::symlink_metadata(home.join(".local/bin/tmux-hub")).unwrap().file_type().is_symlink());
+
+        // second apply is idempotent (zero SYNC items)
+        let (ap2_items, _) = run_setup(&apply_opts).unwrap();
+        assert!(
+            ap2_items.iter().all(|i| i.status != "SYNC"),
+            "second run should be idempotent, got {ap2_items:?}"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+}

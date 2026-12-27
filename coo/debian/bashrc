@@ -143,10 +143,10 @@ esac
 # tmux workstation hub (single unified entrypoint)
 # =============================================================================
 __tmux_session_picker() {
-    if command -v fzf >/dev/null 2>&1 && [[ -x "$HOME/.config/debian/tmux-hub" ]]; then
+    if command -v fzf >/dev/null 2>&1 && [[ -x "$HOME/.local/bin/pure-hub" ]]; then
         local cmd_file action="" target="" extra=""
         cmd_file="$(mktemp)"
-        "$HOME/.config/debian/tmux-hub" --workspace --login --cmd-file="$cmd_file" || true
+        "$HOME/.local/bin/pure-hub" --workspace --login --cmd-file="$cmd_file" || true
         if [[ -s "$cmd_file" ]]; then
             IFS=$'\t' read -r action target extra <"$cmd_file" || true
         fi
@@ -164,7 +164,7 @@ __tmux_session_picker() {
         return
     fi
     tmux list-sessions 2>/dev/null || true
-    printf 'tmux-hub 不可用，請輸入工作區名稱建立新 Session（直接 Enter 跳過）：'
+    printf 'pure-hub 不可用，請輸入工作區名稱建立新 Session（直接 Enter 跳過）：'
     local name=""
     read -r name || return
     [[ "$name" =~ ^[[:alnum:]_-]+$ ]] && exec tmux new-session -s "$name"
@@ -178,8 +178,8 @@ if [[ -z "${TMUX:-}" && "${DISABLE_AUTO_TMUX:-0}" != 1 && -t 0 && -t 1 ]] &&
    command -v tmux >/dev/null 2>&1; then
     if [[ "${TMUX_LOGIN_MENU:-0}" == 1 ]]; then
         __tmux_session_picker
-    elif [[ -x "$HOME/.config/debian/tmux-hub" ]]; then
-        "$HOME/.config/debian/tmux-hub" --assistant-boot
+    elif [[ -x "$HOME/.local/bin/pure-hub" ]]; then
+        "$HOME/.local/bin/pure-hub" --assistant-boot
     else
         __tmux_session_picker
     fi
