@@ -1,0 +1,6 @@
+[package]
+name = "pure-tmux-mcp"
+version = "0.1.0"
+edition = "2024"
+description = "Zero-dependency Rust MCP stdio server for native tmux control"
+license = "MIT"

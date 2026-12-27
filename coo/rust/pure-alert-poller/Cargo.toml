@@ -1,0 +1,6 @@
+[package]
+name = "pure-alert-poller"
+version = "0.1.0"
+edition = "2024"
+description = "Zero-dependency parameterized read-only SSH/SQLite alert poller bridge for pure-watchdog"
+license = "MIT"

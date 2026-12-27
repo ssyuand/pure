@@ -1,0 +1,905 @@
+//! Safe off-peak idle context compaction for Chief (`chief-auto-compact` parity).
+
+pub mod json;
+
+use json::{JsonValue, push_json_f64, push_json_str};
+use pure_fsm::write_atomic_private;
+use std::collections::{BTreeMap, HashSet};
+use std::env;
+use std::fs;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+pub const DEFAULT_SOCKET: &str = "chief";
+pub const DEFAULT_SESSION: &str = "chief";
+pub const DEFAULT_IDLE_MINS: f64 = 15.0;
+pub const DEFAULT_READY_REGEX: &str = "for shortcuts";
+const IDLE_CHILD_PATTERNS: &[&str] = &[
+    "wait-event",
+    "tmux-mcp.py",
+    "pure-tmux-mcp",
+    "pure-watch",
+    "chief-auto-compact",
+];
+
+fn expand_tilde(raw: &str) -> PathBuf {
+    let s = raw.trim();
+    if let Some(rest) = s.strip_prefix("~/")
+        && let Ok(home) = env::var("HOME")
+    {
+        return PathBuf::from(home).join(rest);
+    }
+    PathBuf::from(s)
+}
+
+fn home_dir() -> PathBuf {
+    env::var("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("/tmp"))
+}
+
+pub fn now_epoch_secs() -> f64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0.0, |d| d.as_secs_f64())
+}
+
+fn civil_from_days(days: i64) -> (i64, i64, i64) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    (y, m as i64, d as i64)
+}
+
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64;
+    let mp = (if m > 2 { m - 3 } else { m + 9 }) as u64;
+    let doy = (153 * mp + 2) / 5 + (d as u64) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe as i64 - 719_468
+}
+
+pub fn format_utc_iso(epoch_s: f64) -> String {
+    let secs = epoch_s.max(0.0).floor() as i64;
+    let days = secs.div_euclid(86_400);
+    let sod = secs.rem_euclid(86_400);
+    let (y, m, d) = civil_from_days(days);
+    format!(
+        "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z",
+        sod / 3600,
+        (sod % 3600) / 60,
+        sod % 60
+    )
+}
+
+pub fn parse_timestamp_value(val: &JsonValue) -> Option<f64> {
+    match val {
+        JsonValue::Number(n) if n.is_finite() => Some(*n),
+        JsonValue::String(raw) => {
+            let s = raw.trim();
+            if s.is_empty() {
+                return None;
+            }
+            if let Ok(n) = s.parse::<f64>()
+                && n.is_finite()
+            {
+                return Some(n);
+            }
+            if s.len() < 19 {
+                return None;
+            }
+            let b = s.as_bytes();
+            if b[4] != b'-'
+                || b[7] != b'-'
+                || (b[10] != b'T' && b[10] != b' ')
+                || b[13] != b':'
+                || b[16] != b':'
+            {
+                return None;
+            }
+            let year: i64 = s[0..4].parse().ok()?;
+            let month: i64 = s[5..7].parse().ok()?;
+            let day: i64 = s[8..10].parse().ok()?;
+            let hour: i64 = s[11..13].parse().ok()?;
+            let min: i64 = s[14..16].parse().ok()?;
+            let sec: i64 = s[17..19].parse().ok()?;
+            if !(1..=12).contains(&month) || !(1..=31).contains(&day) || hour > 23 || min > 59 || sec > 59 {
+                return None;
+            }
+            let mut base = (days_from_civil(year, month, day) * 86_400 + hour * 3600 + min * 60 + sec) as f64;
+            let mut rest = &s[19..];
+            if rest.starts_with('.') {
+                let frac_end = rest[1..].bytes().take_while(|c| c.is_ascii_digit()).count();
+                if frac_end > 0
+                    && let Ok(frac) = format!("0{}", &rest[..1 + frac_end]).parse::<f64>()
+                {
+                    base += frac;
+                }
+                rest = &rest[1 + frac_end..];
+            }
+            if rest.is_empty() || rest == "Z" || rest == "z" {
+                return Some(base);
+            }
+            let sign = match rest.as_bytes()[0] {
+                b'+' => 1.0,
+                b'-' => -1.0,
+                _ => return None,
+            };
+            let tz = &rest[1..];
+            let (oh, om) = if tz.len() == 5 && tz.as_bytes()[2] == b':' {
+                (tz[0..2].parse::<f64>().ok()?, tz[3..5].parse::<f64>().ok()?)
+            } else if tz.len() == 4 {
+                (tz[0..2].parse::<f64>().ok()?, tz[2..4].parse::<f64>().ok()?)
+            } else {
+                return None;
+            };
+            Some(base - sign * (oh * 3600.0 + om * 60.0))
+        }
+        _ => None,
+    }
+}
+
+pub fn run_cmd_timeout(program: &str, args: &[&str], timeout_s: f64) -> (i32, String, String) {
+    let mut child = match Command::new(program)
+        .args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            let code = if e.kind() == std::io::ErrorKind::NotFound {
+                127
+            } else {
+                1
+            };
+            return (code, String::new(), e.to_string());
+        }
+    };
+    let out_h = child.stdout.take().map(|mut p| {
+        std::thread::spawn(move || {
+            let mut b = Vec::new();
+            let _ = p.read_to_end(&mut b);
+            b
+        })
+    });
+    let err_h = child.stderr.take().map(|mut p| {
+        std::thread::spawn(move || {
+            let mut b = Vec::new();
+            let _ = p.read_to_end(&mut b);
+            b
+        })
+    });
+    let deadline = Instant::now() + Duration::from_secs_f64(timeout_s.max(0.2));
+    let mut timed_out = false;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break Some(st),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    timed_out = true;
+                    let _ = child.kill();
+                    break child.wait().ok();
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(_) => break None,
+        }
+    };
+    let out_s = String::from_utf8_lossy(&out_h.and_then(|h| h.join().ok()).unwrap_or_default()).into_owned();
+    let err_s = String::from_utf8_lossy(&err_h.and_then(|h| h.join().ok()).unwrap_or_default()).into_owned();
+    if timed_out {
+        return (124, out_s, format!("timeout after {timeout_s:.1}s"));
+    }
+    (status.and_then(|s| s.code()).unwrap_or(-1), out_s, err_s)
+}
+
+fn find_in_path(name: &str) -> Option<String> {
+    let path_var = env::var("PATH").ok()?;
+    for dir in path_var.split(':') {
+        let cand = Path::new(dir).join(name);
+        if is_executable(&cand) {
+            return Some(cand.to_string_lossy().into_owned());
+        }
+    }
+    None
+}
+
+fn is_executable(path: &Path) -> bool {
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+pub fn last_discord_age_mins(inbox_path: &Path, now_s: f64) -> Option<f64> {
+    let raw = fs::read_to_string(inbox_path).ok()?;
+    for line in raw.lines().rev() {
+        let t = line.trim();
+        if t.is_empty() {
+            continue;
+        }
+        let Ok(val) = json::parse(t) else {
+            continue;
+        };
+        let Some(obj) = val.as_object() else {
+            continue;
+        };
+        for key in ["ts", "timestamp", "created_at"] {
+            if let Some(v) = obj.get(key)
+                && let Some(ts) = parse_timestamp_value(v)
+            {
+                return Some(((now_s - ts) / 60.0).max(0.0));
+            }
+        }
+    }
+    None
+}
+
+#[derive(Debug, Clone)]
+pub struct BusyChild {
+    pub pid: u32,
+    pub exe: String,
+    pub cmd: String,
+}
+
+impl BusyChild {
+    fn to_json(&self) -> String {
+        let mut out = format!("{{\"pid\":{},\"exe\":", self.pid);
+        push_json_str(&mut out, &self.exe);
+        out.push_str(",\"cmd\":");
+        push_json_str(&mut out, &self.cmd);
+        out.push('}');
+        out
+    }
+}
+
+fn parse_stat_ppid(stat_text: &str) -> Option<u32> {
+    let rparen = stat_text.rfind(')')?;
+    let fields: Vec<&str> = stat_text[rparen + 2..].split_whitespace().collect();
+    fields.get(1)?.parse::<u32>().ok()
+}
+
+fn read_cmdline_argv(proc_dir: &Path) -> Option<Vec<String>> {
+    let raw = fs::read(proc_dir.join("cmdline")).ok()?;
+    let argv: Vec<String> = raw
+        .split(|&b| b == 0)
+        .filter(|s| !s.is_empty())
+        .map(|s| String::from_utf8_lossy(s).into_owned())
+        .collect();
+    Some(argv)
+}
+
+pub fn find_busy_children(root_pid: Option<u32>, proc_root: &Path) -> Vec<BusyChild> {
+    let Some(root_pid) = root_pid else {
+        return Vec::new();
+    };
+    if root_pid == 0 || !proc_root.is_dir() {
+        return Vec::new();
+    }
+    let self_pid = std::process::id();
+    let mut children_map: BTreeMap<u32, Vec<(u32, String, String)>> = BTreeMap::new();
+
+    let Ok(rd) = fs::read_dir(proc_root) else {
+        return Vec::new();
+    };
+    for entry in rd.filter_map(Result::ok) {
+        let fname = entry.file_name();
+        let Ok(pid) = fname.to_string_lossy().parse::<u32>() else {
+            continue;
+        };
+        let pdir = entry.path();
+        let Ok(stat_txt) = fs::read_to_string(pdir.join("stat")) else {
+            continue;
+        };
+        let Some(ppid) = parse_stat_ppid(&stat_txt) else {
+            continue;
+        };
+        let Some(argv) = read_cmdline_argv(&pdir) else {
+            continue;
+        };
+        let exe = argv
+            .first()
+            .and_then(|a| Path::new(a).file_name())
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let cmdline = argv.join(" ");
+        children_map.entry(ppid).or_default().push((pid, exe, cmdline));
+    }
+
+    let collect_desc = |start: u32| -> Vec<(u32, String, String)> {
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        let mut stack = children_map.get(&start).cloned().unwrap_or_default();
+        while let Some((pid, exe, cmd)) = stack.pop() {
+            if !seen.insert(pid) {
+                continue;
+            }
+            if let Some(kids) = children_map.get(&pid) {
+                stack.extend(kids.iter().cloned());
+            }
+            out.push((pid, exe, cmd));
+        }
+        out
+    };
+
+    let mut target_roots = Vec::new();
+    if let Some(root_argv) = read_cmdline_argv(&proc_root.join(root_pid.to_string()))
+        && root_argv
+            .first()
+            .and_then(|a| Path::new(a).file_name())
+            .map(|n| n == "agy")
+            .unwrap_or(false)
+    {
+        target_roots.push(root_pid);
+    }
+    if target_roots.is_empty() {
+        for (pid, exe, _cmd) in collect_desc(root_pid) {
+            if exe == "agy" {
+                target_roots.push(pid);
+            }
+        }
+    }
+    if target_roots.is_empty() {
+        return Vec::new();
+    }
+
+    let mut busy = Vec::new();
+    for agy_pid in target_roots {
+        for (pid, exe, cmd) in collect_desc(agy_pid) {
+            if pid == self_pid {
+                continue;
+            }
+            if IDLE_CHILD_PATTERNS.iter().any(|pat| cmd.contains(pat)) {
+                continue;
+            }
+            let cmd_trunc: String = cmd.chars().take(120).collect();
+            busy.push(BusyChild {
+                pid,
+                exe,
+                cmd: cmd_trunc,
+            });
+        }
+    }
+    busy
+}
+
+fn resolve_chief_pane(tmux_bin: &str, socket: &str, session: &str) -> (bool, Option<String>, Option<u32>) {
+    let target = format!("={session}");
+    let (rc_has, _, _) = run_cmd_timeout(tmux_bin, &["-L", socket, "has-session", "-t", &target], 5.0);
+    if rc_has != 0 {
+        return (false, None, None);
+    }
+    let (rc_lp, out_lp, _) = run_cmd_timeout(
+        tmux_bin,
+        &[
+            "-L",
+            socket,
+            "list-panes",
+            "-t",
+            &target,
+            "-F",
+            "#{pane_id}|#{pane_pid}|#{pane_dead}",
+        ],
+        5.0,
+    );
+    if rc_lp != 0 {
+        return (true, None, None);
+    }
+    for line in out_lp.lines() {
+        let parts: Vec<&str> = line.trim().split('|').collect();
+        if parts.len() >= 3 && !parts[0].is_empty() && parts[2] != "1" {
+            let pid = parts[1].parse::<u32>().ok();
+            return (true, Some(parts[0].to_string()), pid);
+        }
+    }
+    (true, None, None)
+}
+
+#[derive(Debug, Clone)]
+pub struct CompactStatus {
+    pub timestamp_utc: String,
+    pub ok: bool,
+    pub action: String,
+    pub reason: String,
+    pub socket: String,
+    pub session: String,
+    pub pane_id: Option<String>,
+    pub idle_mins_threshold: f64,
+    pub last_discord_age_mins: Option<f64>,
+    pub busy_children: Vec<BusyChild>,
+    pub backup_ok: Option<bool>,
+    pub backup_rc: Option<i32>,
+    pub disk_compact_ok: Option<bool>,
+    pub disk_compact_rc: Option<i32>,
+    pub disk_compact_note: Option<String>,
+    pub compact_sent: bool,
+    pub error: Option<String>,
+}
+
+impl CompactStatus {
+    pub fn to_json(&self) -> String {
+        let opt_str = |o: &Option<String>| match o {
+            Some(s) => {
+                let mut buf = String::new();
+                push_json_str(&mut buf, s);
+                buf
+            }
+            None => "null".to_string(),
+        };
+        let opt_bool = |o: Option<bool>| match o {
+            Some(true) => "true",
+            Some(false) => "false",
+            None => "null",
+        };
+        let opt_i32 = |o: Option<i32>| o.map_or_else(|| "null".to_string(), |v| v.to_string());
+        let opt_f64 = |o: Option<f64>| match o {
+            Some(v) => {
+                let mut buf = String::new();
+                push_json_f64(&mut buf, v);
+                buf
+            }
+            None => "null".to_string(),
+        };
+        let kids = self
+            .busy_children
+            .iter()
+            .map(BusyChild::to_json)
+            .collect::<Vec<_>>()
+            .join(",");
+
+        let mut out = format!(
+            "{{\"timestamp_utc\":{},\"ok\":{},\"action\":{},\"reason\":{},\"socket\":{},\"session\":{},\"pane_id\":{},\"idle_mins_threshold\":",
+            opt_str(&Some(self.timestamp_utc.clone())),
+            self.ok,
+            opt_str(&Some(self.action.clone())),
+            opt_str(&Some(self.reason.clone())),
+            opt_str(&Some(self.socket.clone())),
+            opt_str(&Some(self.session.clone())),
+            opt_str(&self.pane_id),
+        );
+        push_json_f64(&mut out, self.idle_mins_threshold);
+        out.push_str(&format!(
+            ",\"last_discord_age_mins\":{},\"busy_children\":[{}],\"backup_ok\":{},\"backup_rc\":{},\"disk_compact_ok\":{},\"disk_compact_rc\":{},\"compact_sent\":{}",
+            opt_f64(self.last_discord_age_mins),
+            kids,
+            opt_bool(self.backup_ok),
+            opt_i32(self.backup_rc),
+            opt_bool(self.disk_compact_ok),
+            opt_i32(self.disk_compact_rc),
+            self.compact_sent,
+        ));
+        if let Some(note) = &self.disk_compact_note {
+            out.push_str(",\"disk_compact_note\":");
+            push_json_str(&mut out, note);
+        }
+        if let Some(err) = &self.error {
+            out.push_str(",\"error\":");
+            push_json_str(&mut out, err);
+        }
+        out.push('}');
+        out
+    }
+}
+
+fn save_status(path: &Path, status: &CompactStatus) {
+    let mut payload = status.to_json();
+    payload.push('\n');
+    let _ = write_atomic_private(path, payload.as_bytes());
+}
+
+pub struct CompactOptions {
+    pub socket: String,
+    pub session: String,
+    pub idle_mins: f64,
+    pub dry_run: bool,
+    pub inbox_path: PathBuf,
+    pub status_path: PathBuf,
+    pub backup_bin: String,
+    pub agy_bin: String,
+    pub tmux_bin: String,
+    pub ready_pattern: String,
+    pub skip_systemd_check: bool,
+    pub proc_root: PathBuf,
+    pub now_s: f64,
+}
+
+impl CompactOptions {
+    pub fn from_env(socket: String, session: String, idle_mins: f64, dry_run: bool) -> Self {
+        let home = home_dir();
+        let inbox_path = env::var("CHIEF_AUTO_COMPACT_INBOX")
+            .map(|s| expand_tilde(&s))
+            .unwrap_or_else(|_| home.join(".local/share/chief-discord/inbox.jsonl"));
+        let status_path = env::var("CHIEF_AUTO_COMPACT_STATUS")
+            .map(|s| expand_tilde(&s))
+            .unwrap_or_else(|_| home.join(".local/state/pure/auto-compact-status.json"));
+        let backup_bin = env::var("CHIEF_AUTO_COMPACT_BACKUP_BIN")
+            .unwrap_or_else(|_| home.join(".local/bin/chief-context-backup").to_string_lossy().into_owned());
+        let local_agy = home.join(".local/bin/agy");
+        let agy_bin = env::var("CHIEF_AUTO_COMPACT_AGY_BIN")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .or_else(|| find_in_path("agy"))
+            .or_else(|| is_executable(&local_agy).then(|| local_agy.to_string_lossy().into_owned()))
+            .unwrap_or_else(|| "agy".to_string());
+        let tmux_bin = env::var("CHIEF_AUTO_COMPACT_TMUX_BIN")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .or_else(|| find_in_path("tmux"))
+            .unwrap_or_else(|| "tmux".to_string());
+        let ready_pattern = env::var("CHIEF_AUTO_COMPACT_READY_REGEX")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| DEFAULT_READY_REGEX.to_string());
+
+        Self {
+            socket,
+            session,
+            idle_mins,
+            dry_run,
+            inbox_path,
+            status_path,
+            backup_bin,
+            agy_bin,
+            tmux_bin,
+            ready_pattern,
+            skip_systemd_check: false,
+            proc_root: PathBuf::from("/proc"),
+            now_s: now_epoch_secs(),
+        }
+    }
+}
+
+pub fn execute_auto_compact(opts: &CompactOptions) -> (i32, CompactStatus) {
+    let mut status = CompactStatus {
+        timestamp_utc: format_utc_iso(opts.now_s),
+        ok: false,
+        action: if opts.dry_run { "dry_run" } else { "run" }.to_string(),
+        reason: String::new(),
+        socket: opts.socket.clone(),
+        session: opts.session.clone(),
+        pane_id: None,
+        idle_mins_threshold: opts.idle_mins,
+        last_discord_age_mins: None,
+        busy_children: Vec::new(),
+        backup_ok: None,
+        backup_rc: None,
+        disk_compact_ok: None,
+        disk_compact_rc: None,
+        disk_compact_note: None,
+        compact_sent: false,
+        error: None,
+    };
+
+    // Gate 1a: systemd active for default socket
+    if !opts.skip_systemd_check && opts.socket == DEFAULT_SOCKET && find_in_path("systemctl").is_some() {
+        let (rc_svc, out_svc, _) = run_cmd_timeout("systemctl", &["is-active", "chief-core.service"], 5.0);
+        if rc_svc != 0 || out_svc.trim() != "active" {
+            status.ok = true;
+            status.reason = "service_inactive".to_string();
+            save_status(&opts.status_path, &status);
+            return (0, status);
+        }
+    }
+
+    // Gate 1b: tmux session & pane resolution
+    let (has_sess, pane_id_opt, pane_pid) = resolve_chief_pane(&opts.tmux_bin, &opts.socket, &opts.session);
+    let Some(pane_id) = pane_id_opt.filter(|_| has_sess) else {
+        status.ok = true;
+        status.reason = "session_inactive".to_string();
+        save_status(&opts.status_path, &status);
+        return (0, status);
+    };
+    status.pane_id = Some(pane_id.clone());
+
+    // Gate 1c: pane capture shows ready marker in last 16 non-empty lines
+    let (rc_cap, out_cap, _) = run_cmd_timeout(
+        &opts.tmux_bin,
+        &["-L", &opts.socket, "capture-pane", "-p", "-t", &pane_id],
+        5.0,
+    );
+    if rc_cap != 0 || out_cap.trim().is_empty() {
+        status.ok = true;
+        status.reason = "pane_busy".to_string();
+        save_status(&opts.status_path, &status);
+        return (0, status);
+    }
+    let non_empty: Vec<&str> = out_cap.lines().filter(|l| !l.trim().is_empty()).collect();
+    let tail_start = non_empty.len().saturating_sub(16);
+    let tail = non_empty[tail_start..].join("\n");
+    if !tail.contains(&opts.ready_pattern) {
+        status.ok = true;
+        status.reason = "pane_busy".to_string();
+        save_status(&opts.status_path, &status);
+        return (0, status);
+    }
+
+    // Gate 2: recent Discord activity check
+    if let Some(age_mins) = last_discord_age_mins(&opts.inbox_path, opts.now_s) {
+        status.last_discord_age_mins = Some((age_mins * 100.0).round() / 100.0);
+        if age_mins < opts.idle_mins {
+            status.ok = true;
+            status.reason = "recent_activity".to_string();
+            save_status(&opts.status_path, &status);
+            return (0, status);
+        }
+    }
+
+    // Gate 3: zero active non-idle child processes under agy
+    let busy = find_busy_children(pane_pid, &opts.proc_root);
+    if !busy.is_empty() {
+        status.busy_children = busy;
+        status.ok = true;
+        status.reason = "child_busy".to_string();
+        save_status(&opts.status_path, &status);
+        return (0, status);
+    }
+
+    if opts.dry_run {
+        status.ok = true;
+        status.reason = "dry_run_ready".to_string();
+        save_status(&opts.status_path, &status);
+        return (0, status);
+    }
+
+    // Action 1: mandatory safety backup FIRST
+    let backup_p = Path::new(&opts.backup_bin);
+    if !is_executable(backup_p) {
+        status.ok = false;
+        status.reason = "backup_failed".to_string();
+        status.backup_ok = Some(false);
+        status.backup_rc = Some(127);
+        status.error = Some(format!("backup binary missing or not executable: {}", opts.backup_bin));
+        save_status(&opts.status_path, &status);
+        return (1, status);
+    }
+    let (rc_bak, _, err_bak) = run_cmd_timeout(&opts.backup_bin, &[], 180.0);
+    status.backup_rc = Some(rc_bak);
+    status.backup_ok = Some(rc_bak == 0);
+    if rc_bak != 0 {
+        let msg = if err_bak.trim().is_empty() {
+            "backup returned non-zero".to_string()
+        } else {
+            err_bak.trim().chars().take(240).collect()
+        };
+        status.ok = false;
+        status.reason = "backup_failed".to_string();
+        status.error = Some(msg);
+        save_status(&opts.status_path, &status);
+        return (1, status);
+    }
+
+    // Action 2: best-effort disk shrinking of idle historical conversations
+    let (rc_disk, _, err_disk) = run_cmd_timeout(&opts.agy_bin, &["conversations", "compact", "--yes"], 120.0);
+    status.disk_compact_rc = Some(rc_disk);
+    status.disk_compact_ok = Some(rc_disk == 0);
+    if rc_disk != 0 && !err_disk.trim().is_empty() {
+        status.disk_compact_note = Some(err_disk.trim().chars().take(240).collect());
+    }
+
+    // Action 3: send /compact + Enter
+    let (rc_txt, _, err_txt) = run_cmd_timeout(
+        &opts.tmux_bin,
+        &["-L", &opts.socket, "send-keys", "-t", &pane_id, "-l", "--", "/compact"],
+        5.0,
+    );
+    if rc_txt != 0 {
+        status.ok = false;
+        status.reason = "send_failed".to_string();
+        status.error = Some(if err_txt.trim().is_empty() {
+            "tmux send-keys /compact failed".to_string()
+        } else {
+            err_txt.trim().chars().take(240).collect()
+        });
+        save_status(&opts.status_path, &status);
+        return (1, status);
+    }
+    std::thread::sleep(Duration::from_millis(200));
+    let (rc_ent, _, err_ent) = run_cmd_timeout(
+        &opts.tmux_bin,
+        &["-L", &opts.socket, "send-keys", "-t", &pane_id, "Enter"],
+        5.0,
+    );
+    if rc_ent != 0 {
+        status.ok = false;
+        status.reason = "send_failed".to_string();
+        status.error = Some(if err_ent.trim().is_empty() {
+            "tmux send-keys Enter failed".to_string()
+        } else {
+            err_ent.trim().chars().take(240).collect()
+        });
+        save_status(&opts.status_path, &status);
+        return (1, status);
+    }
+
+    status.compact_sent = true;
+    status.ok = true;
+    status.reason = "compacted".to_string();
+    save_status(&opts.status_path, &status);
+    (0, status)
+}
+
+fn write_exec_script(path: &Path, body: &str) {
+    fs::write(path, body).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+}
+
+pub fn run_selftest() -> i32 {
+    let root = env::temp_dir().join(format!("chief-auto-compact-st-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root).unwrap();
+
+    let log_file = root.join("calls.log");
+    let inbox = root.join("inbox.jsonl");
+    let status_path = root.join("state/auto-compact-status.json");
+    let pane_text = root.join("pane.txt");
+    let backup_rc = root.join("backup.rc");
+    let fake_tmux = root.join("fake-tmux");
+    let fake_backup = root.join("fake-backup");
+    let fake_agy = root.join("fake-agy");
+
+    write_exec_script(
+        &fake_tmux,
+        &format!(
+            "#!/bin/sh\nprintf 'tmux:%s\\n' \"$*\" >> '{}'\ncase \"$*\" in\n  *has-session*) exit 0;;\n  *list-panes*) echo '%42|999999|0'; exit 0;;\n  *capture-pane*) cat '{}'; exit 0;;\n  *send-keys*) exit 0;;\nesac\nexit 0\n",
+            log_file.display(),
+            pane_text.display()
+        ),
+    );
+    write_exec_script(
+        &fake_backup,
+        &format!(
+            "#!/bin/sh\nrc=$(cat '{}')\nprintf 'backup:%s\\n' \"$rc\" >> '{}'\nexit \"$rc\"\n",
+            backup_rc.display(),
+            log_file.display()
+        ),
+    );
+    write_exec_script(
+        &fake_agy,
+        &format!(
+            "#!/bin/sh\nprintf 'agy:%s\\n' \"$*\" >> '{}'\nexit 0\n",
+            log_file.display()
+        ),
+    );
+
+    let now_s = 1_798_000_000.0;
+    let old_ts = format_utc_iso(now_s - 1800.0);
+    let recent_ts = format_utc_iso(now_s - 300.0);
+
+    let make_opts = |proc_root: PathBuf| CompactOptions {
+        socket: "test-sock".to_string(),
+        session: "test-sess".to_string(),
+        idle_mins: 15.0,
+        dry_run: false,
+        inbox_path: inbox.clone(),
+        status_path: status_path.clone(),
+        backup_bin: fake_backup.to_string_lossy().into_owned(),
+        agy_bin: fake_agy.to_string_lossy().into_owned(),
+        tmux_bin: fake_tmux.to_string_lossy().into_owned(),
+        ready_pattern: DEFAULT_READY_REGEX.to_string(),
+        skip_systemd_check: true,
+        proc_root,
+        now_s,
+    };
+
+    let fail = |msg: &str| -> i32 {
+        eprintln!("SELFTEST_FAIL: {msg}");
+        let _ = fs::remove_dir_all(&root);
+        1
+    };
+
+    // Positive: idle + ready + old message + backup ok -> backup, agy compact, /compact sent, 0600 status
+    let _ = fs::remove_file(&log_file);
+    fs::write(&pane_text, "Ready\n? for shortcuts\n").unwrap();
+    fs::write(&backup_rc, "0\n").unwrap();
+    fs::write(&inbox, format!("{{\"id\":\"1\",\"ts\":\"{old_ts}\"}}\n")).unwrap();
+    let (rc, st) = execute_auto_compact(&make_opts(root.join("no-proc")));
+    let log = fs::read_to_string(&log_file).unwrap_or_default();
+    if rc != 0 || !st.ok || st.reason != "compacted" || !st.compact_sent {
+        return fail(&format!("positive failed: rc={rc} st={}", st.to_json()));
+    }
+    if !log.contains("backup:0") || !log.contains("agy:conversations compact --yes") || !log.contains("/compact") || !log.contains("Enter") {
+        return fail(&format!("missing calls in log: {log}"));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&status_path).unwrap().permissions().mode() & 0o777;
+        if mode != 0o600 {
+            return fail(&format!("status mode={mode:o}, expected 0600"));
+        }
+    }
+
+    // Negative 1: recent_activity
+    let _ = fs::remove_file(&log_file);
+    fs::write(&inbox, format!("{{\"id\":\"2\",\"ts\":\"{recent_ts}\"}}\n")).unwrap();
+    let (rc, st) = execute_auto_compact(&make_opts(root.join("no-proc")));
+    let log = fs::read_to_string(&log_file).unwrap_or_default();
+    if rc != 0 || st.reason != "recent_activity" || log.contains("backup:") || log.contains("send-keys") {
+        return fail("recent_activity gate failed");
+    }
+
+    // Negative 2: backup_failed
+    let _ = fs::remove_file(&log_file);
+    fs::write(&inbox, format!("{{\"id\":\"3\",\"ts\":\"{old_ts}\"}}\n")).unwrap();
+    fs::write(&backup_rc, "2\n").unwrap();
+    let (rc, st) = execute_auto_compact(&make_opts(root.join("no-proc")));
+    let log = fs::read_to_string(&log_file).unwrap_or_default();
+    if rc == 0 || st.ok || st.reason != "backup_failed" || st.compact_sent || log.contains("agy:") || log.contains("send-keys") {
+        return fail("backup_failed gate failed");
+    }
+
+    // Negative 3: pane_busy
+    let _ = fs::remove_file(&log_file);
+    fs::write(&backup_rc, "0\n").unwrap();
+    fs::write(&pane_text, "Running tool...\nWorking\n").unwrap();
+    let (rc, st) = execute_auto_compact(&make_opts(root.join("no-proc")));
+    let log = fs::read_to_string(&log_file).unwrap_or_default();
+    if rc != 0 || st.reason != "pane_busy" || log.contains("backup:") || log.contains("send-keys") {
+        return fail("pane_busy gate failed");
+    }
+
+    // Negative 4: find_busy_children on fake /proc
+    let proc_root = root.join("fake-proc");
+    for (pid, ppid, cmd) in [
+        (100, 1, b"agy\0--conversation\0abc\0".as_slice()),
+        (101, 100, b"python3\0/home/user/.config/debian/tmux-mcp.py\0".as_slice()),
+        (102, 100, b"pure-watch\0wait-event\0--interval\x000.2\0".as_slice()),
+    ] {
+        let pd = proc_root.join(pid.to_string());
+        fs::create_dir_all(&pd).unwrap();
+        fs::write(pd.join("stat"), format!("{pid} (proc) S {ppid} 1 1\n")).unwrap();
+        fs::write(pd.join("cmdline"), cmd).unwrap();
+    }
+    if !find_busy_children(Some(100), &proc_root).is_empty() {
+        return fail("idle children falsely flagged busy");
+    }
+    let pd = proc_root.join("103");
+    fs::create_dir_all(&pd).unwrap();
+    fs::write(pd.join("stat"), "103 (bash) S 100 1 1\n").unwrap();
+    fs::write(pd.join("cmdline"), b"pytest\0-q\0").unwrap();
+    let busy = find_busy_children(Some(100), &proc_root);
+    if busy.len() != 1 || busy[0].pid != 103 {
+        return fail("busy child not detected");
+    }
+
+    let _ = fs::remove_dir_all(&root);
+    println!("SELFTEST PASS: positive (compact+backup+0600) + negative (recent_activity, backup_failed, pane_busy, child_busy)");
+    0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn selftest_passes_all_gates() {
+        assert_eq!(run_selftest(), 0);
+    }
+}

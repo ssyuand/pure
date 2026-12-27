@@ -1,0 +1,13 @@
+[package]
+name = "pure-compact"
+version = "0.1.0"
+edition = "2024"
+description = "Zero-dependency Rust safe off-peak idle context compaction for Chief"
+license = "MIT"
+
+[[bin]]
+name = "chief-auto-compact"
+path = "src/main.rs"
+
+[dependencies]
+pure-fsm = { path = "../pure-fsm" }
