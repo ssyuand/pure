@@ -877,7 +877,14 @@ pub fn cmd_doctor(fix: bool) -> i32 {
             false,
         ));
     }
-    if let Some(sr) = resolve_tool("sync-agent-rules.sh", true) {
+    if let Some(sr) = resolve_tool("sync-agent-rules", false) {
+        checks.push((
+            "sync-agent-rules --check",
+            sr.to_string_lossy().into_owned(),
+            vec!["--check".into()],
+            false,
+        ));
+    } else if let Some(sr) = resolve_tool("sync-agent-rules.sh", true) {
         checks.push((
             "sync-agent-rules --check",
             sr.to_string_lossy().into_owned(),
@@ -1003,6 +1010,7 @@ pub fn cmd_test(fast: bool, ci: bool) -> i32 {
         "yt-read",
         "agy-safe",
         "pure-patrol",
+        "pure-guards",
     ] {
         let p = home_dir().join(".local/bin").join(bin);
         if is_executable(&p) {
@@ -1012,12 +1020,6 @@ pub fn cmd_test(fast: bool, ci: bool) -> i32 {
     }
 
     // 3. Remaining shell & Python checks
-    for sh in ["ssh-guard.sh", "scp-guard.sh"] {
-        if let Some(p) = resolve_tool(sh, true) {
-            let ps = p.to_string_lossy().into_owned();
-            exec_step(&mut results, format!("{sh} --selftest"), "bash", &[&ps, "--selftest"], 30.0, None);
-        }
-    }
     if fast {
         results.push(("chief-discord.py --selftest".into(), "SKIP", 0, "skipped (--fast)".into()));
     } else if let Some(p) = resolve_tool("chief-discord.py", true) {

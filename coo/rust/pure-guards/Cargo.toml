@@ -1,0 +1,6 @@
+[package]
+name = "pure-guards"
+version = "0.1.0"
+edition = "2024"
+description = "Zero-dependency Rust multi-call SSH/SCP ControlMaster guards and agent rules syncer"
+license = "MIT"
