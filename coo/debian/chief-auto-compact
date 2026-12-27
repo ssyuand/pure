@@ -251,7 +251,13 @@ def execute_auto_compact(
     eff_inbox = inbox_path or Path(os.environ.get("CHIEF_AUTO_COMPACT_INBOX", str(DEFAULT_INBOX_PATH)))
     eff_status = status_path or Path(os.environ.get("CHIEF_AUTO_COMPACT_STATUS", str(DEFAULT_STATUS_PATH)))
     eff_backup = backup_bin or os.environ.get("CHIEF_AUTO_COMPACT_BACKUP_BIN", str(DEFAULT_BACKUP_BIN))
-    eff_agy = agy_bin or os.environ.get("CHIEF_AUTO_COMPACT_AGY_BIN") or shutil.which("agy") or "agy"
+    local_agy = Path.home() / ".local" / "bin" / "agy"
+    eff_agy = (
+        agy_bin
+        or os.environ.get("CHIEF_AUTO_COMPACT_AGY_BIN")
+        or shutil.which("agy")
+        or (str(local_agy) if local_agy.is_file() and os.access(local_agy, os.X_OK) else "agy")
+    )
     eff_tmux = tmux_bin or os.environ.get("CHIEF_AUTO_COMPACT_TMUX_BIN") or shutil.which("tmux") or "tmux"
     eff_ready = ready_regex or os.environ.get("CHIEF_AUTO_COMPACT_READY_REGEX", DEFAULT_READY_REGEX)
 

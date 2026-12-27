@@ -3,6 +3,7 @@ Description=Off-peak idle context compaction for Chief (backup + agy compact + /
 
 [Service]
 Type=oneshot
+Environment=PATH=%h/.local/bin:%h/.config/debian:/usr/local/bin:/usr/bin:/bin
 ExecStart=%h/.config/debian/chief-auto-compact --run
 Nice=15
 IOSchedulingClass=idle

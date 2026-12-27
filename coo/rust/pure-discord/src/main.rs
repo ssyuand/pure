@@ -60,6 +60,7 @@ enum Command {
     Daemon {
         dry_run: bool,
     },
+    Help,
 }
 
 fn parse_args(args: &[String]) -> Result<Command, String> {
@@ -68,6 +69,7 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
     };
     let rest = &args[1..];
     match sub.as_str() {
+        "-h" | "--help" | "help" => Ok(Command::Help),
         "state" => {
             let mut as_json = false;
             let mut as_mermaid = false;
@@ -323,6 +325,10 @@ fn main() -> ExitCode {
 
     let cfg = Config::load();
     match cmd {
+        Command::Help => {
+            print_usage();
+            ExitCode::SUCCESS
+        }
         Command::State {
             as_json,
             as_mermaid,

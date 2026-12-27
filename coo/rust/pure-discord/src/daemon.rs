@@ -513,15 +513,30 @@ pub fn process_message_create(
     let mut images = Vec::new();
     let mut audio = Vec::new();
     let mut files = Vec::new();
+    let safe_id: String = id
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .take(64)
+        .collect();
     if let Some(atts) = obj.get("attachments").and_then(JsonValue::as_array) {
-        for att in atts {
+        for (idx, att) in atts.iter().enumerate() {
             if let Some(att_obj) = att.as_object()
                 && let Some((kind, name)) = classify_attachment_filename(att_obj)
             {
+                let has_cdn_url = att_obj
+                    .get("url")
+                    .and_then(JsonValue::as_str)
+                    .is_some_and(is_allowed_discord_media_url);
+                let recorded_name = if has_cdn_url && !safe_id.is_empty() {
+                    format!("{safe_id}_{idx}_{}", sanitize_attachment_filename(&name))
+                } else {
+                    name
+                };
                 match kind {
-                    AttachmentKind::Image => images.push(name),
-                    AttachmentKind::Audio => audio.push(name),
-                    AttachmentKind::File => files.push(name),
+                    AttachmentKind::Image => images.push(recorded_name),
+                    AttachmentKind::Audio => audio.push(recorded_name),
+                    AttachmentKind::File => files.push(recorded_name),
                 }
             }
         }
