@@ -5,7 +5,7 @@ pub mod sha256;
 pub mod sqlite;
 
 use json::{JsonValue, push_json_f64, push_json_str};
-use sha256::sha256_hex;
+use sha256::sha256_reader;
 use sqlite::SqliteApi;
 use std::collections::BTreeSet;
 use std::env;
@@ -303,8 +303,8 @@ fn chmod_0600(path: &Path) -> Result<(), String> {
 }
 
 fn sha256_file(path: &Path) -> Result<String, String> {
-    let data = fs::read(path).map_err(|e| format!("failed reading {}: {e}", path.display()))?;
-    Ok(sha256_hex(&data))
+    let f = File::open(path).map_err(|e| format!("failed opening {}: {e}", path.display()))?;
+    sha256_reader(f).map_err(|e| format!("failed hashing {}: {e}", path.display()))
 }
 
 fn count_lines(path: &Path) -> u64 {
@@ -1032,15 +1032,15 @@ pub fn show_status_json(dest_dir: &Path) -> String {
         .ok()
         .filter(|s| json::parse(s).is_ok())
         .unwrap_or_else(|| "null".to_string());
+    let lm = latest_manifest.trim();
     format!(
-        "{{\"dest\":{},\"snapshot_count\":{snaps},\"last_status\":{},\"latest_manifest\":{}}}",
+        "{{\"dest\":{},\"snapshot_count\":{snaps},\"last_status\":{},\"manifest\":{lm},\"latest_manifest\":{lm}}}",
         {
             let mut s = String::new();
             push_json_str(&mut s, &dest_dir.to_string_lossy());
             s
         },
         last_status.trim(),
-        latest_manifest.trim(),
     )
 }
 

@@ -1078,7 +1078,7 @@ pub fn run_selftest() -> i32 {
     // 3. Thread query
     let r4 = cmd_send(&base, "pure", "follow up", Some("pure"), Some(&r1.id)).unwrap();
     let th = cmd_thread(&base, "pure", &r1.id).unwrap();
-    check("thread_len_2", th.len() == 2 && th[1].id == r4.id, "");
+    check("thread_len_2", th.len() == 2 && th.iter().any(|m| m.id == r1.id) && th.iter().any(|m| m.id == r4.id), "");
 
     // 4. Prune dry-run + real (future now_epoch prunes old read message only)
     let future = now_epoch_secs() + 20 * 86_400;

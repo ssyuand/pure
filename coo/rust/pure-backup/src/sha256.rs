@@ -68,35 +68,92 @@ fn compress(state: &mut [u32; 8], block: &[u8; 64]) {
     state[7] = state[7].wrapping_add(h);
 }
 
+pub struct Sha256 {
+    state: [u32; 8],
+    buf: [u8; 64],
+    buf_len: usize,
+    total_len: u64,
+}
+
+impl Default for Sha256 {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Sha256 {
+    pub fn new() -> Self {
+        Self {
+            state: H0,
+            buf: [0u8; 64],
+            buf_len: 0,
+            total_len: 0,
+        }
+    }
+
+    pub fn update(&mut self, mut data: &[u8]) {
+        self.total_len = self.total_len.wrapping_add(data.len() as u64);
+        if self.buf_len > 0 {
+            let need = 64 - self.buf_len;
+            let take = data.len().min(need);
+            self.buf[self.buf_len..self.buf_len + take].copy_from_slice(&data[..take]);
+            self.buf_len += take;
+            data = &data[take..];
+            if self.buf_len == 64 {
+                compress(&mut self.state, &self.buf);
+                self.buf_len = 0;
+            }
+        }
+        let mut chunks = data.chunks_exact(64);
+        for chunk in &mut chunks {
+            let block: &[u8; 64] = chunk.try_into().expect("chunk len is 64");
+            compress(&mut self.state, block);
+        }
+        let rem = chunks.remainder();
+        if !rem.is_empty() {
+            self.buf[..rem.len()].copy_from_slice(rem);
+            self.buf_len = rem.len();
+        }
+    }
+
+    pub fn finalize(mut self) -> String {
+        let mut tail = [0u8; 128];
+        tail[..self.buf_len].copy_from_slice(&self.buf[..self.buf_len]);
+        tail[self.buf_len] = 0x80;
+        let bit_len = self.total_len.wrapping_mul(8);
+        let total = if self.buf_len < 56 { 64 } else { 128 };
+        tail[total - 8..total].copy_from_slice(&bit_len.to_be_bytes());
+        let b0: &[u8; 64] = tail[..64].try_into().expect("slice len 64");
+        compress(&mut self.state, b0);
+        if total == 128 {
+            let b1: &[u8; 64] = tail[64..128].try_into().expect("slice len 64");
+            compress(&mut self.state, b1);
+        }
+        let mut out = String::with_capacity(64);
+        for word in self.state {
+            out.push_str(&format!("{word:08x}"));
+        }
+        out
+    }
+}
+
 pub fn sha256_hex(data: &[u8]) -> String {
-    let mut state = H0;
-    let mut chunks = data.chunks_exact(64);
-    for chunk in &mut chunks {
-        let block: &[u8; 64] = chunk.try_into().expect("chunk len is 64");
-        compress(&mut state, block);
+    let mut h = Sha256::new();
+    h.update(data);
+    h.finalize()
+}
+
+pub fn sha256_reader<R: std::io::Read>(mut reader: R) -> std::io::Result<String> {
+    let mut h = Sha256::new();
+    let mut buf = [0u8; 65_536];
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        h.update(&buf[..n]);
     }
-
-    let rem = chunks.remainder();
-    let mut tail = [0u8; 128];
-    tail[..rem.len()].copy_from_slice(rem);
-    tail[rem.len()] = 0x80;
-
-    let bit_len = (data.len() as u64).wrapping_mul(8);
-    let total_len = if rem.len() < 56 { 64 } else { 128 };
-    tail[total_len - 8..total_len].copy_from_slice(&bit_len.to_be_bytes());
-
-    let b0: &[u8; 64] = tail[..64].try_into().expect("slice len 64");
-    compress(&mut state, b0);
-    if total_len == 128 {
-        let b1: &[u8; 64] = tail[64..128].try_into().expect("slice len 64");
-        compress(&mut state, b1);
-    }
-
-    let mut out = String::with_capacity(64);
-    for word in state {
-        out.push_str(&format!("{word:08x}"));
-    }
-    out
+    Ok(h.finalize())
 }
 
 #[cfg(test)]
@@ -117,5 +174,19 @@ mod tests {
             sha256_hex(&[b'a'; 56]),
             "b35439a4ac6f0948b6d6f9e3c6af0f5f590ce20f1bde7090ef7970686ec6738a"
         );
+    }
+
+    #[test]
+    fn streaming_matches_oneshot_over_multiple_chunks() {
+        let data: Vec<u8> = (0..200_000usize).map(|i| (i % 251) as u8).collect();
+        let expected = sha256_hex(&data);
+        let got = sha256_reader(std::io::Cursor::new(&data)).unwrap();
+        assert_eq!(got, expected);
+
+        let mut inc = Sha256::new();
+        for piece in data.chunks(137) {
+            inc.update(piece);
+        }
+        assert_eq!(inc.finalize(), expected);
     }
 }

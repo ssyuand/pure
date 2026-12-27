@@ -1,0 +1,10 @@
+[package]
+name = "pure-cli"
+version = "0.1.0"
+edition = "2024"
+description = "Zero-dependency unified control-plane CLI for Pure v2"
+license = "MIT"
+
+[[bin]]
+name = "pure"
+path = "src/main.rs"
