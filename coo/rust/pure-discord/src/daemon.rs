@@ -1143,6 +1143,55 @@ pub fn should_auto_download(is_test_gateway: bool, env_val: Option<&str>) -> boo
     }
 }
 
+/// Returns true if the sanitized attachment filename has a supported audio extension.
+pub fn is_audio_attachment_name(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    [
+        ".ogg", ".opus", ".mp3", ".m4a", ".wav", ".webm", ".aac", ".flac",
+    ]
+    .iter()
+    .any(|ext| lower.ends_with(ext))
+}
+
+fn spawn_audio_sidecar_stt(audio_path: std::path::PathBuf) {
+    let Ok(home) = std::env::var("HOME") else {
+        return;
+    };
+    let py_bin = std::path::PathBuf::from(home).join(".local/share/whisper-venv/bin/python");
+    if !py_bin.is_file() {
+        return;
+    }
+    let _ = std::thread::Builder::new()
+        .name("pure-voice-stt".to_string())
+        .spawn(move || {
+            let txt_path = audio_path.with_file_name(format!(
+                "{}.txt",
+                audio_path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("audio")
+            ));
+            if txt_path.exists() {
+                return;
+            }
+            let script = "import sys; from faster_whisper import WhisperModel; m = WhisperModel('small', device='cpu', compute_type='int8'); segs, _ = m.transcribe(sys.argv[1], language='zh'); print(''.join(s.text for s in segs).strip())";
+            let Ok(out) = std::process::Command::new(&py_bin)
+                .args(["-c", script])
+                .arg(&audio_path)
+                .output()
+            else {
+                return;
+            };
+            if !out.status.success() {
+                return;
+            }
+            let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !text.is_empty() {
+                let _ = write_atomic_private(&txt_path, format!("{text}\n").as_bytes());
+            }
+        });
+}
+
 fn spawn_attachment_downloads(cfg: &Config, data: &JsonValue, msg_id: &str, is_test_gateway: bool) {
     let env_val = std::env::var("PURE_DISCORD_AUTO_DOWNLOAD").ok();
     if !should_auto_download(is_test_gateway, env_val.as_deref()) {
@@ -1199,6 +1248,10 @@ fn spawn_attachment_downloads(cfg: &Config, data: &JsonValue, msg_id: &str, is_t
                 }
                 if fs::rename(&tmp_path, &final_path).is_err() {
                     let _ = fs::remove_file(&tmp_path);
+                    continue;
+                }
+                if is_audio_attachment_name(&item.saved_name) {
+                    spawn_audio_sidecar_stt(final_path);
                 }
             }
         });
@@ -2854,6 +2907,15 @@ mod tests {
         assert!(!should_auto_download(true, None));
         assert!(!should_auto_download(false, Some("0")));
         assert!(should_auto_download(true, Some("1")));
+
+        // Audio extension helper for background whisper sidecar transcription.
+        assert!(is_audio_attachment_name("123_0_voice.ogg"));
+        assert!(is_audio_attachment_name("123_0_CLIP.OPUS"));
+        assert!(is_audio_attachment_name("a.mp3"));
+        assert!(is_audio_attachment_name("a.m4a"));
+        assert!(!is_audio_attachment_name("a.png"));
+        assert!(!is_audio_attachment_name("notes.txt"));
+        assert!(!is_audio_attachment_name(""));
     }
 
     #[test]
