@@ -543,47 +543,121 @@ pub fn process_message_create(
     Ok(MessageAction::Enqueued(record))
 }
 
-/// Chooses an immediate mood reaction token and deterministic rotating seed for
-/// an incoming authorized Discord message (zero LLM latency).
-pub fn pick_instant_reaction(content: &str, msg_id: &str) -> (&'static str, usize) {
-    let trimmed = content.trim();
-    let mood = if trimmed.contains('?')
-        || trimmed.contains('？')
-        || trimmed.contains("怎麼")
-        || trimmed.contains("為啥")
-        || trimmed.contains("為什麼")
-        || trimmed.contains("是不是")
-        || trimmed.contains("哪裡")
-        || trimmed.contains("哪有")
-        || trimmed.contains("嗎")
+fn contains_ascii_word(haystack_lower: &str, needle_lower: &str) -> bool {
+    let bytes = haystack_lower.as_bytes();
+    let n = needle_lower.as_bytes();
+    if n.is_empty() || n.len() > bytes.len() {
+        return false;
+    }
+    let mut start = 0usize;
+    while let Some(rel) = haystack_lower[start..].find(needle_lower) {
+        let pos = start + rel;
+        let before_ok = pos == 0 || !bytes[pos - 1].is_ascii_alphanumeric();
+        let after = pos + n.len();
+        let after_ok = after == bytes.len() || !bytes[after].is_ascii_alphanumeric();
+        if before_ok && after_ok {
+            return true;
+        }
+        start = pos + 1;
+    }
+    false
+}
+
+fn contains_any_substr(haystack: &str, needles: &[&str]) -> bool {
+    needles.iter().any(|k| haystack.contains(k))
+}
+
+fn contains_any_ascii_word(haystack_lower: &str, words: &[&str]) -> bool {
+    words.iter().any(|w| contains_ascii_word(haystack_lower, w))
+}
+
+fn reaction_seed(msg_id: &str, content: &str) -> usize {
+    if let Ok(n) = msg_id.trim().parse::<u64>() {
+        return (n ^ (n >> 22)) as usize;
+    }
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in msg_id.trim().bytes().chain(content.trim().bytes()) {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h as usize
+}
+
+/// Classifies an incoming authorized Discord record into a context-logical
+/// category and rotating Unicode emoji (zero LLM latency).
+pub fn pick_instant_reaction_for_record(record: &InboxRecord) -> (&'static str, &'static str) {
+    const IMAGE_EMOJIS: &[&str] = &["🖼️", "👀", "🔎"];
+    const VIDEO_EMOJIS: &[&str] = &["📺", "🎬", "👀"];
+    const LINK_FILE_EMOJIS: &[&str] = &["🔗", "📖", "👀"];
+    const LAUGH_EMOJIS: &[&str] = &["😂", "🤣", "😆", "😹"];
+    const THANKS_EMOJIS: &[&str] = &["🫶", "🤝", "❤️", "🙌"];
+    const BUG_EMOJIS: &[&str] = &["🛠️", "🔧", "🚨", "👀"];
+    const SHOCK_EMOJIS: &[&str] = &["🤯", "😳", "😱", "👀"];
+    const QUESTION_EMOJIS: &[&str] = &["🤔", "🧐", "🔍", "🧠", "💭"];
+    const PRAISE_EMOJIS: &[&str] = &["🏆", "💯", "😎", "🥳", "🙌"];
+    const ACTION_EMOJIS: &[&str] = &["⚡", "🚀", "🔥", "⚙️", "🫡"];
+    const GREETING_EMOJIS: &[&str] = &["👋", "🫡", "👀", "😎"];
+    const ACK_EMOJIS: &[&str] = &["👌", "👍", "🫡", "🤝"];
+
+    let trimmed = record.content.trim();
+    let lower = trimmed.to_ascii_lowercase();
+
+    let (category, pool): (&'static str, &'static [&'static str]) = if !record.images.is_empty() {
+        ("image", IMAGE_EMOJIS)
+    } else if contains_any_substr(&lower, &["youtube.com", "youtu.be", "bilibili.com", "tiktok.com"]) {
+        ("video", VIDEO_EMOJIS)
+    } else if !record.files.is_empty()
+        || !record.audio.is_empty()
+        || contains_any_substr(&lower, &["http://", "https://"])
     {
-        "mood:think"
-    } else if trimmed.contains("快")
-        || trimmed.contains("修")
-        || trimmed.contains("改")
-        || trimmed.contains("啟動")
-        || trimmed.contains("測試")
-        || trimmed.contains("部署")
-        || trimmed.contains("衝")
+        ("link_file", LINK_FILE_EMOJIS)
+    } else if contains_any_substr(trimmed, &["哈哈", "好笑", "搞笑", "笑死"])
+        || contains_any_ascii_word(&lower, &["lol", "lmao", "xd"])
     {
-        "mood:fire"
+        ("laugh", LAUGH_EMOJIS)
+    } else if contains_any_substr(trimmed, &["謝謝", "感謝", "辛苦"])
+        || contains_any_ascii_word(&lower, &["thanks", "thx"])
+    {
+        ("thanks", THANKS_EMOJIS)
+    } else if contains_any_substr(
+        trimmed,
+        &["壞", "掛了", "卡死", "卡住", "死機", "報錯", "出錯", "斷線", "沒反應", "不理", "太慢", "失憶"],
+    ) || contains_any_ascii_word(&lower, &["bug", "error", "fail", "crash", "lag"])
+    {
+        ("bug", BUG_EMOJIS)
+    } else if contains_any_substr(trimmed, &["真的假", "太扯", "誇張", "居然", "竟然", "蛤"])
+        || contains_any_ascii_word(&lower, &["wtf", "omg"])
+    {
+        ("shock", SHOCK_EMOJIS)
+    } else if contains_any_substr(
+        trimmed,
+        &["?", "？", "怎麼", "為啥", "為什麼", "是不是", "哪裡", "哪有", "是啥", "啥模型", "嗎", "多少", "查", "檢查"],
+    ) || contains_any_ascii_word(&lower, &["usage", "status"])
+    {
+        ("question", QUESTION_EMOJIS)
+    } else if contains_any_substr(
+        trimmed,
+        &["可以可以", "讚", "超棒", "好棒", "完美", "漂亮", "牛", "好強", "太強", "成功", "通過", "過了"],
+    ) || contains_any_ascii_word(&lower, &["nice", "awesome", "great", "gg"])
+        || lower.contains("good job")
+    {
+        ("praise", PRAISE_EMOJIS)
+    } else if contains_any_substr(
+        trimmed,
+        &["修", "改", "寫", "做", "建", "加", "刪", "清", "切", "換", "重啟", "啟動", "測試", "部署", "推", "衝", "上線", "改善", "優化", "幫我", "學", "整理"],
+    ) {
+        ("action", ACTION_EMOJIS)
+    } else if contains_any_substr(trimmed, &["早安", "午安", "晚安", "哈囉", "嗨", "在嗎", "人呢"])
+        || contains_any_ascii_word(&lower, &["hi", "hello", "hey"])
+    {
+        ("greeting", GREETING_EMOJIS)
     } else {
-        "mood:ack"
+        ("ack", ACK_EMOJIS)
     };
 
-    let seed = msg_id
-        .trim()
-        .bytes()
-        .rev()
-        .take(4)
-        .filter(|b| b.is_ascii_digit())
-        .fold(0usize, |acc, b| acc.wrapping_mul(10).wrapping_add((b - b'0') as usize));
-    let final_seed = if seed == 0 && !trimmed.is_empty() {
-        trimmed.len()
-    } else {
-        seed
-    };
-    (mood, final_seed)
+    let seed = reaction_seed(&record.id, trimmed);
+    let emoji = pool[seed % pool.len()];
+    (category, emoji)
 }
 
 /// Decides whether the daemon should send an immediate reaction for `MESSAGE_CREATE`.
@@ -610,15 +684,15 @@ fn spawn_instant_auto_react(
     if msg_id.is_empty() {
         return;
     }
-    let (mood, seed) = pick_instant_reaction(&record.content, &msg_id);
+    let (_category, emoji) = pick_instant_reaction_for_record(record);
     let cfg_clone = cfg.clone();
     let tok_clone = token.clone();
-    let emoji = mood.to_string();
+    let emoji_owned = emoji.to_string();
     let _ = std::thread::Builder::new()
         .name("pure-auto-react".to_string())
         .spawn(move || {
             let transport = CurlTransport::new();
-            let _ = send_reactions(&cfg_clone, &tok_clone, &transport, &msg_id, &[emoji], seed);
+            let _ = send_reactions(&cfg_clone, &tok_clone, &transport, &msg_id, &[emoji_owned], 0);
         });
 }
 
@@ -2073,19 +2147,49 @@ mod tests {
 
     #[test]
     fn instant_auto_react_mood_picker_and_gating() {
-        assert_eq!(pick_instant_reaction("怎麼這麼慢？", "1586753085429129438").0, "mood:think");
-        assert_eq!(pick_instant_reaction("你去修好吧", "1586753140542279713").0, "mood:fire");
-        assert_eq!(pick_instant_reaction("好", "1586753154404319252").0, "mood:ack");
+        let mk = |id: &str, content: &str, images: Vec<&str>, audio: Vec<&str>, files: Vec<&str>| {
+            InboxRecord {
+                id: id.to_string(),
+                ts: "2026-12-27T00:00:00Z".to_string(),
+                author: "syuan".to_string(),
+                content: content.to_string(),
+                images: images.into_iter().map(str::to_string).collect(),
+                audio: audio.into_iter().map(str::to_string).collect(),
+                files: files.into_iter().map(str::to_string).collect(),
+            }
+        };
 
-        // Rotating seeds vary across distinct message IDs.
-        let (_, s1) = pick_instant_reaction("好", "1586753154404319252");
-        let (_, s2) = pick_instant_reaction("好", "1586753154404319253");
-        assert_ne!(s1, s2);
+        // All 12 context-logical categories (positive checks).
+        assert_eq!(pick_instant_reaction_for_record(&mk("100", "看這張", vec!["a.png"], vec![], vec![])).0, "image");
+        assert_eq!(pick_instant_reaction_for_record(&mk("101", "https://www.youtube.com/watch?v=abc", vec![], vec![], vec![])).0, "video");
+        assert_eq!(pick_instant_reaction_for_record(&mk("102", "https://example.com/doc", vec![], vec![], vec![])).0, "link_file");
+        assert_eq!(pick_instant_reaction_for_record(&mk("103", "聽這段", vec![], vec!["v.ogg"], vec![])).0, "link_file");
+        assert_eq!(pick_instant_reaction_for_record(&mk("104", "附檔在這", vec![], vec![], vec!["a.txt"])).0, "link_file");
+        assert_eq!(pick_instant_reaction_for_record(&mk("105", "好好笑 LOL", vec![], vec![], vec![])).0, "laugh");
+        assert_eq!(pick_instant_reaction_for_record(&mk("106", "謝謝辛苦了", vec![], vec![], vec![])).0, "thanks");
+        assert_eq!(pick_instant_reaction_for_record(&mk("107", "怎麼這麼太慢又壞了", vec![], vec![], vec![])).0, "bug");
+        assert_eq!(pick_instant_reaction_for_record(&mk("108", "真的假的太扯", vec![], vec![], vec![])).0, "shock");
+        assert_eq!(pick_instant_reaction_for_record(&mk("109", "你現在用的啥模型", vec![], vec![], vec![])).0, "question");
+        assert_eq!(pick_instant_reaction_for_record(&mk("110", "可以可以很不錯", vec![], vec![], vec![])).0, "praise");
+        assert_eq!(pick_instant_reaction_for_record(&mk("111", "你去幫我修一下", vec![], vec![], vec![])).0, "action");
+        assert_eq!(pick_instant_reaction_for_record(&mk("112", "幫我整理一下筆記", vec![], vec![], vec![])).0, "action");
+        assert_eq!(pick_instant_reaction_for_record(&mk("113", "Hi 早安", vec![], vec![], vec![])).0, "greeting");
+        assert_eq!(pick_instant_reaction_for_record(&mk("114", "收到知道了", vec![], vec![], vec![])).0, "ack");
 
-        // Non-numeric or empty ID never panics.
-        let (m, s_empty) = pick_instant_reaction("hello", "abc");
-        assert_eq!(m, "mood:ack");
-        assert_eq!(s_empty, 5);
+        // Word-boundary negative checks (avoid false matches inside English words).
+        assert_eq!(pick_instant_reaction_for_record(&mk("200", "this is fine", vec![], vec![], vec![])).0, "ack");
+        assert_eq!(pick_instant_reaction_for_record(&mk("201", "egg", vec![], vec![], vec![])).0, "ack");
+        assert_eq!(pick_instant_reaction_for_record(&mk("202", "shift", vec![], vec![], vec![])).0, "ack");
+        assert_eq!(pick_instant_reaction_for_record(&mk("203", "GG", vec![], vec![], vec![])).0, "praise");
+
+        // Rotating emoji variety across distinct message IDs.
+        let (_, e1) = pick_instant_reaction_for_record(&mk("1586753154404319251", "收到", vec![], vec![], vec![]));
+        let (_, e2) = pick_instant_reaction_for_record(&mk("1586753154404319252", "收到", vec![], vec![], vec![]));
+        assert_ne!(e1, e2);
+
+        // Non-numeric / empty ID never panics.
+        let (cat_empty, _e_empty) = pick_instant_reaction_for_record(&mk("abc", "hello", vec![], vec![], vec![]));
+        assert_eq!(cat_empty, "greeting");
 
         // Gating: enabled by default in prod, disabled in test gateway unless overridden.
         assert!(should_auto_react(false, None));
