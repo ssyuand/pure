@@ -1,0 +1,9 @@
+[package]
+name = "pure-reflect"
+version = "0.1.0"
+edition = "2024"
+description = "Zero-dependency Rust async event-driven self-learning loop for pure"
+license = "MIT"
+
+[dependencies]
+pure-fsm = { path = "../pure-fsm" }

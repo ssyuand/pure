@@ -985,6 +985,7 @@ pub fn cmd_test(fast: bool, ci: bool) -> i32 {
         "chief-context-backup",
         "chief-watchdog",
         "chief-core",
+        "pure-reflect",
     ] {
         let p = home_dir().join(".local/bin").join(bin);
         if is_executable(&p) {
@@ -1003,10 +1004,6 @@ pub fn cmd_test(fast: bool, ci: bool) -> i32 {
     if let Some(p) = resolve_tool("agy-safe", true) {
         let ps = p.to_string_lossy().into_owned();
         exec_step(&mut results, "agy-safe --selftest".into(), "python3", &[&ps, "--selftest"], 60.0, None);
-    }
-    if let Some(p) = resolve_tool("pure-reflect.py", true) {
-        let ps = p.to_string_lossy().into_owned();
-        exec_step(&mut results, "pure-reflect.py --selftest".into(), "python3", &[&ps, "--selftest"], 60.0, None);
     }
     if fast {
         results.push(("chief-discord.py --selftest".into(), "SKIP", 0, "skipped (--fast)".into()));

@@ -6,4 +6,4 @@ StartLimitBurst=10
 [Service]
 Type=oneshot
 TimeoutStartSec=30s
-ExecStart=/usr/bin/python3 %h/pure/coo/debian/pure-reflect.py process
+ExecStart=%h/.local/bin/pure-reflect process
