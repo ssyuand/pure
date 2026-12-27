@@ -1991,12 +1991,23 @@ else:
     else:
         results.append(("Chief", "WARN", "chief-core.service", "unit present (no systemctl)"))
 
+    def _is_native_binary(p):
+        try:
+            with open(p, "rb") as _bf:
+                magic = _bf.read(4)
+            return magic in (b"\x7fELF", b"\xcf\xfa\xed\xfe", b"\xfe\xed\xfa\xcf", b"\xca\xfe\xba\xbe")
+        except OSError:
+            return False
+
     wd_bin = "/usr/local/sbin/chief-watchdog"
     wd_svc = "/etc/systemd/system/chief-watchdog.service"
     wd_tmr = "/etc/systemd/system/chief-watchdog.timer"
     if os.access(wd_bin, os.X_OK) and os.path.isfile(wd_svc) and os.path.isfile(wd_tmr):
-        rc_wd, out_wd = run_out(["bash", "-n", wd_bin])
-        results.append(("Chief", "PASS" if rc_wd == 0 else "FAIL", "chief-watchdog", "installed + 60s timer present" if rc_wd == 0 else out_wd[:42]))
+        if _is_native_binary(wd_bin):
+            results.append(("Chief", "PASS", "chief-watchdog", "installed (native) + 60s timer present"))
+        else:
+            rc_wd, out_wd = run_out(["bash", "-n", wd_bin])
+            results.append(("Chief", "PASS" if rc_wd == 0 else "FAIL", "chief-watchdog", "installed + 60s timer present" if rc_wd == 0 else out_wd[:42]))
     else:
         results.append(("Chief", "FAIL", "chief-watchdog", "missing /usr/local/sbin/chief-watchdog or timer"))
 
@@ -2009,17 +2020,28 @@ results.append((
 ))
 
 # 8. Zero-noise daily model radar (agy-model-watch + user timer)
-mw_bin = os.path.join(home, ".config/debian/agy-model-watch")
+def _is_native_bin(p):
+    try:
+        with open(p, "rb") as _bf:
+            return _bf.read(4) in (b"\x7fELF", b"\xcf\xfa\xed\xfe", b"\xfe\xed\xfa\xcf", b"\xca\xfe\xba\xbe")
+    except OSError:
+        return False
+
+mw_local = os.path.join(home, ".local/bin/agy-model-watch")
+mw_bin = mw_local if os.access(mw_local, os.X_OK) else os.path.join(home, ".config/debian/agy-model-watch")
 mw_svc = os.path.join(home, ".config/systemd/user/agy-model-watch.service")
 mw_tmr = os.path.join(home, ".config/systemd/user/agy-model-watch.timer")
 if os.access(mw_bin, os.X_OK):
-    try:
-        import ast
-        with open(mw_bin, "r", encoding="utf-8") as f:
-            ast.parse(f.read(), filename=mw_bin)
-        results.append(("Models", "PASS", "agy-model-watch", "executable + syntax ok"))
-    except Exception as exc:
-        results.append(("Models", "FAIL", "agy-model-watch", f"syntax error: {str(exc)[:36]}"))
+    if _is_native_bin(mw_bin):
+        results.append(("Models", "PASS", "agy-model-watch", "executable (native)"))
+    else:
+        try:
+            import ast
+            with open(mw_bin, "r", encoding="utf-8") as f:
+                ast.parse(f.read(), filename=mw_bin)
+            results.append(("Models", "PASS", "agy-model-watch", "executable + syntax ok"))
+        except Exception as exc:
+            results.append(("Models", "FAIL", "agy-model-watch", f"syntax error: {str(exc)[:36]}"))
 else:
     results.append(("Models", "FAIL", "agy-model-watch", "missing or not executable"))
 
@@ -2040,13 +2062,16 @@ else:
 # 9. Unified Pure control-plane CLI & context backup
 pure_bin = os.path.join(home, ".local/bin/pure")
 if os.access(pure_bin, os.X_OK):
-    try:
-        import ast
-        with open(pure_bin, "r", encoding="utf-8") as f:
-            ast.parse(f.read(), filename=pure_bin)
-        results.append(("Pure", "PASS", "pure CLI", "executable + syntax ok"))
-    except Exception as exc:
-        results.append(("Pure", "FAIL", "pure CLI", f"syntax error: {str(exc)[:36]}"))
+    if _is_native_bin(pure_bin):
+        results.append(("Pure", "PASS", "pure CLI", "executable (native)"))
+    else:
+        try:
+            import ast
+            with open(pure_bin, "r", encoding="utf-8") as f:
+                ast.parse(f.read(), filename=pure_bin)
+            results.append(("Pure", "PASS", "pure CLI", "executable + syntax ok"))
+        except Exception as exc:
+            results.append(("Pure", "FAIL", "pure CLI", f"syntax error: {str(exc)[:36]}"))
 else:
     results.append(("Pure", "FAIL", "pure CLI", "missing or not executable"))
 
@@ -2055,15 +2080,16 @@ cbak_svc = os.path.join(home, ".config/systemd/user/chief-context-backup.service
 cbak_tmr = os.path.join(home, ".config/systemd/user/chief-context-backup.timer")
 if os.access(cbak_bin, os.X_OK) and (is_macos or (os.path.isfile(cbak_svc) and os.path.isfile(cbak_tmr))):
     try:
-        import ast
-        with open(cbak_bin, "r", encoding="utf-8") as f:
-            ast.parse(f.read(), filename=cbak_bin)
+        if not _is_native_bin(cbak_bin):
+            import ast
+            with open(cbak_bin, "r", encoding="utf-8") as f:
+                ast.parse(f.read(), filename=cbak_bin)
         if is_macos:
-            results.append(("Backup", "PASS", "chief-context-backup", "executable + syntax ok (no systemd)"))
+            results.append(("Backup", "PASS", "chief-context-backup", "executable (native, no systemd)" if _is_native_bin(cbak_bin) else "executable + syntax ok (no systemd)"))
         elif shutil.which("systemctl"):
             rc_cbt, out_cbt = run_out(["systemctl", "--user", "is-enabled", "chief-context-backup.timer"])
             if rc_cbt == 0 and out_cbt.strip() == "enabled":
-                results.append(("Backup", "PASS", "chief-context-backup", "executable + timer enabled"))
+                results.append(("Backup", "PASS", "chief-context-backup", "executable (native) + timer enabled" if _is_native_bin(cbak_bin) else "executable + timer enabled"))
             else:
                 results.append(("Backup", "FAIL", "chief-context-backup", f"timer={out_cbt.strip() or f'rc={rc_cbt}'}"))
         else:
@@ -2073,20 +2099,22 @@ if os.access(cbak_bin, os.X_OK) and (is_macos or (os.path.isfile(cbak_svc) and o
 else:
     results.append(("Backup", "FAIL", "chief-context-backup", "missing binary or unit file(s)"))
 
-cac_bin = os.path.join(home, ".config/debian/chief-auto-compact")
+cac_local = os.path.join(home, ".local/bin/chief-auto-compact")
+cac_bin = cac_local if os.access(cac_local, os.X_OK) else os.path.join(home, ".config/debian/chief-auto-compact")
 cac_svc = os.path.join(home, ".config/systemd/user/chief-auto-compact.service")
 cac_tmr = os.path.join(home, ".config/systemd/user/chief-auto-compact.timer")
 if os.access(cac_bin, os.X_OK) and (is_macos or (os.path.isfile(cac_svc) and os.path.isfile(cac_tmr))):
     try:
-        import ast
-        with open(cac_bin, "r", encoding="utf-8") as f:
-            ast.parse(f.read(), filename=cac_bin)
+        if not _is_native_bin(cac_bin):
+            import ast
+            with open(cac_bin, "r", encoding="utf-8") as f:
+                ast.parse(f.read(), filename=cac_bin)
         if is_macos:
-            results.append(("Backup", "PASS", "chief-auto-compact", "executable + syntax ok (no systemd)"))
+            results.append(("Backup", "PASS", "chief-auto-compact", "executable (native, no systemd)" if _is_native_bin(cac_bin) else "executable + syntax ok (no systemd)"))
         elif shutil.which("systemctl"):
             rc_cact, out_cact = run_out(["systemctl", "--user", "is-enabled", "chief-auto-compact.timer"])
             if rc_cact == 0 and out_cact.strip() == "enabled":
-                results.append(("Backup", "PASS", "chief-auto-compact", "executable + timer enabled"))
+                results.append(("Backup", "PASS", "chief-auto-compact", "executable (native) + timer enabled" if _is_native_bin(cac_bin) else "executable + timer enabled"))
             else:
                 results.append(("Backup", "FAIL", "chief-auto-compact", f"timer={out_cact.strip() or f'rc={rc_cact}'}"))
         else:
