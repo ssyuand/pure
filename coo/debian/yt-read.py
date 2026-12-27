@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Read YouTube videos/Shorts cleanly with explicit source attribution.
 
-Tries substantial subtitles first, optionally falls back to local audio STT via
-faster-whisper when subtitles are missing/stub, then evenly-spaced JPEG keyframes
-via ffmpeg, and otherwise metadata description only. Always emits JSON stating
-the exact source used.
+Tries substantial subtitles first, then Gemini native audio transcription when
+GEMINI_API_KEY is configured, optionally falls back to local audio STT via
+faster-whisper, then evenly-spaced JPEG keyframes via ffmpeg, and otherwise
+metadata description only. Always emits JSON stating the exact source used.
 """
 
 from __future__ import annotations
@@ -12,12 +12,18 @@ from __future__ import annotations
 import argparse
 import html
 import json
+import mimetypes
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
 from pathlib import Path
 from typing import Any
 
@@ -31,6 +37,33 @@ MIN_REAL_WORDS = 5
 MIN_NON_WS_CHARS = 40
 SUBPROCESS_TIMEOUT = 90
 STT_SUBPROCESS_TIMEOUT = 900
+GEMINI_MODEL = "gemini-2.5-flash"
+GEMINI_API_BASE = "https://generativelanguage.googleapis.com"
+GEMINI_UPLOAD_URL = f"{GEMINI_API_BASE}/upload/v1beta/files"
+GEMINI_KEY_ENV_FILE = Path.home() / ".config" / "pure" / "gemini-api.env"
+GEMINI_HTTP_TIMEOUT = 120
+GEMINI_UPLOAD_TIMEOUT = 180
+GEMINI_POLL_TIMEOUT = 120
+GEMINI_POLL_INTERVAL = 2.0
+GEMINI_DELETE_TIMEOUT = 30
+GEMINI_AUDIO_PROMPT = (
+    "Transcribe all spoken words in this audio accurately and completely. "
+    "Use Traditional Chinese (繁體中文) for Chinese speech and keep English speech/terms in English. "
+    "Return only the transcript text with natural paragraph breaks, no commentary or preamble."
+)
+_AUDIO_MIME_TYPES = {
+    ".webm": "audio/webm",
+    ".m4a": "audio/mp4",
+    ".mp4": "audio/mp4",
+    ".mp3": "audio/mpeg",
+    ".mpeg": "audio/mpeg",
+    ".wav": "audio/wav",
+    ".ogg": "audio/ogg",
+    ".oga": "audio/ogg",
+    ".opus": "audio/ogg",
+    ".flac": "audio/flac",
+    ".aac": "audio/aac",
+}
 
 _STT_RUNNER_CODE = """
 import json
@@ -61,6 +94,155 @@ _WORD_RE = re.compile(
 )
 _WS_RE = re.compile(r"\s+")
 _SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9_-]+")
+_KEY_LINE_RE = re.compile(r"^(?:export\s+)?GEMINI_API_KEY\s*=\s*(.*)$")
+_QUERY_KEY_RE = re.compile(r"([?&]key=)[^&\s\"']+")
+# Split prefix literals so this source never self-matches secret scanners.
+_GOOGLE_KEY_RE = re.compile(r"(?:AI" + r"za[0-9A-Za-z_-]{20,}|AQ\.[0-9A-Za-z_-]{20,})")
+_TRANSCRIPT_SOURCES = ("subtitles", "gemini_audio", "audio_stt")
+
+
+def _redact_secret(text: str, secret: str = "") -> str:
+    """Scrub API keys and query-string key parameters from diagnostic text."""
+    out = text
+    if secret:
+        out = out.replace(secret, "[REDACTED]")
+        quoted = urllib.parse.quote(secret, safe="")
+        if quoted and quoted != secret:
+            out = out.replace(quoted, "[REDACTED]")
+    out = _QUERY_KEY_RE.sub(r"\1[REDACTED]", out)
+    out = _GOOGLE_KEY_RE.sub("[REDACTED]", out)
+    return out
+
+
+def _parse_key_env_text(content: str) -> str | None:
+    """Extract GEMINI_API_KEY value from dotenv-style text."""
+    for raw_line in content.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        match = _KEY_LINE_RE.match(line)
+        if not match:
+            continue
+        val = match.group(1).strip()
+        if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+            val = val[1:-1].strip()
+        elif " #" in val:
+            val = val.split(" #", 1)[0].strip()
+        if val:
+            return val
+    return None
+
+
+def load_gemini_api_key(
+    key_file: Path | None = None,
+    warnings: list[str] | None = None,
+) -> str | None:
+    """Load GEMINI_API_KEY from environment or ~/.config/pure/gemini-api.env safely."""
+    env_val = os.environ.get("GEMINI_API_KEY", "").strip()
+    if env_val:
+        return env_val
+
+    target = key_file if key_file is not None else GEMINI_KEY_ENV_FILE
+    try:
+        st = os.lstat(target)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        if warnings is not None:
+            warnings.append(f"gemini key file stat failed: {exc}")
+        return None
+
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        if warnings is not None:
+            warnings.append("gemini key file skipped: not a regular file")
+        return None
+    if st.st_uid != os.getuid():
+        if warnings is not None:
+            warnings.append("gemini key file skipped: owner does not match current user")
+        return None
+    if (st.st_mode & 0o077) != 0:
+        if warnings is not None:
+            warnings.append(
+                f"gemini key file skipped: permissions broader than 0600 ({oct(st.st_mode)[-4:]})"
+            )
+        return None
+
+    try:
+        raw = target.read_text(encoding="utf-8", errors="replace")
+    except OSError as exc:
+        if warnings is not None:
+            warnings.append(f"gemini key file read failed: {exc}")
+        return None
+    return _parse_key_env_text(raw)
+
+
+def _guess_audio_mime(audio_path: Path) -> str:
+    ext = audio_path.suffix.lower()
+    if ext in _AUDIO_MIME_TYPES:
+        return _AUDIO_MIME_TYPES[ext]
+    guessed, _enc = mimetypes.guess_type(audio_path.name)
+    if guessed and guessed.startswith("audio/"):
+        return guessed
+    return "application/octet-stream"
+
+
+def _http_request(
+    method: str,
+    url: str,
+    headers: dict[str, str] | None = None,
+    data: bytes | None = None,
+    timeout: int = GEMINI_HTTP_TIMEOUT,
+) -> tuple[int, dict[str, str], bytes]:
+    req = urllib.request.Request(url, data=data, headers=headers or {}, method=method)
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        status = int(getattr(resp, "status", 200))
+        resp_headers = {k.lower(): v for k, v in resp.headers.items()}
+        body = resp.read()
+        return status, resp_headers, body
+
+
+def _summarize_http_error(exc: urllib.error.HTTPError, secret: str) -> str:
+    detail = ""
+    try:
+        raw = exc.read(1024).decode("utf-8", errors="replace").strip()
+        if raw:
+            try:
+                parsed = json.loads(raw)
+                if isinstance(parsed, dict) and isinstance(parsed.get("error"), dict):
+                    detail = str(parsed["error"].get("message") or "").strip()
+            except json.JSONDecodeError:
+                detail = raw.splitlines()[0].strip()
+    except Exception:
+        detail = ""
+    reason = str(getattr(exc, "reason", "") or "").strip()
+    msg = detail or reason or "request rejected"
+    if exc.code == 429:
+        prefix = "HTTP 429 quota/rate limit"
+    else:
+        prefix = f"HTTP {exc.code}"
+    return _redact_secret(f"{prefix}: {msg[:200]}", secret)
+
+
+def _extract_gemini_text(payload: dict[str, Any]) -> tuple[str, str | None]:
+    candidates = payload.get("candidates")
+    if not isinstance(candidates, list) or not candidates:
+        pf = payload.get("promptFeedback")
+        if isinstance(pf, dict) and pf.get("blockReason"):
+            return "", f"blocked ({pf.get('blockReason')})"
+        return "", "no candidates returned"
+    first = candidates[0] if isinstance(candidates[0], dict) else {}
+    content = first.get("content") if isinstance(first.get("content"), dict) else {}
+    parts = content.get("parts")
+    if not isinstance(parts, list):
+        return "", "response contained no parts"
+    chunks: list[str] = []
+    for part in parts:
+        if not isinstance(part, dict) or part.get("thought"):
+            continue
+        text = part.get("text")
+        if isinstance(text, str) and text.strip():
+            chunks.append(text.strip())
+    return "\n".join(chunks).strip(), None
 
 
 def _is_substantial_transcript(text: str) -> bool:
@@ -183,10 +365,10 @@ def resolve_source(
     description: str,
     transcript_source: str = "subtitles",
 ) -> tuple[str, list[str]]:
-    """Apply strict source priority: subtitles > audio_stt > frames > description_only."""
+    """Apply strict source priority: subtitles > gemini_audio > audio_stt > frames > description_only."""
     sources_used = ["metadata"]
     if transcript:
-        if transcript_source not in ("subtitles", "audio_stt"):
+        if transcript_source not in _TRANSCRIPT_SOURCES:
             raise ValueError(f"unsupported transcript_source: {transcript_source!r}")
         source = transcript_source
         sources_used.append(transcript_source)
@@ -440,6 +622,213 @@ def extract_frames(
             shutil.rmtree(target_dir, ignore_errors=True)
 
 
+def _download_audio(url: str, dl_path: Path, warnings: list[str]) -> Path | None:
+    """Download compact audio track via yt-dlp into dl_path."""
+    out_tmpl = str(dl_path / "audio.%(ext)s")
+    dl_cmd = [
+        "yt-dlp",
+        "--no-playlist",
+        "-f",
+        "worstaudio/worst",
+        "--max-filesize",
+        MAX_FILESIZE,
+        "-o",
+        out_tmpl,
+        url,
+    ]
+    try:
+        dl_proc = _run(dl_cmd, timeout=180)
+    except FileNotFoundError:
+        warnings.append("yt-dlp not found in PATH")
+        return None
+    except subprocess.TimeoutExpired:
+        warnings.append("audio download timed out after 180s")
+        return None
+
+    audio_files = [
+        p
+        for p in sorted(dl_path.iterdir())
+        if p.is_file() and not p.name.endswith((".part", ".ytdl", ".vtt", ".json"))
+    ]
+    if dl_proc.returncode != 0:
+        detail = _summarize_stderr(dl_proc.stderr) or f"exit {dl_proc.returncode}"
+        warnings.append(f"audio download failed: {detail}")
+        if not audio_files:
+            return None
+
+    if not audio_files:
+        warnings.append(f"audio download produced no file (possibly exceeded {MAX_FILESIZE})")
+        return None
+
+    return audio_files[0]
+
+
+def transcribe_audio_gemini(
+    url: str,
+    warnings: list[str],
+    api_key: str | None = None,
+    model: str = GEMINI_MODEL,
+) -> str | None:
+    """Download compact audio, transcribe via Gemini Files API + generateContent, and delete remote/local files."""
+    key = (api_key or "").strip() if api_key is not None else (load_gemini_api_key(warnings=warnings) or "")
+    if not key:
+        return None
+
+    with tempfile.TemporaryDirectory(prefix="yt-read-gemini-") as dl_dir:
+        audio_path = _download_audio(url, Path(dl_dir), warnings)
+        if audio_path is None:
+            return None
+
+        try:
+            audio_bytes = audio_path.read_bytes()
+        except OSError as exc:
+            warnings.append(_redact_secret(f"gemini audio read failed: {exc}", key))
+            return None
+
+        if not audio_bytes:
+            warnings.append("gemini audio skipped: downloaded file was empty")
+            return None
+
+        mime_type = _guess_audio_mime(audio_path)
+        display_name = _SAFE_NAME_RE.sub("_", audio_path.stem).strip("_") or "yt_audio"
+        auth_headers = {"x-goog-api-key": key}
+        uploaded_name = ""
+
+        try:
+            # 1. Start resumable upload.
+            init_headers = {
+                **auth_headers,
+                "X-Goog-Upload-Protocol": "resumable",
+                "X-Goog-Upload-Command": "start",
+                "X-Goog-Upload-Header-Content-Length": str(len(audio_bytes)),
+                "X-Goog-Upload-Header-Content-Type": mime_type,
+                "Content-Type": "application/json",
+            }
+            init_body = json.dumps({"file": {"display_name": display_name}}).encode("utf-8")
+            _st, resp_headers, _body = _http_request(
+                "POST",
+                GEMINI_UPLOAD_URL,
+                headers=init_headers,
+                data=init_body,
+                timeout=GEMINI_HTTP_TIMEOUT,
+            )
+            upload_url = resp_headers.get("x-goog-upload-url", "").strip()
+            if not upload_url.startswith("https://"):
+                warnings.append("gemini upload failed: missing or non-HTTPS upload URL")
+                return None
+
+            # 2. Upload audio bytes and finalize.
+            upload_headers = {
+                **auth_headers,
+                "Content-Length": str(len(audio_bytes)),
+                "X-Goog-Upload-Offset": "0",
+                "X-Goog-Upload-Command": "upload, finalize",
+            }
+            _st, _uh, upload_body = _http_request(
+                "POST",
+                upload_url,
+                headers=upload_headers,
+                data=audio_bytes,
+                timeout=GEMINI_UPLOAD_TIMEOUT,
+            )
+            upload_json = json.loads(upload_body.decode("utf-8", errors="replace"))
+            file_info = upload_json.get("file") if isinstance(upload_json, dict) else None
+            if not isinstance(file_info, dict):
+                warnings.append("gemini upload failed: malformed file metadata response")
+                return None
+
+            uploaded_name = str(file_info.get("name") or "").strip()
+            file_uri = str(file_info.get("uri") or "").strip()
+            file_mime = str(file_info.get("mimeType") or mime_type).strip() or mime_type
+            state = str(file_info.get("state") or "ACTIVE").strip().upper()
+            if not uploaded_name or not file_uri:
+                warnings.append("gemini upload failed: missing file name or uri")
+                return None
+
+            # 3. Poll until ACTIVE if Gemini is still processing.
+            deadline = time.monotonic() + GEMINI_POLL_TIMEOUT
+            status_url = f"{GEMINI_API_BASE}/v1beta/{uploaded_name.lstrip('/')}"
+            while state == "PROCESSING":
+                if time.monotonic() >= deadline:
+                    warnings.append(f"gemini file processing timed out after {GEMINI_POLL_TIMEOUT}s")
+                    return None
+                time.sleep(GEMINI_POLL_INTERVAL)
+                _st, _sh, status_body = _http_request(
+                    "GET",
+                    status_url,
+                    headers=auth_headers,
+                    timeout=GEMINI_HTTP_TIMEOUT,
+                )
+                status_json = json.loads(status_body.decode("utf-8", errors="replace"))
+                if isinstance(status_json, dict):
+                    state = str(status_json.get("state") or state).strip().upper()
+                    file_uri = str(status_json.get("uri") or file_uri).strip()
+
+            if state != "ACTIVE":
+                warnings.append(f"gemini file processing failed (state={state})")
+                return None
+
+            # 4. Transcribe via generateContent.
+            gen_url = f"{GEMINI_API_BASE}/v1beta/models/{model}:generateContent"
+            gen_payload = {
+                "contents": [
+                    {
+                        "parts": [
+                            {"text": GEMINI_AUDIO_PROMPT},
+                            {"file_data": {"mime_type": file_mime, "file_uri": file_uri}},
+                        ]
+                    }
+                ],
+                "generationConfig": {"temperature": 0.0},
+            }
+            _st, _gh, gen_body = _http_request(
+                "POST",
+                gen_url,
+                headers={**auth_headers, "Content-Type": "application/json"},
+                data=json.dumps(gen_payload).encode("utf-8"),
+                timeout=GEMINI_HTTP_TIMEOUT,
+            )
+            gen_json = json.loads(gen_body.decode("utf-8", errors="replace"))
+            if not isinstance(gen_json, dict):
+                warnings.append("gemini generateContent returned non-object JSON")
+                return None
+
+            raw_text, extract_err = _extract_gemini_text(gen_json)
+            if extract_err is not None:
+                warnings.append(_redact_secret(f"gemini audio failed: {extract_err}", key))
+                return None
+            if not raw_text or not _is_substantial_transcript(raw_text):
+                warnings.append("gemini audio rejected as empty/stub")
+                return None
+
+            return _cap_text(raw_text, MAX_TRANSCRIPT_CHARS, "transcript", warnings)
+        except urllib.error.HTTPError as exc:
+            warnings.append(f"gemini audio failed: {_summarize_http_error(exc, key)}")
+            return None
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            warnings.append(_redact_secret(f"gemini audio request failed: {exc}", key))
+            return None
+        except (json.JSONDecodeError, ValueError) as exc:
+            warnings.append(_redact_secret(f"gemini audio parse failed: {exc}", key))
+            return None
+        finally:
+            if uploaded_name:
+                delete_url = f"{GEMINI_API_BASE}/v1beta/{uploaded_name.lstrip('/')}"
+                try:
+                    _http_request(
+                        "DELETE",
+                        delete_url,
+                        headers=auth_headers,
+                        timeout=GEMINI_DELETE_TIMEOUT,
+                    )
+                except urllib.error.HTTPError as exc:
+                    warnings.append(
+                        f"gemini file delete failed: {_summarize_http_error(exc, key)}"
+                    )
+                except Exception as exc:
+                    warnings.append(_redact_secret(f"gemini file delete failed: {exc}", key))
+
+
 def transcribe_audio_stt(
     url: str,
     warnings: list[str],
@@ -454,43 +843,9 @@ def transcribe_audio_stt(
 
     with tempfile.TemporaryDirectory(prefix="yt-read-audio-") as dl_dir:
         dl_path = Path(dl_dir)
-        out_tmpl = str(dl_path / "audio.%(ext)s")
-        dl_cmd = [
-            "yt-dlp",
-            "--no-playlist",
-            "-f",
-            "worstaudio/worst",
-            "--max-filesize",
-            MAX_FILESIZE,
-            "-o",
-            out_tmpl,
-            url,
-        ]
-        try:
-            dl_proc = _run(dl_cmd, timeout=180)
-        except FileNotFoundError:
-            warnings.append("yt-dlp not found in PATH")
+        audio_path = _download_audio(url, dl_path, warnings)
+        if audio_path is None:
             return None
-        except subprocess.TimeoutExpired:
-            warnings.append("audio download timed out after 180s")
-            return None
-
-        audio_files = [
-            p
-            for p in sorted(dl_path.iterdir())
-            if p.is_file() and not p.name.endswith((".part", ".ytdl", ".vtt", ".json"))
-        ]
-        if dl_proc.returncode != 0:
-            detail = _summarize_stderr(dl_proc.stderr) or f"exit {dl_proc.returncode}"
-            warnings.append(f"audio download failed: {detail}")
-            if not audio_files:
-                return None
-
-        if not audio_files:
-            warnings.append(f"audio download produced no file (possibly exceeded {MAX_FILESIZE})")
-            return None
-
-        audio_path = audio_files[0]
         result_path = dl_path / "stt_result.json"
         stt_cmd = [
             str(py_bin),
@@ -539,6 +894,7 @@ def build_result(
     no_frames: bool = False,
     no_stt: bool = False,
     stt_model: str = DEFAULT_STT_MODEL,
+    no_gemini_audio: bool = False,
 ) -> tuple[dict[str, Any], int]:
     warnings: list[str] = []
     meta, meta_err = fetch_metadata(url)
@@ -573,6 +929,14 @@ def build_result(
 
     transcript = fetch_subtitles(url, warnings)
     transcript_source = "subtitles" if transcript is not None else None
+
+    if transcript is None and not no_gemini_audio:
+        gemini_key = load_gemini_api_key(warnings=warnings)
+        if gemini_key:
+            gemini_text = transcribe_audio_gemini(url, warnings, api_key=gemini_key)
+            if gemini_text is not None:
+                transcript = gemini_text
+                transcript_source = "gemini_audio"
 
     if transcript is None and not no_stt:
         stt_text = transcribe_audio_stt(url, warnings, model=stt_model)
@@ -693,9 +1057,16 @@ Language: zh-Hant
         assert selected is not None and chosen == zh_file, "should skip stub and pick valid VTT"
         assert any("stub" in w for w in sel_warnings), "should warn about rejected stub VTT"
 
-    # 3. Fallback ordering logic: subtitles > audio_stt > frames > description_only.
+    # 3. Fallback ordering logic: subtitles > gemini_audio > audio_stt > frames > description_only.
     s1, u1 = resolve_source("real transcript text", ["/tmp/f1.jpg"], "desc")
-    assert s1 == "subtitles" and "frames" not in u1 and "audio_stt" not in u1
+    assert s1 == "subtitles" and "frames" not in u1 and "audio_stt" not in u1 and "gemini_audio" not in u1
+    s1g, u1g = resolve_source(
+        "gemini transcribed text",
+        ["/tmp/f1.jpg"],
+        "desc",
+        transcript_source="gemini_audio",
+    )
+    assert s1g == "gemini_audio" and u1g == ["metadata", "gemini_audio", "description"]
     s1b, u1b = resolve_source(
         "transcribed audio text",
         ["/tmp/f1.jpg"],
@@ -716,9 +1087,11 @@ Language: zh-Hant
     except ValueError:
         pass
 
-    # 3a. build_result orchestration across subtitles, audio_stt, --no-stt, and frames.
+    # 3a. build_result orchestration across subtitles, gemini_audio, audio_stt, flags, and frames.
     orig_meta = globals()["fetch_metadata"]
     orig_subs = globals()["fetch_subtitles"]
+    orig_load_key = globals()["load_gemini_api_key"]
+    orig_gemini = globals()["transcribe_audio_gemini"]
     orig_stt = globals()["transcribe_audio_stt"]
     orig_frames = globals()["extract_frames"]
     try:
@@ -732,32 +1105,61 @@ Language: zh-Hant
             "upload_date": "20260101",
             "description": "Video description",
         }
+        fake_secret = "unit-test-secret-not-real-98765"
         globals()["fetch_metadata"] = lambda _u: (fake_meta, None)
         globals()["fetch_subtitles"] = lambda _u, _w: (calls.append("subs") or None)
+        globals()["load_gemini_api_key"] = lambda warnings=None: fake_secret
+        globals()["transcribe_audio_gemini"] = lambda _u, _w, api_key=None: (
+            calls.append("gemini") or "這是一段由 Gemini 轉錄的繁體中文測試逐字稿內容。"
+        )
         globals()["transcribe_audio_stt"] = lambda _u, _w, model=DEFAULT_STT_MODEL: (
             calls.append(f"stt:{model}") or "This is a valid transcribed sentence from audio."
         )
         globals()["extract_frames"] = lambda **_kw: (calls.append("frames") or ["/tmp/f.jpg"])
 
+        # Priority: gemini_audio wins when subs are missing and key exists.
+        res_gem, rc_gem = build_result("https://example.com/v")
+        assert rc_gem == 0 and res_gem["source"] == "gemini_audio"
+        assert res_gem["sources_used"] == ["metadata", "gemini_audio", "description"]
+        assert "Gemini" in (res_gem["transcript"] or "")
+        assert fake_secret not in json.dumps(res_gem)
+        assert calls == ["subs", "gemini"], f"unexpected calls with gemini key: {calls}"
+
+        # --no-gemini-audio skips Gemini and falls back to audio_stt.
+        calls.clear()
+        res_nogem, rc_nogem = build_result("https://example.com/v", no_gemini_audio=True)
+        assert rc_nogem == 0 and res_nogem["source"] == "audio_stt"
+        assert calls == ["subs", f"stt:{DEFAULT_STT_MODEL}"], f"unexpected calls with no_gemini_audio: {calls}"
+
+        # Missing key skips Gemini cleanly and falls back to audio_stt.
+        calls.clear()
+        globals()["load_gemini_api_key"] = lambda warnings=None: None
         res_stt, rc_stt = build_result("https://example.com/v")
         assert rc_stt == 0 and res_stt["source"] == "audio_stt"
         assert res_stt["sources_used"] == ["metadata", "audio_stt", "description"]
         assert res_stt["transcript"] == "This is a valid transcribed sentence from audio."
-        assert calls == ["subs", f"stt:{DEFAULT_STT_MODEL}"], f"unexpected calls: {calls}"
+        assert calls == ["subs", f"stt:{DEFAULT_STT_MODEL}"], f"unexpected calls without key: {calls}"
 
+        # --no-stt with missing key falls back to frames.
         calls.clear()
         res_nostt, rc_nostt = build_result("https://example.com/v", no_stt=True)
         assert rc_nostt == 0 and res_nostt["source"] == "frames"
         assert calls == ["subs", "frames"], f"unexpected calls with no_stt: {calls}"
 
+        # Gemini failure falls through to audio_stt, then frames.
         calls.clear()
+        globals()["load_gemini_api_key"] = lambda warnings=None: fake_secret
+        globals()["transcribe_audio_gemini"] = lambda _u, _w, api_key=None: (
+            calls.append("gemini") or None
+        )
         globals()["transcribe_audio_stt"] = lambda _u, _w, model=DEFAULT_STT_MODEL: (
             calls.append(f"stt:{model}") or None
         )
         res_fall, rc_fall = build_result("https://example.com/v", stt_model="small")
         assert rc_fall == 0 and res_fall["source"] == "frames"
-        assert calls == ["subs", "stt:small", "frames"], f"unexpected fallback calls: {calls}"
+        assert calls == ["subs", "gemini", "stt:small", "frames"], f"unexpected fallback calls: {calls}"
 
+        # Subtitles win over everything.
         calls.clear()
         globals()["fetch_subtitles"] = lambda _u, _w: (
             calls.append("subs") or "Subtitle transcript line long enough for acceptance."
@@ -768,8 +1170,192 @@ Language: zh-Hant
     finally:
         globals()["fetch_metadata"] = orig_meta
         globals()["fetch_subtitles"] = orig_subs
+        globals()["load_gemini_api_key"] = orig_load_key
+        globals()["transcribe_audio_gemini"] = orig_gemini
         globals()["transcribe_audio_stt"] = orig_stt
         globals()["extract_frames"] = orig_frames
+
+    # 3a2. load_gemini_api_key parsing, env precedence, symlink/mode refusal, and redaction.
+    orig_env_key = os.environ.pop("GEMINI_API_KEY", None)
+    try:
+        with tempfile.TemporaryDirectory(prefix="yt-read-keytest-") as kdir:
+            env_path = Path(kdir) / "gemini-api.env"
+            # Missing file -> None silently.
+            w_miss: list[str] = []
+            assert load_gemini_api_key(key_file=env_path, warnings=w_miss) is None
+            assert w_miss == []
+
+            # Valid export quoted key with mode 0600.
+            synthetic_key = "AI" + "za" + ("T" * 35)
+            env_path.write_text(
+                f"# comment line\n\nexport GEMINI_API_KEY=\"{synthetic_key}\"\n",
+                encoding="utf-8",
+            )
+            os.chmod(env_path, 0o600)
+            w_ok_key: list[str] = []
+            assert load_gemini_api_key(key_file=env_path, warnings=w_ok_key) == synthetic_key
+            assert w_ok_key == []
+
+            # Plain unquoted key with inline comment.
+            env_path.write_text("GEMINI_API_KEY=plain-key-value # trailing\n", encoding="utf-8")
+            assert load_gemini_api_key(key_file=env_path, warnings=w_ok_key) == "plain-key-value"
+
+            # Mode broader than 0600 -> rejected.
+            os.chmod(env_path, 0o644)
+            w_perm: list[str] = []
+            assert load_gemini_api_key(key_file=env_path, warnings=w_perm) is None
+            assert any("0600" in w for w in w_perm)
+            assert all("plain-key-value" not in w for w in w_perm)
+
+            # Symlink -> rejected.
+            link_path = Path(kdir) / "link.env"
+            link_path.symlink_to(env_path)
+            w_sym: list[str] = []
+            assert load_gemini_api_key(key_file=link_path, warnings=w_sym) is None
+            assert any("regular file" in w for w in w_sym)
+
+            # Environment variable takes precedence over file.
+            os.environ["GEMINI_API_KEY"] = "env-override-key"
+            assert load_gemini_api_key(key_file=env_path, warnings=w_sym) == "env-override-key"
+
+            # Redaction strips raw key, URL-encoded key, AIza pattern, and query key param.
+            raw_msg = (
+                f"boom key={synthetic_key} enc={urllib.parse.quote('a/b+c', safe='')} "
+                f"url=https://x.test/f?key=secretparam&ok=1"
+            )
+            redacted = _redact_secret(raw_msg, "a/b+c")
+            assert synthetic_key not in redacted
+            assert "a/b+c" not in redacted
+            assert urllib.parse.quote("a/b+c", safe="") not in redacted
+            assert "secretparam" not in redacted
+            assert "[REDACTED]" in redacted
+    finally:
+        if orig_env_key is not None:
+            os.environ["GEMINI_API_KEY"] = orig_env_key
+        else:
+            os.environ.pop("GEMINI_API_KEY", None)
+
+    # 3a3. transcribe_audio_gemini lifecycle: upload -> poll -> generateContent -> DELETE in finally.
+    orig_run_g = globals()["_run"]
+    orig_http = globals()["_http_request"]
+    orig_sleep = time.sleep
+    gemini_dirs: list[Path] = []
+    http_trace: list[tuple[str, str]] = []
+    synthetic_gkey = "AI" + "za" + ("Q" * 35)
+    try:
+        time.sleep = lambda _s: None
+
+        def _fake_dl_audio(cmd: list[str], timeout: int = SUBPROCESS_TIMEOUT):
+            out_arg = cmd[cmd.index("-o") + 1]
+            audio_file = Path(out_arg.replace("%(ext)s", "m4a"))
+            audio_file.write_bytes(b"fake-m4a-audio-bytes")
+            gemini_dirs.append(audio_file.parent)
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        globals()["_run"] = _fake_dl_audio
+        poll_count = {"n": 0}
+
+        def _fake_http_ok(method: str, url: str, headers=None, data=None, timeout=120):
+            http_trace.append((method, url))
+            assert headers and headers.get("x-goog-api-key") == synthetic_gkey
+            assert synthetic_gkey not in url, "API key must never be placed in URL"
+            if method == "POST" and url == GEMINI_UPLOAD_URL:
+                return 200, {"x-goog-upload-url": "https://upload.example.test/session/1"}, b""
+            if method == "POST" and url == "https://upload.example.test/session/1":
+                payload = {
+                    "file": {
+                        "name": "files/test123",
+                        "uri": "https://generativelanguage.googleapis.com/v1beta/files/test123",
+                        "mimeType": "audio/mp4",
+                        "state": "PROCESSING",
+                    }
+                }
+                return 200, {}, json.dumps(payload).encode("utf-8")
+            if method == "GET" and url.endswith("/v1beta/files/test123"):
+                poll_count["n"] += 1
+                payload = {
+                    "name": "files/test123",
+                    "uri": "https://generativelanguage.googleapis.com/v1beta/files/test123",
+                    "state": "ACTIVE",
+                }
+                return 200, {}, json.dumps(payload).encode("utf-8")
+            if method == "POST" and url.endswith(f"/models/{GEMINI_MODEL}:generateContent"):
+                payload = {
+                    "candidates": [
+                        {
+                            "content": {
+                                "parts": [
+                                    {"text": "internal reasoning", "thought": True},
+                                    {
+                                        "text": (
+                                            "這是一段完整的 Gemini 音訊轉錄測試內容，"
+                                            "包含 English terms 以及足夠的中文字元。"
+                                        )
+                                    },
+                                ]
+                            }
+                        }
+                    ]
+                }
+                return 200, {}, json.dumps(payload).encode("utf-8")
+            if method == "DELETE" and url.endswith("/v1beta/files/test123"):
+                return 200, {}, b"{}"
+            raise AssertionError(f"unexpected HTTP call: {method} {url}")
+
+        globals()["_http_request"] = _fake_http_ok
+        w_gem: list[str] = []
+        gem_out = transcribe_audio_gemini("https://example.com/v", w_gem, api_key=synthetic_gkey)
+        assert gem_out is not None
+        assert "internal reasoning" not in gem_out
+        assert "English terms" in gem_out
+        assert poll_count["n"] == 1
+        assert [m for m, _u in http_trace] == ["POST", "POST", "GET", "POST", "DELETE"]
+        assert not gemini_dirs[-1].exists(), "gemini temp audio dir must be deleted"
+        assert synthetic_gkey not in " ".join(w_gem)
+
+        # Error path: HTTP 429 echoing key must still DELETE and must redact key.
+        http_trace.clear()
+
+        def _fake_http_429(method: str, url: str, headers=None, data=None, timeout=120):
+            http_trace.append((method, url))
+            if method == "POST" and url == GEMINI_UPLOAD_URL:
+                return 200, {"x-goog-upload-url": "https://upload.example.test/session/2"}, b""
+            if method == "POST" and url == "https://upload.example.test/session/2":
+                payload = {
+                    "file": {
+                        "name": "files/err429",
+                        "uri": "https://generativelanguage.googleapis.com/v1beta/files/err429",
+                        "mimeType": "audio/mp4",
+                        "state": "ACTIVE",
+                    }
+                }
+                return 200, {}, json.dumps(payload).encode("utf-8")
+            if method == "POST" and url.endswith(":generateContent"):
+                err_body = json.dumps(
+                    {"error": {"message": f"Quota exceeded for key {synthetic_gkey}"}}
+                ).encode("utf-8")
+                import io
+
+                raise urllib.error.HTTPError(
+                    url, 429, "Too Many Requests", {}, io.BytesIO(err_body)
+                )
+            if method == "DELETE" and url.endswith("/v1beta/files/err429"):
+                return 200, {}, b"{}"
+            raise AssertionError(f"unexpected HTTP call in 429 test: {method} {url}")
+
+        globals()["_http_request"] = _fake_http_429
+        w_429: list[str] = []
+        assert transcribe_audio_gemini("https://example.com/v", w_429, api_key=synthetic_gkey) is None
+        assert http_trace[-1] == ("DELETE", f"{GEMINI_API_BASE}/v1beta/files/err429")
+        joined_429 = " | ".join(w_429)
+        assert "429" in joined_429
+        assert synthetic_gkey not in joined_429, "API key leaked in HTTP 429 warning!"
+        assert "[REDACTED]" in joined_429
+        assert not gemini_dirs[-1].exists(), "gemini temp audio dir must be deleted on error"
+    finally:
+        globals()["_run"] = orig_run_g
+        globals()["_http_request"] = orig_http
+        time.sleep = orig_sleep
 
     # 3b. transcribe_audio_stt gracefully skips missing whisper-venv python.
     missing_warnings: list[str] = []
@@ -839,11 +1425,34 @@ Language: zh-Hant
     finally:
         globals()["_run"] = orig_run
 
-    # 3d. CLI args for --no-stt and --stt-model.
+    # 3d. CLI args for --no-gemini-audio, --no-stt, --stt-model, --no-frames, --max-frames.
     p_default = parse_args(["https://example.com/v"])
-    assert p_default.no_stt is False and p_default.stt_model == DEFAULT_STT_MODEL
-    p_flags = parse_args(["https://example.com/v", "--no-stt", "--stt-model", "small"])
-    assert p_flags.no_stt is True and p_flags.stt_model == "small"
+    assert (
+        p_default.no_gemini_audio is False
+        and p_default.no_stt is False
+        and p_default.stt_model == DEFAULT_STT_MODEL
+        and p_default.no_frames is False
+        and p_default.max_frames == DEFAULT_MAX_FRAMES
+    )
+    p_flags = parse_args(
+        [
+            "https://example.com/v",
+            "--no-gemini-audio",
+            "--no-stt",
+            "--stt-model",
+            "small",
+            "--no-frames",
+            "--max-frames",
+            "3",
+        ]
+    )
+    assert (
+        p_flags.no_gemini_audio is True
+        and p_flags.no_stt is True
+        and p_flags.stt_model == "small"
+        and p_flags.no_frames is True
+        and p_flags.max_frames == 3
+    )
 
     # 3e. Frame timestamp spacing.
     ts = compute_timestamps(12.0, 3)
@@ -857,7 +1466,10 @@ Language: zh-Hant
     # 4. Hygiene check: zero secrets / private IPs / internal names.
     _hygiene_self_check()
 
-    print("SELFTEST_OK checks=5 (vtt_parse, stub_reject, audio_stt_fallback, frame_helpers, hygiene)")
+    print(
+        "SELFTEST_OK checks=7 (vtt_parse, stub_reject, gemini_audio_priority, "
+        "gemini_key_redaction, audio_stt_fallback, frame_helpers, hygiene)"
+    )
     return 0
 
 
@@ -882,6 +1494,11 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         "--no-frames",
         action="store_true",
         help="Do not download video or extract frames when subtitles are missing",
+    )
+    parser.add_argument(
+        "--no-gemini-audio",
+        action="store_true",
+        help="Do not use Gemini native audio transcription fallback when subtitles are missing",
     )
     parser.add_argument(
         "--no-stt",
@@ -919,6 +1536,7 @@ def main(argv: list[str] | None = None) -> int:
         no_frames=args.no_frames,
         no_stt=args.no_stt,
         stt_model=args.stt_model.strip(),
+        no_gemini_audio=args.no_gemini_audio,
     )
     print(json.dumps(result, ensure_ascii=False, indent=2))
     return exit_code
