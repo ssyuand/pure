@@ -102,6 +102,57 @@ fn evaluate_reply_lint(bin: Option<&Path>, text: &str, strict: bool) -> (Option<
     (Some(format!("reply-lint: {detail}")), strict)
 }
 
+fn resolve_send_react_tokens(
+    reply_to: Option<&str>,
+    react_emojis: &[String],
+    no_settle: bool,
+    no_react: bool,
+) -> Vec<String> {
+    if !react_emojis.is_empty() {
+        return react_emojis.to_vec();
+    }
+    if reply_to.is_some() && !no_settle && !no_react {
+        return vec!["mood:ack".to_string()];
+    }
+    Vec::new()
+}
+
+fn append_json_react_outcome(
+    base_json: &str,
+    react_ok: Option<bool>,
+    react_emojis: &[String],
+    react_error: Option<&str>,
+) -> String {
+    let Some(ok) = react_ok else {
+        return base_json.to_string();
+    };
+    let Some(prefix) = base_json.strip_suffix('}') else {
+        return base_json.to_string();
+    };
+    let mut out = String::from(prefix);
+    out.push_str(if ok {
+        ",\"react_ok\":true"
+    } else {
+        ",\"react_ok\":false"
+    });
+    if ok && !react_emojis.is_empty() {
+        out.push_str(",\"react_emojis\":[");
+        for (idx, em) in react_emojis.iter().enumerate() {
+            if idx > 0 {
+                out.push(',');
+            }
+            pure_discord::json::push_json_str(&mut out, em);
+        }
+        out.push(']');
+    }
+    if let Some(err) = react_error {
+        out.push_str(",\"react_error\":");
+        pure_discord::json::push_json_str(&mut out, err);
+    }
+    out.push('}');
+    out
+}
+
 fn append_json_warning(base_json: &str, warning: Option<&str>) -> String {
     let Some(w) = warning else {
         return base_json.to_string();
@@ -124,7 +175,7 @@ fn print_usage() {
          pure-discord reconcile\n  \
          pure-discord verify\n  \
          pure-discord health [--json]\n  \
-         pure-discord send [--reply-to ID] [--react EMOJI]... [--no-settle] [--dry-run] (<TEXT...> | --stdin)\n  \
+         pure-discord send [--reply-to ID] [--react EMOJI]... [--no-react] [--no-settle] [--dry-run] (<TEXT...> | --stdin)\n  \
          pure-discord react <MSG_ID> <EMOJI> [EMOJI...]\n  \
          pure-discord emojis [list|sync]\n  \
          pure-discord typing-stop\n  \
@@ -153,6 +204,7 @@ enum Command {
     Send {
         reply_to: Option<String>,
         react_emojis: Vec<String>,
+        no_react: bool,
         use_stdin: bool,
         no_settle: bool,
         dry_run: bool,
@@ -292,6 +344,7 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
         "send" => {
             let mut reply_to: Option<String> = None;
             let mut react_emojis: Vec<String> = Vec::new();
+            let mut no_react = false;
             let mut use_stdin = false;
             let mut no_settle = false;
             let mut dry_run = false;
@@ -325,6 +378,9 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
                     resolve_reaction_token(val, 0).map_err(|e| e.to_string())?;
                     react_emojis.push(val.to_string());
                     i += 1;
+                } else if arg == "--no-react" {
+                    no_react = true;
+                    i += 1;
                 } else if arg == "--stdin" {
                     use_stdin = true;
                     i += 1;
@@ -339,12 +395,15 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
                     break;
                 } else if arg.starts_with('-') {
                     return Err(format!(
-                        "unknown send flag '{arg}' (expected [--reply-to ID] [--react EMOJI] [--no-settle] [--dry-run] [--stdin])"
+                        "unknown send flag '{arg}' (expected [--reply-to ID] [--react EMOJI] [--no-react] [--no-settle] [--dry-run] [--stdin])"
                     ));
                 } else {
                     positional.push(arg.to_string());
                     i += 1;
                 }
+            }
+            if !react_emojis.is_empty() && no_react {
+                return Err("--react and --no-react are mutually exclusive".to_string());
             }
             if use_stdin && !positional.is_empty() {
                 return Err("--stdin and positional TEXT are mutually exclusive".to_string());
@@ -355,6 +414,7 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
             Ok(Command::Send {
                 reply_to,
                 react_emojis,
+                no_react,
                 use_stdin,
                 no_settle,
                 dry_run,
@@ -625,11 +685,14 @@ fn main() -> ExitCode {
         Command::Send {
             reply_to,
             react_emojis,
+            no_react,
             use_stdin,
             no_settle,
             dry_run,
             text,
         } => {
+            let effective_react =
+                resolve_send_react_tokens(reply_to.as_deref(), &react_emojis, no_settle, no_react);
             let message_text = if use_stdin {
                 let mut buf = String::new();
                 if let Err(err) = io::stdin().read_to_string(&mut buf) {
@@ -680,9 +743,9 @@ fn main() -> ExitCode {
                         }
                     }
                 }
-                let react_field = if !react_emojis.is_empty() {
+                let react_field = if !effective_react.is_empty() {
                     let mut buf = String::from(",\"react\":[");
-                    for (idx, em) in react_emojis.iter().enumerate() {
+                    for (idx, em) in effective_react.iter().enumerate() {
                         if idx > 0 {
                             buf.push(',');
                         }
@@ -726,26 +789,44 @@ fn main() -> ExitCode {
                         let _ =
                             update_pending_seen_status(&cfg, &token, &transport, "done", now_ts);
                     }
-                    if !react_emojis.is_empty()
+                    let mut react_ok: Option<bool> = None;
+                    let mut resolved_react_emojis: Vec<String> = Vec::new();
+                    let mut react_error: Option<String> = None;
+                    if !effective_react.is_empty()
                         && let Some(ref target_mid) = reply_to
                     {
-                        if let Err(err) = send_reactions(
+                        match send_reactions(
                             &cfg,
                             &token,
                             &transport,
                             target_mid,
-                            &react_emojis,
+                            &effective_react,
                             mood_seed_from_clock(),
                         ) {
-                            eprintln!("warning: --react failed: {err}");
+                            Ok(rr) => {
+                                react_ok = Some(true);
+                                resolved_react_emojis = rr.emojis;
+                            }
+                            Err(err) => {
+                                let msg = err.to_string();
+                                eprintln!("warning: --react failed: {msg}");
+                                react_ok = Some(false);
+                                react_error = Some(msg);
+                            }
                         }
                         let _ = clear_pending_seen_for_message(
                             &cfg, &token, &transport, target_mid, now_ts,
                         );
                     }
+                    let with_react = append_json_react_outcome(
+                        &res.to_json(),
+                        react_ok,
+                        &resolved_react_emojis,
+                        react_error.as_deref(),
+                    );
                     println!(
                         "{}",
-                        append_json_warning(&res.to_json(), lint_warning.as_deref())
+                        append_json_warning(&with_react, lint_warning.as_deref())
                     );
                     ExitCode::SUCCESS
                 }
@@ -949,6 +1030,7 @@ mod tests {
             Command::Send {
                 reply_to: Some("12345".to_string()),
                 react_emojis: vec![],
+                no_react: false,
                 use_stdin: false,
                 no_settle: false,
                 dry_run: false,
@@ -969,6 +1051,7 @@ mod tests {
             Command::Send {
                 reply_to: Some("12345".to_string()),
                 react_emojis: s(&["⚡", "mood:win"]),
+                no_react: false,
                 use_stdin: false,
                 no_settle: false,
                 dry_run: false,
@@ -980,6 +1063,7 @@ mod tests {
             Command::Send {
                 reply_to: Some("999".to_string()),
                 react_emojis: vec![],
+                no_react: false,
                 use_stdin: true,
                 no_settle: false,
                 dry_run: true,
@@ -991,11 +1075,36 @@ mod tests {
             Command::Send {
                 reply_to: None,
                 react_emojis: vec![],
+                no_react: false,
                 use_stdin: false,
                 no_settle: true,
                 dry_run: false,
                 text: "alert".to_string(),
             }
+        );
+        assert_eq!(
+            parse_args(&s(&["send", "--reply-to", "12345", "--no-react", "plain"])).unwrap(),
+            Command::Send {
+                reply_to: Some("12345".to_string()),
+                react_emojis: vec![],
+                no_react: true,
+                use_stdin: false,
+                no_settle: false,
+                dry_run: false,
+                text: "plain".to_string(),
+            }
+        );
+        assert!(
+            parse_args(&s(&[
+                "send",
+                "--reply-to",
+                "12345",
+                "--react",
+                "👌",
+                "--no-react",
+                "bad"
+            ]))
+            .is_err()
         );
         assert_eq!(
             parse_args(&s(&["emojis"])).unwrap(),
@@ -1166,5 +1275,37 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn send_auto_react_policy_and_json_outcome() {
+        // Positive: interactive reply without --react auto-picks non-cyclic mood:ack.
+        assert_eq!(
+            resolve_send_react_tokens(Some("12345"), &[], false, false),
+            vec!["mood:ack".to_string()]
+        );
+        // Explicit --react wins.
+        assert_eq!(
+            resolve_send_react_tokens(Some("12345"), &["🫡".to_string()], false, false),
+            vec!["🫡".to_string()]
+        );
+        // Negative: --no-settle alerts, broadcasts, and explicit --no-react emit no reaction.
+        assert!(resolve_send_react_tokens(Some("12345"), &[], true, false).is_empty());
+        assert!(resolve_send_react_tokens(None, &[], false, false).is_empty());
+        assert!(resolve_send_react_tokens(Some("12345"), &[], false, true).is_empty());
+
+        // JSON outcome formatting (success, failure, omitted)
+        assert_eq!(
+            append_json_react_outcome("{\"ok\":true}", Some(true), &["👌".to_string()], None),
+            "{\"ok\":true,\"react_ok\":true,\"react_emojis\":[\"👌\"]}"
+        );
+        assert_eq!(
+            append_json_react_outcome("{\"ok\":true}", Some(false), &[], Some("http 429")),
+            "{\"ok\":true,\"react_ok\":false,\"react_error\":\"http 429\"}"
+        );
+        assert_eq!(
+            append_json_react_outcome("{\"ok\":true}", None, &[], None),
+            "{\"ok\":true}"
+        );
     }
 }

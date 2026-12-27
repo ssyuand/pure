@@ -1865,7 +1865,7 @@ impl HttpTransport for KeepAliveTransport {
         let resp = self
             .fallback
             .request(method, url, token, json_body, timeout_secs)
-            .map_err(|fallback_err| last_err.unwrap_or(fallback_err))?;
+            .map_err(|fallback_err| combine_keepalive_and_fallback_err(last_err, fallback_err))?;
         self.ratelimit.record_response(
             &route,
             resp.status,
@@ -1933,6 +1933,16 @@ impl HttpTransport for CurlTransport {
         }
 
         parse_curl_output(&output.stdout)
+    }
+}
+
+pub fn combine_keepalive_and_fallback_err(
+    last_err: Option<DiscordError>,
+    fallback_err: DiscordError,
+) -> DiscordError {
+    match last_err {
+        Some(primary) => DiscordError::Transport(format!("{primary}; curl fallback: {fallback_err}")),
+        None => fallback_err,
     }
 }
 
@@ -4000,5 +4010,28 @@ mod tests {
                 "expected emoji label to fail: {bad:?}"
             );
         }
+    }
+
+    #[test]
+    fn combine_keepalive_and_fallback_err_preserves_both_diagnostics() {
+        // Positive: both keep-alive timeout and curl fallback error are surfaced (never masked).
+        let combined = combine_keepalive_and_fallback_err(
+            Some(DiscordError::Transport("keep-alive HTTP timeout".into())),
+            DiscordError::Transport("curl exited with exit status: 28: timed out".into()),
+        );
+        let msg = combined.to_string();
+        assert!(msg.contains("keep-alive HTTP timeout"), "missing primary: {msg}");
+        assert!(msg.contains("curl fallback:"), "missing separator: {msg}");
+        assert!(msg.contains("curl exited with exit status: 28"), "missing curl err: {msg}");
+
+        // Negative: when keep-alive was not attempted, fallback error passes through unmodified.
+        let only_fb = combine_keepalive_and_fallback_err(
+            None,
+            DiscordError::Transport("curl exited with exit status: 6".into()),
+        );
+        assert_eq!(
+            only_fb.to_string(),
+            "transport error: curl exited with exit status: 6"
+        );
     }
 }
