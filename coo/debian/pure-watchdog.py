@@ -58,6 +58,12 @@ ALLOWED_TRANSITIONS: dict[str, frozenset[str]] = {
 
 EVENTS_KEEP_LINES = 1000
 EVENTS_MAX_BYTES = 512 * 1024
+STALE_SOCKET_PREFIX = "stale_socket:"
+_SSH_OPTS_WITH_ARG = frozenset({
+    "-B", "-b", "-c", "-D", "-E", "-e", "-F", "-I", "-i",
+    "-J", "-L", "-l", "-m", "-O", "-o", "-p", "-Q", "-R",
+    "-S", "-W", "-w",
+})
 
 TEMPLATE_CONFIG: dict[str, Any] = {
     "version": 1,
@@ -378,6 +384,50 @@ def _run_shell(cmd: str, timeout_s: int = 10, env: dict[str, str] | None = None)
     return run_cmd(cmd, timeout_s=timeout_s, shell=True, env=env)
 
 
+def _parse_ssh_control_socket(cmd: str) -> tuple[str, str] | None:
+    """Return (expanded_socket_path, host) for an ssh command with a literal -S socket."""
+    try:
+        tokens = shlex.split(cmd)
+    except ValueError:
+        return None
+    if not tokens or Path(tokens[0]).name != "ssh":
+        return None
+    socket_path = ""
+    host = ""
+    i = 1
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok == "--":
+            if i + 1 < len(tokens):
+                host = tokens[i + 1]
+            break
+        if tok == "-S":
+            if i + 1 >= len(tokens):
+                return None
+            socket_path = tokens[i + 1]
+            i += 2
+            continue
+        if tok.startswith("-S") and len(tok) > 2:
+            socket_path = tok[2:]
+            i += 1
+            continue
+        if tok in _SSH_OPTS_WITH_ARG:
+            i += 2
+            continue
+        if tok.startswith("-"):
+            i += 1
+            continue
+        host = tok
+        break
+    if not socket_path or socket_path.lower() == "none" or "%" in socket_path:
+        return None
+    if "@" in host:
+        host = host.rsplit("@", 1)[1]
+    if "://" in host:
+        return None
+    return os.path.expanduser(socket_path), host
+
+
 def run_check(check: dict[str, Any], now: float) -> tuple[bool, str]:
     ctype = str(check.get("type", "")).strip()
 
@@ -434,6 +484,10 @@ def run_check(check: dict[str, Any], now: float) -> tuple[bool, str]:
         cmd = str(check.get("cmd", "")).strip()
         if not cmd:
             return False, "probe missing 'cmd'"
+        ssh_info = _parse_ssh_control_socket(cmd)
+        optional_socket = bool(check.get("optional_socket", False))
+        if ssh_info is not None and optional_socket and not Path(ssh_info[0]).exists():
+            return True, f"{STALE_SOCKET_PREFIX} skipped missing optional socket {ssh_info[0]}"
         timeout_s = int(check.get("timeout_s", 10))
         expect_contains = check.get("expect_contains")
         expect_equals = check.get("expect_equals")
@@ -443,6 +497,14 @@ def run_check(check: dict[str, Any], now: float) -> tuple[bool, str]:
             return False, f"probe timeout after {timeout_s}s"
         except OSError as exc:
             return False, f"probe exec error: {exc}"
+        if (
+            rc == 255
+            and ssh_info is not None
+            and ssh_info[1]
+            and not Path(ssh_info[0]).exists()
+            and "could not resolve hostname" in (err or "").lower()
+        ):
+            return True, f"{STALE_SOCKET_PREFIX} skipped {ssh_info[0]} (host {ssh_info[1]} unresolvable)"
         if rc != 0:
             parts = [f"probe rc={rc}"]
             if out:
@@ -929,14 +991,38 @@ def run_cycle(
             tstate["last_check_ts"] = ts
 
             all_ok = True
+            stale_socket_reason = ""
             reasons: list[str] = []
             for chk in target.get("checks", []):
                 ok, detail = check_fn(chk, ts)
                 reasons.append(detail)
+                if detail.startswith(STALE_SOCKET_PREFIX):
+                    stale_socket_reason = detail
+                    continue
                 if not ok:
                     all_ok = False
                     break
             summary = "; ".join(reasons) if reasons else "no checks configured"
+
+            if all_ok and stale_socket_reason:
+                tstate["consecutive_failures"] = 0
+                prev_stale = bool(tstate.get("stale_socket", False))
+                tstate["stale_socket"] = True
+                tstate["last_reason"] = summary
+                if not prev_stale:
+                    append_event(
+                        events_path,
+                        {
+                            "ts": utc_now_iso(ts),
+                            "target": name,
+                            "action": "stale_socket",
+                            "level": "info",
+                            "reason": redact(stale_socket_reason)[:ALERT_TEXT_MAX_LEN],
+                        },
+                    )
+                continue
+            if tstate.get("stale_socket"):
+                tstate["stale_socket"] = False
 
             cur = str(tstate.get("state", "HEALTHY"))
             if all_ok:
@@ -1667,10 +1753,238 @@ def run_selftest() -> int:
         else:
             raise AssertionError("missing pure-reflect script must raise FileNotFoundError")
 
+        # 19. Positive + Negative: enabled=false targets skip cleanly (including previously ALERTING)
+        dis_chief = root / "disabled-chief.jsonl"
+        dis_learn = root / "disabled-learn.jsonl"
+        cfg_dis = root / "disabled.json"
+        st_dis = root / "disabled-state.json"
+        ev_dis = root / "disabled-events.jsonl"
+        atomic_write_json(
+            cfg_dis,
+            {
+                "version": 1,
+                "defaults": {
+                    "debounce": 1,
+                    "alert_cooldown_s": 0,
+                    "chief_events_path": str(dis_chief),
+                    "learn_signals_path": str(dis_learn),
+                },
+                "targets": [
+                    {
+                        "name": "off-new",
+                        "enabled": False,
+                        "checks": [{"type": "probe", "cmd": "exit 1"}],
+                        "heal_cmd": "echo heal",
+                        "alert_cmd": "echo alert",
+                    },
+                    {
+                        "name": "off-was-alerting",
+                        "enabled": False,
+                        "checks": [{"type": "probe", "cmd": "exit 1"}],
+                        "heal_cmd": "",
+                        "alert_cmd": "echo alert",
+                    },
+                    {
+                        "name": "on-failing",
+                        "enabled": True,
+                        "checks": [{"type": "probe", "cmd": "printf down; exit 1"}],
+                        "heal_cmd": "",
+                        "alert_cmd": "echo alert",
+                    },
+                ],
+            },
+        )
+        atomic_write_json(
+            st_dis,
+            {
+                "version": 1,
+                "updated_at": "",
+                "targets": {
+                    "off-was-alerting": {
+                        **default_target_state(),
+                        "state": "ALERTING",
+                        "consecutive_failures": 5,
+                        "last_reason": "old failure",
+                    }
+                },
+                "bridges": {},
+            },
+        )
+        checked_cmds: list[str] = []
+        calls.clear()
+
+        def _track_check(chk: dict[str, Any], _ts: float) -> tuple[bool, str]:
+            checked_cmds.append(str(chk.get("cmd", "")))
+            return False, "real failure"
+
+        st_d = run_cycle(
+            cfg_dis,
+            st_dis,
+            ev_dis,
+            now=7000.0,
+            check_fn=_track_check,
+            cmd_runner=fake_runner,
+        )
+        assert checked_cmds == ["printf down; exit 1"], checked_cmds
+        assert "off-new" not in st_d["targets"]
+        assert st_d["targets"]["off-was-alerting"]["consecutive_failures"] == 5
+        assert st_d["targets"]["off-was-alerting"]["alert_count"] == 0
+        assert st_d["targets"]["on-failing"]["state"] == "ALERTING"
+        assert len(calls) == 1 and "on-failing" in calls[0], calls
+        dis_chief_lines = [json.loads(x) for x in dis_chief.read_text(encoding="utf-8").splitlines() if x.strip()]
+        assert [x["key"] for x in dis_chief_lines] == ["on-failing"], dis_chief_lines
+
+        # 20. Positive + Negative: SSH ControlMaster stale_socket guard without suppressing real failures
+        assert _parse_ssh_control_socket('ssh -o ConnectTimeout=5 -S /tmp/a.sock root@host1 "docker ps"') == (
+            "/tmp/a.sock",
+            "host1",
+        )
+        assert _parse_ssh_control_socket("/usr/bin/ssh -S/tmp/b.sock host2 true") == ("/tmp/b.sock", "host2")
+        assert _parse_ssh_control_socket("ssh -S none root@host3 true") is None
+        assert _parse_ssh_control_socket("ssh -S ~/.ssh/%C root@host4 true") is None
+        assert _parse_ssh_control_socket('ssh root@host5 "grep -S /nope /etc/hosts"') is None
+        assert _parse_ssh_control_socket('echo "ssh -S /nope.sock root@host6"') is None
+
+        missing_sock = root / "missing.sock"
+        existing_sock = root / "existing.sock"
+        existing_sock.write_text("", encoding="utf-8")
+        orig_run_shell = globals()["_run_shell"]
+        shell_calls: list[str] = []
+        try:
+            # 20a. optional_socket=true + missing socket skips before invoking shell
+            def _shell_unresolvable(cmd: str, timeout_s: int = 10, env: dict[str, str] | None = None) -> tuple[int, str, str]:
+                shell_calls.append(cmd)
+                return 255, "", "ssh: Could not resolve hostname unresolvable.invalid: Temporary failure in name resolution"
+
+            globals()["_run_shell"] = _shell_unresolvable
+            ok_opt, det_opt = run_check(
+                {
+                    "type": "probe",
+                    "cmd": f"ssh -S {shlex.quote(str(missing_sock))} root@unresolvable.invalid true",
+                    "optional_socket": True,
+                },
+                now=7100.0,
+            )
+            assert ok_opt and det_opt.startswith(STALE_SOCKET_PREFIX), (ok_opt, det_opt)
+            assert shell_calls == [], f"optional missing socket should skip shell: {shell_calls}"
+
+            # 20b. Default (no optional_socket) + missing socket + unresolvable host -> stale_socket, single info log, zero alerts
+            sock_chief = root / "sock-chief.jsonl"
+            cfg_sock = root / "sock.json"
+            st_sock = root / "sock-state.json"
+            ev_sock = root / "sock-events.jsonl"
+            atomic_write_json(
+                cfg_sock,
+                {
+                    "version": 1,
+                    "defaults": {"debounce": 1, "alert_cooldown_s": 0, "chief_events_path": str(sock_chief)},
+                    "targets": [
+                        {
+                            "name": "stale-target",
+                            "enabled": True,
+                            "checks": [
+                                {
+                                    "type": "probe",
+                                    "cmd": f"ssh -S {shlex.quote(str(missing_sock))} root@unresolvable.invalid true",
+                                }
+                            ],
+                            "heal_cmd": "echo heal",
+                            "alert_cmd": "echo alert",
+                        }
+                    ],
+                },
+            )
+            calls.clear()
+            st_s1 = run_cycle(cfg_sock, st_sock, ev_sock, now=7110.0, cmd_runner=fake_runner)
+            st_s2 = run_cycle(cfg_sock, st_sock, ev_sock, now=7140.0, cmd_runner=fake_runner)
+            assert st_s1["targets"]["stale-target"]["state"] == "HEALTHY"
+            assert st_s1["targets"]["stale-target"]["stale_socket"] is True
+            assert st_s2["targets"]["stale-target"]["stale_socket"] is True
+            assert st_s2["targets"]["stale-target"]["consecutive_failures"] == 0
+            assert calls == [], calls
+            assert not sock_chief.exists(), "stale_socket must not emit chief_alert"
+            s_evs = [json.loads(x) for x in ev_sock.read_text(encoding="utf-8").splitlines() if x.strip()]
+            stale_evs = [e for e in s_evs if e.get("action") == "stale_socket"]
+            assert len(stale_evs) == 1 and stale_evs[0]["level"] == "info", s_evs
+
+            # 20c. Multi-check target: stale_socket + failing real check still triggers ALERTING
+            cfg_mix = root / "mix.json"
+            st_mix = root / "mix-state.json"
+            ev_mix = root / "mix-events.jsonl"
+            atomic_write_json(
+                cfg_mix,
+                {
+                    "version": 1,
+                    "defaults": {"debounce": 1, "alert_cooldown_s": 0},
+                    "targets": [
+                        {
+                            "name": "mixed",
+                            "enabled": True,
+                            "checks": [
+                                {
+                                    "type": "probe",
+                                    "cmd": f"ssh -S {shlex.quote(str(missing_sock))} root@unresolvable.invalid true",
+                                    "optional_socket": True,
+                                },
+                                {"type": "probe", "cmd": "printf boom; exit 1"},
+                            ],
+                            "heal_cmd": "",
+                            "alert_cmd": "echo alert",
+                        }
+                    ],
+                },
+            )
+            calls.clear()
+            globals()["_run_shell"] = lambda _c, timeout_s=10, env=None: (1, "boom", "")
+            st_m = run_cycle(cfg_mix, st_mix, ev_mix, now=7150.0, cmd_runner=fake_runner)
+            assert st_m["targets"]["mixed"]["state"] == "ALERTING", st_m
+            assert len(calls) == 1 and "mixed" in calls[0], calls
+
+            # 20d. Negative: missing socket + resolvable host timeout MUST still fail
+            globals()["_run_shell"] = lambda _c, timeout_s=10, env=None: (255, "", "ssh: connect to host db.internal port 22: Connection timed out")
+            ok_to, det_to = run_check(
+                {
+                    "type": "probe",
+                    "cmd": f"ssh -S {shlex.quote(str(missing_sock))} root@db.internal true",
+                },
+                now=7160.0,
+            )
+            assert not ok_to and not det_to.startswith(STALE_SOCKET_PREFIX), (ok_to, det_to)
+
+            # 20e. Negative: existing socket (even with optional_socket=true and DNS error) MUST still fail
+            shell_calls.clear()
+            globals()["_run_shell"] = _shell_unresolvable
+            ok_ex, det_ex = run_check(
+                {
+                    "type": "probe",
+                    "cmd": f"ssh -S {shlex.quote(str(existing_sock))} root@unresolvable.invalid true",
+                    "optional_socket": True,
+                },
+                now=7170.0,
+            )
+            assert len(shell_calls) == 1, "existing socket must still run shell probe"
+            assert not ok_ex and not det_ex.startswith(STALE_SOCKET_PREFIX), (ok_ex, det_ex)
+
+            # 20f. Negative: real failing probe without -S still triggers ALERTING
+            globals()["_run_shell"] = lambda _c, timeout_s=10, env=None: (255, "", "ssh: Could not resolve hostname unresolvable.invalid: Name or service not known")
+            ok_nosock, det_nosock = run_check(
+                {"type": "probe", "cmd": "ssh root@unresolvable.invalid true"},
+                now=7180.0,
+            )
+            assert not ok_nosock and not det_nosock.startswith(STALE_SOCKET_PREFIX), (ok_nosock, det_nosock)
+
+            # 20g. Positive: stale_socket clears once probe recovers
+            globals()["_run_shell"] = lambda _c, timeout_s=10, env=None: (0, "ok", "")
+            st_s3 = run_cycle(cfg_sock, st_sock, ev_sock, now=7190.0, cmd_runner=fake_runner)
+            assert st_s3["targets"]["stale-target"]["stale_socket"] is False
+            assert st_s3["targets"]["stale-target"]["state"] == "HEALTHY"
+        finally:
+            globals()["_run_shell"] = orig_run_shell
+
         _assert_mode_0600(state_path)
         _assert_mode_0600(events_path)
 
-    print("SELFTEST_OK: 18/18 checks passed")
+    print("SELFTEST_OK: 20/20 checks passed")
     return 0
 
 
