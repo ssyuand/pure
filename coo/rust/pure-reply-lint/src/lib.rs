@@ -26,6 +26,10 @@ pub const RULES: &[(&str, &[&str])] = &[
         "rest_reminder",
         &["早點休息", "去睡", "記得休息", "先去休息"],
     ),
+    (
+        "trivial_defer",
+        &["要順手打成", "哪邊怪怪的", "要不要我幫你", "跟我說一聲我就"],
+    ),
 ];
 
 fn is_ascii_word_byte(b: u8) -> bool {
@@ -259,6 +263,8 @@ pub fn run_selftest() -> i32 {
         "Verified with unit tests (12 passed, 0 failed).\n",
         "根因是重試迴圈缺少逾時上限，已補上單元測試確認可重現並修正。\n",
         "僅在單元測試環境驗證，未在正式環境壓測。\n",
+        "需要你確認：是否授權本次外部發布？\n",
+        "這筆費用需由你付款，確認後我執行。\n",
         "Logical OR example: if a || b then fallback.\n",
     );
     let quoted = concat!(
@@ -328,7 +334,8 @@ pub fn run_selftest() -> i32 {
 
     let extra = concat!(
         "You\u{2019}re absolutely right. Let me know if you need anything. ",
-        "說得太對 絕殺 零副作用 永不 徹底 去睡 記得休息 先去休息\n",
+        "說得太對 絕殺 零副作用 永不 徹底 去睡 記得休息 先去休息 ",
+        "要順手打成 哪邊怪怪的 要不要我幫你 跟我說一聲我就\n",
     );
     let extra_hits = lint_text(extra, "extra.md");
     let mut covered = std::collections::BTreeSet::new();

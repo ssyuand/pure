@@ -544,27 +544,49 @@ pub fn doctor_run(is_check: bool) -> i32 {
         push(&mut results, "Backup", Level::Warn, "resurrect snapshot", "none yet (auto-saves every 15m)");
     }
 
-    // 5. ~/pure sync check
+    // 5. ~/pure sync check (compare only entries tracked in ~/pure/coo/debian so local overlays stay clean)
     let pure_deb = home.join("pure/coo/debian");
     if pure_deb.is_dir() {
-        let (rc_d, _, _) = run_cmd(
-            "diff",
-            &[
-                "-rq",
-                "--exclude=.backups",
-                "--exclude=backup-*",
-                "--exclude=gitconfig",
-                "--exclude=__pycache__",
-                &home.join(".config/debian").to_string_lossy(),
-                &pure_deb.to_string_lossy(),
-            ],
-        );
+        let local_deb = home.join(".config/debian");
+        let mut drifted = Vec::new();
+        if let Ok(entries) = fs::read_dir(&pure_deb) {
+            let mut names: Vec<String> = entries
+                .filter_map(|e| e.ok())
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .filter(|n| n != ".backups" && n != "gitconfig" && n != "__pycache__" && !n.starts_with("backup-"))
+                .collect();
+            names.sort();
+            for name in names {
+                let src = pure_deb.join(&name);
+                let dst = local_deb.join(&name);
+                if !dst.exists() {
+                    drifted.push(name);
+                    continue;
+                }
+                let (rc_d, _, _) = run_cmd(
+                    "diff",
+                    &[
+                        "-rq",
+                        "--exclude=__pycache__",
+                        &dst.to_string_lossy(),
+                        &src.to_string_lossy(),
+                    ],
+                );
+                if rc_d != 0 {
+                    drifted.push(name);
+                }
+            }
+        }
         push(
             &mut results,
             "Sync",
-            if rc_d == 0 { Level::Pass } else { Level::Warn },
+            if drifted.is_empty() { Level::Pass } else { Level::Warn },
             "~/pure sync",
-            if rc_d == 0 { "identical" } else { "diff detected" },
+            if drifted.is_empty() {
+                "identical".to_string()
+            } else {
+                format!("diff detected: {}", drifted.join(", "))
+            },
         );
     }
 
