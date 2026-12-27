@@ -7,8 +7,8 @@ use crate::config::Config;
 use crate::discord::{
     CHANNEL_TOPIC_MIN_INTERVAL_S, DISCORD_API_BASE, HttpTransport, KeepAliveTransport,
     SecretToken, build_send_payload, delete_reaction, discord_post, fetch_gateway_url,
-    load_bot_token, pick_from_pool_persisted, send_reactions, sync_channel_topic_if_due,
-    trigger_typing_once, validate_snowflake_id,
+    load_bot_token, pick_from_pool_persisted, runtime_entropy_seed, send_reactions,
+    sync_channel_topic_if_due, trigger_typing_once, validate_snowflake_id,
 };
 use crate::gateway::{
     AuthMode, DEFAULT_GATEWAY_BASE_URL, GatewayError, GatewayEvent, GatewaySession, GatewayUrl,
@@ -573,7 +573,7 @@ const PENDING_SEEN_MAX_ITEMS: usize = 12;
 pub const STALE_THINKING_REACTION_TIMEOUT_S: f64 = 90.0;
 pub const TYPING_REFRESH_INTERVAL_SECS: u64 = 7;
 pub const TYPING_MAX_DURATION_SECS: u64 = 90;
-pub const DEFAULT_SILENCE_GUARD_SECS: u64 = 12;
+pub const DEFAULT_SILENCE_GUARD_SECS: u64 = 0;
 pub const SILENCE_NUDGE_COOLDOWN_S: f64 = 60.0;
 
 static ACTIVE_MESSAGE_GEN: AtomicU64 = AtomicU64::new(0);
@@ -810,16 +810,15 @@ fn spawn_typing_indicator(
         });
 }
 
-/// Parses `PURE_DISCORD_SILENCE_GUARD_SECS` (default `12`, `0` disables; disabled on
-/// test gateways unless explicitly opted in).
-pub fn parse_silence_guard_secs(is_test_gateway: bool, env_val: Option<&str>) -> Option<u64> {
+/// Parses `PURE_DISCORD_SILENCE_GUARD_SECS` (default `0` = disabled; opt-in via env > 0).
+pub fn parse_silence_guard_secs(_is_test_gateway: bool, env_val: Option<&str>) -> Option<u64> {
     match env_val.map(str::trim) {
         Some("0") | Some("false") | Some("FALSE") | Some("off") | Some("OFF") => None,
         Some(raw) if !raw.is_empty() => raw.parse::<u64>().ok().and_then(|v| {
             if v == 0 { None } else { Some(v.clamp(1, 300)) }
         }),
         _ => {
-            if is_test_gateway {
+            if DEFAULT_SILENCE_GUARD_SECS == 0 {
                 None
             } else {
                 Some(DEFAULT_SILENCE_GUARD_SECS)
@@ -1191,25 +1190,21 @@ pub fn is_quiet_wrapup_message(text: &str) -> bool {
 }
 
 const INTAKE_QUIET_POOL: &[&str] = &["👌", "🫡", "👍", "🤝", "✌️", "✅", "🙌"];
-const INTAKE_BUG_POOL: &[&str] = &["🔧", "🫣", "😅"];
-const INTAKE_ACTION_POOL: &[&str] = &["⚡", "🎯", "💪"];
-const INTAKE_PRAISE_POOL: &[&str] = &["✨", "🙌", "😎", "🥳", "🫶", "💯"];
-const INTAKE_CASUAL_POOL: &[&str] = &["👀", "🫡", "🤝", "✌️", "👍", "🙂", "😄", "💯"];
+
+/// Default burst-dedup window (seconds) so rapid follow-up text lines do not each get stamped with `💭`.
+pub const DEFAULT_THINKING_BURST_DEDUP_SECS: f64 = 10.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IntakeKind {
     Audio,
     Image,
     File,
-    Thinking,
-    Bug,
-    Action,
-    Praise,
     QuietAck,
-    Casual,
+    Thinking,
 }
 
-/// Semantic intake classifier: reserves `💭` strictly for genuine thinking/analysis/questions.
+/// Clean intake classifier: media receipts for attachments, quiet ack for wrap-ups,
+/// and `💭` for all other active text messages (expressive moods are chosen by Chief).
 pub fn classify_intake_kind(record: &InboxRecord) -> IntakeKind {
     if !record.audio.is_empty() {
         return IntakeKind::Audio;
@@ -1220,75 +1215,45 @@ pub fn classify_intake_kind(record: &InboxRecord) -> IntakeKind {
     if !record.files.is_empty() {
         return IntakeKind::File;
     }
-    let text = record.content.trim();
-    let low = text.to_ascii_lowercase();
-
-    if ["喜歡", "很棒", "棒", "讚", "厲害", "很好", "滿意", "對對對"]
-        .iter()
-        .any(|k| text.contains(k))
-    {
-        return IntakeKind::Praise;
-    }
-    if is_quiet_wrapup_message(text) {
+    if is_quiet_wrapup_message(record.content.trim()) {
         return IntakeKind::QuietAck;
     }
-    if ["怎麼", "為啥", "設計", "架構", "分析", "研究", "?", "？"]
-        .iter()
-        .any(|k| text.contains(k))
-    {
-        return IntakeKind::Thinking;
-    }
-    if ["壞了", "bug", "卡", "慢", "錯", "失敗", "又"]
-        .iter()
-        .any(|k| low.contains(k) || text.contains(k))
-    {
-        return IntakeKind::Bug;
-    }
-    if ["去做", "快", "加快", "優化", "修", "改", "寫", "推", "rust"]
-        .iter()
-        .any(|k| low.contains(k) || text.contains(k))
-    {
-        return IntakeKind::Action;
-    }
-    IntakeKind::Casual
+    IntakeKind::Thinking
 }
 
-/// Deterministic primary emoji for each semantic intake category.
+/// Deterministic primary receipt emoji for each intake category.
 pub fn select_seen_emoji(record: &InboxRecord) -> &'static str {
     match classify_intake_kind(record) {
         IntakeKind::Audio => SEEN_EMOJI_AUDIO,
         IntakeKind::Image => SEEN_EMOJI_IMAGE,
         IntakeKind::File => SEEN_EMOJI_FILE,
-        IntakeKind::Thinking => SEEN_EMOJI_THINKING,
-        IntakeKind::Bug => INTAKE_BUG_POOL[0],
-        IntakeKind::Action => INTAKE_ACTION_POOL[0],
-        IntakeKind::Praise => INTAKE_PRAISE_POOL[0],
         IntakeKind::QuietAck => INTAKE_QUIET_POOL[0],
-        IntakeKind::Casual => INTAKE_CASUAL_POOL[0],
+        IntakeKind::Thinking => SEEN_EMOJI_THINKING,
     }
 }
 
-/// Rotates semantic intake emojis via `reaction-state.json` rolling `_recent` buffer
-/// so consecutive messages never spam the same emoji.
-pub fn pick_intake_emoji(record: &InboxRecord, data_dir: &Path, seed: usize) -> &'static str {
+/// Returns true when `pending-seen.json` already holds an active `💭` recorded within `window_s`.
+pub fn has_recent_pending_thinking(path: &Path, now_ts: f64, window_s: f64) -> bool {
+    if window_s <= 0.0 || !path.is_file() {
+        return false;
+    }
+    let now_s = safe_ts(now_ts);
+    read_pending_seen_items(path, now_s)
+        .iter()
+        .any(|(_, ts, em)| em == SEEN_EMOJI_THINKING && (now_s - *ts) < window_s)
+}
+
+/// Selects the intake receipt emoji: exact media icon, non-repeating quiet ack, or `💭`.
+pub fn pick_intake_emoji(record: &InboxRecord, data_dir: &Path, seed: usize) -> String {
     match classify_intake_kind(record) {
-        IntakeKind::Audio => SEEN_EMOJI_AUDIO,
-        IntakeKind::Image => SEEN_EMOJI_IMAGE,
-        IntakeKind::File => SEEN_EMOJI_FILE,
-        IntakeKind::Thinking => SEEN_EMOJI_THINKING,
-        IntakeKind::Bug => pick_from_pool_persisted(data_dir, "_intake_bug", INTAKE_BUG_POOL, seed),
-        IntakeKind::Action => {
-            pick_from_pool_persisted(data_dir, "_intake_action", INTAKE_ACTION_POOL, seed)
-        }
-        IntakeKind::Praise => {
-            pick_from_pool_persisted(data_dir, "_intake_praise", INTAKE_PRAISE_POOL, seed)
-        }
+        IntakeKind::Audio => SEEN_EMOJI_AUDIO.to_string(),
+        IntakeKind::Image => SEEN_EMOJI_IMAGE.to_string(),
+        IntakeKind::File => SEEN_EMOJI_FILE.to_string(),
         IntakeKind::QuietAck => {
-            pick_from_pool_persisted(data_dir, "_intake_quiet", INTAKE_QUIET_POOL, seed)
+            let mixed = runtime_entropy_seed(&record.id, seed);
+            pick_from_pool_persisted(data_dir, "_intake_quiet", INTAKE_QUIET_POOL, mixed).to_string()
         }
-        IntakeKind::Casual => {
-            pick_from_pool_persisted(data_dir, "_intake_casual", INTAKE_CASUAL_POOL, seed)
-        }
+        IntakeKind::Thinking => SEEN_EMOJI_THINKING.to_string(),
     }
 }
 
@@ -1670,13 +1635,21 @@ fn spawn_instant_auto_react(
     if msg_id.is_empty() {
         return;
     }
-    let emoji = pick_intake_emoji(record, &cfg.data_dir, msg_gen as usize);
+    let kind = classify_intake_kind(record);
     let pending_path = cfg.data_dir.join("pending-seen.json");
-    let _ = save_pending_seen(&pending_path, &msg_id, emoji, now_unix_secs());
+    let now_s = now_unix_secs();
+    if kind == IntakeKind::Thinking
+        && has_recent_pending_thinking(&pending_path, now_s, DEFAULT_THINKING_BURST_DEDUP_SECS)
+    {
+        return;
+    }
+
+    let emoji = pick_intake_emoji(record, &cfg.data_dir, msg_gen as usize);
+    let _ = save_pending_seen(&pending_path, &msg_id, &emoji, now_s);
     let cfg_clone = cfg.clone();
     let tok_clone = token.clone();
     let tr_clone = Arc::clone(transport);
-    let emoji_owned = emoji.to_string();
+    let emoji_owned = emoji;
     let _ = std::thread::Builder::new()
         .name("pure-seen-put".to_string())
         .spawn(move || {
@@ -3694,7 +3667,7 @@ mod tests {
             }
         };
 
-        // Semantic intake classifier: reserves 💭 strictly for thinking/analysis/questions.
+        // Clean intake classifier: media receipts, quiet acks, and 💭 for all other active text.
         assert_eq!(select_seen_emoji(&mk("1", "聽一下", vec![], vec!["a.ogg"], vec![])), "🎧");
         assert_eq!(select_seen_emoji(&mk("2", "看這張", vec!["a.png"], vec![], vec![])), "🖼️");
         assert_eq!(select_seen_emoji(&mk("2b", "附檔", vec![], vec![], vec!["doc.pdf"])), "📎");
@@ -3703,10 +3676,10 @@ mod tests {
         assert_eq!(select_seen_emoji(&mk("5", "收到。", vec![], vec![], vec![])), "👌");
         assert_eq!(select_seen_emoji(&mk("6", "直播架構怎麼設計？", vec![], vec![], vec![])), "💭");
         assert_eq!(select_seen_emoji(&mk("7", "好?", vec![], vec![], vec![])), "💭");
-        assert_eq!(select_seen_emoji(&mk("8", "這裡壞了卡住", vec![], vec![], vec![])), "🔧");
-        assert_eq!(select_seen_emoji(&mk("9", "快去優化 Rust", vec![], vec![], vec![])), "⚡");
-        assert_eq!(select_seen_emoji(&mk("10", "效果我很滿意太棒了", vec![], vec![], vec![])), "✨");
-        assert_eq!(select_seen_emoji(&mk("11", "哈囉晚安", vec![], vec![], vec![])), "👀");
+        assert_eq!(select_seen_emoji(&mk("8", "這裡壞了卡住", vec![], vec![], vec![])), "💭");
+        assert_eq!(select_seen_emoji(&mk("9", "快去優化 Rust", vec![], vec![], vec![])), "💭");
+        assert_eq!(select_seen_emoji(&mk("10", "效果我很滿意太棒了", vec![], vec![], vec![])), "💭");
+        assert_eq!(select_seen_emoji(&mk("11", "哈囉晚安", vec![], vec![], vec![])), "💭");
 
         // pending-seen.json persistence (0600, exact schema, dedup, TTL pruning, cap=12).
         let dir = temp_cfg("pending-seen", "1", "2").data_dir;
@@ -3881,13 +3854,22 @@ mod tests {
         let r3 = pick_intake_emoji(&mk_txt("收到"), &cfg.data_dir, 0);
         assert_ne!(r1, r2);
         assert_ne!(r2, r3);
-        let b1 = pick_intake_emoji(&mk_txt("壞了"), &cfg.data_dir, 0);
-        let b2 = pick_intake_emoji(&mk_txt("bug 卡住"), &cfg.data_dir, 0);
-        assert_ne!(b1, b2);
-        assert!(!INTAKE_CASUAL_POOL.contains(&"👂"));
-        assert!(!INTAKE_CASUAL_POOL.contains(&"😼"));
-        assert_eq!(classify_intake_kind(&mk_txt("恩我喜歡")), IntakeKind::Praise);
-        assert!(INTAKE_PRAISE_POOL.contains(&pick_intake_emoji(&mk_txt("恩我喜歡"), &cfg.data_dir, 0)));
+        assert!(INTAKE_QUIET_POOL.contains(&r1.as_str()));
+        assert!(!INTAKE_QUIET_POOL.contains(&"👂"));
+        assert!(!INTAKE_QUIET_POOL.contains(&"😼"));
+
+        // Active text messages always get 💭 (no dumb keyword/random emoji stamping).
+        assert_eq!(classify_intake_kind(&mk_txt("恩我喜歡")), IntakeKind::Thinking);
+        assert_eq!(pick_intake_emoji(&mk_txt("壞了"), &cfg.data_dir, 0), SEEN_EMOJI_THINKING);
+        assert_eq!(pick_intake_emoji(&mk_txt("隨便聊聊"), &cfg.data_dir, 0), SEEN_EMOJI_THINKING);
+
+        // Burst-dedup: active 💭 within 10s suppresses duplicate 💭 on rapid follow-up lines.
+        let pseen = cfg.data_dir.join("pending-seen-burst.json");
+        assert!(!has_recent_pending_thinking(&pseen, 100.0, DEFAULT_THINKING_BURST_DEDUP_SECS));
+        save_pending_seen(&pseen, "1001", SEEN_EMOJI_THINKING, 100.0).unwrap();
+        assert!(has_recent_pending_thinking(&pseen, 105.0, DEFAULT_THINKING_BURST_DEDUP_SECS));
+        assert!(!has_recent_pending_thinking(&pseen, 111.0, DEFAULT_THINKING_BURST_DEDUP_SECS));
+        let _ = fs::remove_file(&pseen);
 
         // 3d. Self-healing 7s typing loop: fires immediately, refreshes every 7s, stops on signal or max cap.
         let mut fires_cap = 0usize;
@@ -3916,7 +3898,7 @@ mod tests {
         assert_eq!(stopped_early, 1);
 
         // 3e. Silence-guard env parsing, natural Chinese composition, cooldown, and idle-skip.
-        assert_eq!(parse_silence_guard_secs(false, None), Some(12));
+        assert_eq!(parse_silence_guard_secs(false, None), None);
         assert_eq!(parse_silence_guard_secs(true, None), None);
         assert_eq!(parse_silence_guard_secs(false, Some("0")), None);
         assert_eq!(parse_silence_guard_secs(true, Some("15")), Some(15));

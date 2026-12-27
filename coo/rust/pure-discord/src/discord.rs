@@ -41,18 +41,78 @@ const MAX_TOPIC_UNIX_SECS: f64 = 253_402_300_799.0; // 9999-12-31T23:59:59Z
 const DEFAULT_HTTP_TIMEOUT_SECS: u64 = 15;
 
 pub const REACTION_MOODS: [(&str, &[&str]); 12] = [
-    ("ack", &["🫡", "👀", "🤝", "👌", "👍"]),
-    ("ok", &["👌", "👍", "🤝", "🙌", "🫡"]),
-    ("win", &["🏆", "💯", "👑", "🚀", "🥳"]),
-    ("fire", &["🔥", "⚡", "💥", "🚀", "💣"]),
-    ("smirk", &["😈", "😏", "😼", "🤭", "😎"]),
-    ("laugh", &["😂", "🤣", "💀", "😆", "😹"]),
-    ("love", &["🫶", "💖", "🥰", "😍", "❤️"]),
-    ("cool", &["😎", "🥶", "🧊", "🥂", "⚡"]),
-    ("think", &["🤔", "🧠", "🧐", "💭", "🤨"]),
-    ("facepalm", &["🤦", "🤷", "🙄", "😮‍💨", "🫠"]),
-    ("shock", &["🤯", "😱", "😳", "👀", "🫨"]),
-    ("angry", &["🤬", "😡", "💢", "😤", "🔪"]),
+    (
+        "ack",
+        &[
+            "🫡", "👀", "🤝", "👌", "👍", "☑️", "✔️", "📌", "📝", "🙌", "🤙", "🫶",
+        ],
+    ),
+    (
+        "ok",
+        &[
+            "👌", "👍", "🤝", "✅", "🫡", "✌️", "🤙", "💯", "🙌", "🆗", "☑️", "🟢",
+        ],
+    ),
+    (
+        "win",
+        &[
+            "🏆", "💯", "👑", "🚀", "🥳", "🎉", "🎊", "🥇", "🌟", "⭐", "💎", "🍾",
+        ],
+    ),
+    (
+        "fire",
+        &[
+            "🔥", "⚡", "💥", "🚀", "💣", "☄️", "🌋", "🏎️", "💨", "⚙️", "🛠️", "🎯",
+        ],
+    ),
+    (
+        "smirk",
+        &[
+            "😈", "😏", "🤭", "😎", "😜", "🤪", "😉", "🫠", "🙃", "🤡", "🎭", "🃏",
+        ],
+    ),
+    (
+        "laugh",
+        &[
+            "😂", "🤣", "💀", "😆", "😄", "😁", "😅", "😝", "🤭", "🥹", "😭", "🤪",
+        ],
+    ),
+    (
+        "love",
+        &[
+            "🫶", "💖", "🥰", "😍", "❤️", "💕", "💗", "💓", "💝", "🧡", "💛", "💜",
+        ],
+    ),
+    (
+        "cool",
+        &[
+            "😎", "🥶", "🧊", "🥂", "✨", "🤩", "🫡", "🤙", "🎧", "🕶️", "🪩", "🌊",
+        ],
+    ),
+    (
+        "think",
+        &[
+            "🤔", "🧠", "🧐", "💭", "🤨", "🔍", "🔎", "💡", "🧩", "📊", "📐", "🗂️",
+        ],
+    ),
+    (
+        "facepalm",
+        &[
+            "🤦", "🤷", "🙄", "😮‍💨", "🫠", "😬", "🥴", "😵‍💫", "😔", "🫡", "🫣", "😓",
+        ],
+    ),
+    (
+        "shock",
+        &[
+            "🤯", "😱", "😳", "👀", "🫨", "😲", "😯", "😮", "🚨", "⚡", "💥", "⁉️",
+        ],
+    ),
+    (
+        "angry",
+        &[
+            "🤬", "😡", "💢", "😤", "😠", "⚡", "🔥", "💥", "🙄", "😒", "🤨", "🚫",
+        ],
+    ),
 ];
 
 fn zeroize_bytes(bytes: &mut [u8]) {
@@ -2147,7 +2207,88 @@ where
 }
 
 /// Rolling recency cap for cross-mood/cross-intake emoji anti-repeat in `reaction-state.json`.
-pub const REACTION_RECENCY_CAP: usize = 5;
+pub const REACTION_RECENCY_CAP: usize = 16;
+
+/// SplitMix64 mixing function for deterministic yet non-cyclic pseudo-random selection.
+fn splitmix64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
+fn hash_str_fnv1a(s: &str) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in s.as_bytes() {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
+}
+
+/// Mixes message ID, sequence counter, and sub-second wall-clock entropy so live
+/// emoji picks jump unpredictably instead of cycling modulo-style.
+pub fn runtime_entropy_seed(msg_id: &str, seq: usize) -> usize {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let h = hash_str_fnv1a(msg_id) ^ nanos ^ (seq as u64).wrapping_mul(0x517c_c1b7_2722_0a95);
+    splitmix64(h) as usize
+}
+
+/// Validates a custom Discord guild emoji token (`name:digits`).
+fn is_valid_guild_emoji_token(tok: &str) -> bool {
+    let Some((name, id)) = tok.split_once(':') else {
+        return false;
+    };
+    if id.contains(':') {
+        return false;
+    }
+    let name_ok = !name.is_empty()
+        && name.len() <= 32
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+    let id_ok = (15..=22).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_digit());
+    name_ok && id_ok
+}
+
+/// Loads optional cached custom server emojis from `<data_dir>/guild-emojis.json`.
+/// Accepts either `["name:id", ...]` or `[{"name": "...", "id": "..."}]`.
+/// Degrades gracefully to an empty list on missing, unreadable, or corrupt JSON.
+pub fn load_guild_emojis(data_dir: &Path) -> Vec<String> {
+    let path = data_dir.join("guild-emojis.json");
+    let Ok(raw) = fs::read_to_string(&path) else {
+        return Vec::new();
+    };
+    let Ok(parsed) = json::parse(&raw) else {
+        return Vec::new();
+    };
+    let Some(arr) = parsed.as_array() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in arr {
+        let candidate = if let Some(s) = item.as_str() {
+            Some(s.trim().to_string())
+        } else if let Some(obj) = item.as_object() {
+            let name = obj.get("name").and_then(|v| v.as_str()).map(str::trim);
+            let id = obj.get("id").and_then(|v| v.as_str()).map(str::trim);
+            match (name, id) {
+                (Some(n), Some(i)) if !n.is_empty() && !i.is_empty() => Some(format!("{n}:{i}")),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        if let Some(tok) = candidate
+            && is_valid_guild_emoji_token(&tok)
+            && !out.contains(&tok)
+        {
+            out.push(tok);
+        }
+    }
+    out
+}
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct ReactionState {
@@ -2271,8 +2412,9 @@ pub fn write_reaction_state_unlocked(
     write_reaction_state_full_unlocked(path, &full)
 }
 
-/// Selects an emoji from `pool` avoiding both the key's previous pick and the cross-mood
-/// rolling recency buffer (`_recent`, cap 5). Updates `state` in place.
+/// Selects an emoji from `pool` using non-cyclic SplitMix64 selection over candidates
+/// that avoid both the key's previous pick and the cross-mood rolling recency buffer
+/// (`_recent`, cap `REACTION_RECENCY_CAP`). Updates `state` in place.
 pub fn pick_from_pool_with_state<'a>(
     key: &str,
     pool: &[&'a str],
@@ -2282,22 +2424,23 @@ pub fn pick_from_pool_with_state<'a>(
     let k = key.trim().to_ascii_lowercase();
     let prev = state.moods.get(&k).map(String::as_str);
     let len = pool.len();
-    let start = seed % len;
+    let mixed = splitmix64((seed as u64) ^ hash_str_fnv1a(&k));
 
-    // 1. Prefer candidate matching neither prev pick nor rolling recent buffer.
-    let mut chosen: Option<&'a str> = None;
-    for off in 0..len {
-        let cand = pool[(start + off) % len];
+    // 1. Prefer candidates matching neither prev pick nor rolling recent buffer.
+    let mut fresh: Vec<&'a str> = Vec::with_capacity(len);
+    for &cand in pool {
         if prev != Some(cand) && !state.recent.iter().any(|r| r == cand) {
-            chosen = Some(cand);
-            break;
+            fresh.push(cand);
         }
     }
-    // 2. Fallback: pick least-recently-used candidate that is not prev pick.
-    if chosen.is_none() {
-        let mut best: Option<(usize, &'a str)> = None;
-        for off in 0..len {
-            let cand = pool[(start + off) % len];
+    let final_pick = if !fresh.is_empty() {
+        let idx = (mixed as usize) % fresh.len();
+        fresh[idx]
+    } else {
+        // 2. Fallback: pick among least-recently-used candidates excluding prev pick.
+        let mut min_idx: Option<usize> = None;
+        let mut lru: Vec<&'a str> = Vec::new();
+        for &cand in pool {
             if len > 1 && prev == Some(cand) {
                 continue;
             }
@@ -2306,13 +2449,28 @@ pub fn pick_from_pool_with_state<'a>(
                 .iter()
                 .position(|r| r == cand)
                 .unwrap_or(0);
-            if best.is_none_or(|(b_idx, _)| recency_idx < b_idx) {
-                best = Some((recency_idx, cand));
+            match min_idx {
+                None => {
+                    min_idx = Some(recency_idx);
+                    lru.push(cand);
+                }
+                Some(best) if recency_idx < best => {
+                    min_idx = Some(recency_idx);
+                    lru.clear();
+                    lru.push(cand);
+                }
+                Some(best) if recency_idx == best => {
+                    lru.push(cand);
+                }
+                Some(_) => {}
             }
         }
-        chosen = best.map(|(_, c)| c);
-    }
-    let final_pick = chosen.unwrap_or(pool[start]);
+        if !lru.is_empty() {
+            lru[(mixed as usize) % lru.len()]
+        } else {
+            pool[(mixed as usize) % len]
+        }
+    };
     state.record_pick(&k, final_pick);
     final_pick
 }
@@ -2332,6 +2490,28 @@ pub fn pick_from_pool_persisted<'a>(
     picked
 }
 
+/// Thread-safe helper that merges optional cached custom guild emojis with a static base
+/// pool and persists the non-cyclic pick under `<data_dir>/reaction-state.json`.
+pub fn pick_from_pool_with_extras_persisted(
+    data_dir: &Path,
+    key: &str,
+    base_pool: &[&str],
+    extras: &[String],
+    seed: usize,
+) -> String {
+    let path = data_dir.join("reaction-state.json");
+    let _lock = FileLock::acquire(&path).ok();
+    let mut state = read_reaction_state_full(&path);
+    let mut merged: Vec<&str> = Vec::with_capacity(base_pool.len() + extras.len());
+    merged.extend_from_slice(base_pool);
+    for ex in extras {
+        merged.push(ex.as_str());
+    }
+    let picked = pick_from_pool_with_state(key, &merged, seed, &mut state).to_string();
+    let _ = write_reaction_state_full_unlocked(&path, &state);
+    picked
+}
+
 fn parse_mood_name(raw: &str) -> Option<String> {
     let s = raw.trim();
     if s.chars().any(|c| c.is_control() || c.is_whitespace()) {
@@ -2346,11 +2526,21 @@ fn parse_mood_name(raw: &str) -> Option<String> {
 fn resolve_mood_with_state(
     mood: &str,
     seed: usize,
+    extras: &[String],
     state: &mut ReactionState,
 ) -> Result<String, DiscordError> {
     for (name, candidates) in REACTION_MOODS {
         if name == mood {
-            let chosen = pick_from_pool_with_state(name, candidates, seed, state);
+            if extras.is_empty() {
+                let chosen = pick_from_pool_with_state(name, candidates, seed, state);
+                return Ok(chosen.to_string());
+            }
+            let mut merged: Vec<&str> = Vec::with_capacity(candidates.len() + extras.len());
+            merged.extend_from_slice(candidates);
+            for ex in extras {
+                merged.push(ex.as_str());
+            }
+            let chosen = pick_from_pool_with_state(name, &merged, seed, state);
             return Ok(chosen.to_string());
         }
     }
@@ -2361,9 +2551,9 @@ fn resolve_mood_with_state(
 
 /// Resolves and sends one or more reactions (`PUT .../reactions/{emoji}/@me`) to a message.
 ///
-/// For `mood:<name>` tokens, rotates past both the mood's last persisted pick and the rolling
-/// `_recent` buffer (cap 5) in `cfg.data_dir/reaction-state.json` (mode `0600`, atomic under
-/// `FileLock`).
+/// For `mood:<name>` tokens, selects non-cyclically past both the mood's last persisted pick
+/// and the rolling `_recent` buffer (cap 16) in `cfg.data_dir/reaction-state.json` (mode `0600`,
+/// atomic under `FileLock`), merging any valid cached `<data_dir>/guild-emojis.json` entries.
 pub fn send_reactions<T: HttpTransport>(
     cfg: &Config,
     token: &SecretToken,
@@ -2391,10 +2581,16 @@ pub fn send_reactions<T: HttpTransport>(
         let _lock =
             FileLock::acquire(&state_path).map_err(|e| DiscordError::Storage(e.to_string()))?;
         let mut mood_state = read_reaction_state_full(&state_path);
+        let guild_extras = load_guild_emojis(&cfg.data_dir);
         let mut changed = false;
         for (idx, tok) in raw_emojis.iter().enumerate() {
             let emoji = if let Some(mood) = parse_mood_name(tok) {
-                let picked = resolve_mood_with_state(&mood, mood_seed.wrapping_add(idx), &mut mood_state)?;
+                let picked = resolve_mood_with_state(
+                    &mood,
+                    mood_seed.wrapping_add(idx),
+                    &guild_extras,
+                    &mut mood_state,
+                )?;
                 changed = true;
                 picked
             } else {
@@ -2913,7 +3109,17 @@ mod tests {
         )
         .unwrap();
         assert_eq!(r.message_id, "888999");
-        assert_eq!(r.emojis, vec!["👌", "⚡"]);
+        assert_eq!(r.emojis[0], "👌");
+        let fire_pool = REACTION_MOODS
+            .iter()
+            .find(|(n, _)| *n == "fire")
+            .unwrap()
+            .1;
+        assert!(
+            fire_pool.contains(&r.emojis[1].as_str()),
+            "expected mood:fire pick in fire pool, got {}",
+            r.emojis[1]
+        );
         assert_eq!(mock.calls.borrow().len(), 2);
         assert_eq!(mock.calls.borrow()[0].method, HttpMethod::Put);
         assert!(
@@ -3323,6 +3529,8 @@ mod tests {
         let cfg = temp_cfg("mood-recency", "555666");
         let path = reaction_state_path(&cfg);
 
+        assert_eq!(REACTION_RECENCY_CAP, 16);
+
         // Backward compat: legacy object without `_recent` reads cleanly.
         fs::write(&path, "{\"ack\": \"🫡\", \"win\": \"🏆\"}\n").unwrap();
         let mut st = read_reaction_state_full(&path);
@@ -3334,20 +3542,90 @@ mod tests {
         st.record_pick("ok", "👌");
         st.record_pick("smirk", "😎");
         let pick_cool = pick_from_pool_with_state("cool", &["😎", "🥶", "🧊", "🥂", "⚡"], 0, &mut st);
-        assert_eq!(pick_cool, "🥶", "must skip 😎 and ⚡ present in _recent");
+        assert!(
+            pick_cool != "😎" && pick_cool != "⚡",
+            "must skip 😎 and ⚡ present in _recent, got {pick_cool}"
+        );
 
-        // Cap at REACTION_RECENCY_CAP (5).
-        st.record_pick("a", "🎯");
-        st.record_pick("b", "💪");
-        st.record_pick("c", "✨");
-        assert_eq!(st.recent.len(), REACTION_RECENCY_CAP);
-        assert!(!st.recent.contains(&"⚡".to_string()));
+        // 16 consecutive picks from a pool of 20 must all be unique and cap `_recent` at 16.
+        let pool20: Vec<&str> = vec![
+            "😀", "😄", "😁", "😆", "😅", "🤣", "😂", "🙂", "😉", "😊",
+            "🥰", "😍", "🤩", "😘", "😎", "🥳", "🤗", "🤔", "🫡", "🙌",
+        ];
+        let mut st16 = ReactionState::default();
+        let mut seen16 = std::collections::BTreeSet::new();
+        let mut picks_seq: Vec<&str> = Vec::new();
+        for i in 0..16 {
+            let p = pick_from_pool_with_state("variety", &pool20, i * 17 + 3, &mut st16);
+            assert!(seen16.insert(p), "repeat {p} within 16-step window at i={i}");
+            picks_seq.push(p);
+        }
+        assert_eq!(st16.recent.len(), 16);
+        assert_ne!(
+            picks_seq[..4],
+            pool20[..4],
+            "non-cyclic pick must not strictly step 0,1,2,3"
+        );
 
-        write_reaction_state_full_unlocked(&path, &st).unwrap();
+        // Cap enforcement when adding a 17th item.
+        st16.record_pick("overflow", "🔥");
+        assert_eq!(st16.recent.len(), REACTION_RECENCY_CAP);
+        assert!(!st16.recent.contains(&picks_seq[0].to_string()));
+
+        write_reaction_state_full_unlocked(&path, &st16).unwrap();
         let reread = read_reaction_state_full(&path);
-        assert_eq!(reread.recent, st.recent);
+        assert_eq!(reread.recent, st16.recent);
         // Legacy map reader skips `_recent` array.
         assert!(!read_reaction_state(&path).contains_key("_recent"));
+
+        let _ = fs::remove_dir_all(&cfg.data_dir);
+    }
+
+    #[test]
+    fn reaction_moods_library_has_100_plus_unique_and_excludes_vetoed() {
+        let mut unique = BTreeSet::new();
+        for (name, pool) in REACTION_MOODS {
+            assert!(!pool.is_empty(), "mood {name} must not be empty");
+            for &em in pool {
+                assert_ne!(em, "👂", "vetoed emoji 👂 in mood {name}");
+                assert_ne!(em, "😼", "vetoed emoji 😼 in mood {name}");
+                unique.insert(em);
+            }
+        }
+        assert!(
+            unique.len() >= 100,
+            "expected >= 100 unique emojis in REACTION_MOODS, got {}",
+            unique.len()
+        );
+    }
+
+    #[test]
+    fn load_guild_emojis_validates_and_degrades_gracefully() {
+        let cfg = temp_cfg("guild-emojis", "555666");
+        let path = cfg.data_dir.join("guild-emojis.json");
+
+        // Missing file -> empty
+        assert!(load_guild_emojis(&cfg.data_dir).is_empty());
+
+        // Corrupt JSON -> empty
+        fs::write(&path, "{not valid json").unwrap();
+        assert!(load_guild_emojis(&cfg.data_dir).is_empty());
+
+        // Mixed valid & invalid string/object entries
+        fs::write(
+            &path,
+            r#"["shipit:123456789012345678", {"name":"party_blob","id":"987654321098765432"}, "bad token", "x:12", "dup:123456789012345678", "shipit:123456789012345678"]"#,
+        )
+        .unwrap();
+        let loaded = load_guild_emojis(&cfg.data_dir);
+        assert_eq!(
+            loaded,
+            vec![
+                "shipit:123456789012345678".to_string(),
+                "party_blob:987654321098765432".to_string(),
+                "dup:123456789012345678".to_string(),
+            ]
+        );
 
         let _ = fs::remove_dir_all(&cfg.data_dir);
     }
