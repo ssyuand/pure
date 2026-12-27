@@ -16,9 +16,103 @@ use pure_discord::store::{
 };
 use pure_fsm::{build_mermaid, redact_secrets, verify_model};
 use std::env;
-use std::io::{self, Read};
-use std::process::ExitCode;
+use std::fs;
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command as ProcCommand, ExitCode, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+fn resolve_reply_lint_bin() -> Option<PathBuf> {
+    if let Ok(raw) = env::var("PURE_DISCORD_REPLY_LINT_BIN") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            let p = PathBuf::from(trimmed);
+            return is_executable_file(&p).then_some(p);
+        }
+    }
+    let home = env::var("HOME").ok()?;
+    let cand = PathBuf::from(home).join(".local/bin/reply-lint");
+    is_executable_file(&cand).then_some(cand)
+}
+
+fn strict_reply_lint_enabled() -> bool {
+    env::var("PURE_DISCORD_STRICT_LINT")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+}
+
+fn evaluate_reply_lint(bin: Option<&Path>, text: &str, strict: bool) -> (Option<String>, bool) {
+    let Some(path) = bin else {
+        return (None, false);
+    };
+    let mut child = match ProcCommand::new(path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(err) => return (Some(format!("reply-lint error: {err}")), false),
+    };
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(text.as_bytes());
+    }
+    let out = match child.wait_with_output() {
+        Ok(o) => o,
+        Err(err) => return (Some(format!("reply-lint error: {err}")), false),
+    };
+    if out.status.success() {
+        return (None, false);
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let combined = format!("{}{}", stdout.trim(), {
+        let se = stderr.trim();
+        if !stdout.trim().is_empty() && !se.is_empty() {
+            format!(" {se}")
+        } else {
+            se.to_string()
+        }
+    });
+    let detail: String = if combined.is_empty() {
+        format!("exit {:?}", out.status.code())
+    } else {
+        combined.chars().take(400).collect()
+    };
+    (Some(format!("reply-lint: {detail}")), strict)
+}
+
+fn append_json_warning(base_json: &str, warning: Option<&str>) -> String {
+    let Some(w) = warning else {
+        return base_json.to_string();
+    };
+    let Some(prefix) = base_json.strip_suffix('}') else {
+        return base_json.to_string();
+    };
+    let mut out = String::from(prefix);
+    out.push_str(",\"warning\":");
+    pure_discord::json::push_json_str(&mut out, w);
+    out.push('}');
+    out
+}
 
 fn print_usage() {
     eprintln!(
@@ -545,6 +639,27 @@ fn main() -> ExitCode {
                 text
             };
 
+            let strict_lint = strict_reply_lint_enabled();
+            let lint_bin = resolve_reply_lint_bin();
+            let (lint_warning, lint_block) =
+                evaluate_reply_lint(lint_bin.as_deref(), &message_text, strict_lint);
+            if let Some(ref w) = lint_warning {
+                eprintln!("warning: {w}");
+            }
+            if lint_block {
+                if dry_run {
+                    let mut w_json = String::new();
+                    pure_discord::json::push_json_str(
+                        &mut w_json,
+                        lint_warning.as_deref().unwrap_or("reply-lint blocked"),
+                    );
+                    println!(
+                        "{{\"ok\":false,\"dry_run\":true,\"blocked\":true,\"warning\":{w_json}}}"
+                    );
+                }
+                return ExitCode::from(1);
+            }
+
             if dry_run {
                 let redacted = redact_secrets(&message_text);
                 let chunks = chunk_message(&redacted, MAX_CHUNK_CHARS);
@@ -576,11 +691,12 @@ fn main() -> ExitCode {
                 } else {
                     String::new()
                 };
-                println!(
+                let base_json = format!(
                     "{{\"ok\":true,\"dry_run\":true,\"chunks\":{},\"payloads\":[{}]{react_field}}}",
                     payloads.len(),
                     payloads.join(",")
                 );
+                println!("{}", append_json_warning(&base_json, lint_warning.as_deref()));
                 return ExitCode::SUCCESS;
             }
 
@@ -625,7 +741,10 @@ fn main() -> ExitCode {
                             &cfg, &token, &transport, target_mid, now_ts,
                         );
                     }
-                    println!("{}", res.to_json());
+                    println!(
+                        "{}",
+                        append_json_warning(&res.to_json(), lint_warning.as_deref())
+                    );
                     ExitCode::SUCCESS
                 }
                 Err(err) => {
@@ -982,5 +1101,61 @@ mod tests {
                 "expected parse_args to reject {bad:?}"
             );
         }
+    }
+
+    #[test]
+    fn reply_lint_hook_warns_and_blocks_in_strict_mode() {
+        let dir = env::temp_dir().join(format!("pure-discord-lint-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let fake_lint = dir.join("fake-reply-lint");
+        fs::write(
+            &fake_lint,
+            "#!/bin/sh\ntext=$(cat)\ncase \"$text\" in\n  *trivial*)\n    echo '-:1:trivial_defer:stub'\n    exit 1\n    ;;\nesac\nexit 0\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&fake_lint, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        // Absent linter -> no warning, no block
+        assert_eq!(evaluate_reply_lint(None, "trivial text", true), (None, false));
+
+        // Clean message -> no warning, no block
+        assert_eq!(
+            evaluate_reply_lint(Some(&fake_lint), "all checks green", true),
+            (None, false)
+        );
+
+        // Warn-first default (strict=false) -> warning set, not blocked
+        let (warn, blocked) = evaluate_reply_lint(Some(&fake_lint), "trivial defer", false);
+        assert!(!blocked);
+        assert_eq!(
+            warn.as_deref(),
+            Some("reply-lint: -:1:trivial_defer:stub")
+        );
+
+        // Strict mode (strict=true) -> warning set and blocked
+        let (warn_s, blocked_s) = evaluate_reply_lint(Some(&fake_lint), "trivial defer", true);
+        assert!(blocked_s);
+        assert_eq!(
+            warn_s.as_deref(),
+            Some("reply-lint: -:1:trivial_defer:stub")
+        );
+
+        // JSON warning formatting
+        let j = append_json_warning("{\"ok\":true,\"dry_run\":true}", warn.as_deref());
+        assert_eq!(
+            j,
+            "{\"ok\":true,\"dry_run\":true,\"warning\":\"reply-lint: -:1:trivial_defer:stub\"}"
+        );
+        assert_eq!(
+            append_json_warning("{\"ok\":true}", None),
+            "{\"ok\":true}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
