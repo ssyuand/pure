@@ -660,14 +660,197 @@ pub fn pick_instant_reaction_for_record(record: &InboxRecord) -> (&'static str, 
     (category, emoji)
 }
 
-/// Decides whether the daemon should send an immediate reaction for `MESSAGE_CREATE`.
-/// Disabled automatically for test gateway overrides unless `PURE_DISCORD_AUTO_REACT=1`.
+/// Decides whether the daemon should send an immediate keyword reaction for `MESSAGE_CREATE`.
+/// Defaults to `false` so Chief chooses context-aware reactions after reading the message.
+/// Set `PURE_DISCORD_AUTO_REACT=1` to opt back in.
 pub fn should_auto_react(is_test_gateway: bool, env_val: Option<&str>) -> bool {
+    match env_val.map(str::trim) {
+        Some("1") | Some("true") | Some("TRUE") | Some("on") | Some("ON") => true,
+        Some("0") | Some("false") | Some("FALSE") | Some("off") | Some("OFF") => false,
+        _ => {
+            let _ = is_test_gateway;
+            false
+        }
+    }
+}
+
+/// Verified Discord attachment queued for background download into `<data_dir>/media/`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingAttachment {
+    pub url: String,
+    pub saved_name: String,
+}
+
+const MAX_ATTACHMENT_BYTES: &str = "26214400";
+
+/// Allowlist strictly scoped to Discord's HTTPS CDN hosts (no userinfo, no control chars, no plain HTTP).
+pub fn is_allowed_discord_media_url(raw: &str) -> bool {
+    if raw.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return false;
+    }
+    let url = raw.trim();
+    if url.is_empty() {
+        return false;
+    }
+    let Some(rest) = url.strip_prefix("https://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return false;
+    }
+    let host = authority.split(':').next().unwrap_or("").to_ascii_lowercase();
+    host == "cdn.discordapp.com" || host == "media.discordapp.net"
+}
+
+/// Strips path separators, traversal markers, and unsafe chars while preserving extension.
+pub fn sanitize_attachment_filename(raw: &str) -> String {
+    let base = raw
+        .trim()
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or("")
+        .replace("..", "_");
+    let mut cleaned = String::new();
+    for ch in base.chars() {
+        if ch.is_control() {
+            continue;
+        }
+        if ch.is_alphanumeric() || matches!(ch, '.' | '-' | '_') {
+            cleaned.push(ch);
+        } else {
+            cleaned.push('_');
+        }
+    }
+    let trimmed = cleaned.trim_matches(['.', '_']);
+    if trimmed.is_empty() {
+        return "attachment.bin".to_string();
+    }
+    let mut out = String::new();
+    for ch in trimmed.chars() {
+        if out.len() + ch.len_utf8() > 100 {
+            break;
+        }
+        out.push(ch);
+    }
+    if out.is_empty() {
+        "attachment.bin".to_string()
+    } else {
+        out
+    }
+}
+
+/// Extracts safe, downloadable Discord CDN attachments using the existing
+/// `{msg_id}_{idx}_{safe_name}` convention in `media/`.
+pub fn extract_pending_attachments(data: &JsonValue, msg_id: &str) -> Vec<PendingAttachment> {
+    let Some(obj) = data.as_object() else {
+        return Vec::new();
+    };
+    let Some(atts) = obj.get("attachments").and_then(JsonValue::as_array) else {
+        return Vec::new();
+    };
+    let safe_id: String = msg_id
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .take(64)
+        .collect();
+    if safe_id.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for (idx, att) in atts.iter().enumerate() {
+        let Some(att_obj) = att.as_object() else {
+            continue;
+        };
+        let Some(url) = att_obj.get("url").and_then(JsonValue::as_str) else {
+            continue;
+        };
+        if !is_allowed_discord_media_url(url) {
+            continue;
+        }
+        let raw_name = att_obj
+            .get("filename")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("attachment.bin");
+        let safe_name = sanitize_attachment_filename(raw_name);
+        out.push(PendingAttachment {
+            url: url.trim().to_string(),
+            saved_name: format!("{safe_id}_{idx}_{safe_name}"),
+        });
+    }
+    out
+}
+
+/// Enables background attachment download in production by default; disabled on
+/// test gateway overrides unless `PURE_DISCORD_AUTO_DOWNLOAD=1`.
+pub fn should_auto_download(is_test_gateway: bool, env_val: Option<&str>) -> bool {
     match env_val.map(str::trim) {
         Some("0") | Some("false") | Some("FALSE") | Some("off") | Some("OFF") => false,
         Some("1") | Some("true") | Some("TRUE") | Some("on") | Some("ON") => true,
         _ => !is_test_gateway,
     }
+}
+
+fn spawn_attachment_downloads(cfg: &Config, data: &JsonValue, msg_id: &str, is_test_gateway: bool) {
+    let env_val = std::env::var("PURE_DISCORD_AUTO_DOWNLOAD").ok();
+    if !should_auto_download(is_test_gateway, env_val.as_deref()) {
+        return;
+    }
+    let items = extract_pending_attachments(data, msg_id);
+    if items.is_empty() {
+        return;
+    }
+    let media_dir = cfg.data_dir.join("media");
+    let _ = std::thread::Builder::new()
+        .name("pure-media-dl".to_string())
+        .spawn(move || {
+            #[cfg(unix)]
+            let dir_res = DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(&media_dir);
+            #[cfg(not(unix))]
+            let dir_res = fs::create_dir_all(&media_dir);
+            if dir_res.is_err() {
+                return;
+            }
+            for item in items {
+                let final_path = media_dir.join(&item.saved_name);
+                if final_path.exists() {
+                    continue;
+                }
+                let tmp_path = media_dir.join(format!(".{}.part", item.saved_name));
+                let status = std::process::Command::new("curl")
+                    .args([
+                        "-q",
+                        "-fsSL",
+                        "--proto",
+                        "=https",
+                        "--max-time",
+                        "30",
+                        "--max-filesize",
+                        MAX_ATTACHMENT_BYTES,
+                        "-o",
+                    ])
+                    .arg(&tmp_path)
+                    .arg("--")
+                    .arg(&item.url)
+                    .status();
+                let ok = status.map(|s| s.success()).unwrap_or(false);
+                if !ok {
+                    let _ = fs::remove_file(&tmp_path);
+                    continue;
+                }
+                #[cfg(unix)]
+                {
+                    let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600));
+                }
+                if fs::rename(&tmp_path, &final_path).is_err() {
+                    let _ = fs::remove_file(&tmp_path);
+                }
+            }
+        });
 }
 
 fn spawn_instant_auto_react(
@@ -1315,11 +1498,18 @@ pub fn run_daemon_loop<T: HttpTransport>(
                                 "MESSAGE_CREATE" => {
                                     match process_message_create(cfg, &data, &session.bot_user_id) {
                                         Ok(MessageAction::Enqueued(rec)) => {
+                                            let is_test_gw = opts.gateway_url_override.is_some();
                                             spawn_instant_auto_react(
                                                 cfg,
                                                 token,
                                                 &rec,
-                                                opts.gateway_url_override.is_some(),
+                                                is_test_gw,
+                                            );
+                                            spawn_attachment_downloads(
+                                                cfg,
+                                                &data,
+                                                &rec.id,
+                                                is_test_gw,
                                             );
                                             health.messages_in =
                                                 health.messages_in.saturating_add(1);
@@ -2191,11 +2381,55 @@ mod tests {
         let (cat_empty, _e_empty) = pick_instant_reaction_for_record(&mk("abc", "hello", vec![], vec![], vec![]));
         assert_eq!(cat_empty, "greeting");
 
-        // Gating: enabled by default in prod, disabled in test gateway unless overridden.
-        assert!(should_auto_react(false, None));
+        // Gating: OFF by default so Chief chooses context-aware reactions; opt-in via =1.
+        assert!(!should_auto_react(false, None));
         assert!(!should_auto_react(true, None));
         assert!(!should_auto_react(false, Some("0")));
         assert!(!should_auto_react(false, Some("off")));
+        assert!(should_auto_react(false, Some("1")));
         assert!(should_auto_react(true, Some("1")));
+    }
+
+    #[test]
+    fn attachment_url_allowlist_filename_sanitize_and_extraction() {
+        // Positive URL checks.
+        assert!(is_allowed_discord_media_url(
+            "https://cdn.discordapp.com/attachments/1/2/a.png?ex=1"
+        ));
+        assert!(is_allowed_discord_media_url(
+            "https://media.discordapp.net/attachments/1/2/b.jpg"
+        ));
+        // Negative URL checks.
+        assert!(!is_allowed_discord_media_url("http://cdn.discordapp.com/a.png"));
+        assert!(!is_allowed_discord_media_url("https://cdn.discordapp.com.evil.com/a.png"));
+        assert!(!is_allowed_discord_media_url("https://evil@cdn.discordapp.com/a.png"));
+        assert!(!is_allowed_discord_media_url("https://example.com/a.png"));
+        assert!(!is_allowed_discord_media_url("https://cdn.discordapp.com/a.png\r\n"));
+
+        // Sanitize checks.
+        assert_eq!(sanitize_attachment_filename("../../etc/passwd.png"), "passwd.png");
+        assert_eq!(sanitize_attachment_filename("weird name (1).jpg"), "weird_name__1_.jpg");
+        assert_eq!(sanitize_attachment_filename("..."), "attachment.bin");
+        assert_eq!(sanitize_attachment_filename("a\\b\\shot.webp"), "shot.webp");
+
+        // Extraction skips invalid hosts and preserves {msg_id}_{idx}_{safe_name}.
+        let payload = json::parse(
+            r#"{"attachments":[
+                {"url":"https://cdn.discordapp.com/attachments/1/2/img.png","filename":"../img.png"},
+                {"url":"https://evil.example/x.png","filename":"x.png"},
+                {"url":"https://media.discordapp.net/attachments/1/3/shot.jpg","filename":"shot.jpg"}
+            ]}"#,
+        )
+        .unwrap();
+        let items = extract_pending_attachments(&payload, "1586708911262670948");
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].saved_name, "1586708911262670948_0_img.png");
+        assert_eq!(items[1].saved_name, "1586708911262670948_2_shot.jpg");
+
+        // Download gating: enabled by default in prod, disabled on test gateway override.
+        assert!(should_auto_download(false, None));
+        assert!(!should_auto_download(true, None));
+        assert!(!should_auto_download(false, Some("0")));
+        assert!(should_auto_download(true, Some("1")));
     }
 }
