@@ -1,0 +1,1184 @@
+//! Zero-corruption rotating backup & verified restore for Chief's conversation context.
+
+pub mod json;
+pub mod sha256;
+pub mod sqlite;
+
+use json::{JsonValue, push_json_f64, push_json_str};
+use sha256::sha256_hex;
+use sqlite::SqliteApi;
+use std::collections::BTreeSet;
+use std::env;
+use std::fs::{self, File, OpenOptions};
+use std::io::Read;
+use std::path::{Component, Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+#[cfg(unix)]
+use std::ffi::c_int;
+#[cfg(unix)]
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+#[cfg(unix)]
+use std::os::unix::io::AsRawFd;
+
+#[cfg(unix)]
+const LOCK_EX: c_int = 2;
+#[cfg(unix)]
+const LOCK_NB: c_int = 4;
+#[cfg(unix)]
+const LOCK_UN: c_int = 8;
+
+#[cfg(unix)]
+unsafe extern "C" {
+    fn flock(fd: c_int, operation: c_int) -> c_int;
+}
+
+pub const DEFAULT_REMOTE_DIR: &str = "backups/chief-context/latest";
+pub const RETAIN_RECENT_COUNT: usize = 32;
+pub const RETAIN_DAILY_DAYS: i64 = 14;
+const REMOTE_TIMEOUT_S: f64 = 30.0;
+
+pub fn home_dir() -> PathBuf {
+    env::var("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("/tmp"))
+}
+
+pub fn default_pinned_conv_path() -> PathBuf {
+    home_dir().join(".local/state/assistant/chief-conversation-id")
+}
+
+pub fn default_antigravity_dir() -> PathBuf {
+    home_dir().join(".gemini/antigravity-cli")
+}
+
+pub fn default_assistant_dir() -> PathBuf {
+    home_dir().join(".local/state/assistant")
+}
+
+pub fn default_dest_dir() -> PathBuf {
+    home_dir().join("backups/chief-context")
+}
+
+pub fn default_remote_config_path() -> PathBuf {
+    home_dir().join(".config/pure/backup-remote")
+}
+
+fn civil_from_days(days: i64) -> (i64, i64, i64) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    (y, m as i64, d as i64)
+}
+
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64;
+    let mp = (if m > 2 { m - 3 } else { m + 9 }) as u64;
+    let doy = (153 * mp + 2) / 5 + (d as u64) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe as i64 - 719_468
+}
+
+fn now_epoch_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64)
+}
+
+fn utc_stamp(secs: i64) -> String {
+    let (y, m, d) = civil_from_days(secs.div_euclid(86_400));
+    let sod = secs.rem_euclid(86_400);
+    format!(
+        "{y:04}{m:02}{d:02}-{:02}{:02}{:02}",
+        sod / 3600,
+        (sod % 3600) / 60,
+        sod % 60
+    )
+}
+
+fn utc_iso(secs: i64) -> String {
+    let (y, m, d) = civil_from_days(secs.div_euclid(86_400));
+    let sod = secs.rem_euclid(86_400);
+    format!(
+        "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z",
+        sod / 3600,
+        (sod % 3600) / 60,
+        sod % 60
+    )
+}
+
+pub fn log(msg: &str) {
+    println!("[{}] {msg}", utc_iso(now_epoch_secs()));
+}
+
+pub fn validate_conv_id(raw: &str) -> Result<String, String> {
+    let s = raw.trim();
+    if s.is_empty() || s.len() > 128 || s.contains("..") {
+        return Err(format!("Invalid conversation ID: '{s}'"));
+    }
+    let b = s.as_bytes();
+    if !b[0].is_ascii_alphanumeric() {
+        return Err(format!("Invalid conversation ID: '{s}'"));
+    }
+    if !b[1..]
+        .iter()
+        .all(|&c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-'))
+    {
+        return Err(format!("Invalid conversation ID: '{s}'"));
+    }
+    Ok(s.to_string())
+}
+
+pub fn resolve_conv_id(cli_id: Option<&str>, pinned_path: &Path) -> Result<String, String> {
+    if let Some(id) = cli_id {
+        return validate_conv_id(id);
+    }
+    if let Ok(env_id) = env::var("CHIEF_CONV_ID")
+        && !env_id.trim().is_empty()
+    {
+        return validate_conv_id(&env_id);
+    }
+    if pinned_path.is_file() {
+        let raw = fs::read_to_string(pinned_path).unwrap_or_default();
+        if !raw.trim().is_empty() {
+            return validate_conv_id(&raw);
+        }
+    }
+    Err(format!(
+        "No conversation ID configured; pass --conv-id, set CHIEF_CONV_ID, or write {}",
+        pinned_path.display()
+    ))
+}
+
+fn norm_rel_posix(raw: &str) -> Result<String, String> {
+    let mut parts = Vec::new();
+    for comp in Path::new(raw).components() {
+        match comp {
+            Component::Normal(s) => parts.push(s.to_string_lossy().into_owned()),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(format!("Remote path must be relative without '..': '{raw}'"));
+            }
+        }
+    }
+    if parts.is_empty() {
+        return Err(format!("Invalid normalized remote path: '{raw}'"));
+    }
+    Ok(parts.join("/"))
+}
+
+pub fn parse_remote_spec(spec: &str) -> Result<(String, String), String> {
+    let raw = spec.trim();
+    if raw.is_empty() {
+        return Err("Remote backup destination cannot be empty".to_string());
+    }
+    if raw.bytes().any(|b| b == 0 || b == b'\n' || b == b'\r') {
+        return Err("Invalid control character in remote destination".to_string());
+    }
+    let (host_raw, path_raw) = match raw.split_once(':') {
+        Some((h, p)) => (h, p),
+        None => (raw, DEFAULT_REMOTE_DIR),
+    };
+    let host = host_raw.trim();
+    let ok_host = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-');
+    if host.is_empty() || host.starts_with('-') {
+        return Err(format!("Invalid remote host target: '{host}'"));
+    }
+    let valid_host = match host.split_once('@') {
+        Some((u, h)) => {
+            !u.is_empty() && !h.is_empty() && !h.contains('@') && u.bytes().all(ok_host) && h.bytes().all(ok_host)
+        }
+        None => host.bytes().all(ok_host),
+    };
+    if !valid_host {
+        return Err(format!("Invalid remote host target: '{host}'"));
+    }
+    let mut rp = path_raw.trim();
+    if let Some(rest) = rp.strip_prefix("~/") {
+        rp = rest;
+    } else if rp == "~" {
+        rp = "";
+    }
+    rp = rp.trim_end_matches('/');
+    if rp.is_empty() {
+        rp = DEFAULT_REMOTE_DIR;
+    }
+    if rp.starts_with('/') || rp.split('/').any(|seg| seg == "..") {
+        return Err(format!("Remote path must be relative to remote home without '..': '{rp}'"));
+    }
+    let norm = norm_rel_posix(rp)?;
+    if !norm
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'/' | b'-'))
+    {
+        return Err(format!("Unsafe characters in remote path: '{norm}'"));
+    }
+    Ok((host.to_string(), norm))
+}
+
+pub fn load_remote_config_file(path: &Path) -> Result<Option<String>, String> {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return Ok(None);
+    };
+    if meta.file_type().is_symlink() {
+        return Err(format!("Refusing symlink remote config: {}", path.display()));
+    }
+    if !meta.file_type().is_file() {
+        return Err(format!("Remote config is not a regular file: {}", path.display()));
+    }
+    #[cfg(unix)]
+    {
+        let mode = meta.permissions().mode() & 0o777;
+        if mode != 0o600 {
+            return Err(format!(
+                "Remote config {} must have mode 0600 (got 0o{mode:o})",
+                path.display()
+            ));
+        }
+    }
+    let raw = fs::read_to_string(path)
+        .map_err(|e| format!("failed reading {}: {e}", path.display()))?;
+    for line in raw.lines() {
+        let t = line.trim();
+        if !t.is_empty() && !t.starts_with('#') {
+            return Ok(Some(t.to_string()));
+        }
+    }
+    Ok(None)
+}
+
+pub fn resolve_remote_target(
+    cli_remote: Option<&str>,
+    config_path: &Path,
+    enable_remote: bool,
+) -> Result<Option<(String, String)>, String> {
+    if !enable_remote {
+        return Ok(None);
+    }
+    if let Some(r) = cli_remote {
+        return Ok(Some(parse_remote_spec(r)?));
+    }
+    if let Ok(env_r) = env::var("CHIEF_BACKUP_REMOTE")
+        && !env_r.trim().is_empty()
+    {
+        return Ok(Some(parse_remote_spec(&env_r)?));
+    }
+    match load_remote_config_file(config_path)? {
+        Some(spec) => Ok(Some(parse_remote_spec(&spec)?)),
+        None => Ok(None),
+    }
+}
+
+fn ensure_private_dir(path: &Path) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(path)
+            .map_err(|e| format!("failed creating {}: {e}", path.display()))?;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700))
+            .map_err(|e| format!("failed chmod {}: {e}", path.display()))?;
+    }
+    #[cfg(not(unix))]
+    fs::create_dir_all(path).map_err(|e| format!("failed creating {}: {e}", path.display()))?;
+    Ok(())
+}
+
+fn chmod_0600(path: &Path) -> Result<(), String> {
+    #[cfg(unix)]
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+        .map_err(|e| format!("failed chmod 0600 {}: {e}", path.display()))?;
+    Ok(())
+}
+
+fn sha256_file(path: &Path) -> Result<String, String> {
+    let data = fs::read(path).map_err(|e| format!("failed reading {}: {e}", path.display()))?;
+    Ok(sha256_hex(&data))
+}
+
+fn count_lines(path: &Path) -> u64 {
+    let Ok(mut f) = File::open(path) else {
+        return 0;
+    };
+    let mut buf = [0u8; 65536];
+    let mut count = 0u64;
+    while let Ok(n) = f.read(&mut buf) {
+        if n == 0 {
+            break;
+        }
+        count += buf[..n].iter().filter(|&&b| b == b'\n').count() as u64;
+    }
+    count
+}
+
+fn dir_stats(path: &Path) -> (u64, u64) {
+    let mut files = 0u64;
+    let mut bytes = 0u64;
+    let mut stack = vec![path.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(rd) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in rd.filter_map(Result::ok) {
+            let p = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&p) else {
+                continue;
+            };
+            if meta.file_type().is_dir() {
+                stack.push(p);
+            } else if meta.file_type().is_file() {
+                files += 1;
+                bytes += meta.len();
+            }
+        }
+    }
+    (files, bytes)
+}
+
+fn run_cmd_timeout(program: &str, args: &[String], timeout_s: f64) -> (i32, String, String) {
+    let mut child = match Command::new(program)
+        .args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(e) => return (127, String::new(), e.to_string()),
+    };
+    let out_h = child.stdout.take().map(|mut p| {
+        std::thread::spawn(move || {
+            let mut b = Vec::new();
+            let _ = p.read_to_end(&mut b);
+            b
+        })
+    });
+    let err_h = child.stderr.take().map(|mut p| {
+        std::thread::spawn(move || {
+            let mut b = Vec::new();
+            let _ = p.read_to_end(&mut b);
+            b
+        })
+    });
+    let deadline = Instant::now() + Duration::from_secs_f64(timeout_s.max(1.0));
+    let mut timed_out = false;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break Some(st),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    timed_out = true;
+                    let _ = child.kill();
+                    break child.wait().ok();
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(_) => break None,
+        }
+    };
+    let out_s = String::from_utf8_lossy(&out_h.and_then(|h| h.join().ok()).unwrap_or_default()).into_owned();
+    let err_s = String::from_utf8_lossy(&err_h.and_then(|h| h.join().ok()).unwrap_or_default()).into_owned();
+    if timed_out {
+        return (124, out_s, format!("timed out after {timeout_s:.0}s"));
+    }
+    (status.and_then(|s| s.code()).unwrap_or(1), out_s, err_s)
+}
+
+fn rsync_tree(src_dir: &Path, dst_dir: &Path, link_dest: Option<&Path>) -> Result<(), String> {
+    ensure_private_dir(dst_dir)?;
+    if !src_dir.is_dir() {
+        return Ok(());
+    }
+    let mut args = vec!["-a".to_string(), "--delete".to_string()];
+    if let Some(ld) = link_dest
+        && ld.is_dir()
+        && let Ok(canon) = fs::canonicalize(ld)
+    {
+        args.push("--link-dest".to_string());
+        args.push(canon.to_string_lossy().into_owned());
+    }
+    args.push(format!("{}/", src_dir.display()));
+    args.push(format!("{}/", dst_dir.display()));
+    let (rc, _, err) = run_cmd_timeout("rsync", &args, 120.0);
+    if rc != 0 {
+        return Err(format!("rsync failed ({rc}) for {}: {}", src_dir.display(), err.trim()));
+    }
+    Ok(())
+}
+
+pub fn parse_snapshot_days_secs(name: &str) -> Option<(i64, i64)> {
+    let base = if name.len() >= 15 { &name[..15] } else { return None };
+    let b = base.as_bytes();
+    if b[8] != b'-' {
+        return None;
+    }
+    let y: i64 = base[0..4].parse().ok()?;
+    let m: i64 = base[4..6].parse().ok()?;
+    let d: i64 = base[6..8].parse().ok()?;
+    let hh: i64 = base[9..11].parse().ok()?;
+    let mm: i64 = base[11..13].parse().ok()?;
+    let ss: i64 = base[13..15].parse().ok()?;
+    if name.len() > 15 {
+        let tail = &name[15..];
+        if !tail.starts_with('-') || tail.len() < 2 || !tail[1..].bytes().all(|c| c.is_ascii_digit()) {
+            return None;
+        }
+    }
+    let days = days_from_civil(y, m, d);
+    Some((days, days * 86_400 + hh * 3600 + mm * 60 + ss))
+}
+
+fn next_snapshot_name(snapshots_dir: &Path) -> String {
+    let base = utc_stamp(now_epoch_secs());
+    if !snapshots_dir.join(&base).exists() {
+        return base;
+    }
+    let mut seq = 1u64;
+    loop {
+        let cand = format!("{base}-{seq}");
+        if !snapshots_dir.join(&cand).exists() {
+            return cand;
+        }
+        seq += 1;
+    }
+}
+
+pub fn apply_retention(
+    snapshots_dir: &Path,
+    protected: Option<&str>,
+    retain_recent: usize,
+    retain_days: i64,
+) -> Vec<String> {
+    let Ok(rd) = fs::read_dir(snapshots_dir) else {
+        return Vec::new();
+    };
+    let mut entries: Vec<(i64, i64, String)> = Vec::new();
+    for entry in rd.filter_map(Result::ok) {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with('.') || !entry.path().is_dir() {
+            continue;
+        }
+        if let Some((day, ts)) = parse_snapshot_days_secs(&name) {
+            entries.push((ts, day, name));
+        }
+    }
+    entries.sort_by(|a, b| (b.0, &b.2).cmp(&(a.0, &a.2)));
+    let Some((_, newest_day, _)) = entries.first().cloned() else {
+        return Vec::new();
+    };
+
+    let mut keep = BTreeSet::new();
+    if let Some(p) = protected {
+        keep.insert(p.to_string());
+    }
+    for (_, _, name) in entries.iter().take(retain_recent) {
+        keep.insert(name.clone());
+    }
+    let cutoff_day = newest_day - (retain_days - 1);
+    let mut seen_days = BTreeSet::new();
+    for (_, day, name) in &entries {
+        if *day >= cutoff_day && seen_days.insert(*day) {
+            keep.insert(name.clone());
+        }
+    }
+
+    let mut removed = Vec::new();
+    for (_, _, name) in entries {
+        if !keep.contains(&name) {
+            let _ = fs::remove_dir_all(snapshots_dir.join(&name));
+            removed.push(name);
+        }
+    }
+    removed
+}
+
+fn update_latest_symlink(dest_dir: &Path, snap_name: &str) -> Result<(), String> {
+    let tmp = dest_dir.join(format!(".latest.tmp.{}", std::process::id()));
+    let _ = fs::remove_file(&tmp);
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(format!("snapshots/{snap_name}"), &tmp)
+        .map_err(|e| format!("failed creating latest symlink: {e}"))?;
+    fs::rename(&tmp, dest_dir.join("latest"))
+        .map_err(|e| format!("failed updating latest symlink: {e}"))?;
+    Ok(())
+}
+
+fn shell_quote(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('\'');
+    for ch in s.chars() {
+        if ch == '\'' {
+            out.push_str("'\\''");
+        } else {
+            out.push(ch);
+        }
+    }
+    out.push('\'');
+    out
+}
+
+fn sync_to_remote(latest_dir: &Path, remote_target: &str, remote_dir: &str) -> String {
+    let started = Instant::now();
+    let parts: Vec<&str> = remote_dir.split('/').collect();
+    let mut parent_chmod = Vec::new();
+    for i in 1..=parts.len() {
+        parent_chmod.push(format!("~/{}", shell_quote(&parts[..i].join("/"))));
+    }
+    let mk_cmd = format!(
+        "mkdir -p ~/{} && chmod 0700 {}",
+        shell_quote(remote_dir),
+        parent_chmod.join(" ")
+    );
+    let (mk_rc, _, mk_err) = run_cmd_timeout(
+        "ssh",
+        &[
+            "-o".into(),
+            "BatchMode=yes".into(),
+            "-o".into(),
+            "ConnectTimeout=10".into(),
+            remote_target.into(),
+            mk_cmd,
+        ],
+        REMOTE_TIMEOUT_S,
+    );
+    let dur = (started.elapsed().as_secs_f64() * 1000.0).round() / 1000.0;
+    if mk_rc != 0 {
+        let mut out = String::from("{\"ok\":false,\"status\":\"ssh_mkdir_failed\",\"error\":");
+        push_json_str(&mut out, mk_err.trim());
+        out.push_str(",\"duration_sec\":");
+        push_json_f64(&mut out, dur);
+        out.push('}');
+        return out;
+    }
+
+    let (rs_rc, _, rs_err) = run_cmd_timeout(
+        "rsync",
+        &[
+            "-az".into(),
+            "--delete".into(),
+            "-e".into(),
+            "ssh -o BatchMode=yes -o ConnectTimeout=10".into(),
+            format!("{}/", latest_dir.display()),
+            format!("{remote_target}:{remote_dir}/"),
+        ],
+        REMOTE_TIMEOUT_S,
+    );
+    let dur2 = (started.elapsed().as_secs_f64() * 1000.0).round() / 1000.0;
+    if rs_rc != 0 {
+        let mut out = String::from("{\"ok\":false,\"status\":\"rsync_failed\",\"error\":");
+        push_json_str(&mut out, rs_err.trim());
+        out.push_str(",\"duration_sec\":");
+        push_json_f64(&mut out, dur2);
+        out.push('}');
+        return out;
+    }
+    let mut out = String::from("{\"ok\":true,\"status\":\"synced\",\"target\":");
+    push_json_str(&mut out, &format!("{remote_target}:~/{remote_dir}/"));
+    out.push_str(",\"duration_sec\":");
+    push_json_f64(&mut out, dur2);
+    out.push('}');
+    out
+}
+
+struct LockGuard {
+    file: File,
+}
+
+impl LockGuard {
+    fn try_acquire(lock_path: &Path) -> Result<Self, String> {
+        let mut opts = OpenOptions::new();
+        opts.create(true).read(true).write(true);
+        #[cfg(unix)]
+        opts.mode(0o600);
+        let file = opts
+            .open(lock_path)
+            .map_err(|e| format!("failed opening lock {}: {e}", lock_path.display()))?;
+        #[cfg(unix)]
+        {
+            let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
+            let rc = unsafe { flock(file.as_raw_fd(), LOCK_EX | LOCK_NB) };
+            if rc != 0 {
+                return Err(format!(
+                    "Another backup is already running ({})",
+                    lock_path.display()
+                ));
+            }
+        }
+        Ok(Self { file })
+    }
+}
+
+impl Drop for LockGuard {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        unsafe {
+            let _ = flock(self.file.as_raw_fd(), LOCK_UN);
+        }
+    }
+}
+
+pub struct BackupSummary {
+    pub snapshot_id: String,
+    pub conv_id: String,
+    pub conv_db_bytes: u64,
+    pub sum_db_bytes: u64,
+    pub brain_files: u64,
+    pub brain_bytes: u64,
+    pub transcript_lines: u64,
+    pub pruned_count: usize,
+    pub duration_sec: f64,
+    pub remote_status: String,
+    pub remote_ok: bool,
+}
+
+pub fn run_backup(
+    conv_id: &str,
+    dest_dir: &Path,
+    antigravity_dir: &Path,
+    assistant_dir: &Path,
+    enable_remote: bool,
+    cli_remote: Option<&str>,
+    remote_config_path: &Path,
+) -> Result<BackupSummary, String> {
+    let conv_id = validate_conv_id(conv_id)?;
+    let remote_spec = resolve_remote_target(cli_remote, remote_config_path, enable_remote)?;
+    let sq = SqliteApi::load()?;
+
+    if let Some(parent) = dest_dir.parent() {
+        ensure_private_dir(parent)?;
+    }
+    ensure_private_dir(dest_dir)?;
+    let snapshots_dir = dest_dir.join("snapshots");
+    ensure_private_dir(&snapshots_dir)?;
+
+    let _lock = LockGuard::try_acquire(&dest_dir.join(".backup.lock"))?;
+    let started = Instant::now();
+    let snap_name = next_snapshot_name(&snapshots_dir);
+    let staging = snapshots_dir.join(format!(".staging-{snap_name}-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&staging);
+    ensure_private_dir(&staging)?;
+
+    let prev_snap = {
+        let latest = dest_dir.join("latest");
+        fs::canonicalize(&latest).ok().filter(|p| p.is_dir())
+    };
+
+    let build_res = (|| -> Result<(u64, u64, u64, u64, u64, f64), String> {
+        let db_dst = staging.join("db");
+        ensure_private_dir(&db_dst)?;
+        let src_conv = antigravity_dir.join("conversations").join(format!("{conv_id}.db"));
+        let dst_conv = db_dst.join(format!("{conv_id}.db"));
+        sq.backup_online(&src_conv, &dst_conv)?;
+        chmod_0600(&dst_conv)?;
+        let conv_int = sq.integrity_check(&dst_conv)?;
+        let conv_sz = fs::metadata(&dst_conv).map(|m| m.len()).unwrap_or(0);
+        let conv_sha = sha256_file(&dst_conv)?;
+
+        let src_sum = antigravity_dir.join("conversation_summaries.db");
+        let dst_sum = db_dst.join("conversation_summaries.db");
+        sq.backup_online(&src_sum, &dst_sum)?;
+        chmod_0600(&dst_sum)?;
+        let sum_int = sq.integrity_check(&dst_sum)?;
+        let sum_sz = fs::metadata(&dst_sum).map(|m| m.len()).unwrap_or(0);
+        let sum_sha = sha256_file(&dst_sum)?;
+
+        let prev_brain = prev_snap.as_ref().map(|p| p.join("brain").join(&conv_id));
+        let dst_brain = staging.join("brain").join(&conv_id);
+        rsync_tree(
+            &antigravity_dir.join("brain").join(&conv_id),
+            &dst_brain,
+            prev_brain.as_deref(),
+        )?;
+
+        let prev_asst = prev_snap.as_ref().map(|p| p.join("assistant"));
+        let dst_asst = staging.join("assistant");
+        rsync_tree(assistant_dir, &dst_asst, prev_asst.as_deref())?;
+
+        let tr_lines = count_lines(&dst_brain.join(".system_generated/logs/transcript.jsonl"));
+        let tr_full = count_lines(&dst_brain.join(".system_generated/logs/transcript_full.jsonl"));
+        let (brain_files, brain_bytes) = dir_stats(&dst_brain);
+        let (asst_files, asst_bytes) = dir_stats(&dst_asst);
+        let dur = (started.elapsed().as_secs_f64() * 1000.0).round() / 1000.0;
+        let now_s = now_epoch_secs();
+
+        let mut manifest = String::from("{\n  \"snapshot_id\": ");
+        push_json_str(&mut manifest, &snap_name);
+        manifest.push_str(",\n  \"timestamp_utc\": ");
+        push_json_str(&mut manifest, &utc_iso(now_s));
+        manifest.push_str(",\n  \"conv_id\": ");
+        push_json_str(&mut manifest, &conv_id);
+        manifest.push_str(",\n  \"integrity_check\": \"ok\",\n  \"databases\": {\n    \"conversation\": {\"file\": ");
+        push_json_str(&mut manifest, &format!("{conv_id}.db"));
+        manifest.push_str(&format!(", \"size_bytes\": {conv_sz}, \"sha256\": "));
+        push_json_str(&mut manifest, &conv_sha);
+        manifest.push_str(", \"integrity_check\": ");
+        push_json_str(&mut manifest, &conv_int);
+        manifest.push_str("},\n    \"conversation_summaries\": {\"file\": \"conversation_summaries.db\", \"size_bytes\": ");
+        manifest.push_str(&sum_sz.to_string());
+        manifest.push_str(", \"sha256\": ");
+        push_json_str(&mut manifest, &sum_sha);
+        manifest.push_str(", \"integrity_check\": ");
+        push_json_str(&mut manifest, &sum_int);
+        manifest.push_str(&format!(
+            "}}\n  }},\n  \"transcript_lines\": {tr_lines},\n  \"transcript_full_lines\": {tr_full},\n  \"brain\": {{\"files\": {brain_files}, \"bytes\": {brain_bytes}}},\n  \"assistant\": {{\"files\": {asst_files}, \"bytes\": {asst_bytes}}},\n  \"duration_sec\": "
+        ));
+        push_json_f64(&mut manifest, dur);
+        manifest.push_str("\n}\n");
+
+        let man_p = staging.join("manifest.json");
+        fs::write(&man_p, manifest).map_err(|e| format!("failed writing manifest: {e}"))?;
+        chmod_0600(&man_p)?;
+
+        let final_dir = snapshots_dir.join(&snap_name);
+        fs::rename(&staging, &final_dir)
+            .map_err(|e| format!("failed finalizing snapshot: {e}"))?;
+        ensure_private_dir(&final_dir)?;
+        update_latest_symlink(dest_dir, &snap_name)?;
+        Ok((conv_sz, sum_sz, brain_files, brain_bytes, tr_lines, dur))
+    })();
+
+    let (conv_sz, sum_sz, brain_files, brain_bytes, tr_lines, dur) = match build_res {
+        Ok(v) => v,
+        Err(e) => {
+            let _ = fs::remove_dir_all(&staging);
+            return Err(e);
+        }
+    };
+
+    let pruned = apply_retention(&snapshots_dir, Some(&snap_name), RETAIN_RECENT_COUNT, RETAIN_DAILY_DAYS);
+
+    let (remote_json, remote_status, remote_ok) = if !enable_remote {
+        ("{\"ok\":true,\"status\":\"skipped_no_remote\"}".to_string(), "skipped_no_remote".to_string(), true)
+    } else if let Some((rt, rd)) = remote_spec {
+        let rj = sync_to_remote(&dest_dir.join("latest"), &rt, &rd);
+        let ok = rj.contains("\"ok\":true");
+        let st = json::parse(&rj)
+            .ok()
+            .and_then(|v| v.as_object()?.get("status")?.as_str().map(str::to_string))
+            .unwrap_or_else(|| "unknown".to_string());
+        (rj, st, ok)
+    } else {
+        ("{\"ok\":true,\"status\":\"unconfigured\"}".to_string(), "unconfigured".to_string(), true)
+    };
+
+    let mut status_j = String::from("{\n  \"snapshot_id\": ");
+    push_json_str(&mut status_j, &snap_name);
+    status_j.push_str(",\n  \"conv_id\": ");
+    push_json_str(&mut status_j, &conv_id);
+    status_j.push_str(&format!(
+        ",\n  \"local_ok\": true,\n  \"integrity_check\": \"ok\",\n  \"pruned_count\": {},\n  \"remote\": {remote_json},\n  \"updated_at\": ",
+        pruned.len()
+    ));
+    push_json_str(&mut status_j, &utc_iso(now_epoch_secs()));
+    status_j.push_str("\n}\n");
+    let status_p = dest_dir.join("last_status.json");
+    let _ = fs::write(&status_p, status_j).and_then(|_| {
+        #[cfg(unix)]
+        fs::set_permissions(&status_p, fs::Permissions::from_mode(0o600))?;
+        Ok(())
+    });
+
+    Ok(BackupSummary {
+        snapshot_id: snap_name,
+        conv_id,
+        conv_db_bytes: conv_sz,
+        sum_db_bytes: sum_sz,
+        brain_files,
+        brain_bytes,
+        transcript_lines: tr_lines,
+        pruned_count: pruned.len(),
+        duration_sec: dur,
+        remote_status,
+        remote_ok,
+    })
+}
+
+fn check_live_restore_blockers(conv_id: &str) -> Vec<String> {
+    let mut reasons = Vec::new();
+    let (rc, _, _) = run_cmd_timeout(
+        "systemctl",
+        &["is-active".into(), "--quiet".into(), "chief-core.service".into()],
+        5.0,
+    );
+    if rc == 0 {
+        reasons.push("chief-core.service is active".to_string());
+    }
+    let db_name = format!("{conv_id}.db");
+    if let Ok(rd) = fs::read_dir("/proc") {
+        for entry in rd.filter_map(Result::ok) {
+            let pid = entry.file_name().to_string_lossy().into_owned();
+            if !pid.bytes().all(|b| b.is_ascii_digit()) {
+                continue;
+            }
+            let pdir = entry.path();
+            let Ok(raw_cmd) = fs::read(pdir.join("cmdline")) else {
+                continue;
+            };
+            let cmd = String::from_utf8_lossy(&raw_cmd);
+            if !cmd.contains("agy") && !cmd.contains("antigravity") {
+                continue;
+            }
+            if cmd.contains(conv_id) {
+                reasons.push(format!("active agy PID {pid} references {}", &conv_id[..conv_id.len().min(8)]));
+                continue;
+            }
+            if let Ok(fds) = fs::read_dir(pdir.join("fd")) {
+                for fd in fds.filter_map(Result::ok) {
+                    if let Ok(link) = fs::read_link(fd.path()) {
+                        let ls = link.to_string_lossy();
+                        if ls.ends_with(&format!("/{db_name}")) || ls.ends_with(&format!("/{db_name}-wal")) {
+                            reasons.push(format!("active PID {pid} holds open {db_name}"));
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    reasons
+}
+
+fn resolve_snapshot_dir(dest_dir: &Path, snap_ref: &str) -> Result<(String, PathBuf), String> {
+    let r = snap_ref.trim();
+    if r == "latest" {
+        let latest = dest_dir.join("latest");
+        let resolved = fs::canonicalize(&latest)
+            .map_err(|_| format!("Latest snapshot symlink missing: {}", latest.display()))?;
+        if !resolved.is_dir() {
+            return Err(format!("Latest snapshot target is not a directory: {}", resolved.display()));
+        }
+        let name = resolved.file_name().and_then(|n| n.to_str()).unwrap_or("latest").to_string();
+        return Ok((name, resolved));
+    }
+    if r.contains("..") || r.contains('/') || r.contains('\\') || parse_snapshot_days_secs(r).is_none() {
+        return Err(format!("Invalid snapshot ID: '{snap_ref}'"));
+    }
+    let sd = dest_dir.join("snapshots").join(r);
+    if !sd.is_dir() {
+        return Err(format!("Snapshot not found: {}", sd.display()));
+    }
+    Ok((r.to_string(), sd))
+}
+
+fn pre_restore_backup_path(target: &Path, stamp: &str) -> PathBuf {
+    let fname = target.file_name().and_then(|n| n.to_str()).unwrap_or("file");
+    let cand = target.with_file_name(format!("{fname}.pre-restore"));
+    if fs::symlink_metadata(&cand).is_err() {
+        return cand;
+    }
+    let mut seq = 1u64;
+    loop {
+        let alt = target.with_file_name(format!("{fname}.pre-restore.{stamp}-{seq}"));
+        if fs::symlink_metadata(&alt).is_err() {
+            return alt;
+        }
+        seq += 1;
+    }
+}
+
+pub fn run_restore(
+    snapshot_ref: &str,
+    dest_dir: &Path,
+    target_root: Option<&Path>,
+    dry_run: bool,
+) -> Result<String, String> {
+    let sq = SqliteApi::load()?;
+    let (snap_id, snap_dir) = resolve_snapshot_dir(dest_dir, snapshot_ref)?;
+    let db_dir = snap_dir.join("db");
+    if !db_dir.is_dir() {
+        return Err(format!("Snapshot db directory missing: {}", db_dir.display()));
+    }
+    let mut db_files: Vec<PathBuf> = fs::read_dir(&db_dir)
+        .map_err(|e| format!("cannot read {}: {e}", db_dir.display()))?
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| p.is_file() && p.extension().and_then(|e| e.to_str()) == Some("db"))
+        .collect();
+    db_files.sort();
+    if db_files.is_empty() {
+        return Err(format!("Snapshot contains no .db files: {}", db_dir.display()));
+    }
+
+    let mut conv_id = String::new();
+    let man_p = snap_dir.join("manifest.json");
+    if man_p.is_file() {
+        let raw = fs::read_to_string(&man_p).map_err(|e| format!("manifest read error: {e}"))?;
+        let val = json::parse(&raw).map_err(|e| format!("Corrupt manifest.json: {}", e.message))?;
+        if let Some(cid) = val.as_object().and_then(|o| o.get("conv_id")).and_then(JsonValue::as_str) {
+            conv_id = validate_conv_id(cid)?;
+        }
+    }
+    for db_f in &db_files {
+        sq.integrity_check(db_f)?;
+        if conv_id.is_empty()
+            && db_f.file_name().and_then(|n| n.to_str()) != Some("conversation_summaries.db")
+            && let Some(stem) = db_f.file_stem().and_then(|n| n.to_str())
+        {
+            conv_id = validate_conv_id(stem)?;
+        }
+    }
+    if conv_id.is_empty() {
+        return Err(format!("Cannot determine conversation ID for snapshot {snap_id}"));
+    }
+
+    let is_live = target_root.is_none();
+    let root = target_root.map(PathBuf::from).unwrap_or_else(home_dir);
+    let target_ag = root.join(".gemini/antigravity-cli");
+    let target_asst = root.join(".local/state/assistant");
+    let blockers = if is_live {
+        check_live_restore_blockers(&conv_id)
+    } else {
+        Vec::new()
+    };
+    if is_live && !blockers.is_empty() && !dry_run {
+        return Err(format!("Refusing live restore while active: {}", blockers.join("; ")));
+    }
+
+    if dry_run {
+        let mut out = String::from("{\"ok\":true,\"dry_run\":true,\"snapshot_id\":");
+        push_json_str(&mut out, &snap_id);
+        out.push_str(",\"conv_id\":");
+        push_json_str(&mut out, &conv_id);
+        out.push_str(",\"live_blocked\":");
+        out.push_str(if blockers.is_empty() { "false" } else { "true" });
+        out.push('}');
+        return Ok(out);
+    }
+
+    let stamp = utc_stamp(now_epoch_secs());
+    for src_db in &db_files {
+        let fname = src_db.file_name().and_then(|n| n.to_str()).unwrap();
+        let dst_db = if fname == "conversation_summaries.db" {
+            target_ag.join(fname)
+        } else {
+            target_ag.join("conversations").join(fname)
+        };
+        if let Some(parent) = dst_db.parent() {
+            ensure_private_dir(parent)?;
+        }
+        if fs::symlink_metadata(&dst_db).is_ok() {
+            let bak = pre_restore_backup_path(&dst_db, &stamp);
+            fs::rename(&dst_db, &bak).map_err(|e| format!("failed backing up {}: {e}", dst_db.display()))?;
+        }
+        let tmp = dst_db.with_file_name(format!(".{fname}.restore.{}", std::process::id()));
+        fs::copy(src_db, &tmp).map_err(|e| format!("failed copying {}: {e}", src_db.display()))?;
+        chmod_0600(&tmp)?;
+        if let Ok(f) = File::open(&tmp) {
+            let _ = f.sync_all();
+        }
+        fs::rename(&tmp, &dst_db).map_err(|e| format!("failed placing {}: {e}", dst_db.display()))?;
+        for suf in ["-wal", "-shm"] {
+            let sc = PathBuf::from(format!("{}{suf}", dst_db.display()));
+            if fs::symlink_metadata(&sc).is_ok() {
+                let bak = pre_restore_backup_path(&sc, &stamp);
+                let _ = fs::rename(&sc, &bak);
+            }
+        }
+        sq.integrity_check(&dst_db)?;
+    }
+    let src_brain = snap_dir.join("brain").join(&conv_id);
+    if src_brain.is_dir() {
+        let dst_brain = target_ag.join("brain").join(&conv_id);
+        if let Some(parent) = dst_brain.parent() {
+            ensure_private_dir(parent)?;
+        }
+        if fs::symlink_metadata(&dst_brain).is_ok() {
+            let _ = fs::rename(&dst_brain, pre_restore_backup_path(&dst_brain, &stamp));
+        }
+        rsync_tree(&src_brain, &dst_brain, None)?;
+    }
+    let src_asst = snap_dir.join("assistant");
+    if src_asst.is_dir() {
+        if let Some(parent) = target_asst.parent() {
+            ensure_private_dir(parent)?;
+        }
+        if fs::symlink_metadata(&target_asst).is_ok() {
+            let _ = fs::rename(&target_asst, pre_restore_backup_path(&target_asst, &stamp));
+        }
+        rsync_tree(&src_asst, &target_asst, None)?;
+    }
+
+    let mut out = String::from("{\"ok\":true,\"dry_run\":false,\"snapshot_id\":");
+    push_json_str(&mut out, &snap_id);
+    out.push_str(",\"conv_id\":");
+    push_json_str(&mut out, &conv_id);
+    out.push('}');
+    Ok(out)
+}
+
+pub fn show_status_json(dest_dir: &Path) -> String {
+    let snaps = fs::read_dir(dest_dir.join("snapshots"))
+        .map(|rd| {
+            rd.filter_map(Result::ok)
+                .filter(|e| e.path().is_dir() && parse_snapshot_days_secs(&e.file_name().to_string_lossy()).is_some())
+                .count()
+        })
+        .unwrap_or(0);
+    let last_status = fs::read_to_string(dest_dir.join("last_status.json"))
+        .ok()
+        .filter(|s| json::parse(s).is_ok())
+        .unwrap_or_else(|| "null".to_string());
+    let latest_manifest = fs::read_to_string(dest_dir.join("latest/manifest.json"))
+        .ok()
+        .filter(|s| json::parse(s).is_ok())
+        .unwrap_or_else(|| "null".to_string());
+    format!(
+        "{{\"dest\":{},\"snapshot_count\":{snaps},\"last_status\":{},\"latest_manifest\":{}}}",
+        {
+            let mut s = String::new();
+            push_json_str(&mut s, &dest_dir.to_string_lossy());
+            s
+        },
+        last_status.trim(),
+        latest_manifest.trim(),
+    )
+}
+
+pub fn run_selftest() -> i32 {
+    let dir = env::temp_dir().join(format!("pure-backup-st-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let fail = |msg: &str| -> i32 {
+        eprintln!("SELFTEST_FAIL: {msg}");
+        let _ = fs::remove_dir_all(&dir);
+        1
+    };
+
+    let sq = match SqliteApi::load() {
+        Ok(s) => s,
+        Err(e) => return fail(&format!("libsqlite3 load failed: {e}")),
+    };
+
+    let ag = dir.join("ag");
+    let asst = dir.join("assistant");
+    let dest = dir.join("backups");
+    let conv_id = "test-conv-1234";
+    fs::create_dir_all(ag.join("conversations")).unwrap();
+    fs::create_dir_all(ag.join("brain").join(conv_id).join(".system_generated/logs")).unwrap();
+    fs::create_dir_all(&asst).unwrap();
+    fs::write(ag.join("brain").join(conv_id).join(".system_generated/logs/transcript.jsonl"), "{}\n{}\n").unwrap();
+    fs::write(asst.join("MEMORY.md"), "memory").unwrap();
+
+    if let Err(e) = sq.exec_sql(
+        &ag.join("conversations").join(format!("{conv_id}.db")),
+        "PRAGMA journal_mode=WAL; CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t(v) VALUES('hello');",
+    ) {
+        return fail(&e);
+    }
+    if let Err(e) = sq.exec_sql(
+        &ag.join("conversation_summaries.db"),
+        "PRAGMA journal_mode=WAL; CREATE TABLE s(k TEXT, v TEXT); INSERT INTO s VALUES('a','b');",
+    ) {
+        return fail(&e);
+    }
+
+    // 1. Positive backup
+    let no_cfg = dir.join("no-remote-cfg");
+    let sum = match run_backup(conv_id, &dest, &ag, &asst, true, None, &no_cfg) {
+        Ok(s) => s,
+        Err(e) => return fail(&format!("backup failed: {e}")),
+    };
+    if sum.transcript_lines != 2 || sum.remote_status != "unconfigured" {
+        return fail("backup summary mismatch");
+    }
+
+    // 2. Positive restore dry-run & offline restore w/ .pre-restore
+    let alt_root = dir.join("restore-root");
+    let old_db = alt_root.join(".gemini/antigravity-cli/conversations").join(format!("{conv_id}.db"));
+    fs::create_dir_all(old_db.parent().unwrap()).unwrap();
+    fs::write(&old_db, b"old-content").unwrap();
+    if run_restore("latest", &dest, Some(&alt_root), true).is_err() {
+        return fail("restore dry-run failed");
+    }
+    if let Err(e) = run_restore("latest", &dest, Some(&alt_root), false) {
+        return fail(&format!("offline restore failed: {e}"));
+    }
+    if !old_db.with_file_name(format!("{conv_id}.db.pre-restore")).exists() {
+        return fail("missing .pre-restore backup");
+    }
+
+    // 3. Negative: 0640 & symlink remote cfg rejected
+    let bad_cfg = dir.join("bad-remote");
+    fs::write(&bad_cfg, "user@host:~/bak\n").unwrap();
+    #[cfg(unix)]
+    {
+        fs::set_permissions(&bad_cfg, fs::Permissions::from_mode(0o640)).unwrap();
+        if load_remote_config_file(&bad_cfg).is_ok() {
+            return fail("0640 remote config accepted");
+        }
+        fs::set_permissions(&bad_cfg, fs::Permissions::from_mode(0o600)).unwrap();
+        if load_remote_config_file(&bad_cfg).is_err() {
+            return fail("0600 remote config rejected");
+        }
+        let sym_cfg = dir.join("sym-remote");
+        let _ = std::os::unix::fs::symlink(&bad_cfg, &sym_cfg);
+        if load_remote_config_file(&sym_cfg).is_ok() {
+            return fail("symlink remote config accepted");
+        }
+    }
+
+    // 4. Negative: invalid conv_id / path traversal / remote spec
+    if validate_conv_id("../evil").is_ok()
+        || parse_remote_spec("user@host:/abs/path").is_ok()
+        || parse_remote_spec("user@host:../escape").is_ok()
+        || resolve_snapshot_dir(&dest, "../escape").is_ok()
+    {
+        return fail("validation failed to reject unsafe input");
+    }
+
+    // 5. Negative: corrupt snapshot DB rejected on restore
+    let snap_db = dest.join("latest/db").join(format!("{conv_id}.db"));
+    fs::write(&snap_db, b"corrupt-bytes-not-sqlite").unwrap();
+    if run_restore("latest", &dest, Some(&dir.join("never")), false).is_ok() {
+        return fail("corrupt snapshot restore was allowed");
+    }
+
+    // 6. Negative: lock contention
+    let _held = LockGuard::try_acquire(&dest.join(".backup.lock")).unwrap();
+    if LockGuard::try_acquire(&dest.join(".backup.lock")).is_ok() {
+        return fail("lock contention was not blocked");
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+    println!("SELFTEST PASS: positive (WAL online backup, integrity_check, unconfigured remote skip, 0600 cfg, restore dry-run & offline restore w/ .pre-restore) + negative (0640/symlink cfg, traversal, corrupt restore, lock contention)");
+    0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn selftest_passes_all_checks() {
+        assert_eq!(run_selftest(), 0);
+    }
+
+    #[test]
+    fn retention_keeps_recent_and_daily_plus_protected() {
+        let dir = env::temp_dir().join(format!("pure-bak-ret-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        for name in [
+            "20261227-100000",
+            "20261227-090000",
+            "20261226-100000",
+            "20261201-100000",
+        ] {
+            fs::create_dir_all(dir.join(name)).unwrap();
+        }
+        let removed = apply_retention(&dir, Some("20261201-100000"), 1, 2);
+        // Recent=1 keeps 20261227-100000; daily=2 keeps 20261227-100000 & 20261226-100000; protected keeps 20261201-100000.
+        assert_eq!(removed, vec!["20261227-090000"]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

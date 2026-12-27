@@ -1,0 +1,248 @@
+use pure_supervisor::{
+    evaluate_discord_health_warnings, now_unix_i64, pane_safe_for_auto_arm, pane_tree_matches_any,
+    read_cooldown_ts, run_cmd_timeout, run_shared_selftest, utc_now_iso, wait_event_running,
+    write_cooldown_ts_atomic_0600,
+};
+use std::env;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::time::Duration;
+
+const DEFAULT_ARM_PROMPT: &str = "Auto-arm after boot/resurrection: immediately arm your background Discord hook via ~/.local/bin/pure-watch wait-event --timeout 21600 --interval 0.2 --coalesce 1.8 --coalesce-max 4.5, process any unread messages if present, and stay silent if the inbox is empty.";
+
+fn log(msg: &str) {
+    println!("{} [chief-watchdog] {msg}", utc_now_iso());
+}
+
+fn current_uid() -> u32 {
+    run_cmd_timeout("id", &["-u"], 3.0)
+        .1
+        .trim()
+        .parse::<u32>()
+        .unwrap_or(1000)
+}
+
+fn current_user() -> String {
+    let s = run_cmd_timeout("id", &["-un"], 3.0).1.trim().to_string();
+    if s.is_empty() { "syuan".to_string() } else { s }
+}
+
+fn lookup_user(name: &str) -> Result<(u32, String), String> {
+    let (rc, out, _) = run_cmd_timeout("getent", &["passwd", name], 3.0);
+    if rc != 0 || out.trim().is_empty() {
+        return Err(format!("user not found: {name}"));
+    }
+    let parts: Vec<&str> = out.trim().split(':').collect();
+    if parts.len() < 6 {
+        return Err(format!("malformed passwd line for {name}"));
+    }
+    let uid = parts[2].parse::<u32>().map_err(|_| "invalid uid")?;
+    Ok((uid, parts[5].to_string()))
+}
+
+fn run_as_user(user_name: &str, user_home: &str, user_uid: u32, cmd: &[&str], timeout_s: f64) -> (i32, String, String) {
+    let me = current_user();
+    let xdg = format!("XDG_RUNTIME_DIR=/run/user/{user_uid}");
+    let dbus = format!("DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/{user_uid}/bus");
+    let home_e = format!("HOME={user_home}");
+    let user_e = format!("USER={user_name}");
+    if me == user_name {
+        let mut args = vec!["-u", "TMUX", "-u", "TMUX_PANE", &home_e, &user_e, "TMUX_TMPDIR=/tmp", &xdg, &dbus];
+        args.extend_from_slice(cmd);
+        run_cmd_timeout("env", &args, timeout_s)
+    } else if current_uid() == 0 {
+        let mut args = vec!["-u", user_name, "--", "env", "-u", "TMUX", "-u", "TMUX_PANE", &home_e, &user_e, "TMUX_TMPDIR=/tmp", &xdg, &dbus];
+        args.extend_from_slice(cmd);
+        run_cmd_timeout("runuser", &args, timeout_s)
+    } else {
+        let mut args = vec!["-n", "-u", user_name, "--", "env", "-u", "TMUX", "-u", "TMUX_PANE", &home_e, &user_e, "TMUX_TMPDIR=/tmp", &xdg, &dbus];
+        args.extend_from_slice(cmd);
+        run_cmd_timeout("sudo", &args, timeout_s)
+    }
+}
+
+fn run_systemctl_sys(args: &[&str], dry_run: bool) -> (i32, String, String) {
+    if dry_run {
+        log(&format!("[dry-run] would run: systemctl {}", args.join(" ")));
+        return (0, String::new(), String::new());
+    }
+    if current_uid() == 0 {
+        run_cmd_timeout("systemctl", args, 15.0)
+    } else {
+        let mut full = vec!["-n", "systemctl"];
+        full.extend_from_slice(args);
+        run_cmd_timeout("sudo", &full, 15.0)
+    }
+}
+
+fn main() -> ExitCode {
+    let args: Vec<String> = env::args().skip(1).collect();
+    let mut service = env::var("CHIEF_WATCHDOG_SERVICE").unwrap_or_else(|_| "chief-core.service".into());
+    let mut sock = env::var("CHIEF_WATCHDOG_SOCKET").unwrap_or_else(|_| "chief".into());
+    let mut sess = env::var("CHIEF_WATCHDOG_SESSION").unwrap_or_else(|_| "chief".into());
+    let mut user_name = env::var("CHIEF_WATCHDOG_USER")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .or_else(|| env::var("SUDO_USER").ok().filter(|s| !s.is_empty()))
+        .unwrap_or_else(current_user);
+    let mut stop_file_opt: Option<String> = None;
+    let mut dry_run = false;
+    let mut skip_discord = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--selftest" => return ExitCode::from(run_shared_selftest() as u8),
+            "-h" | "--help" => {
+                println!("Usage: chief-watchdog [--service NAME] [--socket NAME] [--session NAME] [--user USER] [--stop-file PATH] [--cmd-pattern REGEX] [--dry-run] [--skip-discord] [--selftest]");
+                return ExitCode::SUCCESS;
+            }
+            "--dry-run" => dry_run = true,
+            "--skip-discord" => skip_discord = true,
+            "--service" => { if let Some(v) = args.get(i + 1) { service = v.clone(); i += 1; } else { return ExitCode::from(2); } }
+            s if s.starts_with("--service=") => service = s["--service=".len()..].into(),
+            "--socket" => { if let Some(v) = args.get(i + 1) { sock = v.clone(); i += 1; } else { return ExitCode::from(2); } }
+            s if s.starts_with("--socket=") => sock = s["--socket=".len()..].into(),
+            "--session" => { if let Some(v) = args.get(i + 1) { sess = v.clone(); i += 1; } else { return ExitCode::from(2); } }
+            s if s.starts_with("--session=") => sess = s["--session=".len()..].into(),
+            "--user" => { if let Some(v) = args.get(i + 1) { user_name = v.clone(); i += 1; } else { return ExitCode::from(2); } }
+            s if s.starts_with("--user=") => user_name = s["--user=".len()..].into(),
+            "--stop-file" => { if let Some(v) = args.get(i + 1) { stop_file_opt = Some(v.clone()); i += 1; } else { return ExitCode::from(2); } }
+            s if s.starts_with("--stop-file=") => stop_file_opt = Some(s["--stop-file=".len()..].into()),
+            "--cmd-pattern" => { if args.get(i + 1).is_some() { i += 1; } }
+            s if s.starts_with("--cmd-pattern=") => {}
+            other => {
+                eprintln!("[chief-watchdog] Unknown option: {other}");
+                return ExitCode::from(2);
+            }
+        }
+        i += 1;
+    }
+
+    let (user_uid, user_home) = match lookup_user(&user_name) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("[chief-watchdog] ERROR: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    let stop_file = stop_file_opt
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(&user_home).join(".local/state/assistant/chief-guard.stop"));
+    if stop_file.exists() {
+        log(&format!("intentional stop sentinel present ({}); skipping revival", stop_file.display()));
+        return ExitCode::SUCCESS;
+    }
+
+    let target_eq = format!("={sess}");
+    let mut revived = false;
+    let (rc_act, _, _) = run_cmd_timeout("systemctl", &["is-active", "--quiet", &service], 5.0);
+    if rc_act != 0 {
+        log(&format!("service {service} is inactive; reviving via systemctl start"));
+        run_systemctl_sys(&["start", &service], dry_run);
+        revived = true;
+        if !dry_run {
+            for _ in 0..10 {
+                if run_as_user(&user_name, &user_home, user_uid, &["tmux", "-L", &sock, "has-session", "-t", &target_eq], 5.0).0 == 0 {
+                    log(&format!("revived {service} and confirmed isolated session ={sess} on socket {sock}"));
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(300));
+            }
+        }
+    }
+
+    if !revived {
+        if run_as_user(&user_name, &user_home, user_uid, &["tmux", "-L", &sock, "has-session", "-t", &target_eq], 5.0).0 != 0 {
+            log(&format!("isolated session ={sess} missing on socket {sock} while {service} active; restarting {service}"));
+            run_systemctl_sys(&["restart", &service], dry_run);
+        } else {
+            let (_, pane_out, _) = run_as_user(
+                &user_name,
+                &user_home,
+                user_uid,
+                &["tmux", "-L", &sock, "list-panes", "-t", &target_eq, "-F", "#{pane_pid}|#{pane_dead}"],
+                5.0,
+            );
+            let first = pane_out.lines().next().unwrap_or("").trim();
+            let (pid_s, dead_s) = first.split_once('|').unwrap_or(("", ""));
+            let Ok(pane_pid) = pid_s.parse::<u32>() else {
+                log(&format!("isolated pane dead/missing (pane_info={first}); restarting {service}"));
+                run_systemctl_sys(&["restart", &service], dry_run);
+                return ExitCode::SUCCESS;
+            };
+            if dead_s == "1" {
+                log(&format!("isolated pane dead (pane_pid={pane_pid}); restarting {service}"));
+                run_systemctl_sys(&["restart", &service], dry_run);
+            } else if !pane_tree_matches_any(Path::new("/proc"), pane_pid, &["chief-guard", "agy-safe", "agy"]) {
+                log(&format!("degraded pane detected (pane_pid={pane_pid}); restarting {service}"));
+                run_systemctl_sys(&["restart", &service], dry_run);
+            }
+        }
+    }
+
+    if !skip_discord && Path::new(&format!("/run/user/{user_uid}/bus")).exists() {
+        let en_rc = run_as_user(&user_name, &user_home, user_uid, &["systemctl", "--user", "is-enabled", "--quiet", "chief-discord.service"], 5.0).0;
+        if en_rc == 0 {
+            let act_rc = run_as_user(&user_name, &user_home, user_uid, &["systemctl", "--user", "is-active", "--quiet", "chief-discord.service"], 5.0).0;
+            if act_rc != 0 {
+                log(&format!("chief-discord.service inactive for user {user_name}; restarting"));
+                if dry_run {
+                    log("[dry-run] would run: systemctl --user restart chief-discord.service");
+                } else {
+                    let _ = run_as_user(&user_name, &user_home, user_uid, &["systemctl", "--user", "restart", "chief-discord.service"], 10.0);
+                }
+            }
+        }
+
+        let discord_bin = PathBuf::from(&user_home).join(".local/bin/pure-discord");
+        if discord_bin.is_file() {
+            let bin_s = discord_bin.to_string_lossy().into_owned();
+            let (_, h_out, _) = run_as_user(&user_name, &user_home, user_uid, &[&bin_s, "health", "--json"], 10.0);
+            if h_out.trim().is_empty() {
+                log("WARNING: pure-discord health --json produced no output");
+            } else {
+                let ack_max = env::var("CHIEF_WATCHDOG_ACK_MAX_AGE_S").ok().and_then(|s| s.parse().ok()).unwrap_or(90.0);
+                let lag_max = env::var("CHIEF_WATCHDOG_INBOX_MAX_LAG_S").ok().and_then(|s| s.parse().ok()).unwrap_or(180.0);
+                for w in evaluate_discord_health_warnings(&h_out, ack_max, lag_max) {
+                    log(&w);
+                }
+            }
+        }
+
+        if !wait_event_running(Path::new("/proc"), Some(user_uid), &["pure-watch wait-event", "tmux-ai-engine.py wait-event"]) {
+            log("WARNING: chief wait-event watcher missing");
+            if dry_run {
+                log(&format!("[dry-run] would evaluate/auto-arm missing wait-event on Chief pane (socket={sock} session={sess})"));
+            } else {
+                let cd_sec: i64 = env::var("CHIEF_WATCHDOG_ARM_COOLDOWN_SEC").ok().and_then(|s| s.parse().ok()).unwrap_or(45);
+                let cd_file = PathBuf::from(&user_home).join(".local/state/tmux-ai/last-auto-arm.ts");
+                let now = now_unix_i64();
+                let last = read_cooldown_ts(&cd_file);
+                if now - last < cd_sec {
+                    log(&format!("SKIPPED_HEAL: cooldown elapsed={}s<{cd_sec}s", now - last));
+                } else {
+                    let (_, pid_out, _) = run_as_user(&user_name, &user_home, user_uid, &["tmux", "-L", &sock, "list-panes", "-t", &target_eq, "-F", "#{pane_id}"], 5.0);
+                    let pane_id = pid_out.lines().next().unwrap_or("").trim();
+                    if !pane_id.is_empty() {
+                        let (_, cap, _) = run_as_user(&user_name, &user_home, user_uid, &["tmux", "-L", &sock, "capture-pane", "-p", "-t", pane_id], 5.0);
+                        match pane_safe_for_auto_arm("for shortcuts", &cap) {
+                            Ok(()) => {
+                                write_cooldown_ts_atomic_0600(&cd_file, now);
+                                let prompt = env::var("CHIEF_WATCHDOG_ARM_PROMPT").unwrap_or_else(|_| DEFAULT_ARM_PROMPT.into());
+                                if run_as_user(&user_name, &user_home, user_uid, &["tmux", "-L", &sock, "send-keys", "-t", pane_id, "-l", "--", &prompt], 5.0).0 == 0 {
+                                    std::thread::sleep(Duration::from_millis(200));
+                                    let _ = run_as_user(&user_name, &user_home, user_uid, &["tmux", "-L", &sock, "send-keys", "-t", pane_id, "Enter"], 5.0);
+                                    log(&format!("HEALED: auto-armed missing wait-event on Chief pane (socket={sock} pane={pane_id})"));
+                                }
+                            }
+                            Err(reason) => log(&format!("SKIPPED_HEAL: pane not safe (reason={reason})")),
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    ExitCode::SUCCESS
+}

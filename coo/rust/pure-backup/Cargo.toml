@@ -1,0 +1,10 @@
+[package]
+name = "pure-backup"
+version = "0.1.0"
+edition = "2024"
+description = "Zero-dependency Rust rotating backup and verified restore for Chief context (dlopen libsqlite3)"
+license = "MIT"
+
+[[bin]]
+name = "chief-context-backup"
+path = "src/main.rs"

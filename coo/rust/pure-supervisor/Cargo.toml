@@ -1,0 +1,6 @@
+[package]
+name = "pure-supervisor"
+version = "0.1.0"
+edition = "2024"
+description = "Zero-dependency Rust supervisor and watchdog for isolated Chief tmux server"
+license = "MIT"

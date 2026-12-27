@@ -1,0 +1,475 @@
+//! Shared zero-dependency helpers for `chief-watchdog` and `chief-core` (zero inline Python).
+
+pub mod json;
+
+use json::JsonValue;
+use std::collections::BTreeSet;
+use std::fs::{self, OpenOptions};
+use std::io::Read;
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+#[cfg(unix)]
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+
+pub fn now_unix_i64() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64)
+}
+
+fn civil_from_days(days: i64) -> (i64, i64, i64) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    (y, m as i64, d as i64)
+}
+
+pub fn utc_now_iso() -> String {
+    let secs = now_unix_i64();
+    let (y, m, d) = civil_from_days(secs.div_euclid(86_400));
+    let sod = secs.rem_euclid(86_400);
+    format!(
+        "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z",
+        sod / 3600,
+        (sod % 3600) / 60,
+        sod % 60
+    )
+}
+
+pub fn run_cmd_timeout(program: &str, args: &[&str], timeout_s: f64) -> (i32, String, String) {
+    let mut child = match Command::new(program)
+        .args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            let rc = if e.kind() == std::io::ErrorKind::NotFound {
+                127
+            } else {
+                1
+            };
+            return (rc, String::new(), e.to_string());
+        }
+    };
+    let out_h = child.stdout.take().map(|mut p| {
+        std::thread::spawn(move || {
+            let mut b = Vec::new();
+            let _ = p.read_to_end(&mut b);
+            b
+        })
+    });
+    let err_h = child.stderr.take().map(|mut p| {
+        std::thread::spawn(move || {
+            let mut b = Vec::new();
+            let _ = p.read_to_end(&mut b);
+            b
+        })
+    });
+    let deadline = Instant::now() + Duration::from_secs_f64(timeout_s.max(0.3));
+    let mut timed_out = false;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break Some(st),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    timed_out = true;
+                    let _ = child.kill();
+                    break child.wait().ok();
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(_) => break None,
+        }
+    };
+    let out_s = String::from_utf8_lossy(&out_h.and_then(|h| h.join().ok()).unwrap_or_default()).into_owned();
+    let err_s = String::from_utf8_lossy(&err_h.and_then(|h| h.join().ok()).unwrap_or_default()).into_owned();
+    if timed_out {
+        return (124, out_s, format!("timeout after {timeout_s:.1}s"));
+    }
+    (status.and_then(|s| s.code()).unwrap_or(-1), out_s, err_s)
+}
+
+/// Checks whether Chief's tmux pane text is safe for auto-arm prompt injection.
+/// Returns `Ok(())` or `Err("not_ready" | "busy" | "user_typing")`.
+pub fn pane_safe_for_auto_arm(ready_pattern: &str, pane_text: &str) -> Result<(), &'static str> {
+    if pane_text.trim().is_empty() || ready_pattern.is_empty() || !pane_text.contains(ready_pattern) {
+        return Err("not_ready");
+    }
+    if pane_text.to_ascii_lowercase().contains("esc to cancel") {
+        return Err("busy");
+    }
+    let lines: Vec<&str> = pane_text.lines().collect();
+    let border_idxs: Vec<usize> = lines
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, ln)| {
+            let t = ln.trim();
+            let box_chars = t.chars().filter(|&c| c == '─').count();
+            if box_chars >= 10 && t.chars().all(|c| c == '─' || c == ' ') {
+                Some(idx)
+            } else {
+                None
+            }
+        })
+        .collect();
+    if border_idxs.len() >= 2 {
+        let b_start = border_idxs[border_idxs.len() - 2];
+        let b_end = border_idxs[border_idxs.len() - 1];
+        let placeholders = [
+            "type your message",
+            "ask anything",
+            "send a message",
+            "enter a message",
+        ];
+        for ln in &lines[b_start + 1..b_end] {
+            let t = ln.trim();
+            if t.is_empty() {
+                continue;
+            }
+            let body = t
+                .strip_prefix('>')
+                .or_else(|| t.strip_prefix('❯'))
+                .unwrap_or(t)
+                .trim();
+            if body.is_empty() {
+                continue;
+            }
+            let low = body.to_ascii_lowercase();
+            let low = low.trim_end_matches(['.', '…']);
+            if placeholders.iter().any(|&ph| low == ph || low.starts_with(ph)) {
+                continue;
+            }
+            return Err("user_typing");
+        }
+    }
+    Ok(())
+}
+
+fn read_child_pids(proc_root: &Path, pid: u32) -> Vec<u32> {
+    let mut out = Vec::new();
+    let task_dir = proc_root.join(pid.to_string()).join("task");
+    let Ok(rd) = fs::read_dir(task_dir) else {
+        return out;
+    };
+    for entry in rd.filter_map(Result::ok) {
+        let ch_p = entry.path().join("children");
+        if let Ok(raw) = fs::read_to_string(ch_p) {
+            for tok in raw.split_whitespace() {
+                if let Ok(cp) = tok.parse::<u32>() {
+                    out.push(cp);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn read_cmdline_argv(proc_root: &Path, pid: u32) -> Vec<String> {
+    let Ok(raw) = fs::read(proc_root.join(pid.to_string()).join("cmdline")) else {
+        return Vec::new();
+    };
+    raw.split(|&b| b == 0)
+        .filter(|s| !s.is_empty())
+        .map(|s| String::from_utf8_lossy(s).into_owned())
+        .collect()
+}
+
+fn token_in_text(text: &str, token: &str) -> bool {
+    let bytes = text.as_bytes();
+    let tb = token.as_bytes();
+    if tb.is_empty() || tb.len() > bytes.len() {
+        return false;
+    }
+    let mut pos = 0;
+    while let Some(rel) = text[pos..].find(token) {
+        let start = pos + rel;
+        let end = start + tb.len();
+        let left_ok = start == 0 || bytes[start - 1] == b'/' || bytes[start - 1].is_ascii_whitespace();
+        let right_ok = end == bytes.len() || bytes[end].is_ascii_whitespace();
+        if left_ok && right_ok {
+            return true;
+        }
+        pos = start + 1;
+    }
+    false
+}
+
+/// Checks whether `root_pid` or any descendant matches any token in `tokens` (`comm` or `cmdline`).
+pub fn pane_tree_matches_any(proc_root: &Path, root_pid: u32, tokens: &[&str]) -> bool {
+    let mut stack = vec![root_pid];
+    let mut seen = BTreeSet::new();
+    while let Some(pid) = stack.pop() {
+        if !seen.insert(pid) {
+            continue;
+        }
+        let comm = fs::read_to_string(proc_root.join(pid.to_string()).join("comm"))
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        let cmdline = read_cmdline_argv(proc_root, pid).join(" ");
+        if tokens
+            .iter()
+            .any(|t| token_in_text(&comm, t) || token_in_text(&cmdline, t))
+        {
+            return true;
+        }
+        for child in read_child_pids(proc_root, pid) {
+            if !seen.contains(&child) {
+                stack.push(child);
+            }
+        }
+    }
+    false
+}
+
+fn read_stat_starttime(proc_root: &Path, pid: u32) -> u64 {
+    let Ok(s) = fs::read_to_string(proc_root.join(pid.to_string()).join("stat")) else {
+        return 0;
+    };
+    let Some(rp) = s.rfind(')') else {
+        return 0;
+    };
+    s[rp + 2..]
+        .split_whitespace()
+        .nth(19)
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(0)
+}
+
+/// Finds newest descendant PID matching leaf executable basename `target_name` (e.g. `"agy"`),
+/// skipping `agy-safe` and `bash/sh/zsh -c` wrappers.
+pub fn find_leaf_agent_pid(proc_root: &Path, root_pid: u32, target_name: &str) -> Option<u32> {
+    let mut stack = vec![root_pid];
+    let mut seen = BTreeSet::new();
+    let mut matches: Vec<(u64, u32)> = Vec::new();
+    while let Some(pid) = stack.pop() {
+        if !seen.insert(pid) {
+            continue;
+        }
+        if pid != root_pid {
+            let argv = read_cmdline_argv(proc_root, pid);
+            if let Some(a0) = argv.first() {
+                let base0 = Path::new(a0).file_name().and_then(|n| n.to_str()).unwrap_or("");
+                let is_shell_c = matches!(base0, "bash" | "sh" | "zsh") && argv.iter().any(|a| a == "-c");
+                if !is_shell_c {
+                    let mut hit = base0 == target_name;
+                    if !hit && base0 != "agy-safe"
+                        && let Some(a1) = argv.get(1)
+                    {
+                        let base1 = Path::new(a1).file_name().and_then(|n| n.to_str()).unwrap_or("");
+                        hit = base1 == target_name;
+                    }
+                    if hit {
+                        matches.push((read_stat_starttime(proc_root, pid), pid));
+                    }
+                }
+            }
+        }
+        for child in read_child_pids(proc_root, pid) {
+            if !seen.contains(&child) {
+                stack.push(child);
+            }
+        }
+    }
+    matches.sort();
+    matches.last().map(|(_, p)| *p)
+}
+
+/// Checks whether a `wait-event` process is running (optionally filtered by UID).
+pub fn wait_event_running(proc_root: &Path, uid_filter: Option<u32>, patterns: &[&str]) -> bool {
+    let self_pid = std::process::id();
+    let Ok(rd) = fs::read_dir(proc_root) else {
+        return false;
+    };
+    for entry in rd.filter_map(Result::ok) {
+        let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
+            continue;
+        };
+        if pid == self_pid {
+            continue;
+        }
+        #[cfg(unix)]
+        if let Some(want_uid) = uid_filter {
+            use std::os::unix::fs::MetadataExt;
+            let Ok(meta) = fs::metadata(entry.path()) else {
+                continue;
+            };
+            if meta.uid() != want_uid {
+                continue;
+            }
+        }
+        let argv = read_cmdline_argv(proc_root, pid);
+        if argv.is_empty() {
+            continue;
+        }
+        let base0 = Path::new(&argv[0]).file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if matches!(base0, "bash" | "sh" | "zsh") && argv.iter().any(|a| a == "-c") {
+            continue;
+        }
+        let joined = argv.join(" ");
+        if patterns.iter().any(|p| joined.contains(p)) {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn read_cooldown_ts(path: &Path) -> i64 {
+    let Ok(raw) = fs::read_to_string(path) else {
+        return 0;
+    };
+    let digits: String = raw.chars().filter(|c| c.is_ascii_digit()).collect();
+    digits.parse::<i64>().unwrap_or(0)
+}
+
+pub fn write_cooldown_ts_atomic_0600(path: &Path, ts: i64) {
+    if let Some(parent) = path.parent() {
+        #[cfg(unix)]
+        let _ = fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(parent);
+        #[cfg(not(unix))]
+        let _ = fs::create_dir_all(parent);
+    }
+    let tmp = path.with_file_name(format!(
+        "{}.tmp.{}",
+        path.file_name().and_then(|n| n.to_str()).unwrap_or("ts"),
+        std::process::id()
+    ));
+    let mut opts = OpenOptions::new();
+    opts.create(true).truncate(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    if let Ok(mut f) = opts.open(&tmp) {
+        use std::io::Write;
+        let _ = writeln!(f, "{ts}");
+        #[cfg(unix)]
+        let _ = f.set_permissions(fs::Permissions::from_mode(0o600));
+        drop(f);
+        let _ = fs::rename(&tmp, path);
+    }
+}
+
+pub fn evaluate_discord_health_warnings(raw_json: &str, ack_max_age_s: f64, inbox_max_lag_s: f64) -> Vec<String> {
+    let mut warns = Vec::new();
+    let val = match json::parse(raw_json) {
+        Ok(v) => v,
+        Err(e) => {
+            warns.push(format!("WARNING: chief-discord health JSON invalid ({})", e.message));
+            return warns;
+        }
+    };
+    let Some(obj) = val.as_object() else {
+        warns.push("WARNING: chief-discord health JSON not an object".to_string());
+        return warns;
+    };
+    if let Some(ack_age) = obj.get("ack_age_s").and_then(JsonValue::as_f64)
+        && ack_age > ack_max_age_s
+    {
+        warns.push(format!(
+            "WARNING: chief-discord ack_age_s={ack_age:.1}s exceeds threshold {ack_max_age_s:.0}s"
+        ));
+    }
+    if let Some(inbox) = obj.get("inbox").and_then(JsonValue::as_object) {
+        let unread = inbox.get("unread_count").and_then(JsonValue::as_f64).unwrap_or(0.0) as u64;
+        if unread > 0
+            && let Some(lag) = inbox.get("oldest_unread_age_s").and_then(JsonValue::as_f64)
+            && lag > inbox_max_lag_s
+        {
+            warns.push(format!(
+                "WARNING: chief-discord inbox lag={lag:.1}s ({unread} unread) exceeds threshold {inbox_max_lag_s:.0}s"
+            ));
+        }
+    }
+    if !obj.get("ok").and_then(JsonValue::as_bool).unwrap_or(false) {
+        let reasons: Vec<String> = obj
+            .get("reasons")
+            .and_then(JsonValue::as_array)
+            .map(|a| {
+                a.iter()
+                    .take(5)
+                    .filter_map(JsonValue::as_str)
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let summary = if reasons.is_empty() {
+            "unspecified".to_string()
+        } else {
+            reasons.join("; ")
+        };
+        warns.push(format!("WARNING: chief-discord health FAIL ({summary})"));
+    }
+    warns
+}
+
+pub fn run_shared_selftest() -> i32 {
+    // 1. pane_safe_for_auto_arm positive + negatives
+    let ok_pane = "Ready\n───────────────\n❯ Type your message...\n───────────────\n? for shortcuts\n";
+    if pane_safe_for_auto_arm("for shortcuts", ok_pane).is_err() {
+        eprintln!("FAIL: ok_pane rejected");
+        return 1;
+    }
+    if pane_safe_for_auto_arm("for shortcuts", "Working\nesc to cancel\n? for shortcuts") != Err("busy") {
+        eprintln!("FAIL: busy pane not caught");
+        return 1;
+    }
+    let typing = "Ready\n───────────────\n❯ hello draft\n───────────────\n? for shortcuts\n";
+    if pane_safe_for_auto_arm("for shortcuts", typing) != Err("user_typing") {
+        eprintln!("FAIL: user_typing not caught");
+        return 1;
+    }
+    if pane_safe_for_auto_arm("for shortcuts", "booting...") != Err("not_ready") {
+        eprintln!("FAIL: not_ready not caught");
+        return 1;
+    }
+
+    // 2. health warnings positive + negative
+    let good_h = r#"{"ok":true,"ack_age_s":1.2,"inbox":{"unread_count":0,"oldest_unread_age_s":null}}"#;
+    if !evaluate_discord_health_warnings(good_h, 90.0, 180.0).is_empty() {
+        eprintln!("FAIL: good health warned");
+        return 1;
+    }
+    let bad_h = r#"{"ok":false,"ack_age_s":120.5,"inbox":{"unread_count":2,"oldest_unread_age_s":250.0},"reasons":["hb_stale"]}"#;
+    let warns = evaluate_discord_health_warnings(bad_h, 90.0, 180.0);
+    if warns.len() != 3 {
+        eprintln!("FAIL: expected 3 warnings, got {warns:?}");
+        return 1;
+    }
+
+    // 3. token boundary match
+    if !token_in_text("/home/user/.local/bin/agy --continue", "agy")
+        || token_in_text("agy-safe --managed", "agy")
+    {
+        eprintln!("FAIL: token boundary wrong");
+        return 1;
+    }
+
+    println!("SELFTEST_OK checks=3");
+    0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shared_selftest_passes() {
+        assert_eq!(run_shared_selftest(), 0);
+    }
+}
