@@ -15,8 +15,8 @@ use crate::store::{
     TopicState, collapse_whitespace_truncate, read_topic_state, settle_state_on_send_at,
     write_topic_state_unlocked,
 };
-use pure_fsm::{ChatSnapshot, ChatState, redact_secrets};
-use std::collections::BTreeSet;
+use pure_fsm::{ChatSnapshot, ChatState, redact_secrets, write_atomic_private};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -1399,7 +1399,95 @@ where
     }
 }
 
+/// Returns the persisted per-mood anti-repeat state file path (`reaction-state.json`).
+pub fn reaction_state_path(cfg: &Config) -> PathBuf {
+    cfg.data_dir.join("reaction-state.json")
+}
+
+/// Reads `reaction-state.json` safely, degrading to an empty map if missing, unreadable,
+/// corrupt, or containing non-object JSON. Non-string entries are skipped.
+pub fn read_reaction_state(path: &Path) -> BTreeMap<String, String> {
+    let mut state = BTreeMap::new();
+    let Ok(raw) = fs::read_to_string(path) else {
+        return state;
+    };
+    let Ok(parsed) = json::parse(&raw) else {
+        return state;
+    };
+    let Some(map) = parsed.as_object() else {
+        return state;
+    };
+    for (k, v) in map {
+        if let Some(emoji) = v.as_str()
+            && !k.trim().is_empty()
+            && !emoji.trim().is_empty()
+        {
+            state.insert(k.trim().to_ascii_lowercase(), emoji.trim().to_string());
+        }
+    }
+    state
+}
+
+/// Atomically writes `reaction-state.json` (mode `0600`). Caller must hold `FileLock::acquire(path)`.
+pub fn write_reaction_state_unlocked(
+    path: &Path,
+    state: &BTreeMap<String, String>,
+) -> Result<(), DiscordError> {
+    let mut out = String::with_capacity(state.len().saturating_mul(24) + 4);
+    out.push('{');
+    for (idx, (k, v)) in state.iter().enumerate() {
+        if idx > 0 {
+            out.push_str(", ");
+        }
+        push_json_str(&mut out, k);
+        out.push_str(": ");
+        push_json_str(&mut out, v);
+    }
+    out.push_str("}\n");
+    write_atomic_private(path, out.as_bytes()).map_err(|e| DiscordError::Storage(e.to_string()))
+}
+
+fn parse_mood_name(raw: &str) -> Option<String> {
+    let s = raw.trim();
+    if s.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return None;
+    }
+    let rest = s
+        .strip_prefix("mood:")
+        .or_else(|| s.strip_prefix("MOOD:"))?;
+    Some(rest.trim().to_ascii_lowercase())
+}
+
+fn resolve_mood_with_state(
+    mood: &str,
+    seed: usize,
+    state: &mut BTreeMap<String, String>,
+) -> Result<String, DiscordError> {
+    for (name, candidates) in REACTION_MOODS {
+        if name == mood {
+            let mut idx = seed % candidates.len();
+            if candidates.len() > 1
+                && state
+                    .get(name)
+                    .is_some_and(|prev| prev.as_str() == candidates[idx])
+            {
+                idx = (idx + 1) % candidates.len();
+            }
+            let chosen = candidates[idx].to_string();
+            state.insert(name.to_string(), chosen.clone());
+            return Ok(chosen);
+        }
+    }
+    Err(DiscordError::InvalidReaction(format!(
+        "unknown reaction mood '{mood}'"
+    )))
+}
+
 /// Resolves and sends one or more reactions (`PUT .../reactions/{emoji}/@me`) to a message.
+///
+/// For `mood:<name>` tokens, rotates past the last persisted pick in
+/// `cfg.data_dir/reaction-state.json` (mode `0600`, atomic under `FileLock`) so consecutive
+/// calls avoid repeating the same emoji.
 pub fn send_reactions<T: HttpTransport>(
     cfg: &Config,
     token: &SecretToken,
@@ -1418,12 +1506,37 @@ pub fn send_reactions<T: HttpTransport>(
         ));
     }
 
+    let has_mood = raw_emojis.iter().any(|tok| parse_mood_name(tok).is_some());
     let mut seen = BTreeSet::new();
     let mut resolved = Vec::with_capacity(raw_emojis.len());
-    for (idx, tok) in raw_emojis.iter().enumerate() {
-        let emoji = resolve_reaction_token(tok, mood_seed.wrapping_add(idx))?;
-        if seen.insert(emoji.clone()) {
-            resolved.push(emoji);
+
+    if has_mood {
+        let state_path = reaction_state_path(cfg);
+        let _lock =
+            FileLock::acquire(&state_path).map_err(|e| DiscordError::Storage(e.to_string()))?;
+        let mut mood_state = read_reaction_state(&state_path);
+        let mut changed = false;
+        for (idx, tok) in raw_emojis.iter().enumerate() {
+            let emoji = if let Some(mood) = parse_mood_name(tok) {
+                let picked = resolve_mood_with_state(&mood, mood_seed.wrapping_add(idx), &mut mood_state)?;
+                changed = true;
+                picked
+            } else {
+                resolve_reaction_token(tok, mood_seed.wrapping_add(idx))?
+            };
+            if seen.insert(emoji.clone()) {
+                resolved.push(emoji);
+            }
+        }
+        if changed {
+            write_reaction_state_unlocked(&state_path, &mood_state)?;
+        }
+    } else {
+        for (idx, tok) in raw_emojis.iter().enumerate() {
+            let emoji = resolve_reaction_token(tok, mood_seed.wrapping_add(idx))?;
+            if seen.insert(emoji.clone()) {
+                resolved.push(emoji);
+            }
         }
     }
 
@@ -2120,5 +2233,109 @@ mod tests {
         });
         assert!(matches!(err, Err(DiscordError::Http { status: 403, .. })));
         assert_eq!(fail_attempts, 1);
+    }
+
+    #[test]
+    fn reaction_mood_persists_mode_0600_and_avoids_repeat() {
+        let cfg = temp_cfg("mood-persist", "555666");
+        let tok = fake_token();
+        let mock = MockTransport::ok_with_id("m");
+        let state_path = reaction_state_path(&cfg);
+
+        // First call with mood:ack persists pick with mode 0600.
+        let r1 = send_reactions(&cfg, &tok, &mock, "100001", &["mood:ack".to_string()], 0).unwrap();
+        assert_eq!(r1.emojis.len(), 1);
+        assert!(state_path.is_file());
+        #[cfg(unix)]
+        {
+            let mode = fs::metadata(&state_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "reaction-state.json must be mode 0600, got {mode:o}");
+        }
+        let s1 = read_reaction_state(&state_path);
+        assert_eq!(s1.get("ack").map(String::as_str), Some(r1.emojis[0].as_str()));
+
+        // Second call with the EXACT SAME seed MUST rotate to a different emoji.
+        let r2 = send_reactions(&cfg, &tok, &mock, "100002", &["mood:ack".to_string()], 0).unwrap();
+        assert_eq!(r2.emojis.len(), 1);
+        assert_ne!(r1.emojis[0], r2.emojis[0], "consecutive mood:ack must not repeat");
+        let s2 = read_reaction_state(&state_path);
+        assert_eq!(s2.get("ack").map(String::as_str), Some(r2.emojis[0].as_str()));
+
+        // Another mood preserves existing "ack" key.
+        let r3 = send_reactions(&cfg, &tok, &mock, "100003", &["mood:win".to_string()], 0).unwrap();
+        let s3 = read_reaction_state(&state_path);
+        assert_eq!(s3.get("ack").map(String::as_str), Some(r2.emojis[0].as_str()));
+        assert_eq!(s3.get("win").map(String::as_str), Some(r3.emojis[0].as_str()));
+
+        // Raw emoji reaction does not overwrite mood state.
+        let _ = send_reactions(&cfg, &tok, &mock, "100004", &["👌".to_string()], 0).unwrap();
+        assert_eq!(read_reaction_state(&state_path), s3);
+
+        let _ = fs::remove_dir_all(&cfg.data_dir);
+    }
+
+    #[test]
+    fn reaction_mood_degrades_safely_on_missing_or_corrupt_state() {
+        let cfg = temp_cfg("mood-corrupt", "555666");
+        let tok = fake_token();
+        let mock = MockTransport::ok_with_id("c");
+        let state_path = reaction_state_path(&cfg);
+
+        for bad in ["{corrupt json", "[1,2,3]", "{\"ack\": 42, \"ok\": null}"] {
+            fs::write(&state_path, bad).unwrap();
+            let res =
+                send_reactions(&cfg, &tok, &mock, "200001", &["mood:ack".to_string()], 0).unwrap();
+            assert_eq!(res.emojis.len(), 1);
+            let parsed = read_reaction_state(&state_path);
+            assert_eq!(
+                parsed.get("ack").map(String::as_str),
+                Some(res.emojis[0].as_str())
+            );
+            #[cfg(unix)]
+            {
+                let mode = fs::metadata(&state_path).unwrap().permissions().mode() & 0o777;
+                assert_eq!(mode, 0o600);
+            }
+        }
+
+        let _ = fs::remove_dir_all(&cfg.data_dir);
+    }
+
+    #[test]
+    fn reaction_mood_unknown_fails_without_modifying_state() {
+        let cfg = temp_cfg("mood-unknown", "555666");
+        let tok = fake_token();
+        let mock = MockTransport::ok_with_id("u");
+        let state_path = reaction_state_path(&cfg);
+
+        // Missing file stays missing on unknown mood.
+        let err_missing = send_reactions(
+            &cfg,
+            &tok,
+            &mock,
+            "300001",
+            &["mood:nonexistent".to_string()],
+            0,
+        );
+        assert!(matches!(err_missing, Err(DiscordError::InvalidReaction(_))));
+        assert!(!state_path.exists());
+        assert!(mock.calls.borrow().is_empty());
+
+        // Existing file stays byte-for-byte unchanged even when preceded by a valid mood.
+        let initial = "{\"ack\": \"🫡\"}\n";
+        fs::write(&state_path, initial).unwrap();
+        let err_mixed = send_reactions(
+            &cfg,
+            &tok,
+            &mock,
+            "300002",
+            &["mood:ack".to_string(), "mood:nonexistent".to_string()],
+            0,
+        );
+        assert!(matches!(err_mixed, Err(DiscordError::InvalidReaction(_))));
+        assert_eq!(fs::read_to_string(&state_path).unwrap(), initial);
+        assert!(mock.calls.borrow().is_empty());
+
+        let _ = fs::remove_dir_all(&cfg.data_dir);
     }
 }

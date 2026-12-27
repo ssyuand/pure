@@ -1,5 +1,7 @@
 //! Unified control-plane CLI for Pure v2 (`pure` parity, cold Catppuccin Mocha palette).
 
+pub mod hygiene;
+pub use hygiene::cmd_hygiene;
 pub use pure_common::json;
 
 use json::{JsonValue, push_json_str};
@@ -1037,10 +1039,13 @@ pub fn cmd_test(fast: bool, ci: bool) -> i32 {
         let ps = p.to_string_lossy().into_owned();
         exec_step(&mut results, "chief-discord.py --selftest".into(), "python3", &[&ps, "--selftest"], 180.0, None);
     }
-    let hygiene = repo.join(".github/scripts/hygiene-check.sh");
-    if hygiene.is_file() {
-        let hs = hygiene.to_string_lossy().into_owned();
-        exec_step(&mut results, "hygiene-check.sh".into(), "bash", &[&hs], 30.0, Some(&repo));
+    let pure_bin = env::current_exe()
+        .ok()
+        .filter(|p| p.file_name().and_then(|n| n.to_str()) == Some("pure"))
+        .or_else(|| resolve_tool("pure", false));
+    if let Some(pb) = pure_bin {
+        let ps = pb.to_string_lossy().into_owned();
+        exec_step(&mut results, "pure hygiene".into(), &ps, &["hygiene"], 30.0, Some(&repo));
     }
 
     println!("{}", paint(&format!("◉ PURE v2 TEST SUITE (fast={fast} ci={ci})"), &[BOLD, MAUVE]));
