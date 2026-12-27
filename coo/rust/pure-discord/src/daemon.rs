@@ -8,8 +8,8 @@ use crate::crypto::sha1_hex;
 use crate::discord::{
     CHANNEL_TOPIC_MIN_INTERVAL_S, DISCORD_API_BASE, HttpTransport, KeepAliveTransport,
     SecretToken, build_send_payload, delete_reaction, discord_post, fetch_gateway_url,
-    load_bot_token, pick_from_pool_persisted, runtime_entropy_seed, send_reactions,
-    sync_channel_topic_if_due, trigger_typing_once, validate_snowflake_id,
+    load_bot_token, pick_from_pool_persisted, runtime_entropy_seed, send_message_chunks_opts,
+    send_reactions, sync_channel_topic_if_due, trigger_typing_once, validate_snowflake_id,
 };
 use crate::gateway::{
     AuthMode, DEFAULT_GATEWAY_BASE_URL, GatewayError, GatewayEvent, GatewaySession, GatewayUrl,
@@ -19,8 +19,8 @@ use crate::gateway::{
 use crate::json::{JsonValue, push_json_f64, push_json_str, safe_ts};
 use crate::lock::FileLock;
 use crate::store::{
-    STUCK_WORKING_TIMEOUT_S, check_stale_working_state, now_unix_secs, read_presence_or_default,
-    read_snapshot_or_default, reconcile_presence,
+    PresenceState, STUCK_WORKING_TIMEOUT_S, check_stale_working_state, now_unix_secs,
+    read_presence_or_default, read_snapshot_or_default, reconcile_presence,
 };
 use crate::ws::{build_heartbeat_payload, build_presence_payload};
 use pure_fsm::{ChatState, ModelCheckReport, redact_secrets, verify_model, write_atomic_private};
@@ -41,6 +41,12 @@ use std::fs::DirBuilder;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 
 pub const PERIODIC_TICK_INTERVAL_S: f64 = 30.0;
+pub const LIVENESS_CHECK_INTERVAL_S: f64 = 5.0;
+pub const DEAF_UNREAD_ALERT_SECS: f64 = 25.0;
+pub const DEAF_IDLE_PRESENCE_SECS: f64 = 60.0;
+pub const STALLED_UNREAD_ALERT_SECS: f64 = 120.0;
+pub const DEAF_ALERT_COOLDOWN_S: f64 = 300.0;
+const WAIT_EVENT_PATTERNS: [&str; 2] = ["pure-watch wait-event", "tmux-ai-engine.py wait-event"];
 const DEFAULT_IO_TIMEOUT_SECS: u64 = 20;
 const DEFAULT_POLL_SLICE_MS: u64 = 250;
 const HEALTH_ERROR_MAX_CHARS: usize = 240;
@@ -2314,6 +2320,9 @@ pub struct HealthTelemetry {
     pub messages_in: u64,
     pub last_event_ts: Option<f64>,
     pub last_error: String,
+    pub listener_alive: bool,
+    pub listener_missing_s: f64,
+    pub deaf: bool,
 }
 
 impl HealthTelemetry {
@@ -2339,6 +2348,9 @@ impl HealthTelemetry {
             messages_in: 0,
             last_event_ts: None,
             last_error: String::new(),
+            listener_alive: true,
+            listener_missing_s: 0.0,
+            deaf: false,
         }
     }
 
@@ -2464,9 +2476,252 @@ impl HealthTelemetry {
         }
         out.push_str(",\"last_error\":");
         push_json_str(&mut out, &safe_err);
+        out.push_str(",\"listener_alive\":");
+        out.push_str(if self.listener_alive { "true" } else { "false" });
+        out.push_str(",\"listener_missing_s\":");
+        push_json_f64(&mut out, (self.listener_missing_s.max(0.0) * 10.0).round() / 10.0);
+        out.push_str(",\"deaf\":");
+        out.push_str(if self.deaf { "true" } else { "false" });
         out.push('}');
         out
     }
+}
+
+/// Checks whether a `pure-watch wait-event` (or legacy `tmux-ai-engine.py wait-event`)
+/// listener process owned by the current user is running under `proc_root`.
+/// Skips this process and `bash/sh/zsh -c` wrappers so shell commands never spoof liveness.
+pub fn is_wait_event_running(proc_root: &Path) -> bool {
+    let self_pid = std::process::id();
+    #[cfg(unix)]
+    let self_uid: Option<u32> = {
+        use std::os::unix::fs::MetadataExt;
+        fs::metadata("/proc/self").ok().map(|m| m.uid())
+    };
+    let Ok(rd) = fs::read_dir(proc_root) else {
+        return false;
+    };
+    for entry in rd.filter_map(Result::ok) {
+        let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
+            continue;
+        };
+        if pid == self_pid {
+            continue;
+        }
+        #[cfg(unix)]
+        if let Some(want_uid) = self_uid {
+            use std::os::unix::fs::MetadataExt;
+            let Ok(meta) = fs::metadata(entry.path()) else {
+                continue;
+            };
+            if meta.uid() != want_uid {
+                continue;
+            }
+        }
+        let Ok(raw) = fs::read(entry.path().join("cmdline")) else {
+            continue;
+        };
+        if raw.is_empty() {
+            continue;
+        }
+        let argv: Vec<String> = raw
+            .split(|&b| b == 0)
+            .filter(|s| !s.is_empty())
+            .map(|s| String::from_utf8_lossy(s).into_owned())
+            .collect();
+        if argv.is_empty() {
+            continue;
+        }
+        let base0 = Path::new(&argv[0])
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("");
+        if matches!(base0, "bash" | "sh" | "zsh") && argv.iter().any(|a| a == "-c") {
+            continue;
+        }
+        let joined = argv.join(" ");
+        if WAIT_EVENT_PATTERNS.iter().any(|p| joined.contains(p)) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Parses `PURE_DISCORD_DEAF_ALERT` (enabled by default in prod, disabled on test gateways).
+pub fn parse_deaf_alert_enabled(is_test_gateway: bool, env_val: Option<&str>) -> bool {
+    match env_val.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("1") | Some("true") | Some("yes") | Some("on") => true,
+        Some("0") | Some("false") | Some("no") | Some("off") => false,
+        _ => !is_test_gateway,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LivenessAlertKind {
+    Deaf,
+    Stalled,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct LivenessState {
+    pub listener_missing_since: Option<f64>,
+    pub last_alert_ts: Option<f64>,
+    pub alert_kind: Option<LivenessAlertKind>,
+    pub alert_started_ts: Option<f64>,
+    pub listener_alive: bool,
+    pub listener_missing_s: f64,
+    pub deaf: bool,
+}
+
+impl Default for LivenessState {
+    fn default() -> Self {
+        Self {
+            listener_missing_since: None,
+            last_alert_ts: None,
+            alert_kind: None,
+            alert_started_ts: None,
+            listener_alive: true,
+            listener_missing_s: 0.0,
+            deaf: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct LivenessDecision {
+    pub effective_presence: PresenceState,
+    pub alert_message: Option<String>,
+    pub is_recovery: bool,
+}
+
+impl LivenessState {
+    /// Evaluates one liveness tick purely from `(base_presence, listener_alive, unread_count, oldest_unread_age_s, now_ts)`.
+    /// Prevents false-positive spam during normal brief turns (0–25s) and enforces cooldown/recovery dedup.
+    pub fn evaluate(
+        &mut self,
+        base_presence: &PresenceState,
+        listener_alive: bool,
+        unread_count: u64,
+        oldest_unread_age_s: f64,
+        now_ts: f64,
+    ) -> LivenessDecision {
+        let now = safe_ts(now_ts);
+        let prev_missing_since = self.listener_missing_since;
+        self.listener_alive = listener_alive;
+
+        if listener_alive {
+            self.listener_missing_since = None;
+            self.listener_missing_s = 0.0;
+        } else {
+            let since = *self.listener_missing_since.get_or_insert(now);
+            self.listener_missing_s = (now - since).max(0.0);
+        }
+
+        let missing_s = self.listener_missing_s;
+        let age_s = oldest_unread_age_s.max(0.0);
+        let is_deaf =
+            !listener_alive && missing_s >= DEAF_UNREAD_ALERT_SECS && unread_count > 0 && age_s >= DEAF_UNREAD_ALERT_SECS;
+        let is_stalled = listener_alive && unread_count > 0 && age_s >= STALLED_UNREAD_ALERT_SECS;
+        let is_idle_deaf = !listener_alive && missing_s >= DEAF_IDLE_PRESENCE_SECS && unread_count == 0;
+
+        self.deaf = is_deaf || is_stalled;
+
+        let effective_presence = if is_deaf {
+            PresenceState {
+                state: "warn".to_string(),
+                discord_status: "dnd".to_string(),
+                text: format!("監聽中斷｜未讀 {unread_count} 則（{}s）", age_s.round() as u64),
+                ts: now,
+            }
+        } else if is_stalled {
+            PresenceState {
+                state: "warn".to_string(),
+                discord_status: "idle".to_string(),
+                text: format!("處理塞車｜未讀 {unread_count} 則（{}s）", age_s.round() as u64),
+                ts: now,
+            }
+        } else if is_idle_deaf {
+            PresenceState {
+                state: "warn".to_string(),
+                discord_status: "idle".to_string(),
+                text: "監聽未掛｜目前可能漏聽".to_string(),
+                ts: now,
+            }
+        } else {
+            base_presence.clone()
+        };
+
+        let mut alert_message: Option<String> = None;
+        let mut is_recovery = false;
+
+        let recovered_deaf = self.alert_kind == Some(LivenessAlertKind::Deaf) && listener_alive;
+        let recovered_stalled = self.alert_kind == Some(LivenessAlertKind::Stalled) && unread_count == 0;
+        if recovered_deaf || recovered_stalled {
+            let msg = if recovered_deaf {
+                let dur = self
+                    .alert_started_ts
+                    .or(prev_missing_since)
+                    .map_or(0u64, |t| (now - t).max(0.0).round() as u64);
+                format!("已恢復監聽（pure-watch 上線，中斷約 {dur}s）。")
+            } else {
+                "已恢復讀取訊息（先前排隊已消化）。".to_string()
+            };
+            self.alert_kind = None;
+            self.alert_started_ts = None;
+            self.last_alert_ts = None;
+            alert_message = Some(msg);
+            is_recovery = true;
+        } else if is_deaf || is_stalled {
+            let cooldown_ok = self
+                .last_alert_ts
+                .is_none_or(|prev| (now - prev) >= DEAF_ALERT_COOLDOWN_S);
+            if cooldown_ok {
+                let msg = if is_deaf {
+                    format!(
+                        "大總管現在沒在聽（pure-watch 未啟動，未讀 {unread_count} 則，最舊 {}s）。已切紅燈提醒；自動重掛未完成前請在終端看一下。",
+                        age_s.round() as u64
+                    )
+                } else {
+                    format!(
+                        "訊息已排隊 {}s 未讀取（{unread_count} 則，pure-watch 在線但游標沒動，可能卡在上一輪）。已切黃燈提醒，請稍候或看一下終端。",
+                        age_s.round() as u64
+                    )
+                };
+                self.alert_kind = Some(if is_deaf {
+                    LivenessAlertKind::Deaf
+                } else {
+                    LivenessAlertKind::Stalled
+                });
+                if self.alert_started_ts.is_none() {
+                    self.alert_started_ts = prev_missing_since.or(Some(now));
+                }
+                self.last_alert_ts = Some(now);
+                alert_message = Some(msg);
+            }
+        }
+
+        LivenessDecision {
+            effective_presence,
+            alert_message,
+            is_recovery,
+        }
+    }
+}
+
+fn spawn_deaf_alert(
+    cfg: &Config,
+    token: &SecretToken,
+    transport: &Arc<KeepAliveTransport>,
+    message: String,
+    now_ts: f64,
+) {
+    let cfg_c = cfg.clone();
+    let tok_c = token.clone();
+    let tr_c = Arc::clone(transport);
+    let _ = std::thread::Builder::new()
+        .name("pure-deaf-alert".to_string())
+        .spawn(move || {
+            let _ = send_message_chunks_opts(&cfg_c, &tok_c, &tr_c, &message, None, now_ts, false);
+        });
 }
 
 pub const HEALTH_ACK_MAX_AGE_S: f64 = 90.0;
@@ -2659,6 +2914,9 @@ pub struct HealthReport {
     pub reconnects: u64,
     pub seq: Option<u64>,
     pub session_active: bool,
+    pub listener_alive: bool,
+    pub listener_missing_s: f64,
+    pub deaf: bool,
     pub inbox: InboxStats,
     pub health_file: String,
 }
@@ -2737,6 +2995,12 @@ impl HealthReport {
         }
         out.push_str(",\"session_active\":");
         out.push_str(if self.session_active { "true" } else { "false" });
+        out.push_str(",\"listener_alive\":");
+        out.push_str(if self.listener_alive { "true" } else { "false" });
+        out.push_str(",\"listener_missing_s\":");
+        push_json_f64(&mut out, (self.listener_missing_s.max(0.0) * 10.0).round() / 10.0);
+        out.push_str(",\"deaf\":");
+        out.push_str(if self.deaf { "true" } else { "false" });
         out.push_str(&format!(
             ",\"inbox\":{{\"exists\":{},\"size_bytes\":{},\"cursor_offset\":{},\"total_lines\":{},\"unread_count\":{},\"oldest_unread_age_s\":",
             if self.inbox.exists { "true" } else { "false" },
@@ -2773,8 +3037,15 @@ impl HealthReport {
         let up_s = self
             .uptime_s
             .map_or_else(|| "n/a".to_string(), |v| format!("{v:.0}s"));
+        let listener_s = if self.deaf {
+            "DEAF"
+        } else if self.listener_alive {
+            "up"
+        } else {
+            "DOWN"
+        };
         let mut out = format!(
-            "[{status}] service={} state={} pid={pid_s} uptime={up_s} hb={hb_s} reply_lag={rlag_s} ack_age={ack_s} missed={} reconnects={} unread={} (lag={:.0}s)\n",
+            "[{status}] service={} state={} pid={pid_s} uptime={up_s} hb={hb_s} reply_lag={rlag_s} ack_age={ack_s} missed={} reconnects={} listener={listener_s} unread={} (lag={:.0}s)\n",
             self.service,
             self.state,
             self.missed_acks,
@@ -2992,18 +3263,31 @@ pub fn resolve_inbox_cursor_path(cfg: &Config) -> std::path::PathBuf {
         .unwrap_or_else(|| cfg.data_dir.join("inbox.cursor"))
 }
 
-/// Evaluates `chief-discord` daemon & inbox health (byte-parity with Python `evaluate_health()`).
+/// Evaluates `chief-discord` daemon, listener (`pure-watch`), & inbox health.
 pub fn evaluate_health(
     cfg: &Config,
     now_ts: f64,
     service_state: Option<&str>,
     check_pid: bool,
 ) -> HealthReport {
+    evaluate_health_with_listener(cfg, now_ts, service_state, check_pid, None)
+}
+
+/// Like [`evaluate_health`], allowing deterministic tests to override `listener_alive`.
+pub fn evaluate_health_with_listener(
+    cfg: &Config,
+    now_ts: f64,
+    service_state: Option<&str>,
+    check_pid: bool,
+    listener_alive_override: Option<bool>,
+) -> HealthReport {
     let svc = service_state
         .map(str::to_string)
         .unwrap_or_else(query_service_active);
     let cursor_path = resolve_inbox_cursor_path(cfg);
     let inbox = get_inbox_stats(&cfg.inbox_file, &cursor_path, now_ts);
+    let listener_alive = listener_alive_override
+        .unwrap_or_else(|| is_wait_event_running(Path::new("/proc")));
 
     let mut reasons: Vec<String> = Vec::new();
     let mut warnings: Vec<String> = Vec::new();
@@ -3025,6 +3309,7 @@ pub fn evaluate_health(
     let mut reconnects: u64 = 0;
     let mut seq: Option<u64> = None;
     let mut session_active = false;
+    let mut listener_missing_s: f64 = 0.0;
 
     let telem_opt = fs::read_to_string(&cfg.health_file)
         .ok()
@@ -3116,6 +3401,13 @@ pub fn evaluate_health(
                 .get("session_active")
                 .and_then(JsonValue::as_bool)
                 .unwrap_or(false);
+            if !listener_alive {
+                listener_missing_s = obj
+                    .get("listener_missing_s")
+                    .and_then(JsonValue::as_f64)
+                    .filter(|v| v.is_finite() && *v >= 0.0)
+                    .unwrap_or(0.0);
+            }
             if let Some(started) = obj
                 .get("started_ts")
                 .and_then(JsonValue::as_f64)
@@ -3141,6 +3433,25 @@ pub fn evaluate_health(
                 }
             }
         }
+    }
+
+    let mut deaf = false;
+    if !listener_alive {
+        if inbox.unread_count > 0 && inbox.oldest_unread_age_s >= DEAF_UNREAD_ALERT_SECS {
+            deaf = true;
+            reasons.push(format!(
+                "listener_missing (pure-watch not running; {} unread, oldest {:.0}s)",
+                inbox.unread_count, inbox.oldest_unread_age_s
+            ));
+        } else {
+            warnings.push("listener_missing (pure-watch not running)".to_string());
+        }
+    } else if inbox.unread_count > 0 && inbox.oldest_unread_age_s >= STALLED_UNREAD_ALERT_SECS {
+        deaf = true;
+        reasons.push(format!(
+            "listener_stalled (pure-watch running but cursor stuck; {} unread, oldest {:.0}s)",
+            inbox.unread_count, inbox.oldest_unread_age_s
+        ));
     }
 
     if inbox.unread_count > 0 && inbox.oldest_unread_age_s > HEALTH_INBOX_MAX_LAG_S {
@@ -3171,6 +3482,9 @@ pub fn evaluate_health(
         reconnects,
         seq,
         session_active,
+        listener_alive,
+        listener_missing_s,
+        deaf,
         inbox,
         health_file: cfg.health_file.display().to_string(),
     }
@@ -3245,7 +3559,7 @@ pub struct PeriodicTickReport {
 /// 1. `check_stale_working_state` (30-min watchdog)
 /// 2. `reconcile_presence` (`Observe -> Diff -> Act`)
 /// 3. `sync_channel_topic_if_due` (300s cooldown PATCH)
-/// 4. `OP 3` presence sync on change
+/// 4. `OP 3` presence sync on change (preserving any active liveness override)
 /// 5. Atomic `health.json` (`0600`) telemetry write
 pub fn run_periodic_tick<T, F>(
     cfg: &Config,
@@ -3253,6 +3567,35 @@ pub fn run_periodic_tick<T, F>(
     transport: &T,
     now_ts: f64,
     tick_state: &mut PeriodicTickState,
+    send_presence_op3: F,
+    health: &mut HealthTelemetry,
+) -> Result<PeriodicTickReport, DaemonError>
+where
+    T: HttpTransport,
+    F: FnMut(&str) -> Result<(), GatewayError>,
+{
+    run_periodic_tick_with_presence_override(
+        cfg,
+        token,
+        transport,
+        now_ts,
+        tick_state,
+        None,
+        send_presence_op3,
+        health,
+    )
+}
+
+/// Like [`run_periodic_tick`], applying an optional `OP 3` presence override so the
+/// 30s maintenance tick never reverts `dnd`/`idle` back to misleading `online` while deaf.
+#[allow(clippy::too_many_arguments)]
+pub fn run_periodic_tick_with_presence_override<T, F>(
+    cfg: &Config,
+    token: &SecretToken,
+    transport: &T,
+    now_ts: f64,
+    tick_state: &mut PeriodicTickState,
+    presence_override: Option<&PresenceState>,
     mut send_presence_op3: F,
     health: &mut HealthTelemetry,
 ) -> Result<PeriodicTickReport, DaemonError>
@@ -3307,11 +3650,12 @@ where
     );
     report.topic_synced = topic_out.synced;
 
-    // 4. OP 3 Presence Update on change.
-    let pres = read_presence_or_default(&cfg.presence_file);
+    // 4. OP 3 Presence Update on change (respect active deaf/stalled override).
+    let base_pres = read_presence_or_default(&cfg.presence_file);
+    let pres = presence_override.unwrap_or(&base_pres);
     let sig = (pres.discord_status.clone(), pres.text.clone());
     if tick_state.last_presence_sig.as_ref() != Some(&sig) {
-        let op3_payload = build_presence_payload(&pres);
+        let op3_payload = build_presence_payload(pres);
         send_presence_op3(&op3_payload)
             .map_err(|e| DaemonError::Gateway(redact_secrets(&e.to_string())))?;
         tick_state.last_presence_sig = Some(sig);
@@ -3463,6 +3807,11 @@ pub fn run_daemon_loop<T: HttpTransport>(
     let mut health = HealthTelemetry::new(now_unix_secs());
     let mut pending_user_msgs: VecDeque<(String, f64)> = VecDeque::new();
     let mut last_compact_flag_ts: Option<f64> = None;
+    let mut liveness_state = LivenessState::default();
+    let deaf_alert_enabled = parse_deaf_alert_enabled(
+        opts.gateway_url_override.is_some(),
+        std::env::var("PURE_DISCORD_DEAF_ALERT").ok().as_deref(),
+    );
     let io_timeout = Duration::from_secs(opts.io_timeout_secs.max(1));
     let poll_slice = Duration::from_millis(opts.poll_slice_ms.max(10));
     let hot_transport = Arc::new(KeepAliveTransport::new());
@@ -3525,11 +3874,59 @@ pub fn run_daemon_loop<T: HttpTransport>(
         hb.reset_connection(None);
         let mut next_hb_mono: Option<f64> = None;
         let mut next_tick_mono: Option<f64> = None;
+        let mut next_liveness_mono: Option<f64> = None;
+        let mut last_eff_presence: Option<PresenceState> = None;
         let mut tick_state = PeriodicTickState::default();
         let mut fatal_exit = false;
 
         while !stop_flag.load(Ordering::SeqCst) && !ws.is_closed() {
             let now_m = mono_secs(origin);
+
+            // Lightweight 5s liveness check (listener alive + unread age -> OP 3 + out-of-band alert).
+            if health.state == "READY"
+                && deaf_alert_enabled
+                && next_liveness_mono.is_none_or(|due| now_m >= due)
+            {
+                next_liveness_mono = Some(now_m + LIVENESS_CHECK_INTERVAL_S);
+                let now_ts = now_unix_secs();
+                let cursor_path = resolve_inbox_cursor_path(cfg);
+                let inbox = get_inbox_stats(&cfg.inbox_file, &cursor_path, now_ts);
+                let listener_alive = is_wait_event_running(Path::new("/proc"));
+                let base_pres = read_presence_or_default(&cfg.presence_file);
+                let decision = liveness_state.evaluate(
+                    &base_pres,
+                    listener_alive,
+                    inbox.unread_count,
+                    inbox.oldest_unread_age_s,
+                    now_ts,
+                );
+                let health_changed = health.listener_alive != liveness_state.listener_alive
+                    || health.deaf != liveness_state.deaf
+                    || (health.listener_missing_s - liveness_state.listener_missing_s).abs() >= 1.0;
+                health.listener_alive = liveness_state.listener_alive;
+                health.listener_missing_s = liveness_state.listener_missing_s;
+                health.deaf = liveness_state.deaf;
+                let sig = (
+                    decision.effective_presence.discord_status.clone(),
+                    decision.effective_presence.text.clone(),
+                );
+                if tick_state.last_presence_sig.as_ref() != Some(&sig) {
+                    let op3_payload = build_presence_payload(&decision.effective_presence);
+                    if let Err(err) = ws.send_text(&op3_payload) {
+                        health.set_error(&err.to_string());
+                        break;
+                    }
+                    tick_state.last_presence_sig = Some(sig);
+                }
+                last_eff_presence = Some(decision.effective_presence);
+                if let Some(alert_msg) = decision.alert_message {
+                    spawn_deaf_alert(cfg, token, &hot_transport, alert_msg, now_ts);
+                }
+                if health_changed {
+                    health.sync_from_runtime(&session, &hb, now_ts);
+                    let _ = write_health_telemetry(&cfg.health_file, &health);
+                }
+            }
 
             // Periodic 30s maintenance tick while READY.
             if health.state == "READY"
@@ -3538,12 +3935,13 @@ pub fn run_daemon_loop<T: HttpTransport>(
             {
                 next_tick_mono = Some(now_m + opts.tick_interval_s.max(0.05));
                 health.sync_from_runtime(&session, &hb, now_unix_secs());
-                if let Err(err) = run_periodic_tick(
+                if let Err(err) = run_periodic_tick_with_presence_override(
                     cfg,
                     token,
                     transport,
                     now_unix_secs(),
                     &mut tick_state,
+                    last_eff_presence.as_ref(),
                     |op3| ws.send_text(op3),
                     &mut health,
                 ) {
@@ -3588,6 +3986,12 @@ pub fn run_daemon_loop<T: HttpTransport>(
                 && let Some(t_due) = next_tick_mono
             {
                 wait_s = wait_s.min((t_due - cur_m).max(0.01));
+            }
+            if health.state == "READY"
+                && deaf_alert_enabled
+                && let Some(l_due) = next_liveness_mono
+            {
+                wait_s = wait_s.min((l_due - cur_m).max(0.01));
             }
 
             match ws.poll_message(Duration::from_secs_f64(wait_s)) {
@@ -4970,7 +5374,7 @@ mod tests {
         let cfg = temp_cfg("health-eval", "555666", "111222");
         let now = 2_000_000.0;
         // Missing health.json + inactive service -> FAIL.
-        let r_bad = evaluate_health(&cfg, now, Some("inactive"), false);
+        let r_bad = evaluate_health_with_listener(&cfg, now, Some("inactive"), false, Some(true));
         assert!(!r_bad.ok);
         assert!(r_bad.reasons.iter().any(|r| r.contains("service=inactive")));
         assert!(r_bad.reasons.iter().any(|r| r.contains("health.json missing")));
@@ -4982,14 +5386,14 @@ mod tests {
         h.heartbeat_ms = Some(123);
         h.session_active = true;
         write_health_telemetry(&cfg.health_file, &h).unwrap();
-        let r_ok = evaluate_health(&cfg, now, Some("active"), true);
+        let r_ok = evaluate_health_with_listener(&cfg, now, Some("active"), true, Some(true));
         assert!(r_ok.ok, "reasons={:?}", r_ok.reasons);
         assert!(r_ok.to_json().contains("\"status\":\"PASS\""));
 
         // Stale heartbeat ACK -> FAIL.
         h.last_ack_ts = Some(now - 120.0);
         write_health_telemetry(&cfg.health_file, &h).unwrap();
-        let r_stale = evaluate_health(&cfg, now, Some("active"), false);
+        let r_stale = evaluate_health_with_listener(&cfg, now, Some("active"), false, Some(true));
         assert!(!r_stale.ok);
         assert!(r_stale.reasons.iter().any(|r| r.contains("stale heartbeat ACK")));
 
@@ -5006,7 +5410,7 @@ mod tests {
             files: vec![],
         };
         append_inbox_record(&cfg.inbox_file, &rec).unwrap();
-        let r_lag = evaluate_health(&cfg, now, Some("active"), false);
+        let r_lag = evaluate_health_with_listener(&cfg, now, Some("active"), false, Some(true));
         assert!(!r_lag.ok);
         assert!(r_lag.reasons.iter().any(|r| r.contains("unread inbox lag")));
 
@@ -5045,7 +5449,7 @@ mod tests {
         assert!(!wrote_single, "single outlier spike must not write flag");
         assert!(!cfg.data_dir.join(COMPACT_NEEDED_FLAG_FILE).exists());
 
-        let r_single = evaluate_health(&cfg, now, Some("active"), true);
+        let r_single = evaluate_health_with_listener(&cfg, now, Some("active"), true, Some(true));
         assert!(r_single.ok);
         assert!(r_single.reasons.is_empty(), "single spike reasons={:?}", r_single.reasons);
         assert_eq!(r_single.last_reply_lag_s, Some(18.0));
@@ -5060,7 +5464,7 @@ mod tests {
             h.record_reply_lag(s);
         }
         write_health_telemetry(&cfg.health_file, &h).unwrap();
-        let r_slow_lag = evaluate_health(&cfg, now, Some("active"), true);
+        let r_slow_lag = evaluate_health_with_listener(&cfg, now, Some("active"), true, Some(true));
         assert!(r_slow_lag.ok, "slow latency should keep ok=true");
         assert_eq!(r_slow_lag.reply_lag_count, 3);
         assert_eq!(r_slow_lag.reply_lag_p50_s, Some(3.0));
@@ -5135,7 +5539,7 @@ mod tests {
         )
         .unwrap();
         assert!(!wrote_healthy);
-        let r_ok = evaluate_health(&cfg, now, Some("active"), true);
+        let r_ok = evaluate_health_with_listener(&cfg, now, Some("active"), true, Some(true));
         assert!(r_ok.ok);
         assert!(r_ok.reasons.is_empty(), "reasons={:?}", r_ok.reasons);
         assert_eq!(r_ok.reply_lag_count, 5);
@@ -5161,7 +5565,7 @@ mod tests {
         h.last_reply_lag_s = Some(3.5);
         h.heartbeat_ms = Some(1500);
         write_health_telemetry(&cfg.health_file, &h).unwrap();
-        let r_slow_hb = evaluate_health(&cfg, now, Some("active"), true);
+        let r_slow_hb = evaluate_health_with_listener(&cfg, now, Some("active"), true, Some(true));
         assert!(r_slow_hb.ok);
         assert!(
             r_slow_hb
@@ -5530,6 +5934,163 @@ mod tests {
         let h = format_history_human(&tail);
         assert!(h.contains("(bot) bot: two"));
         assert!(h.contains("(webhook) wh: three"));
+
+        let _ = fs::remove_dir_all(&cfg.data_dir);
+    }
+
+    #[test]
+    fn liveness_guard_detects_0231_deaf_incident_presence_cooldown_and_recovery() {
+        let base = PresenceState::default();
+        assert_eq!(base.discord_status, "online");
+
+        // 1. Negative: healthy pure-watch, empty inbox -> online, no alert.
+        let mut ls = LivenessState::default();
+        let d_ok = ls.evaluate(&base, true, 0, 0.0, 1000.0);
+        assert_eq!(d_ok.effective_presence.discord_status, "online");
+        assert!(d_ok.alert_message.is_none());
+        assert!(!ls.deaf);
+
+        // 2. Negative: brief normal turn (pure-watch absent 10s, 1 unread aged 10s) -> no alert, no flicker.
+        let d_turn0 = ls.evaluate(&base, false, 1, 0.0, 1010.0);
+        assert_eq!(d_turn0.effective_presence.discord_status, "online");
+        assert!(d_turn0.alert_message.is_none());
+        let d_turn1 = ls.evaluate(&base, false, 1, 10.0, 1020.0);
+        assert_eq!(d_turn1.effective_presence.discord_status, "online");
+        assert!(d_turn1.alert_message.is_none());
+        // Recovers without ever alerting -> NO spurious recovery notice!
+        let d_turn_back = ls.evaluate(&base, true, 0, 0.0, 1022.0);
+        assert_eq!(d_turn_back.effective_presence.discord_status, "online");
+        assert!(d_turn_back.alert_message.is_none());
+
+        // 3. Exact 02:31-02:34 regression: listener missing >= 25s + 8 unread aged 163s -> dnd + 1 alert.
+        let _ = ls.evaluate(&base, false, 8, 138.0, 2000.0);
+        let d_deaf = ls.evaluate(&base, false, 8, 163.0, 2025.0);
+        assert!(ls.deaf);
+        assert_eq!(d_deaf.effective_presence.discord_status, "dnd");
+        assert!(d_deaf.effective_presence.text.contains("監聽中斷"));
+        assert!(d_deaf.effective_presence.text.contains("未讀 8 則"));
+        let msg = d_deaf.alert_message.expect("must alert when deaf");
+        assert!(msg.contains("pure-watch 未啟動"), "msg={msg}");
+        assert!(msg.contains("未讀 8 則"), "msg={msg}");
+        assert!(msg.contains("163s"), "msg={msg}");
+
+        // 4. Negative: cooldown suppression (5s later still deaf -> NO spam, presence stays dnd).
+        let d_cd = ls.evaluate(&base, false, 8, 168.0, 2030.0);
+        assert_eq!(d_cd.effective_presence.discord_status, "dnd");
+        assert!(d_cd.alert_message.is_none(), "cooldown must suppress repeat alert");
+
+        // 5. Re-alert after 300s cooldown expires while still deaf.
+        let d_re = ls.evaluate(&base, false, 9, 463.0, 2325.0);
+        assert!(d_re.alert_message.is_some(), "must re-alert after cooldown");
+
+        // 6. Recovery: listener comes back -> snaps to online + sends 1 recovery line.
+        let d_rec = ls.evaluate(&base, true, 0, 0.0, 2340.0);
+        assert!(!ls.deaf);
+        assert_eq!(d_rec.effective_presence.discord_status, "online");
+        assert!(d_rec.is_recovery);
+        assert!(d_rec.alert_message.unwrap().contains("已恢復監聽"));
+        // Next healthy tick emits nothing.
+        assert!(ls.evaluate(&base, true, 0, 0.0, 2345.0).alert_message.is_none());
+
+        // 7. Idle deaf (missing >= 60s, unread=0) -> yellow idle presence, NO channel spam.
+        let _ = ls.evaluate(&base, false, 0, 0.0, 3000.0);
+        let d_idle_deaf = ls.evaluate(&base, false, 0, 0.0, 3060.0);
+        assert!(!ls.deaf);
+        assert_eq!(d_idle_deaf.effective_presence.discord_status, "idle");
+        assert!(d_idle_deaf.effective_presence.text.contains("監聽未掛"));
+        assert!(d_idle_deaf.alert_message.is_none());
+
+        // 8. Hung Chief (pure-watch alive yet unread aged >= 120s) -> idle + alert, recovers when drained.
+        let d_stalled = ls.evaluate(&base, true, 2, 125.0, 4000.0);
+        assert!(ls.deaf);
+        assert_eq!(d_stalled.effective_presence.discord_status, "idle");
+        assert!(d_stalled.effective_presence.text.contains("處理塞車"));
+        assert!(d_stalled.alert_message.unwrap().contains("游標沒動"));
+        let d_stalled_rec = ls.evaluate(&base, true, 0, 0.0, 4010.0);
+        assert!(d_stalled_rec.is_recovery);
+        assert_eq!(d_stalled_rec.effective_presence.discord_status, "online");
+
+        // 9. Health report regression: READY + 8 unread + listener missing -> FAIL + deaf=true.
+        let cfg = temp_cfg("health-deaf", "555666", "111222");
+        let now = 2_000_000.0;
+        let mut h = HealthTelemetry::new(now - 60.0);
+        h.state = "READY".to_string();
+        h.last_ack_ts = Some(now - 5.0);
+        h.heartbeat_ms = Some(217);
+        h.session_active = true;
+        write_health_telemetry(&cfg.health_file, &h).unwrap();
+        for i in 0..8 {
+            let rec = InboxRecord {
+                id: format!("m{i}"),
+                ts: format!("{}", now - (163.0 - i as f64)),
+                author: "syuan".to_string(),
+                content: "hello".to_string(),
+                images: vec![],
+                audio: vec![],
+                files: vec![],
+            };
+            append_inbox_record(&cfg.inbox_file, &rec).unwrap();
+        }
+        let r_deaf = evaluate_health_with_listener(&cfg, now, Some("active"), true, Some(false));
+        assert!(!r_deaf.ok, "READY + 8 unread + no pure-watch MUST fail health");
+        assert!(r_deaf.deaf);
+        assert!(!r_deaf.listener_alive);
+        assert!(r_deaf.reasons.iter().any(|r| r.contains("listener_missing")));
+        let r_json = r_deaf.to_json();
+        assert!(r_json.contains("\"deaf\":true"), "json={r_json}");
+        assert!(r_json.contains("\"listener_alive\":false"), "json={r_json}");
+
+        // 10. Periodic tick MUST preserve active dnd override (never revert to online while deaf).
+        let tok = fake_token();
+        let http = MockHttp::new();
+        let mut tick_state = PeriodicTickState::default();
+        let mut op3_sent: Vec<String> = Vec::new();
+        let dnd_override = PresenceState {
+            state: "warn".to_string(),
+            discord_status: "dnd".to_string(),
+            text: "監聽中斷｜未讀 8 則（163s）".to_string(),
+            ts: now,
+        };
+        let _ = run_periodic_tick_with_presence_override(
+            &cfg,
+            &tok,
+            &http,
+            now,
+            &mut tick_state,
+            Some(&dnd_override),
+            |p| {
+                op3_sent.push(p.to_string());
+                Ok(())
+            },
+            &mut h,
+        )
+        .unwrap();
+        assert_eq!(op3_sent.len(), 1);
+        assert!(op3_sent[0].contains("\"status\":\"dnd\""), "op3={}", op3_sent[0]);
+        assert!(!op3_sent[0].contains("\"status\":\"online\""), "op3={}", op3_sent[0]);
+
+        // 11. Fake /proc probe test (positive + shell wrapper negative).
+        let proc_root = cfg.data_dir.join("fake-proc");
+        fs::create_dir_all(proc_root.join("1001")).unwrap();
+        fs::write(
+            proc_root.join("1001/cmdline"),
+            b"bash\0-c\0pgrep -af 'pure-watch wait-event'\0",
+        )
+        .unwrap();
+        assert!(!is_wait_event_running(&proc_root), "bash -c wrapper must not match");
+        fs::create_dir_all(proc_root.join("1002")).unwrap();
+        fs::write(
+            proc_root.join("1002/cmdline"),
+            b"/home/syuan/.local/bin/pure-watch\0wait-event\0--timeout\021600\0",
+        )
+        .unwrap();
+        assert!(is_wait_event_running(&proc_root), "real pure-watch must match");
+
+        // 12. Env gating helper.
+        assert!(parse_deaf_alert_enabled(false, None));
+        assert!(!parse_deaf_alert_enabled(true, None));
+        assert!(!parse_deaf_alert_enabled(false, Some("0")));
+        assert!(parse_deaf_alert_enabled(true, Some("1")));
 
         let _ = fs::remove_dir_all(&cfg.data_dir);
     }

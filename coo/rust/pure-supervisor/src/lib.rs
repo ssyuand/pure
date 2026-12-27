@@ -103,11 +103,14 @@ pub fn run_cmd_timeout(program: &str, args: &[&str], timeout_s: f64) -> (i32, St
 /// Checks whether Chief's tmux pane text is safe for auto-arm prompt injection.
 /// Returns `Ok(())` or `Err("not_ready" | "busy" | "user_typing")`.
 pub fn pane_safe_for_auto_arm(ready_pattern: &str, pane_text: &str) -> Result<(), &'static str> {
-    if pane_text.trim().is_empty() || ready_pattern.is_empty() || !pane_text.contains(ready_pattern) {
+    if pane_text.trim().is_empty() {
         return Err("not_ready");
     }
     if pane_text.to_ascii_lowercase().contains("esc to cancel") {
         return Err("busy");
+    }
+    if ready_pattern.is_empty() || !pane_text.contains(ready_pattern) {
+        return Err("not_ready");
     }
     let lines: Vec<&str> = pane_text.lines().collect();
     let border_idxs: Vec<usize> = lines
@@ -427,6 +430,10 @@ pub fn run_shared_selftest() -> i32 {
     }
     if pane_safe_for_auto_arm("for shortcuts", "Working\nesc to cancel\n? for shortcuts") != Err("busy") {
         eprintln!("FAIL: busy pane not caught");
+        return 1;
+    }
+    if pane_safe_for_auto_arm("for shortcuts", "Agent running\nesc to cancel   Gemini Helium · high · 1 subagent · /agents\n") != Err("busy") {
+        eprintln!("FAIL: busy pane without shortcuts footer not caught as busy");
         return 1;
     }
     let typing = "Ready\n───────────────\n❯ hello draft\n───────────────\n? for shortcuts\n";

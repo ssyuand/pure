@@ -316,6 +316,10 @@ if not text.strip():
     print("not_ready")
     sys.exit(1)
 
+if "esc to cancel" in text.lower():
+    print("busy")
+    sys.exit(3)
+
 try:
     if not re.search(ready_rx, text, re.MULTILINE):
         print("not_ready")
@@ -323,10 +327,6 @@ try:
 except re.error:
     print("not_ready")
     sys.exit(1)
-
-if "esc to cancel" in text.lower():
-    print("busy")
-    sys.exit(3)
 
 lines = text.splitlines()
 border_idxs = [i for i, ln in enumerate(lines) if len(re.findall(r"─", ln)) >= 10 and set(ln.strip()).issubset({"─", " "})]
