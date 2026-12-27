@@ -1,0 +1,9 @@
+[package]
+name = "pure-watchdog"
+version = "0.1.0"
+edition = "2024"
+description = "Zero-dependency Rust 3-layer FSM watchdog (systemd, disk_free_pct, file_freshness, probe, alert_bridges)"
+license = "MIT"
+
+[dependencies]
+pure-fsm = { path = "../pure-fsm" }

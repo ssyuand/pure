@@ -25,7 +25,7 @@ fn print_usage() {
          pure-discord reconcile\n  \
          pure-discord verify\n  \
          pure-discord health [--json]\n  \
-         pure-discord send [--reply-to ID] [--dry-run] (<TEXT...> | --stdin)\n  \
+         pure-discord send [--reply-to ID] [--no-settle] [--dry-run] (<TEXT...> | --stdin)\n  \
          pure-discord react <MSG_ID> <EMOJI> [EMOJI...]\n  \
          pure-discord topic [--dry-run] [--min-interval SECS]\n  \
          pure-discord daemon [--dry-run]"
@@ -50,6 +50,7 @@ enum Command {
     Send {
         reply_to: Option<String>,
         use_stdin: bool,
+        no_settle: bool,
         dry_run: bool,
         text: String,
     },
@@ -154,6 +155,7 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
         "send" => {
             let mut reply_to: Option<String> = None;
             let mut use_stdin = false;
+            let mut no_settle = false;
             let mut dry_run = false;
             let mut positional: Vec<String> = Vec::new();
             let mut i = 0;
@@ -177,6 +179,9 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
                 } else if arg == "--stdin" {
                     use_stdin = true;
                     i += 1;
+                } else if arg == "--no-settle" {
+                    no_settle = true;
+                    i += 1;
                 } else if arg == "--dry-run" {
                     dry_run = true;
                     i += 1;
@@ -185,7 +190,7 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
                     break;
                 } else if arg.starts_with('-') {
                     return Err(format!(
-                        "unknown send flag '{arg}' (expected [--reply-to ID] [--dry-run] [--stdin])"
+                        "unknown send flag '{arg}' (expected [--reply-to ID] [--no-settle] [--dry-run] [--stdin])"
                     ));
                 } else {
                     positional.push(arg.to_string());
@@ -201,6 +206,7 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
             Ok(Command::Send {
                 reply_to,
                 use_stdin,
+                no_settle,
                 dry_run,
                 text: positional.join(" "),
             })
@@ -424,6 +430,7 @@ fn main() -> ExitCode {
         Command::Send {
             reply_to,
             use_stdin,
+            no_settle,
             dry_run,
             text,
         } => {
@@ -478,9 +485,11 @@ fn main() -> ExitCode {
                 now_unix_secs(),
             ) {
                 Ok(res) => {
-                    let now_ts = now_unix_secs();
-                    write_typing_stop_signal(&cfg.data_dir, now_ts);
-                    let _ = update_pending_seen_status(&cfg, &token, &transport, "done", now_ts);
+                    if !no_settle {
+                        let now_ts = now_unix_secs();
+                        write_typing_stop_signal(&cfg.data_dir, now_ts);
+                        let _ = update_pending_seen_status(&cfg, &token, &transport, "done", now_ts);
+                    }
                     println!("{}", res.to_json());
                     ExitCode::SUCCESS
                 }
@@ -638,6 +647,7 @@ mod tests {
             Command::Send {
                 reply_to: Some("12345".to_string()),
                 use_stdin: false,
+                no_settle: false,
                 dry_run: false,
                 text: "hello world".to_string(),
             }
@@ -647,8 +657,19 @@ mod tests {
             Command::Send {
                 reply_to: Some("999".to_string()),
                 use_stdin: true,
+                no_settle: false,
                 dry_run: true,
                 text: String::new(),
+            }
+        );
+        assert_eq!(
+            parse_args(&s(&["send", "--no-settle", "alert"])).unwrap(),
+            Command::Send {
+                reply_to: None,
+                use_stdin: false,
+                no_settle: true,
+                dry_run: false,
+                text: "alert".to_string(),
             }
         );
         assert_eq!(
