@@ -44,6 +44,12 @@ fn main() {
             0
         }
         "status" => { cmd_status(); 0 }
+        "hub-status" => {
+            let dir = args.get(1).map(String::as_str).unwrap_or("");
+            let width = args.get(2).and_then(|s| s.parse::<usize>().ok()).unwrap_or(120);
+            print!("{}", format_hub_status(dir, width));
+            0
+        }
         "jump" => { cmd_jump(); 0 }
         "json" => {
             let items: Vec<JsonValue> = scan_all(false).into_iter().map(JsonValue::Object).collect();
@@ -176,7 +182,7 @@ fn main() {
         "patrol-check" | "proactive-pulse" => delegate_bin("pure-patrol", &args),
         "wait-event" => delegate_bin("pure-watch", &args),
         _ => {
-            eprintln!("usage: pure-engine [--selftest|status|jump|json|inspect|read|audit|fleet|track|usage|toast|chief-notify|chief-read|report|verify|send|approve|cancel|dispatch|capture|dismiss|mark-read|log|errors|errors-rotate|errors-clear|clear-errors|patrol-check|proactive-pulse|wait-event]");
+            eprintln!("usage: pure-engine [--selftest|status|hub-status|jump|json|inspect|read|audit|fleet|track|usage|toast|chief-notify|chief-read|report|verify|send|approve|cancel|dispatch|capture|dismiss|mark-read|log|errors|errors-rotate|errors-clear|clear-errors|patrol-check|proactive-pulse|wait-event]");
             1
         }
     };

@@ -994,6 +994,80 @@ pub fn run_fleet(as_json: bool) {
     }
 }
 
+pub fn format_hub_status(dir: &str, width: usize) -> String {
+    if width < 105 {
+        return String::new();
+    }
+    let mut out = String::new();
+    if !dir.is_empty() && Path::new(dir).is_dir() {
+        let home = home_dir().to_string_lossy().into_owned();
+        let bname = if dir == home {
+            "~"
+        } else {
+            let trimmed = dir.trim_end_matches('/');
+            if trimmed.is_empty() {
+                "/"
+            } else {
+                trimmed.rsplit('/').next().unwrap_or(trimmed)
+            }
+        };
+        let mut gs = String::new();
+        let (rc_b, out_b) = run_cmd("git", &["-C", dir, "symbolic-ref", "--quiet", "--short", "HEAD"]);
+        let branch = if rc_b == 0 && !out_b.trim().is_empty() {
+            out_b.trim().to_string()
+        } else {
+            let (rc_h, out_h) = run_cmd("git", &["-C", dir, "rev-parse", "--short", "HEAD"]);
+            if rc_h == 0 && !out_h.trim().is_empty() {
+                out_h.trim().to_string()
+            } else {
+                String::new()
+            }
+        };
+        if !branch.is_empty() {
+            let (_, out_s) = run_cmd("git", &["-C", dir, "status", "--porcelain"]);
+            let dirty = out_s.lines().any(|l| !l.trim().is_empty());
+            gs = if dirty { format!("{branch}*") } else { branch };
+        }
+        if !gs.is_empty() {
+            if gs.ends_with('*') {
+                out.push_str(&format!("#[fg=#9399b2,bg=#181825] {bname} #[fg=#94e2d5,bg=#181825]({gs}) "));
+            } else {
+                out.push_str(&format!("#[fg=#9399b2,bg=#181825] {bname} #[fg=#cba6f7,bg=#181825]({gs}) "));
+            }
+        } else {
+            out.push_str(&format!("#[fg=#9399b2,bg=#181825] {bname} "));
+        }
+    }
+
+    let mut mem_total = 0u64;
+    let mut mem_avail = 0u64;
+    if let Ok(raw) = fs::read_to_string("/proc/meminfo") {
+        for ln in raw.lines() {
+            let mut sp = ln.split_whitespace();
+            let k = sp.next().unwrap_or("");
+            let v = sp.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+            if k == "MemTotal:" { mem_total = v; }
+            else if k == "MemAvailable:" { mem_avail = v; }
+        }
+    }
+    if let Some(mem_pct) = (mem_total.saturating_sub(mem_avail) * 100).checked_div(mem_total)
+        && mem_pct >= 85
+    {
+        out.push_str(&format!("#[fg=#b4befe,bg=#181825]⚠ RAM {mem_pct}% "));
+    }
+
+    let (rc_df, out_df) = run_cmd("df", &["/"]);
+    if rc_df == 0
+        && let Some(ln) = out_df.lines().nth(1)
+        && let Some(pct_s) = ln.split_whitespace().nth(4)
+        && let Ok(disk_pct) = pct_s.trim_end_matches('%').parse::<u64>()
+        && disk_pct >= 90
+    {
+        out.push_str(&format!("#[fg=#f38ba8,bg=#181825,bold]⚠ DISK {disk_pct}%#[nobold] "));
+    }
+    out
+}
+
 pub fn run_selftest() -> i32 {
     if classify_pane_output("Running command...\nesc to cancel") != "working" { return 1; }
     if classify_pane_output("Do you want to proceed?\n[Y/n]") != "waiting" { return 1; }
@@ -1009,7 +1083,10 @@ pub fn run_selftest() -> i32 {
     // Ensure zero forbidden orange color code in badge output.
     let orange = ["#fab", "387"].concat();
     if format_status_line(&[], "").contains(&orange) { return 1; }
-    println!("PURE_ENGINE_SELFTEST_OK checks=9");
+    if !format_hub_status("/tmp", 80).is_empty() { return 1; }
+    let hs = format_hub_status(&home_dir().join("pure").to_string_lossy(), 120);
+    if hs.is_empty() || hs.contains(&orange) { return 1; }
+    println!("PURE_ENGINE_SELFTEST_OK checks=11");
     0
 }
 

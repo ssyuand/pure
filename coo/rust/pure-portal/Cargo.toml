@@ -1,0 +1,6 @@
+[package]
+name = "pure-portal"
+version = "0.1.0"
+edition = "2024"
+description = "Zero-dependency Rust multi-call wrapper for chief, chief-portal, and pure-sync"
+license = "MIT"

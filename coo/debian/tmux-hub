@@ -69,7 +69,7 @@ has_session() {
 
 toast_msg() {
   local msg="$1" ms="${2:-3200}" tone="${3:-info}"
-  (env -u TMUX "$HOME/.config/debian/tmux-ai-engine.py" toast --tone "$tone" "$msg" "$ms" &>/dev/null &) || true
+  (env -u TMUX "$HOME/.local/bin/pure-engine" toast --tone "$tone" "$msg" "$ms" &>/dev/null &) || true
 }
 
 next_auto_name() {
@@ -232,8 +232,8 @@ build_workspace_rows() {
   done
 
   local ai_json="[]"
-  if [[ -x "$HOME/.config/debian/tmux-ai-engine.py" ]]; then
-    ai_json="$("$HOME/.config/debian/tmux-ai-engine.py" json 2>/dev/null || echo '[]')"
+  if [[ -x "$HOME/.local/bin/pure-engine" ]]; then
+    ai_json="$("$HOME/.local/bin/pure-engine" json 2>/dev/null || echo '[]')"
   fi
 
   local win_lines=""
@@ -1025,7 +1025,7 @@ PY
 cmd_workspace() {
   local mode="$1" cmd_file="$2"
   if [[ "$mode" == "--popup" ]]; then
-    ("$HOME/.config/debian/tmux-ai-engine.py" track hub_open &>/dev/null &) || true
+    ("$HOME/.local/bin/pure-engine" track hub_open &>/dev/null &) || true
   fi
   local self
   self="$(realpath "$0" 2>/dev/null || printf '%s' "$0")"
@@ -1185,15 +1185,15 @@ cmd_workspace() {
         local msg=""
         IFS= read -r msg || continue
         [[ -z "$msg" ]] && continue
-        printf '%s' "$msg" | "$HOME/.config/debian/tmux-ai-engine.py" send "$tgt_pane" --stdin >/dev/null 2>&1 || true
+        printf '%s' "$msg" | "$HOME/.local/bin/pure-engine" send "$tgt_pane" --stdin >/dev/null 2>&1 || true
         ;;
       y|ctrl-y)
         [[ "$kind" == "sess" || "$kind" == "win" ]] || continue
-        "$HOME/.config/debian/tmux-ai-engine.py" approve "$tgt_pane" >/dev/null 2>&1 || true
+        "$HOME/.local/bin/pure-engine" approve "$tgt_pane" >/dev/null 2>&1 || true
         ;;
       ctrl-k)
         [[ "$kind" == "sess" || "$kind" == "win" ]] || continue
-        "$HOME/.config/debian/tmux-ai-engine.py" cancel "$tgt_pane" >/dev/null 2>&1 || true
+        "$HOME/.local/bin/pure-engine" cancel "$tgt_pane" >/dev/null 2>&1 || true
         ;;
       n|ctrl-n)
         prompt_new_workspace "$mode" "$cmd_file" && [[ "$mode" == "--popup" ]] && exit 0 || true
@@ -1238,7 +1238,7 @@ cmd_workspace() {
           local ans=""
           IFS= read -r ans || continue
           if [[ "$ans" == "y" || "$ans" == "Y" ]]; then
-            "$HOME/.config/debian/tmux-ai-engine.py" dismiss "$win_ref" >/dev/null 2>&1 || true
+            "$HOME/.local/bin/pure-engine" dismiss "$win_ref" >/dev/null 2>&1 || true
           fi
         else
           if [[ "$sname" == "assistant" ]]; then
@@ -1269,13 +1269,13 @@ cmd_workspace() {
           win)
             attach_or_switch "$win_ref" "$mode" "$cmd_file"
             [[ "$mode" == "--popup" && -n "$pane_id" ]] && tmux select-pane -t "$pane_id" 2>/dev/null || true
-            [[ -n "$pane_id" ]] && "$HOME/.config/debian/tmux-ai-engine.py" mark-read "$pane_id" 2>/dev/null || true
+            [[ -n "$pane_id" ]] && "$HOME/.local/bin/pure-engine" mark-read "$pane_id" 2>/dev/null || true
             exit 0
             ;;
           sess)
             attach_or_switch "$sname" "$mode" "$cmd_file"
             [[ "$mode" == "--popup" && -n "$pane_id" ]] && tmux select-pane -t "$pane_id" 2>/dev/null || true
-            [[ -n "$pane_id" ]] && "$HOME/.config/debian/tmux-ai-engine.py" mark-read "$pane_id" 2>/dev/null || true
+            [[ -n "$pane_id" ]] && "$HOME/.local/bin/pure-engine" mark-read "$pane_id" 2>/dev/null || true
             exit 0
             ;;
           proj)
@@ -1334,7 +1334,7 @@ ensure_chief_server() {
     env -u TMUX -u TMUX_PANE TMUX_TMPDIR=/tmp tmux -L "$CHIEF_TMUX_SOCKET" "${tmux_f_args[@]}" new-session -d -s "$CHIEF_TMUX_SESSION" -n "chief" -c "$dir" \
       "env -u TMUX -u TMUX_PANE DISABLE_AUTO_TMUX=1 CHIEF_GUARD_IMMORTAL=1 CHIEF_GUARD_NO_SHELL=1 $(printf '%q' "$guard") --continue"
   else
-    local boot_prompt="Read ~/.config/debian/assistant-brief.md, ~/.local/state/assistant/MEMORY.md, ~/.local/state/assistant/TASKS.md, ~/.local/state/assistant/HANDOFF.md, and ~/hermes/AGENTS.md, then run ~/.config/debian/tmux-ai-engine.py json. Greet me concisely in Traditional Chinese with 1-line status of each active worker/agent and top pending items from TASKS.md. Stay ready to orchestrate."
+    local boot_prompt="Read ~/.config/debian/assistant-brief.md, ~/.local/state/assistant/MEMORY.md, ~/.local/state/assistant/TASKS.md, ~/.local/state/assistant/HANDOFF.md, and ~/hermes/AGENTS.md, then run ~/.local/bin/pure-engine json. Greet me concisely in Traditional Chinese with 1-line status of each active worker/agent and top pending items from TASKS.md. Stay ready to orchestrate."
     local boot_cmd
     printf -v boot_cmd 'if command -v agy-safe >/dev/null 2>&1; then agy-safe --managed --continue || agy-safe --managed -i %q; elif command -v agy >/dev/null 2>&1; then agy --dangerously-skip-permissions --continue || agy --dangerously-skip-permissions -i %q; fi; exec bash -l' "$boot_prompt" "$boot_prompt"
     env -u TMUX -u TMUX_PANE TMUX_TMPDIR=/tmp tmux -L "$CHIEF_TMUX_SOCKET" "${tmux_f_args[@]}" new-session -d -s "$CHIEF_TMUX_SESSION" -n "chief" -c "$dir" \
@@ -1351,7 +1351,8 @@ ensure_assistant_session() {
   ensure_chief_server
   local dir="$HOME/hermes"
   [[ -d "$dir" ]] || dir="$HOME"
-  local portal="$HOME/.config/debian/chief-portal"
+  local portal="$HOME/.local/bin/chief-portal"
+  [[ -x "$portal" ]] || portal="$HOME/.config/debian/chief-portal"
   local portal_cmd
   if [[ -x "$portal" ]]; then
     printf -v portal_cmd '%q --socket %q --session %q' "$portal" "$CHIEF_TMUX_SOCKET" "$CHIEF_TMUX_SESSION"
@@ -1404,7 +1405,7 @@ ensure_assistant_session() {
 cmd_assistant() {
   local client="${1:-}"
   [[ "$client" == "#{"* ]] && client=""
-  (env -u TMUX "$HOME/.config/debian/tmux-ai-engine.py" chief-read &>/dev/null &) || true
+  (env -u TMUX "$HOME/.local/bin/pure-engine" chief-read &>/dev/null &) || true
   if [[ "${TMUX:-}" == *"/${CHIEF_TMUX_SOCKET},"* ]]; then
     toast_msg "✦ Already in isolated Chief" 2500
     return 0
@@ -1458,7 +1459,7 @@ cmd_assistant() {
 }
 
 cmd_assistant_boot() {
-  (env -u TMUX "$HOME/.config/debian/tmux-ai-engine.py" chief-read &>/dev/null &) || true
+  (env -u TMUX "$HOME/.local/bin/pure-engine" chief-read &>/dev/null &) || true
   ensure_assistant_session
   if [[ -n "${TMUX:-}" ]]; then
     cmd_assistant
@@ -1469,8 +1470,8 @@ cmd_assistant_boot() {
 }
 
 cmd_chief_popup() {
-  (env -u TMUX "$HOME/.config/debian/tmux-ai-engine.py" track chief_popup &>/dev/null &) || true
-  (env -u TMUX "$HOME/.config/debian/tmux-ai-engine.py" chief-read &>/dev/null &) || true
+  (env -u TMUX "$HOME/.local/bin/pure-engine" track chief_popup &>/dev/null &) || true
+  (env -u TMUX "$HOME/.local/bin/pure-engine" chief-read &>/dev/null &) || true
   ensure_chief_server
   exec env -u TMUX -u TMUX_PANE TMUX_TMPDIR=/tmp tmux -L "$CHIEF_TMUX_SOCKET" attach-session -t "=$CHIEF_TMUX_SESSION"
 }
@@ -1546,7 +1547,7 @@ cmd_memory() {
 cmd_usage() {
   local days="${1:-7}"
   local out=""
-  out="$("$HOME/.config/debian/tmux-ai-engine.py" usage "$days" 2>&1 || true)"
+  out="$("$HOME/.local/bin/pure-engine" usage "$days" 2>&1 || true)"
   if [[ -t 1 ]]; then
     printf '\033[2J\033[H\n%s\n\n' "$out"
     printf '  \033[2mPress any key to close...\033[0m'
@@ -1560,9 +1561,9 @@ cmd_fleet_view() {
   local mode="${1:-local}"
   local out=""
   if [[ "$mode" == "remote" ]]; then
-    out="$("$HOME/.config/debian/tmux-ai-engine.py" fleet --remote 2>&1 || true)"
+    out="$("$HOME/.local/bin/pure-engine" fleet --remote 2>&1 || true)"
   else
-    out="$("$HOME/.config/debian/tmux-ai-engine.py" fleet 2>&1 || true)"
+    out="$("$HOME/.local/bin/pure-engine" fleet 2>&1 || true)"
   fi
   if [[ -t 1 ]]; then
     printf '\033[2J\033[H\n%s\n\n' "$out"
@@ -1665,7 +1666,7 @@ cmd_usage_quota() {
   agy_safe_bin="$(command -v agy-safe || true)"
   [[ -z "$agy_safe_bin" && -x "$HOME/.config/debian/agy-safe" ]] && agy_safe_bin="$HOME/.config/debian/agy-safe"
   [[ -z "$agy_safe_bin" && -x "$HOME/.local/bin/agy-safe" ]] && agy_safe_bin="$HOME/.local/bin/agy-safe"
-  u_out="$("$HOME/.config/debian/tmux-ai-engine.py" usage "$days" 2>&1 || true)"
+  u_out="$("$HOME/.local/bin/pure-engine" usage "$days" 2>&1 || true)"
   q_raw="$(env -u GEMINI_API_KEY -u GEMINI_BACKUP_API_KEY "${agy_bin:-agy}" --settings '{"modelProvider":""}' usage 2>&1 || true)"
   _refresh_quota_cache "$q_raw"
   if [[ -n "$agy_safe_bin" && -x "$agy_safe_bin" ]]; then
@@ -1947,10 +1948,21 @@ if os.access(chief_core, os.X_OK):
 else:
     results.append(("Chief", "FAIL", "chief-core", "missing or not executable"))
 
-chief_portal = os.path.join(home, ".config/debian/chief-portal")
+def _is_native_bin(p):
+    try:
+        with open(p, "rb") as _bf:
+            return _bf.read(4) in (b"\x7fELF", b"\xcf\xfa\xed\xfe", b"\xfe\xed\xfa\xcf", b"\xca\xfe\xba\xbe")
+    except OSError:
+        return False
+
+chief_portal_local = os.path.join(home, ".local/bin/chief-portal")
+chief_portal = chief_portal_local if os.access(chief_portal_local, os.X_OK) else os.path.join(home, ".config/debian/chief-portal")
 if os.access(chief_portal, os.X_OK):
-    rc_cp_sh, out_cp_sh = run_out(["bash", "-n", chief_portal])
-    results.append(("Chief", "PASS" if rc_cp_sh == 0 else "FAIL", "chief-portal", "executable + bash -n ok" if rc_cp_sh == 0 else out_cp_sh[:42]))
+    if _is_native_bin(chief_portal):
+        results.append(("Chief", "PASS", "chief-portal", "executable (native)"))
+    else:
+        rc_cp_sh, out_cp_sh = run_out(["bash", "-n", chief_portal])
+        results.append(("Chief", "PASS" if rc_cp_sh == 0 else "FAIL", "chief-portal", "executable + bash -n ok" if rc_cp_sh == 0 else out_cp_sh[:42]))
 else:
     results.append(("Chief", "FAIL", "chief-portal", "missing or not executable"))
 
@@ -2020,13 +2032,6 @@ results.append((
 ))
 
 # 8. Zero-noise daily model radar (agy-model-watch + user timer)
-def _is_native_bin(p):
-    try:
-        with open(p, "rb") as _bf:
-            return _bf.read(4) in (b"\x7fELF", b"\xcf\xfa\xed\xfe", b"\xfe\xed\xfa\xcf", b"\xca\xfe\xba\xbe")
-    except OSError:
-        return False
-
 mw_local = os.path.join(home, ".local/bin/agy-model-watch")
 mw_bin = mw_local if os.access(mw_local, os.X_OK) else os.path.join(home, ".config/debian/agy-model-watch")
 mw_svc = os.path.join(home, ".config/systemd/user/agy-model-watch.service")
@@ -2398,12 +2403,12 @@ cmd_errors() {
     printf '\033[2J\033[H'
     printf '\n  %s%s✦ AI Workbench Error Log%s\n' "$C_BOLD" "$C_CYAN" "$C_RESET"
     printf '  %s────────────────────────────────────────────────────────────────────%s\n\n' "$C_DIM" "$C_RESET"
-    "$HOME/.config/debian/tmux-ai-engine.py" errors 40 2>/dev/null || printf '  (No error log yet)\n'
+    "$HOME/.local/bin/pure-engine" errors 40 2>/dev/null || printf '  (No error log yet)\n'
     printf '\n  %s[r] Refresh  │  [c] Clear Log  │  [q / Esc] Close%s\n' "$C_DIM" "$C_RESET"
     local ch=""
     ch="$(read_key_safe || true)"
     case "$ch" in
-      c|C) "$HOME/.config/debian/tmux-ai-engine.py" clear-errors ;;
+      c|C) "$HOME/.local/bin/pure-engine" clear-errors ;;
       r|R) continue ;;
       q|Q|ESC) break ;;
     esac
