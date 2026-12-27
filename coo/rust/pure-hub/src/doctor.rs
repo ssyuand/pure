@@ -23,6 +23,59 @@ struct Check {
     detail: String,
 }
 
+const RULES_BUDGET_BYTES: u64 = 20_480;
+
+fn check_rules_byte_budget(rules_dir: &Path, budget_bytes: u64) -> (Level, String) {
+    let Ok(entries) = fs::read_dir(rules_dir) else {
+        return (Level::Warn, format!("unreadable ({})", rules_dir.display()));
+    };
+    let mut files: Vec<(String, u64)> = Vec::new();
+    let mut total: u64 = 0;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !name.ends_with(".md") {
+            continue;
+        }
+        // fs::metadata follows symlinks so linked rule files count their loaded size.
+        let Ok(meta) = fs::metadata(&path) else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let sz = meta.len();
+        total = total.saturating_add(sz);
+        files.push((name.to_string(), sz));
+    }
+    let total_kb = total as f64 / 1024.0;
+    if total <= budget_bytes {
+        let budget_kb = budget_bytes as f64 / 1024.0;
+        return (
+            Level::Pass,
+            format!(
+                "{total} B ({total_kb:.1} KB <= {budget_kb:.0} KB, {} files)",
+                files.len()
+            ),
+        );
+    }
+    files.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let top3: Vec<String> = files
+        .iter()
+        .take(3)
+        .map(|(name, sz)| format!("{name} ({sz} B)"))
+        .collect();
+    (
+        Level::Warn,
+        format!(
+            "{total} B ({total_kb:.1} KB > 20 KB); top: {}",
+            top3.join(", ")
+        ),
+    )
+}
+
 fn push(results: &mut Vec<Check>, group: &'static str, level: Level, label: impl Into<String>, detail: impl Into<String>) {
     results.push(Check {
         group,
@@ -664,6 +717,11 @@ pub fn doctor_run(is_check: bool) -> i32 {
             format!("drift: {}", bad_rules.join(", "))
         },
     );
+    let (budget_lvl, budget_detail) = check_rules_byte_budget(
+        &home.join(".gemini/config/plugins/syuan-core/rules"),
+        RULES_BUDGET_BYTES,
+    );
+    push(&mut results, "Rules", budget_lvl, "rules byte budget", budget_detail);
 
     // 7. Isolated Chief of Staff supervisor
     let chief_conf = home.join(".config/debian/chief-tmux.conf");
@@ -937,6 +995,34 @@ mod tests {
 
         let hits = scan_dir_for_orange(&dir, &needle, "deb/");
         assert_eq!(hits, vec!["deb/theme.conf"]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rules_byte_budget_reports_pass_and_warn_with_top3() {
+        let dir = std::env::temp_dir().join(format!("pure-hub-rules-budget-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        fs::write(dir.join("AGENTS.md"), vec![b'a'; 100]).unwrap();
+        fs::write(dir.join("OWNER.local.md"), vec![b'b'; 200]).unwrap();
+        fs::write(dir.join("ignored.lock"), vec![b'z'; 50_000]).unwrap();
+
+        let (lvl_ok, det_ok) = check_rules_byte_budget(&dir, 500);
+        assert_eq!(lvl_ok as u8, Level::Pass as u8);
+        assert!(det_ok.contains("300 B"), "det={det_ok}");
+        assert!(det_ok.contains("2 files"), "det={det_ok}");
+
+        fs::write(dir.join("BIG.local.md"), vec![b'c'; 300]).unwrap();
+        fs::write(dir.join("TINY.local.md"), vec![b'd'; 10]).unwrap();
+        let (lvl_warn, det_warn) = check_rules_byte_budget(&dir, 500);
+        assert_eq!(lvl_warn as u8, Level::Warn as u8);
+        assert!(det_warn.contains("610 B"), "det={det_warn}");
+        assert!(det_warn.contains("BIG.local.md (300 B)"), "det={det_warn}");
+        assert!(det_warn.contains("OWNER.local.md (200 B)"), "det={det_warn}");
+        assert!(det_warn.contains("AGENTS.md (100 B)"), "det={det_warn}");
+        assert!(!det_warn.contains("TINY.local.md"), "det={det_warn}");
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

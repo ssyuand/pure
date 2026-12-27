@@ -6,7 +6,7 @@ use std::process::ExitCode;
 fn print_usage() {
     eprintln!(
         "usage:\n  \
-         pure-watch wait-event [--timeout SEC] [--interval SEC] [--progress-interval SEC] [--coalesce SEC] [--coalesce-max SEC] [--discord-inbox PATH] [--discord-cursor PATH] [--inbox PATH] [--inbox-cursor PATH] [--events-file PATH] [--events-cursor PATH] [--mail-dir PATH] [--no-mail]\n  \
+         pure-watch wait-event [--timeout SEC] [--interval SEC] [--progress-interval SEC] [--coalesce SEC] [--coalesce-max SEC] [--discord-inbox PATH] [--discord-cursor PATH] [--inbox PATH] [--inbox-cursor PATH] [--events-file PATH] [--events-cursor PATH] [--mail-dir PATH] [--no-mail] [--compact]\n  \
          pure-watch find-pane-pid <ROOT_PID> [PATTERN]"
     );
 }
@@ -137,6 +137,9 @@ fn parse_wait_event_args(args: &[String]) -> Result<WatchConfig, String> {
             i += 1;
         } else if tok == "--no-mail" {
             cfg.no_mail = true;
+            i += 1;
+        } else if tok == "--compact" {
+            cfg.compact = true;
             i += 1;
         } else {
             return Err(format!("unknown flag '{tok}' for wait-event"));

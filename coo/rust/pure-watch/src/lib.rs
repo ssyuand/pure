@@ -4,7 +4,7 @@
 
 pub use pure_common::json;
 
-use json::{JsonValue, push_json_str};
+use json::{JsonValue, push_json_str, push_json_value};
 use pure_fsm::write_atomic_private;
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
@@ -30,6 +30,7 @@ pub struct WatchConfig {
     pub mail_dir: PathBuf,
     pub mail_cursor: PathBuf,
     pub no_mail: bool,
+    pub compact: bool,
 }
 
 impl WatchConfig {
@@ -68,6 +69,7 @@ impl WatchConfig {
             mail_dir: env_path("PROJECT_MAIL_DIR", h.join(".local/share/chief/mail")),
             mail_cursor: env_path("CHIEF_MAIL_CURSOR", log_dir.join("project-mail.cursor")),
             no_mail: false,
+            compact: false,
         }
     }
 }
@@ -396,6 +398,22 @@ pub fn scan_project_mail_unread(mail_dir: &Path) -> (BTreeMap<String, usize>, us
     (by_project, total, ids)
 }
 
+fn extract_hhmmss(ts: &str) -> &str {
+    let after_t = ts.split_once('T').map_or(ts, |(_, rest)| rest);
+    let trimmed = after_t
+        .split(['.', '+', 'Z', 'z'])
+        .next()
+        .unwrap_or(after_t);
+    if trimmed.len() >= 8 {
+        let cand = &trimmed[..8];
+        let b = cand.as_bytes();
+        if b[2] == b':' && b[5] == b':' {
+            return cand;
+        }
+    }
+    ts
+}
+
 fn format_discord_batch(raw_lines: &[String]) -> String {
     let mut out = String::with_capacity(256);
     out.push_str("{\"event\":\"DISCORD_INBOX\",\"count\":");
@@ -406,6 +424,56 @@ fn format_discord_batch(raw_lines: &[String]) -> String {
             out.push(',');
         }
         out.push_str(line);
+    }
+    out.push_str("]}");
+    out
+}
+
+/// Formats a `DISCORD_INBOX` batch using the terse `--compact` wire format:
+/// `{"ev":"inbox","n":N,"msgs":[{"id":"...","at":"HH:MM:SS","by":"...","txt":"..."}]}`,
+/// omitting empty `images`/`audio`/`files` arrays while preserving non-empty ones.
+pub fn format_discord_batch_compact(raw_lines: &[String]) -> String {
+    let mut out = String::with_capacity(192);
+    out.push_str("{\"ev\":\"inbox\",\"n\":");
+    out.push_str(&raw_lines.len().to_string());
+    out.push_str(",\"msgs\":[");
+    for (i, line) in raw_lines.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        let Ok(val) = json::parse(line) else {
+            out.push_str(line);
+            continue;
+        };
+        let Some(obj) = val.as_object() else {
+            out.push_str(line);
+            continue;
+        };
+        let str_field = |k: &str| {
+            obj.get(k)
+                .and_then(JsonValue::as_str)
+                .unwrap_or("")
+        };
+        out.push_str("{\"id\":");
+        push_json_str(&mut out, str_field("id"));
+        out.push_str(",\"at\":");
+        push_json_str(&mut out, extract_hhmmss(str_field("ts")));
+        out.push_str(",\"by\":");
+        push_json_str(&mut out, str_field("author"));
+        out.push_str(",\"txt\":");
+        push_json_str(&mut out, str_field("content"));
+        for media_key in ["images", "audio", "files"] {
+            if let Some(arr_val) = obj.get(media_key)
+                && let Some(arr) = arr_val.as_array()
+                && !arr.is_empty()
+            {
+                out.push(',');
+                push_json_str(&mut out, media_key);
+                out.push(':');
+                push_json_value(&mut out, arr_val);
+            }
+        }
+        out.push('}');
     }
     out.push_str("]}");
     out
@@ -522,7 +590,11 @@ pub fn wait_for_event(cfg: &WatchConfig) -> Option<String> {
                         }
                     }
                 }
-                return Some(format_discord_batch(&batch));
+                return Some(if cfg.compact {
+                    format_discord_batch_compact(&batch)
+                } else {
+                    format_discord_batch(&batch)
+                });
             }
         }
 
@@ -735,6 +807,7 @@ mod tests {
             mail_dir: dir.join("mail"),
             mail_cursor: dir.join("mail.cursor"),
             no_mail: true,
+            compact: false,
         };
 
         let inbox_bg = inbox.clone();
@@ -779,6 +852,7 @@ mod tests {
             mail_dir: dir.join("mail"),
             mail_cursor: dir.join("mail.cursor"),
             no_mail: true,
+            compact: false,
         };
         append_line(&inbox, r#"{"id":"10","content":"first"}"#);
         let t0 = Instant::now();
@@ -819,6 +893,7 @@ mod tests {
             mail_dir: mail_dir.clone(),
             mail_cursor: dir.join("mail.cursor"),
             no_mail: false,
+            compact: false,
         };
 
         // First patrol alert fires and records fingerprint.
@@ -893,5 +968,55 @@ mod tests {
         assert!(!argv_matches_pattern(&bash_c, "(^|/)agy$"));
         assert!(argv_matches_pattern(&py_agent, "sleep-agent\\.py"));
         assert!(!argv_matches_pattern(&py_agent, "(^|/)agy$"));
+    }
+
+    #[test]
+    fn compact_discord_batch_omits_empty_media_and_shrinks_payload() {
+        let text_only = vec![
+            r#"{"id":"1586810570286301309","ts":"2026-12-27T18:18:41.471000+00:00","author":"luwnick","content":"ok","images":[],"audio":[],"files":[]}"#.to_string(),
+        ];
+        let default_out = format_discord_batch(&text_only);
+        let compact_out = format_discord_batch_compact(&text_only);
+        let parsed = json::parse(&compact_out).unwrap();
+        let obj = parsed.as_object().unwrap();
+        assert_eq!(obj.get("ev").and_then(JsonValue::as_str), Some("inbox"));
+        assert_eq!(obj.get("n").and_then(JsonValue::as_f64), Some(1.0));
+        let msg = obj
+            .get("msgs")
+            .and_then(JsonValue::as_array)
+            .unwrap()[0]
+            .as_object()
+            .unwrap();
+        assert_eq!(msg.get("id").and_then(JsonValue::as_str), Some("1586810570286301309"));
+        assert_eq!(msg.get("at").and_then(JsonValue::as_str), Some("18:18:41"));
+        assert_eq!(msg.get("by").and_then(JsonValue::as_str), Some("luwnick"));
+        assert_eq!(msg.get("txt").and_then(JsonValue::as_str), Some("ok"));
+        assert!(msg.get("images").is_none());
+        assert!(msg.get("audio").is_none());
+        assert!(msg.get("files").is_none());
+        assert!(
+            compact_out.len() * 100 <= default_out.len() * 70,
+            "expected >=30% smaller: default={} compact={} ({compact_out})",
+            default_out.len(),
+            compact_out.len()
+        );
+
+        let with_media = vec![
+            r#"{"id":"2","ts":"2026-12-27T09:05:06+00:00","author":"syuan","content":"check","images":["/tmp/a.png"],"audio":["/tmp/b.ogg"],"files":["/tmp/c.pdf"]}"#.to_string(),
+        ];
+        let media_out = format_discord_batch_compact(&with_media);
+        let mp = json::parse(&media_out).unwrap();
+        let mmsg = mp
+            .as_object()
+            .unwrap()
+            .get("msgs")
+            .and_then(JsonValue::as_array)
+            .unwrap()[0]
+            .as_object()
+            .unwrap();
+        assert_eq!(mmsg.get("at").and_then(JsonValue::as_str), Some("09:05:06"));
+        assert_eq!(mmsg.get("images").and_then(JsonValue::as_array).unwrap().len(), 1);
+        assert_eq!(mmsg.get("audio").and_then(JsonValue::as_array).unwrap().len(), 1);
+        assert_eq!(mmsg.get("files").and_then(JsonValue::as_array).unwrap().len(), 1);
     }
 }

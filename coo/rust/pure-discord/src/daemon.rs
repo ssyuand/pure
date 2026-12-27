@@ -24,6 +24,7 @@ use crate::store::{
 };
 use crate::ws::{build_heartbeat_payload, build_presence_payload};
 use pure_fsm::{ChatState, ModelCheckReport, redact_secrets, verify_model, write_atomic_private};
+use std::collections::VecDeque;
 use std::fmt;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -911,7 +912,6 @@ const SEEN_EMOJI_FILE: &str = "📎";
 const PENDING_SEEN_MAX_AGE_S: f64 = 3600.0;
 const PENDING_SEEN_MAX_ITEMS: usize = 12;
 pub const STALE_THINKING_REACTION_TIMEOUT_S: f64 = 90.0;
-pub const AUTO_WORKING_DELAY_SECS: f64 = 4.0;
 pub const DEFAULT_NO_SETTLE_GUARD_SECS: f64 = 10.0;
 pub const TYPING_REFRESH_INTERVAL_SECS: u64 = 7;
 pub const TYPING_MAX_DURATION_SECS: u64 = 90;
@@ -1663,53 +1663,6 @@ fn update_pending_seen_status_inner<T: HttpTransport>(
     Ok(updated)
 }
 
-/// Automatically promotes `💭` -> `⚙️` once `inbox.cursor` has caught up past the queued
-/// message (`unread_count == 0`), at least [`AUTO_WORKING_DELAY_SECS`] have elapsed since
-/// receipt, and `typing-stop.ts` has NOT updated past receipt. Never touches semantic
-/// reactions, media receipts (`🎧`/`🖼️`/`📎`), or `⚠️` warning states.
-pub fn maybe_promote_thinking_to_working<T: HttpTransport>(
-    cfg: &Config,
-    token: &SecretToken,
-    transport: &T,
-    now_ts: f64,
-) -> Result<bool, DaemonError> {
-    let path = cfg.data_dir.join("pending-seen.json");
-    if !path.is_file() {
-        return Ok(false);
-    }
-    let now_s = safe_ts(now_ts);
-    let items = read_pending_seen_items(&path, now_s);
-    if items.is_empty() {
-        return Ok(false);
-    }
-    // Never downgrade an explicit ⚠️ warning status.
-    if items.iter().any(|(_, _, em)| em == SEEN_EMOJI_WARN) {
-        return Ok(false);
-    }
-    let latest_thinking_ts = items
-        .iter()
-        .filter(|(_, _, em)| em == SEEN_EMOJI_THINKING)
-        .map(|(_, ts, _)| *ts)
-        .reduce(f64::max);
-    let Some(receipt_ts) = latest_thinking_ts else {
-        return Ok(false);
-    };
-    if (now_s - receipt_ts) < AUTO_WORKING_DELAY_SECS {
-        return Ok(false);
-    }
-    let stop_ts = read_typing_stop_signal(&cfg.data_dir);
-    if stop_ts >= receipt_ts {
-        return Ok(false);
-    }
-    let cursor_path = resolve_inbox_cursor_path(cfg);
-    let stats = get_inbox_stats(&cfg.inbox_file, &cursor_path, now_s);
-    if !stats.exists || stats.total_lines == 0 || stats.unread_count != 0 {
-        return Ok(false);
-    }
-    let n = update_pending_seen_status(cfg, token, transport, "working", now_s)?;
-    Ok(n > 0)
-}
-
 /// Clears pending status reactions for a single explicitly-reacted message so later
 /// `send` calls do not stamp or overwrite Chief's intentional reaction on it.
 pub fn clear_pending_seen_for_message<T: HttpTransport>(
@@ -1832,6 +1785,45 @@ pub fn is_quiet_wrapup_message(text: &str) -> bool {
 }
 
 const INTAKE_QUIET_POOL: &[&str] = &["👌", "🫡", "👍", "🤝", "✌️", "✅", "🙌"];
+
+/// Returns `true` when `content` is a pure short closing/goodnight acknowledgement
+/// (after trimming whitespace and trailing ASCII/CJK punctuation). Used to skip `💭`
+/// intake reactions on text-only closing messages.
+pub fn is_closing_ack(content: &str) -> bool {
+    const CLOSING_ACKS: &[&str] = &[
+        "晚安",
+        "灣安",
+        "晚安啦",
+        "晚安喔",
+        "早點睡",
+        "掰",
+        "掰掰",
+        "goodnight",
+        "gn",
+        "bye",
+        "byebye",
+    ];
+    let trimmed = content.trim().trim_end_matches(|c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '!' | '！' | '。' | '.' | '~' | '～' | '?' | '？' | '…'
+            )
+    });
+    if trimmed.is_empty() {
+        return false;
+    }
+    CLOSING_ACKS.contains(&trimmed.to_ascii_lowercase().as_str())
+}
+
+/// Returns `true` when the `💭` intake reaction should be skipped because the message
+/// is a pure closing ack with no attached images, audio, or files.
+pub fn should_skip_closing_ack_react(record: &InboxRecord) -> bool {
+    record.images.is_empty()
+        && record.audio.is_empty()
+        && record.files.is_empty()
+        && is_closing_ack(&record.content)
+}
 
 /// Default burst-dedup window (seconds) so rapid follow-up text lines do not each get stamped with `💭`.
 pub const DEFAULT_THINKING_BURST_DEDUP_SECS: f64 = 10.0;
@@ -2274,7 +2266,7 @@ fn spawn_instant_auto_react(
         return;
     }
     let msg_id = record.id.trim().to_string();
-    if msg_id.is_empty() {
+    if msg_id.is_empty() || should_skip_closing_ack_react(record) {
         return;
     }
     let kind = classify_intake_kind(record);
@@ -2518,21 +2510,60 @@ pub fn reply_lag_is_slow(count: usize, p50_s: Option<f64>, p95_s: Option<f64>) -
         || p50_s.is_some_and(|v| v > HEALTH_REPLY_LAG_P50_SLOW_S)
 }
 
-/// Records the latest queued user message timestamp for reply-lag pairing.
-pub fn record_user_msg_ts(pending: &mut Option<f64>, ts: f64) {
-    if ts.is_finite() && ts > 0.0 {
-        *pending = Some(ts);
+pub const PENDING_USER_MSGS_CAP: usize = 32;
+
+/// Records a queued user message `(msg_id, arrival_ts)` for reply-lag attribution.
+/// Deduplicates by ID (keeping original `arrival_ts`), evicts entries older than
+/// `HEALTH_REPLY_LAG_MAX_PAIR_S` (300s), and caps queue length at [`PENDING_USER_MSGS_CAP`].
+pub fn record_user_msg(pending: &mut VecDeque<(String, f64)>, msg_id: &str, ts: f64) {
+    if !ts.is_finite() || ts <= 0.0 {
+        return;
+    }
+    pending.retain(|(_, entry_ts)| {
+        entry_ts.is_finite() && (ts - *entry_ts) <= HEALTH_REPLY_LAG_MAX_PAIR_S
+    });
+    if !msg_id.is_empty() && pending.iter().any(|(id, _)| id == msg_id) {
+        return;
+    }
+    pending.push_back((msg_id.to_string(), ts));
+    while pending.len() > PENDING_USER_MSGS_CAP {
+        pending.pop_front();
     }
 }
 
-/// Pairs an own-bot `MESSAGE_CREATE` against `pending` user message timestamp.
-/// Resets `pending` once paired (or when stale > 300s). Returns `Some(lag_s)` when
-/// `0.0 <= lag_s <= HEALTH_REPLY_LAG_MAX_PAIR_S`.
-pub fn consume_reply_lag(pending: &mut Option<f64>, bot_ts: f64) -> Option<f64> {
-    let user_ts = pending.take()?;
-    if !bot_ts.is_finite() || !user_ts.is_finite() {
+/// Extracts `data.message_reference.message_id` from a Discord `MESSAGE_CREATE` payload.
+pub fn extract_message_reference_id(data: &JsonValue) -> Option<&str> {
+    data.as_object()?
+        .get("message_reference")?
+        .as_object()?
+        .get("message_id")?
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+/// Pairs an own-bot `MESSAGE_CREATE` echo against queued user messages.
+/// Evicts stale entries (> 300s). If `reply_to_msg_id` is `Some`, finds and removes
+/// that exact ID (returning `None` without stealing another message if not found).
+/// If `reply_to_msg_id` is `None`, pops the oldest non-stale entry FIFO.
+/// Returns `Some(lag_s)` when `0.0 <= lag_s <= HEALTH_REPLY_LAG_MAX_PAIR_S`.
+pub fn consume_reply_lag(
+    pending: &mut VecDeque<(String, f64)>,
+    reply_to_msg_id: Option<&str>,
+    bot_ts: f64,
+) -> Option<f64> {
+    if !bot_ts.is_finite() {
         return None;
     }
+    pending.retain(|(_, user_ts)| {
+        user_ts.is_finite() && (bot_ts - *user_ts) <= HEALTH_REPLY_LAG_MAX_PAIR_S
+    });
+    let user_ts = if let Some(ref_id) = reply_to_msg_id.map(str::trim).filter(|s| !s.is_empty()) {
+        let idx = pending.iter().position(|(id, _)| id == ref_id)?;
+        pending.remove(idx)?.1
+    } else {
+        pending.pop_front()?.1
+    };
     let lag = bot_ts - user_ts;
     if (0.0..=HEALTH_REPLY_LAG_MAX_PAIR_S).contains(&lag) {
         Some((lag * 1000.0).round() / 1000.0)
@@ -3430,7 +3461,7 @@ pub fn run_daemon_loop<T: HttpTransport>(
     let mut session = GatewaySession::with_backoff(opts.initial_backoff_s, opts.max_backoff_s);
     let mut hb = HeartbeatTracker::new(MAX_MISSED_HEARTBEAT_ACKS);
     let mut health = HealthTelemetry::new(now_unix_secs());
-    let mut pending_user_msg_ts: Option<f64> = None;
+    let mut pending_user_msgs: VecDeque<(String, f64)> = VecDeque::new();
     let mut last_compact_flag_ts: Option<f64> = None;
     let io_timeout = Duration::from_secs(opts.io_timeout_secs.max(1));
     let poll_slice = Duration::from_millis(opts.poll_slice_ms.max(10));
@@ -3494,25 +3525,11 @@ pub fn run_daemon_loop<T: HttpTransport>(
         hb.reset_connection(None);
         let mut next_hb_mono: Option<f64> = None;
         let mut next_tick_mono: Option<f64> = None;
-        let mut next_auto_work_mono: f64 = mono_secs(origin) + 1.0;
         let mut tick_state = PeriodicTickState::default();
         let mut fatal_exit = false;
 
         while !stop_flag.load(Ordering::SeqCst) && !ws.is_closed() {
             let now_m = mono_secs(origin);
-
-            // Lightweight ~1s auto-promotion check: 💭 -> ⚙️ once Chief consumed inbox & >= 4s elapsed.
-            if health.state == "READY" && now_m >= next_auto_work_mono {
-                next_auto_work_mono = now_m + 1.0;
-                if opts.gateway_url_override.is_none() {
-                    let _ = maybe_promote_thinking_to_working(
-                        cfg,
-                        token,
-                        hot_transport.as_ref(),
-                        now_unix_secs(),
-                    );
-                }
-            }
 
             // Periodic 30s maintenance tick while READY.
             if health.state == "READY"
@@ -3749,8 +3766,9 @@ pub fn run_daemon_loop<T: HttpTransport>(
                                             );
                                             health.messages_in =
                                                 health.messages_in.saturating_add(1);
-                                            record_user_msg_ts(
-                                                &mut pending_user_msg_ts,
+                                            record_user_msg(
+                                                &mut pending_user_msgs,
+                                                &rec.id,
                                                 arrival_ts,
                                             );
                                             health.sync_from_runtime(&session, &hb, ts);
@@ -3762,9 +3780,11 @@ pub fn run_daemon_loop<T: HttpTransport>(
                                                 cfg,
                                                 &data,
                                                 &session.bot_user_id,
-                                            ) {
+                                            ) && !is_no_settle_active(&cfg.data_dir, ts) {
+                                                let ref_id = extract_message_reference_id(&data);
                                                 if let Some(lag) = consume_reply_lag(
-                                                    &mut pending_user_msg_ts,
+                                                    &mut pending_user_msgs,
+                                                    ref_id,
                                                     ts,
                                                 ) {
                                                     health.record_reply_lag(lag);
@@ -3781,19 +3801,17 @@ pub fn run_daemon_loop<T: HttpTransport>(
                                                         &health,
                                                     );
                                                 }
-                                                if !is_no_settle_active(&cfg.data_dir, ts) {
-                                                    write_typing_stop_signal(&cfg.data_dir, ts);
-                                                    let cfg_c = cfg.clone();
-                                                    let tok_c = token.clone();
-                                                    let tr_c = Arc::clone(&hot_transport);
-                                                    let _ = std::thread::Builder::new()
-                                                        .name("pure-bot-echo-clear".to_string())
-                                                        .spawn(move || {
-                                                            let _ = update_pending_seen_status(
-                                                                &cfg_c, &tok_c, &tr_c, "done", ts,
-                                                            );
-                                                        });
-                                                }
+                                                write_typing_stop_signal(&cfg.data_dir, ts);
+                                                let cfg_c = cfg.clone();
+                                                let tok_c = token.clone();
+                                                let tr_c = Arc::clone(&hot_transport);
+                                                let _ = std::thread::Builder::new()
+                                                    .name("pure-bot-echo-clear".to_string())
+                                                    .spawn(move || {
+                                                        let _ = update_pending_seen_status(
+                                                            &cfg_c, &tok_c, &tr_c, "done", ts,
+                                                        );
+                                                    });
                                             }
                                         }
                                         Ok(_) => {}
@@ -5001,12 +5019,12 @@ mod tests {
         let now = 2_000_000.0;
 
         // 1. Single 18.0s outlier spike -> NO slow_reply_lag WARN, NO compact flag.
-        let mut pending = None;
+        let mut pending: VecDeque<(String, f64)> = VecDeque::new();
         let mut last_flag = None;
-        record_user_msg_ts(&mut pending, 100.0);
-        let lag_spike = consume_reply_lag(&mut pending, 118.0);
+        record_user_msg(&mut pending, "u1", 100.0);
+        let lag_spike = consume_reply_lag(&mut pending, Some("u1"), 118.0);
         assert_eq!(lag_spike, Some(18.0));
-        assert!(pending.is_none(), "pending must reset once paired");
+        assert!(pending.is_empty(), "pending must remove paired entry");
 
         let mut h = HealthTelemetry::new(now - 60.0);
         h.state = "READY".to_string();
@@ -5125,10 +5143,10 @@ mod tests {
         assert_eq!(r_ok.reply_lag_p95_s, Some(4.0));
         assert!(r_ok.to_json().contains("\"status\":\"PASS\""));
 
-        // 4. Stale > 300s user msg is ignored and cleared.
-        record_user_msg_ts(&mut pending, 100.0);
-        assert_eq!(consume_reply_lag(&mut pending, 450.0), None);
-        assert!(pending.is_none());
+        // 4. Stale > 300s user msg is ignored and evicted.
+        record_user_msg(&mut pending, "u-stale", 100.0);
+        assert_eq!(consume_reply_lag(&mut pending, Some("u-stale"), 450.0), None);
+        assert!(pending.is_empty());
 
         // 5. Rolling window caps at REPLY_LAG_WINDOW_CAP (20).
         h.reply_lag_samples.clear();
@@ -5158,79 +5176,111 @@ mod tests {
         let _ = fs::remove_dir_all(&cfg.data_dir);
     }
 
-    #[cfg(unix)]
-    fn write_caught_up_cursor(inbox_file: &Path, cursor_file: &Path) {
-        use std::os::unix::fs::MetadataExt;
-        let meta = fs::metadata(inbox_file).unwrap();
-        let body = format!("{{\"inode\":{},\"offset\":{}}}\n", meta.ino(), meta.len());
-        fs::write(cursor_file, body).unwrap();
-    }
-
     #[test]
-    #[cfg(unix)]
-    fn auto_promote_thinking_to_working_gates_correctly() {
-        let cfg = temp_cfg("auto-working", "555666", "111222");
-        let tok = SecretToken::new("mock-bot-token-autowork").unwrap();
+    fn closing_ack_skips_thinking_and_normal_never_auto_promotes() {
+        let cfg = temp_cfg("closing-ack", "555666", "111222");
+        let tok = SecretToken::new("mock-bot-token-closing").unwrap();
         let http = MockHttp::new();
         let pfile = cfg.data_dir.join("pending-seen.json");
-        let cursor_file = cfg.data_dir.join("inbox.cursor");
 
-        let rec = InboxRecord {
-            id: "92001".to_string(),
+        let mk = |id: &str, content: &str, images: Vec<&str>| InboxRecord {
+            id: id.to_string(),
             ts: "1000.0".to_string(),
             author: "syuan".to_string(),
-            content: "do work".to_string(),
-            images: vec![],
+            content: content.to_string(),
+            images: images.into_iter().map(str::to_string).collect(),
             audio: vec![],
             files: vec![],
         };
-        append_inbox_record(&cfg.inbox_file, &rec).unwrap();
-        save_pending_seen(&pfile, "92001", "💭", 1000.0).unwrap();
-        save_pending_seen(&pfile, "92002", "🖼️", 1000.0).unwrap();
 
-        // 1. Unread (no cursor yet) -> stays 💭.
-        assert!(!maybe_promote_thinking_to_working(&cfg, &tok, &http, 1010.0).unwrap());
-        assert!(http.calls.borrow().is_empty());
-
-        // 2. Caught up, but < 4s elapsed -> stays 💭.
-        write_caught_up_cursor(&cfg.inbox_file, &cursor_file);
-        assert!(!maybe_promote_thinking_to_working(&cfg, &tok, &http, 1003.5).unwrap());
-        assert!(http.calls.borrow().is_empty());
-
-        // 3. Caught up, >= 4s elapsed, typing-stop updated past receipt -> does NOT swap.
-        write_typing_stop_signal(&cfg.data_dir, 1001.0);
-        assert!(!maybe_promote_thinking_to_working(&cfg, &tok, &http, 1010.0).unwrap());
-        assert!(http.calls.borrow().is_empty());
-
-        // 4. Caught up, >= 4s elapsed, typing-stop older than receipt -> swaps 💭 -> ⚙️, preserves 🖼️.
-        write_typing_stop_signal(&cfg.data_dir, 999.0);
-        assert!(maybe_promote_thinking_to_working(&cfg, &tok, &http, 1004.5).unwrap());
-        let calls: Vec<(HttpMethod, String)> = http
-            .calls
-            .borrow()
-            .iter()
-            .map(|c| (c.0, c.1.split("/reactions/").nth(1).unwrap_or("").to_string()))
-            .collect();
-        assert_eq!(
-            calls,
-            vec![
-                (HttpMethod::Delete, "%F0%9F%92%AD/@me".to_string()),
-                (HttpMethod::Put, "%E2%9A%99%EF%B8%8F/@me".to_string()),
-            ]
+        // (a) Positive: normal message gets 💭 and never auto-promotes to ⚙️ even after > 60s.
+        let normal = mk("92001", "幫我查一下狀態", vec![]);
+        assert!(!should_skip_closing_ack_react(&normal));
+        assert_eq!(classify_intake_kind(&normal), IntakeKind::Thinking);
+        assert_eq!(select_seen_emoji(&normal), SEEN_EMOJI_THINKING);
+        save_pending_seen(&pfile, "92001", SEEN_EMOJI_THINKING, 1000.0).unwrap();
+        // Stale-thinking sweep clears to done (never promotes to ⚙️).
+        let _ = reconcile_stale_thinking_reaction(
+            &cfg,
+            &tok,
+            &http,
+            ChatState::Idle,
+            1065.0,
+            STALE_THINKING_REACTION_TIMEOUT_S,
         );
-        let items = read_pending_seen_items(&pfile, 1005.0);
-        assert_eq!(items[0].2, "⚙️");
-        assert_eq!(items[1].2, "🖼️");
-
-        // 5. Media-only / already-working / ⚠️ present -> no-op.
-        http.calls.borrow_mut().clear();
-        assert!(!maybe_promote_thinking_to_working(&cfg, &tok, &http, 1020.0).unwrap());
-        save_pending_seen(&pfile, "92003", "💭", 1020.0).unwrap();
-        save_pending_seen(&pfile, "92004", "⚠️", 1020.0).unwrap();
-        assert!(!maybe_promote_thinking_to_working(&cfg, &tok, &http, 1030.0).unwrap());
+        let items = read_pending_seen_items(&pfile, 1065.0);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].2, SEEN_EMOJI_THINKING);
         assert!(http.calls.borrow().is_empty());
+
+        // (b) Negative: pure closing acks return is_closing_ack == true and skip 💭.
+        for ack in [
+            "晚安",
+            "灣安",
+            "晚安啦!",
+            "晚安喔～",
+            "早點睡。",
+            "掰",
+            "掰掰！",
+            "goodnight",
+            "GN",
+            "gn!",
+            "bye...",
+            "ByeBye?",
+        ] {
+            assert!(is_closing_ack(ack), "expected closing ack for {ack:?}");
+            assert!(
+                should_skip_closing_ack_react(&mk("92002", ack, vec![])),
+                "expected skip for text-only {ack:?}"
+            );
+        }
+        // Media-bearing closing ack must NOT skip its media receipt.
+        assert!(!should_skip_closing_ack_react(&mk("92003", "晚安", vec!["pic.png"])));
+
+        // (c) Negative: mixed/substantive message returns is_closing_ack == false.
+        assert!(!is_closing_ack("晚安幫我查一下"));
+        assert!(!should_skip_closing_ack_react(&mk("92004", "晚安幫我查一下", vec![])));
+        assert!(!is_closing_ack(""));
+        assert!(!is_closing_ack("..."));
 
         let _ = fs::remove_dir_all(&cfg.data_dir);
+    }
+
+    #[test]
+    fn reply_lag_queue_attributes_by_message_reference_and_evicts_stale() {
+        let mut q: VecDeque<(String, f64)> = VecDeque::new();
+
+        // (a) M1@100, M2@107.5, bot replies referencing M1@108.3 -> 8.3s (not 0.8s), M2 kept.
+        record_user_msg(&mut q, "M1", 100.0);
+        record_user_msg(&mut q, "M2", 107.5);
+        // Duplicate ID preserves original arrival_ts.
+        record_user_msg(&mut q, "M1", 106.0);
+        assert_eq!(q.len(), 2);
+        let payload = json::parse(
+            r#"{"id":"b1","message_reference":{"message_id":"M1"}}"#,
+        )
+        .unwrap();
+        let ref_id = extract_message_reference_id(&payload);
+        assert_eq!(ref_id, Some("M1"));
+        assert_eq!(consume_reply_lag(&mut q, ref_id, 108.3), Some(8.3));
+        assert_eq!(q.len(), 1);
+        assert_eq!(q.front().map(|(id, _)| id.as_str()), Some("M2"));
+
+        // (b) Replying to unknown/already-answered ID returns None without popping M2.
+        assert_eq!(consume_reply_lag(&mut q, Some("M1"), 109.0), None);
+        assert_eq!(consume_reply_lag(&mut q, Some("UNKNOWN"), 109.0), None);
+        assert_eq!(q.len(), 1);
+        assert_eq!(q.front().map(|(id, _)| id.as_str()), Some("M2"));
+
+        // (c) Absent message_reference pops oldest non-stale FIFO.
+        record_user_msg(&mut q, "M3", 110.0);
+        assert_eq!(consume_reply_lag(&mut q, None, 112.5), Some(5.0));
+        assert_eq!(q.len(), 1);
+        assert_eq!(q.front().map(|(id, _)| id.as_str()), Some("M3"));
+
+        // (d) Stale >300s entries are evicted.
+        assert_eq!(consume_reply_lag(&mut q, None, 411.0), None);
+        assert!(q.is_empty());
     }
 
     #[test]
