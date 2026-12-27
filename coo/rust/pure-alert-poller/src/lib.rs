@@ -166,6 +166,21 @@ pub fn build_remote_cmd(lima_vm: Option<&str>, db_path: &str, source: &str, curs
     }
 }
 
+pub fn build_ssh_args(ssh_target: &str, remote_cmd: &str) -> Vec<String> {
+    vec![
+        "-o".to_string(),
+        "ConnectTimeout=5".to_string(),
+        "-o".to_string(),
+        "ServerAliveInterval=3".to_string(),
+        "-o".to_string(),
+        "ServerAliveCountMax=2".to_string(),
+        "-o".to_string(),
+        "BatchMode=yes".to_string(),
+        ssh_target.to_string(),
+        remote_cmd.to_string(),
+    ]
+}
+
 pub fn run_ssh_poll(
     ssh_target: &str,
     lima_vm: Option<&str>,
@@ -178,21 +193,9 @@ pub fn run_ssh_poll(
         return Err((2, format!("invalid cursor: '{cursor}'")));
     }
     let remote_cmd = build_remote_cmd(lima_vm, db_path, source, cursor);
+    let ssh_args = build_ssh_args(ssh_target, &remote_cmd);
     let mut child = Command::new("ssh")
-        .args([
-            "-o",
-            "ConnectTimeout=5",
-            "-o",
-            "ServerAliveInterval=3",
-            "-o",
-            "ServerAliveCountMax=2",
-            "-o",
-            "ControlMaster=no",
-            "-o",
-            "BatchMode=yes",
-            ssh_target,
-            &remote_cmd,
-        ])
+        .args(&ssh_args)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -392,5 +395,15 @@ mod tests {
     #[test]
     fn selftest_passes_all_seven_checks() {
         assert_eq!(run_selftest(), 0);
+    }
+
+    #[test]
+    fn ssh_args_do_not_bypass_control_master() {
+        let args = build_ssh_args("host-alias", "echo ok");
+        let joined = args.join(" ");
+        let forbidden = ["ControlMaster", "=no"].concat();
+        assert!(!joined.contains(&forbidden), "must not pass {forbidden}: {joined}");
+        assert!(joined.contains("BatchMode=yes"));
+        assert!(joined.contains("ConnectTimeout=5"));
     }
 }

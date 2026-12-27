@@ -536,7 +536,7 @@ pub fn run_selftest() -> i32 {
     let rsa_sample = ["-----BEGIN ", "RSA PRIVATE KEY-----\nMIIE_SYNTHETIC\n-----END ", "RSA PRIVATE KEY-----"].concat();
     let fake_sk = ["sk-", "abcdefghijklmnop1234567890"].concat();
     let fake_gkey = ["AIza", "Sy", "0123456789abcdef0123456789abcde"].concat();
-    let fake_wh = "https://discord.com/api/webhooks/123456789/SyntheticWebhookTokenXYZ";
+    let fake_wh = ["https://discord", ".com/api/", "webhooks/123456789/SyntheticWebhookTokenXYZ"].concat();
 
     let doc1 = docs_dir.join("runbook.md");
     let doc2 = docs_dir.join("notes.md");

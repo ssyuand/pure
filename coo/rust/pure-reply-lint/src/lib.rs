@@ -28,7 +28,15 @@ pub const RULES: &[(&str, &[&str])] = &[
     ),
     (
         "trivial_defer",
-        &["要順手打成", "哪邊怪怪的", "要不要我幫你", "跟我說一聲我就"],
+        &[
+            "要順手打成",
+            "哪邊怪怪的",
+            "要不要我幫你",
+            "跟我說一聲我就",
+            "want me to",
+            "should I go ahead",
+            "let me know if I should",
+        ],
     ),
 ];
 
@@ -192,13 +200,110 @@ fn term_matches(line: &str, line_chars: &[char], term: &str) -> bool {
     }
 }
 
+fn is_url_like(raw: &str) -> bool {
+    let t = raw.trim();
+    let tb = t.as_bytes();
+    for scheme in ["https://", "http://", "file://"] {
+        let sb = scheme.as_bytes();
+        if tb.len() > sb.len()
+            && tb[..sb.len()].eq_ignore_ascii_case(sb)
+            && !t[sb.len()..].starts_with(char::is_whitespace)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn find_backticked_urls(text: &str) -> Vec<(usize, String)> {
+    let mut hits = Vec::new();
+    let mut fence_len = 0usize;
+
+    for (idx, raw_line) in text.lines().enumerate() {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        let lineno = idx + 1;
+        if fence_len > 0 {
+            let lead_spaces = line.bytes().take_while(|&b| b == b' ').count();
+            if lead_spaces <= 3 {
+                let after = &line[lead_spaces..];
+                let run = after.bytes().take_while(|&b| b == b'`').count();
+                if run >= fence_len && after[run..].trim().is_empty() {
+                    fence_len = 0;
+                }
+            }
+            continue;
+        }
+        let lead_spaces = line.bytes().take_while(|&b| b == b' ').count();
+        if lead_spaces <= 3 {
+            let after = &line[lead_spaces..];
+            let run = after.bytes().take_while(|&b| b == b'`').count();
+            if run >= 3 && !after[run..].contains('`') {
+                fence_len = run;
+                continue;
+            }
+        }
+        let bytes = line.as_bytes();
+        let n = bytes.len();
+        let mut i = 0;
+        while i < n {
+            if bytes[i] != b'`' {
+                let ch = line[i..].chars().next().expect("valid utf8 boundary");
+                i += ch.len_utf8();
+                continue;
+            }
+            let mut j = i;
+            while j < n && bytes[j] == b'`' {
+                j += 1;
+            }
+            let tick_len = j - i;
+            let needle = &line[i..j];
+            let mut search_from = j;
+            let close_opt = loop {
+                let Some(rel) = line[search_from..].find(needle) else {
+                    break None;
+                };
+                let pos = search_from + rel;
+                let mut after = pos + tick_len;
+                if after < n && bytes[after] == b'`' {
+                    while after < n && bytes[after] == b'`' {
+                        after += 1;
+                    }
+                    search_from = after;
+                    continue;
+                }
+                break Some(pos);
+            };
+            if let Some(close) = close_opt {
+                let span = line[j..close].trim();
+                if is_url_like(span) {
+                    hits.push((lineno, span.to_string()));
+                }
+                i = close + tick_len;
+            } else {
+                i = j;
+            }
+        }
+    }
+    hits
+}
+
 /// Returns violations formatted as `path:line:category:term`.
 pub fn lint_text(text: &str, path: &str) -> Vec<String> {
     let mut hits = Vec::new();
+    let mut bt_by_line: std::collections::BTreeMap<usize, Vec<String>> =
+        std::collections::BTreeMap::new();
+    for (lineno, url) in find_backticked_urls(text) {
+        bt_by_line.entry(lineno).or_default().push(url);
+    }
     let mut prev_cleaned = String::new();
 
     for (idx, cleaned) in strip_code(text).into_iter().enumerate() {
         let lineno = idx + 1;
+        if let Some(urls) = bt_by_line.get(&lineno) {
+            for url in urls {
+                hits.push(format!("{path}:{lineno}:backticked_url:{url}"));
+            }
+        }
         if cleaned.trim().is_empty() {
             prev_cleaned.clear();
             continue;
@@ -335,7 +440,8 @@ pub fn run_selftest() -> i32 {
     let extra = concat!(
         "You\u{2019}re absolutely right. Let me know if you need anything. ",
         "說得太對 絕殺 零副作用 永不 徹底 去睡 記得休息 先去休息 ",
-        "要順手打成 哪邊怪怪的 要不要我幫你 跟我說一聲我就\n",
+        "要順手打成 哪邊怪怪的 要不要我幫你 跟我說一聲我就 ",
+        "Want me to push? Should I go ahead? Let me know if I should.\n",
     );
     let extra_hits = lint_text(extra, "extra.md");
     let mut covered = std::collections::BTreeSet::new();
@@ -401,6 +507,50 @@ mod tests {
             vec![
                 "m.md:1:sycophancy:You're absolutely right",
                 "m.md:1:absolute:100%",
+            ]
+        );
+    }
+
+    #[test]
+    fn flags_backticked_urls_outside_fences_only() {
+        let bad = concat!(
+            "See `https://example.com/a` and `http://example.org`.\n",
+            "Open ``file:///tmp/report.md`` next.\n",
+        );
+        let hits = lint_text(bad, "u.md");
+        assert_eq!(
+            hits,
+            vec![
+                "u.md:1:backticked_url:https://example.com/a",
+                "u.md:1:backticked_url:http://example.org",
+                "u.md:2:backticked_url:file:///tmp/report.md",
+            ]
+        );
+
+        let clean = concat!(
+            "Bare https://example.com/ok and [docs](https://example.org/docs) are valid.\n",
+            "Link [file](file:///home/syuan/pure/README.md) is valid.\n",
+            "Empty scheme `https://` placeholder is ignored.\n",
+            "CJK inline code `早點休息` must not panic or match.\n",
+            "```markdown\n",
+            "Inside fence `https://example.com/fenced` is allowed.\n",
+            "```\n",
+        );
+        assert!(lint_text(clean, "ok.md").is_empty());
+    }
+
+    #[test]
+    fn flags_en_trivial_defer_phrases() {
+        let hits = lint_text(
+            "Want me to commit this?\nShould I go ahead now?\nLet me know if I should run it.\n",
+            "d.md",
+        );
+        assert_eq!(
+            hits,
+            vec![
+                "d.md:1:trivial_defer:want me to",
+                "d.md:2:trivial_defer:should I go ahead",
+                "d.md:3:trivial_defer:let me know if I should",
             ]
         );
     }

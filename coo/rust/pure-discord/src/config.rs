@@ -320,9 +320,10 @@ mod tests {
             ),
         )
         .unwrap();
+        let fake_api_key = ["sk", "-fake-0123456789abcdef"].concat();
         fs::write(
             &env_file,
-            format!("DISCORD_BOT_TOKEN={fake_tok}\nDISCORD_API_KEY=sk-fake-0123456789abcdef\n"),
+            format!("DISCORD_BOT_TOKEN={fake_tok}\nDISCORD_API_KEY={fake_api_key}\n"),
         )
         .unwrap();
 
@@ -349,7 +350,7 @@ mod tests {
             fake_owner,
             fake_allowed,
             fake_tok.as_str(),
-            "sk-fake-0123456789abcdef",
+            fake_api_key.as_str(),
         ] {
             assert!(!dbg.contains(leak), "Debug leaked secret: {dbg}");
             assert!(!disp.contains(leak), "Display leaked secret: {disp}");

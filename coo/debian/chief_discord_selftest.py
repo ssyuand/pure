@@ -410,7 +410,7 @@ def _run_selftest_impl():
             cfg,
             runtime_state=mock_runtime,
             error_lines_override=[
-                f"err Bot {fake_dbg_tok} https://discord.com/api/webhooks/999/secrethook key={fake_dbg_gem}"
+                f"err Bot {fake_dbg_tok} {'https://discord' + '.com/api/' + 'webhooks/999/secrethook'} key={fake_dbg_gem}"
             ],
         )
         dbg_dump = json.dumps(dbg_embed, ensure_ascii=False)
@@ -439,7 +439,7 @@ def _run_selftest_impl():
 
         # 7. Secret redaction check
         register_secret("FAKE_SUPER_SECRET_TOKEN_1234567890")
-        red = redact_secrets("failed https://discord.com/api/webhooks/123/abc and Bot FAKE_SUPER_SECRET_TOKEN_1234567890")
+        red = redact_secrets(f"failed {'https://discord' + '.com/api/' + 'webhooks/123/abc'} and Bot FAKE_SUPER_SECRET_TOKEN_1234567890")
         assert "webhooks/123" not in red and "FAKE_SUPER_SECRET_TOKEN" not in red
 
         # 8. Dynamic Island chat preview sanitization (CJK, style injection, newlines, truncation, images & voice)
@@ -2219,9 +2219,10 @@ def _run_selftest_impl():
         # Negative 29d: explicit empty/invalid --state rejected; secret/malformed model sanitized away; corrupt/empty transcript returns ''
         assert cmd_progress(["update", "--key", "model-explicit", "--state", ""], cfg, patch_fn=lambda u, t, p: (200, {"id": "990001"})) == 1
         assert cmd_progress(["update", "--key", "model-explicit", "--state", "bogus_state"], cfg, patch_fn=lambda u, t, p: (200, {"id": "990001"})) == 1
+        fake_sk_model = "sk" + "-FAKE1234567890abcdef123456"
         for bad_model in (
-            "sk-FAKE1234567890abcdef123456",
-            "Gemini (sk-FAKE1234567890abcdef123456)",
+            fake_sk_model,
+            f"Gemini ({fake_sk_model})",
             "AIzaSyFAKE_MODEL_SECRET_1234567",
             "token=supersecret",
             "https://evil.example/model",
@@ -2230,7 +2231,7 @@ def _run_selftest_impl():
             "x" * 130,
         ):
             assert _sanitize_model_name(bad_model) == "", f"bad model not rejected: {bad_model!r}"
-        bad_m_emb = build_progress_embed("安全測試", "working", model="Gemini (sk-FAKE1234567890abcdef123456)")
+        bad_m_emb = build_progress_embed("安全測試", "working", model=f"Gemini ({fake_sk_model})")
         assert bad_m_emb["author"]["name"] == "◉ 進行中"
         assert "sk-" not in json.dumps(bad_m_emb, ensure_ascii=False)
         empty_tr_path = os.path.join(td, "empty-tr.jsonl")

@@ -61,7 +61,9 @@ fn strict_reply_lint_enabled() -> bool {
 
 fn evaluate_reply_lint(bin: Option<&Path>, text: &str, strict: bool) -> (Option<String>, bool) {
     let Some(path) = bin else {
-        return (None, false);
+        let msg = "reply-lint binary missing".to_string();
+        eprintln!("warning: {msg}");
+        return (Some(msg), strict);
     };
     let mut child = match ProcCommand::new(path)
         .stdin(Stdio::piped())
@@ -1120,8 +1122,15 @@ mod tests {
             fs::set_permissions(&fake_lint, fs::Permissions::from_mode(0o755)).unwrap();
         }
 
-        // Absent linter -> no warning, no block
-        assert_eq!(evaluate_reply_lint(None, "trivial text", true), (None, false));
+        // Absent linter -> visible warning; fail-closed in strict mode
+        assert_eq!(
+            evaluate_reply_lint(None, "trivial text", false),
+            (Some("reply-lint binary missing".to_string()), false)
+        );
+        assert_eq!(
+            evaluate_reply_lint(None, "trivial text", true),
+            (Some("reply-lint binary missing".to_string()), true)
+        );
 
         // Clean message -> no warning, no block
         assert_eq!(

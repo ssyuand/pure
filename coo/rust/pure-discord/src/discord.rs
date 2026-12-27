@@ -224,6 +224,7 @@ pub enum DiscordError {
     InvalidReplyTo(String),
     InvalidMessageId(String),
     InvalidReaction(String),
+    InvalidLabel(String),
     EmptyMessage,
     MessageTooLong { len: usize, max: usize },
     InvalidUrl(String),
@@ -245,6 +246,7 @@ impl fmt::Display for DiscordError {
             DiscordError::InvalidReplyTo(m) => write!(f, "invalid --reply-to: {m}"),
             DiscordError::InvalidMessageId(m) => write!(f, "invalid message_id: {m}"),
             DiscordError::InvalidReaction(m) => write!(f, "invalid reaction: {m}"),
+            DiscordError::InvalidLabel(m) => write!(f, "invalid UI label: {m}"),
             DiscordError::EmptyMessage => write!(f, "message content is empty"),
             DiscordError::MessageTooLong { len, max } => {
                 write!(f, "message length {len} exceeds maximum {max} chars")
@@ -2255,6 +2257,34 @@ pub fn runtime_entropy_seed(msg_id: &str, seq: usize) -> usize {
     splitmix64(h) as usize
 }
 
+/// Returns `true` if `ch` is an emoji, pictograph, or emoji variation/joiner code point.
+fn is_emoji_codepoint(ch: char) -> bool {
+    let cp = ch as u32;
+    matches!(
+        cp,
+        0x200D
+            | 0x20E3
+            | 0x2300..=0x23FF
+            | 0x2600..=0x27BF
+            | 0x2B50..=0x2B55
+            | 0xFE0F
+            | 0x1F000..=0x1FAFF
+    )
+}
+
+/// Validates that a Discord UI label (button or Select Menu `type=3`) contains zero emoji.
+pub fn validate_label_no_emoji(label: &str) -> Result<(), DiscordError> {
+    for ch in label.chars() {
+        if is_emoji_codepoint(ch) {
+            return Err(DiscordError::InvalidLabel(format!(
+                "emoji U+{:04X} not allowed in UI label '{label}'",
+                ch as u32
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Validates a custom Discord guild emoji token (`name:digits`).
 fn is_valid_guild_emoji_token(tok: &str) -> bool {
     let Some((name, id)) = tok.split_once(':') else {
@@ -3938,5 +3968,37 @@ mod tests {
         assert!(list_json.contains("ship_it:123456789012345678"));
 
         let _ = fs::remove_dir_all(&cfg.data_dir);
+    }
+
+    #[test]
+    fn validate_label_no_emoji_accepts_plain_text_and_rejects_emoji() {
+        for ok in [
+            "Approve deploy",
+            "Rollback to previous",
+            "確認執行（正式環境）",
+            "Option A · fast path →",
+            "Option B - skip",
+        ] {
+            assert!(
+                validate_label_no_emoji(ok).is_ok(),
+                "expected plain label to pass: {ok:?}"
+            );
+        }
+        for bad in [
+            "OK 👌",
+            "Deploy 🚀",
+            "Done ✅",
+            "Alert ⚠️",
+            "Fast ⚡",
+            "Love ❤️",
+            "Star ⭐",
+            "Check ✔️",
+            "Info 1️⃣",
+        ] {
+            assert!(
+                matches!(validate_label_no_emoji(bad), Err(DiscordError::InvalidLabel(_))),
+                "expected emoji label to fail: {bad:?}"
+            );
+        }
     }
 }

@@ -274,7 +274,7 @@ def _run_selftest() -> int:
         pem = "-----BEGIN " + "PRIVATE KEY-----\nSYNTHETIC_KEY_DATA\n-----END " + "PRIVATE KEY-----"
         fake_gkey = "AIza" + "Sy" + "0123456789abcdef0123456789abcde"
         fake_sk = "sk-" + "synthetic0123456789abcdef"
-        fake_wh = "https://discord.com/api/webhooks/1234567890/SyntheticTokenValueXYZ"
+        fake_wh = "https://discord" + ".com/api/" + "webhooks/1234567890/SyntheticTokenValueXYZ"
         cases = [
             ("DISCORD_BOT_TOKEN=SYNTHETIC_BOT_VALUE_987654", "SYNTHETIC_BOT_VALUE_987654"),
             (f"GEMINI_API_KEY={fake_gkey}", fake_gkey),

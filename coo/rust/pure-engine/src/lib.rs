@@ -850,6 +850,24 @@ pub fn cmd_usage(days: u64, as_json: bool) {
     }
 }
 
+pub fn build_report_record(
+    ts: f64,
+    target: &str,
+    label: &str,
+    status: &str,
+    raw_summary: &str,
+) -> (String, String) {
+    let summary = pure_fsm::redact_secrets(raw_summary);
+    let mut rec = BTreeMap::new();
+    rec.insert("ts".to_string(), JsonValue::Number(ts));
+    rec.insert("pane_id".to_string(), JsonValue::String(target.to_string()));
+    rec.insert("target".to_string(), JsonValue::String(label.to_string()));
+    rec.insert("status".to_string(), JsonValue::String(status.to_string()));
+    rec.insert("summary".to_string(), JsonValue::String(summary.clone()));
+    let line = to_json_compact(&JsonValue::Object(rec));
+    (summary, line)
+}
+
 pub fn cmd_report(args: &[String]) -> i32 {
     if args.is_empty() { eprintln!("usage: report <done|blocked|need_input|progress> [--target T] [--stdin|<summary>]"); return 2; }
     let status = args[0].trim().to_ascii_lowercase();
@@ -868,7 +886,7 @@ pub fn cmd_report(args: &[String]) -> i32 {
             other => { summary_parts.push(other.to_string()); i += 1; }
         }
     }
-    let summary = if read_stdin {
+    let raw_summary = if read_stdin {
         use std::io::Read;
         let mut buf = String::new();
         let _ = std::io::stdin().read_to_string(&mut buf);
@@ -876,16 +894,10 @@ pub fn cmd_report(args: &[String]) -> i32 {
     } else {
         summary_parts.join(" ").trim().replace(['\r', '\n'], " ")
     };
-    if summary.is_empty() { eprintln!("Error: summary required"); return 1; }
+    if raw_summary.is_empty() { eprintln!("Error: summary required"); return 1; }
     let label = if !target.is_empty() { resolve_target_label(&target) } else { "unknown".to_string() };
     let now = now_ts();
-    let mut rec = BTreeMap::new();
-    rec.insert("ts".to_string(), JsonValue::Number(now));
-    rec.insert("pane_id".to_string(), JsonValue::String(target));
-    rec.insert("target".to_string(), JsonValue::String(label.clone()));
-    rec.insert("status".to_string(), JsonValue::String(status.clone()));
-    rec.insert("summary".to_string(), JsonValue::String(summary.clone()));
-    let line = to_json_compact(&JsonValue::Object(rec));
+    let (summary, line) = build_report_record(now, &target, &label, &status, &raw_summary);
     append_0600(&inbox_log_file(), &format!("{line}\n"));
     if status == "done" {
         let _ = show_toast(&format!("✦ {label} done: {summary}"), 4200, "done", None);
@@ -1095,4 +1107,26 @@ mod tests {
     use super::*;
     #[test]
     fn selftest_ok() { assert_eq!(run_selftest(), 0); }
+
+    #[test]
+    fn report_record_redacts_secrets_and_preserves_benign() {
+        let fake_sk = ["sk", "-proj-0123456789abcdefghij"].concat();
+        let fake_wh = ["https://discord", ".com/api/", "webhooks/12345/AbCdEf"].concat();
+        let (summary, line) = build_report_record(
+            1700.0,
+            "%1",
+            "pure:dev",
+            "done",
+            &format!("fixed with {fake_sk} and {fake_wh}"),
+        );
+        assert!(!summary.contains(&fake_sk), "summary leaked sk key");
+        assert!(!summary.contains(&fake_wh), "summary leaked webhook");
+        assert!(!line.contains(&fake_sk), "jsonl leaked sk key");
+        assert!(!line.contains(&fake_wh), "jsonl leaked webhook");
+        assert!(summary.contains("[REDACTED"), "expected redaction marker");
+
+        let (ok_sum, ok_line) = build_report_record(1700.0, "%1", "pure:dev", "done", "tests green (12/12)");
+        assert_eq!(ok_sum, "tests green (12/12)");
+        assert!(ok_line.contains("\"summary\":\"tests green (12/12)\""));
+    }
 }

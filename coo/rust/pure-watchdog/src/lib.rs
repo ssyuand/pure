@@ -1400,6 +1400,7 @@ mod tests {
             fs::set_permissions(&bridge_script, fs::Permissions::from_mode(0o755)).unwrap();
         }
 
+        let fake_sk = ["sk", "-testSecretKey1234567890abcdef"].concat();
         let cfg_json = format!(
             r#"{{
                 "defaults": {{
@@ -1413,7 +1414,7 @@ mod tests {
                     {{
                         "name": "boom",
                         "enabled": true,
-                        "checks": [{{"type": "probe", "cmd": "echo 'boom token=sk-testSecretKey1234567890abcdef' >&2; exit 1"}}]
+                        "checks": [{{"type": "probe", "cmd": "echo 'boom token={fake_sk}' >&2; exit 1"}}]
                     }}
                 ],
                 "alert_bridges": [
@@ -1447,12 +1448,12 @@ mod tests {
         let alert_txt = fs::read_to_string(&alert_log).unwrap();
         assert!(alert_txt.contains("--no-settle"), "missing flag: {alert_txt}");
         assert!(alert_txt.contains("[pure-watchdog] boom ALERTING:"), "missing prefix: {alert_txt}");
-        assert!(!alert_txt.contains("sk-testSecretKey1234567890abcdef"), "secret leaked: {alert_txt}");
+        assert!(!alert_txt.contains(&fake_sk), "secret leaked: {alert_txt}");
 
         let learn_txt = fs::read_to_string(&learn_log).unwrap();
         assert!(learn_txt.contains("\"kind\":\"repeat_failure\""), "missing kind: {learn_txt}");
         assert!(learn_txt.contains("\"source\":\"pure-watchdog\""), "missing source: {learn_txt}");
-        assert!(!learn_txt.contains("sk-testSecretKey1234567890abcdef"), "secret leaked: {learn_txt}");
+        assert!(!learn_txt.contains(&fake_sk), "secret leaked: {learn_txt}");
 
         // Real run #2: bridge now returns id=11; notify_alert_cmd=false must emit chief_events ONLY (not alert_cmd).
         fs::write(

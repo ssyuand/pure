@@ -3,15 +3,16 @@
 //! Parity port of `.github/scripts/hygiene-check.sh`:
 //! - Rejects symlink arguments and tracked git symlinks (mode `120000`).
 //! - Skips binary files (containing NUL bytes, matching `grep -I`).
-//! - Scans lines against all 10 private-IPv4 / credential / private-key patterns.
-//! - Reports exact `HYGIENE_OK files=N patterns=10` or `[FAIL] <label>:\n  <file>:<line>`
+//! - Scans lines against all 16 private-IPv4 / CGNAT / credential / private-key /
+//!   debug-tag / UI PUA patterns.
+//! - Reports exact `HYGIENE_OK files=N patterns=16` or `[FAIL] <label>:\n  <file>:<line>`
 //!   plus `HYGIENE_FAIL categories=K`.
 
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-pub const PATTERN_COUNT: usize = 10;
+pub const PATTERN_COUNT: usize = 16;
 
 pub const LABELS: [&str; PATTERN_COUNT] = [
     "private IPv4 192.168/16",
@@ -24,6 +25,12 @@ pub const LABELS: [&str; PATTERN_COUNT] = [
     "Slack token",
     "Discord bot token",
     "private key block",
+    "debug probe tag",
+    "OpenAI/Anthropic API key",
+    "Bearer token",
+    "Discord webhook URL",
+    "CGNAT IPv4 100.64/10",
+    "unverified PUA glyph",
 ];
 
 fn is_ipv4_left_bound(bytes: &[u8], pos: usize) -> bool {
@@ -299,6 +306,120 @@ fn match_private_key_block(line: &[u8]) -> bool {
     false
 }
 
+fn is_bearer_token_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'~' | b'+' | b'/' | b'=' | b'-')
+}
+
+fn match_debug_probe_tag(line: &[u8]) -> bool {
+    let needle = ["[DEBUG", "-"].concat();
+    let nb = needle.as_bytes();
+    line.windows(nb.len()).any(|w| w == nb)
+}
+
+fn match_sk_api_key(line: &[u8]) -> bool {
+    let prefix = ["sk", "-"].concat();
+    let pb = prefix.as_bytes();
+    if line.len() < pb.len() + 20 {
+        return false;
+    }
+    for i in 0..=line.len() - pb.len() - 20 {
+        if i > 0 && is_url_token_char(line[i - 1]) {
+            continue;
+        }
+        if line[i..].starts_with(pb) && count_while(&line[i..], pb.len(), is_url_token_char) >= 20 {
+            return true;
+        }
+    }
+    false
+}
+
+fn match_bearer_token(line: &[u8]) -> bool {
+    let prefix = ["Bear", "er "].concat();
+    let pb = prefix.as_bytes();
+    if line.len() < pb.len() + 24 {
+        return false;
+    }
+    for i in 0..=line.len() - pb.len() - 24 {
+        if i > 0 && is_alnum_underscore(line[i - 1]) {
+            continue;
+        }
+        if line[i..].starts_with(pb)
+            && count_while(&line[i..], pb.len(), is_bearer_token_char) >= 24
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn match_discord_webhook(line: &[u8]) -> bool {
+    let p1 = ["discord", ".com/api/", "webhooks/"].concat();
+    let p2 = ["discordapp", ".com/api/", "webhooks/"].concat();
+    for pat in [p1.as_bytes(), p2.as_bytes()] {
+        if line.len() < pat.len() + 3 {
+            continue;
+        }
+        for i in 0..=line.len() - pat.len() {
+            if !line[i..].starts_with(pat) {
+                continue;
+            }
+            let d_start = i + pat.len();
+            let d_len = count_while(line, d_start, |b| b.is_ascii_digit());
+            if d_len == 0 {
+                continue;
+            }
+            let slash = d_start + d_len;
+            if slash < line.len()
+                && line[slash] == b'/'
+                && count_while(line, slash + 1, is_url_token_char) >= 1
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn match_cgnat_100_64(line: &[u8]) -> bool {
+    let prefix = ["100", "."].concat();
+    let pb = prefix.as_bytes();
+    if line.len() < pb.len() + 6 {
+        return false;
+    }
+    for i in 0..=line.len() - pb.len() {
+        if !is_ipv4_left_bound(line, i) || !line[i..].starts_with(pb) {
+            continue;
+        }
+        let s = i + pb.len();
+        let o2_len = count_while(line, s, |b| b.is_ascii_digit());
+        if o2_len == 0 || o2_len > 3 || s + o2_len >= line.len() || line[s + o2_len] != b'.' {
+            continue;
+        }
+        let Ok(o2_str) = std::str::from_utf8(&line[s..s + o2_len]) else {
+            continue;
+        };
+        let Ok(o2) = o2_str.parse::<u16>() else {
+            continue;
+        };
+        if !(64..=127).contains(&o2) {
+            continue;
+        }
+        if let Some(p1) = match_octet_then_end(line, s + o2_len + 1, true)
+            && match_octet_then_end(line, p1, false).is_some()
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn match_pua_glyph(line: &[u8]) -> bool {
+    let Ok(s) = std::str::from_utf8(line) else {
+        return false;
+    };
+    s.chars().any(|c| (0xE000..=0xF8FF).contains(&(c as u32)))
+}
+
 const MATCHERS: [fn(&[u8]) -> bool; PATTERN_COUNT] = [
     match_private_192_168,
     match_private_10,
@@ -310,7 +431,24 @@ const MATCHERS: [fn(&[u8]) -> bool; PATTERN_COUNT] = [
     match_slack_token,
     match_discord_token,
     match_private_key_block,
+    match_debug_probe_tag,
+    match_sk_api_key,
+    match_bearer_token,
+    match_discord_webhook,
+    match_cgnat_100_64,
+    match_pua_glyph,
 ];
+
+fn should_skip_matcher(cat_idx: usize, display: &str) -> bool {
+    let low = display.to_ascii_lowercase();
+    match cat_idx {
+        // Markdown docs legitimately mention the debug probe tag convention.
+        10 => low.ends_with(".md"),
+        // Unverified PUA glyph check applies strictly to UI/theme/source config files.
+        15 => !(low.ends_with(".conf") || low.ends_with(".rs") || low.ends_with(".toml")),
+        _ => false,
+    }
+}
 
 fn is_symlink(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink())
@@ -416,6 +554,9 @@ fn scan_file(base_dir: Option<&Path>, display: &str, hits: &mut [Vec<(String, us
         }
         let line_no = line_idx + 1;
         for (cat_idx, matcher) in MATCHERS.iter().enumerate() {
+            if should_skip_matcher(cat_idx, display) {
+                continue;
+            }
             if matcher(line) {
                 hits[cat_idx].push((display.to_string(), line_no));
             }
@@ -500,35 +641,43 @@ mod tests {
     fn clean_temp_file_passes_with_exact_summary() {
         let dir = temp_dir("clean");
         let file = dir.join("clean.txt");
-        fs::write(&file, "hello world\npublic dns 8.8.8.8\n172.15.0.1\n172.32.0.1\n1192.168.1.1\n192.168.1.1234\n").unwrap();
+        fs::write(&file, "hello world\npublic dns 8.8.8.8\n172.15.0.1\n172.32.0.1\n1192.168.1.1\n192.168.1.1234\n100.63.0.1\n100.128.0.1\ntask-01234567890123456789\n").unwrap();
         let report = run_hygiene(&[file.to_string_lossy().into_owned()]).unwrap();
         assert_eq!(report.files_scanned, 1);
         assert_eq!(report.failure_categories(), 0);
-        assert_eq!(report.format_output(), "HYGIENE_OK files=1 patterns=10\n");
+        assert_eq!(report.format_output(), "HYGIENE_OK files=1 patterns=16\n");
         let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn detects_all_ten_secret_and_ip_categories() {
+    fn detects_all_secret_and_ip_categories() {
         let dir = temp_dir("detect");
-        let cases: [(usize, String); PATTERN_COUNT] = [
-            (0, ["192", ".168", ".1.1"].concat()),
-            (1, ["10", ".0", ".0.1"].concat()),
-            (2, ["172", ".16", ".0.5"].concat()),
-            (3, ["ghp", "_", &"a1B2".repeat(9)].concat()),
-            (4, ["AK", "IA", &"A0B1".repeat(4)].concat()),
-            (5, ["AI", "za", &"x9Y8_".repeat(7)].concat()),
-            (6, ["AQ", ".", &"AbCdE".repeat(6)].concat()),
-            (7, ["xo", "xb-", "1234567890abcd"].concat()),
+        let pua = char::from_u32(0xE0B0).unwrap().to_string();
+        let cases: [(usize, &str, String); PATTERN_COUNT] = [
+            (0, "txt", ["192", ".168", ".1.1"].concat()),
+            (1, "txt", ["10", ".0", ".0.1"].concat()),
+            (2, "txt", ["172", ".16", ".0.5"].concat()),
+            (3, "txt", ["ghp", "_", &"a1B2".repeat(9)].concat()),
+            (4, "txt", ["AK", "IA", &"A0B1".repeat(4)].concat()),
+            (5, "txt", ["AI", "za", &"x9Y8_".repeat(7)].concat()),
+            (6, "txt", ["AQ", ".", &"AbCdE".repeat(6)].concat()),
+            (7, "txt", ["xo", "xb-", "1234567890abcd"].concat()),
             (
                 8,
+                "txt",
                 ["MTIzNDU2Nzg5MDEyMzQ1Njc4", "GhIjKl", "MnOpQrStUvWxYz0123456789abc"].join("."),
             ),
-            (9, ["-----", "BEGIN ", "PRIVATE ", "KEY-----"].concat()),
+            (9, "txt", ["-----", "BEGIN ", "PRIVATE ", "KEY-----"].concat()),
+            (10, "rs", ["[DEBUG", "-tag]"].concat()),
+            (11, "txt", ["sk", "-proj-", "0123456789abcdefghij"].concat()),
+            (12, "txt", ["Bear", "er ", "eyJhbGciOiJIUzI1NiJ9.abcdef"].concat()),
+            (13, "txt", ["https://discord", ".com/api/", "webhooks/12345/AbCdEf"].concat()),
+            (14, "txt", ["100", ".64", ".12.34"].concat()),
+            (15, "conf", pua.clone()),
         ];
 
-        for (expected_idx, payload) in &cases {
-            let f = dir.join(format!("case-{expected_idx}.txt"));
+        for (expected_idx, ext, payload) in &cases {
+            let f = dir.join(format!("case-{expected_idx}.{ext}"));
             fs::write(&f, format!("line one\nprefix {payload} suffix\n")).unwrap();
             let report = run_hygiene(&[f.to_string_lossy().into_owned()]).unwrap();
             assert_eq!(
@@ -549,17 +698,36 @@ mod tests {
             assert!(out.contains("HYGIENE_FAIL categories=1"));
         }
 
-        // Also test github_pat_ and RSA PRIVATE KEY variants and 172.31 boundary.
+        // Verify .md skips debug probe tag and .txt skips PUA check.
+        let md_doc = dir.join("guide.md");
+        fs::write(&md_doc, format!("example {}\n", ["[DEBUG", "-tag]"].concat())).unwrap();
+        let md_rep = run_hygiene(&[md_doc.to_string_lossy().into_owned()]).unwrap();
+        assert_eq!(md_rep.failure_categories(), 0);
+
+        let txt_pua = dir.join("glyph.txt");
+        fs::write(&txt_pua, format!("glyph {pua}\n")).unwrap();
+        let txt_rep = run_hygiene(&[txt_pua.to_string_lossy().into_owned()]).unwrap();
+        assert_eq!(txt_rep.failure_categories(), 0);
+
+        // Verify Bearer [REDACTED] does not false-positive.
+        let red = dir.join("redacted.txt");
+        fs::write(&red, format!("{}\n", ["Bear", "er [REDACTED]"].concat())).unwrap();
+        let red_rep = run_hygiene(&[red.to_string_lossy().into_owned()]).unwrap();
+        assert_eq!(red_rep.failure_categories(), 0);
+
+        // Also test github_pat_ and RSA PRIVATE KEY variants and 172.31 / 100.127 boundaries.
         let extra = dir.join("extra.txt");
         let gh_pat = ["github_", "pat_", &"Ab_1".repeat(15)].concat();
         let rsa_hdr = ["-----", "BEGIN ", "RSA ", "PRIVATE ", "KEY-----"].concat();
         let ip_172_31 = ["172", ".31", ".255.255"].concat();
-        fs::write(&extra, format!("{gh_pat}\n{rsa_hdr}\n{ip_172_31}\n")).unwrap();
+        let ip_100_127 = ["100", ".127", ".0.1"].concat();
+        fs::write(&extra, format!("{gh_pat}\n{rsa_hdr}\n{ip_172_31}\n{ip_100_127}\n")).unwrap();
         let rep = run_hygiene(&[extra.to_string_lossy().into_owned()]).unwrap();
-        assert_eq!(rep.failure_categories(), 3);
+        assert_eq!(rep.failure_categories(), 4);
         assert_eq!(rep.hits[2].len(), 1);
         assert_eq!(rep.hits[3].len(), 1);
         assert_eq!(rep.hits[9].len(), 1);
+        assert_eq!(rep.hits[14].len(), 1);
 
         let _ = fs::remove_dir_all(&dir);
     }

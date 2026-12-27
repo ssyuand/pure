@@ -36,6 +36,48 @@ fn truncate_chars(s: &str, max: usize) -> String {
     s.chars().take(max).collect()
 }
 
+fn should_scan_for_orange(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let low = name.to_ascii_lowercase();
+    if low.ends_with(".md")
+        || low.ends_with(".pyc")
+        || low.contains("selftest")
+        || low.contains("_test.")
+        || low.starts_with("test_")
+    {
+        return false;
+    }
+    true
+}
+
+fn scan_dir_for_orange(dir: &Path, orange_hex: &str, prefix: &str) -> Vec<String> {
+    let mut hits = Vec::new();
+    let Ok(entries) = fs::read_dir(dir) else {
+        return hits;
+    };
+    let mut paths: Vec<_> = entries.filter_map(Result::ok).map(|e| e.path()).collect();
+    paths.sort();
+    for path in paths {
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if name == "__pycache__" || name.starts_with(".backup") || name.starts_with("backup-") {
+            continue;
+        }
+        if !path.is_file() || !should_scan_for_orange(&path) {
+            continue;
+        }
+        if let Ok(txt) = fs::read_to_string(&path)
+            && txt.to_ascii_lowercase().contains(orange_hex)
+        {
+            hits.push(format!("{prefix}{name}"));
+        }
+    }
+    hits
+}
+
 #[cfg(unix)]
 fn pty_wheel_probe(probe_name: &str) -> Result<String, String> {
     use std::ffi::{CStr, c_char, c_int};
@@ -436,16 +478,13 @@ pub fn doctor_run(is_check: bool) -> i32 {
             if no_tab_x && no_fmt_leak { "no tab X, clean expand" } else { "format leak or tab X found" },
         );
 
-        let orange_hex = ["#", "fab387"].concat();
-        let mut orange_hits = Vec::new();
-        for fname in ["tmux.conf", "chief-tmux.conf", "chief-portal", "tmux-ai-engine.py", "tmux-hub"] {
-            let fpath = home.join(".config/debian").join(fname);
-            if let Ok(txt) = fs::read_to_string(&fpath)
-                && txt.contains(&orange_hex)
-            {
-                orange_hits.push(fname);
-            }
-        }
+        let orange_hex = ["#fab", "387"].concat();
+        let mut orange_hits = scan_dir_for_orange(&home.join(".config/debian"), &orange_hex, "");
+        orange_hits.extend(scan_dir_for_orange(
+            &home.join("pure/coo/debian"),
+            &orange_hex,
+            "pure/coo/debian/",
+        ));
         push(
             &mut results,
             "Theme",
@@ -878,5 +917,26 @@ pub fn cmd_doctor(sub: &str) -> i32 {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn orange_scan_catches_configs_and_skips_docs_and_tests() {
+        let dir = std::env::temp_dir().join(format!("pure-hub-orange-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let needle = ["#fab", "387"].concat();
+        fs::write(dir.join("theme.conf"), format!("fg={needle}\n")).unwrap();
+        fs::write(dir.join("notes.md"), format!("avoid {needle}\n")).unwrap();
+        fs::write(dir.join("foo_selftest.py"), format!("x = '{needle}'\n")).unwrap();
+        fs::write(dir.join("clean.conf"), "fg=#cba6f7\n").unwrap();
+
+        let hits = scan_dir_for_orange(&dir, &needle, "deb/");
+        assert_eq!(hits, vec!["deb/theme.conf"]);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

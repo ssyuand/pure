@@ -736,7 +736,7 @@ pub fn cmd_send(
     if body.trim().is_empty() {
         return Err("message body must not be empty".to_string());
     }
-    let clean_body = body.trim_end_matches(['\r', '\n']).to_string();
+    let clean_body = pure_fsm::redact_secrets(body.trim_end_matches(['\r', '\n']));
     if let Some(rt) = reply_to
         && rt.trim().is_empty()
     {
@@ -1138,5 +1138,36 @@ mod tests {
         let iso = format_utc_iso(ep);
         assert_eq!(parse_iso_epoch(&iso), Some(ep));
         assert_eq!(parse_iso_epoch("2026-12-27T23:32:59+08:00"), Some(ep));
+    }
+
+    #[test]
+    fn cmd_send_redacts_secrets_before_persistence() {
+        let dir = env::temp_dir().join(format!(
+            "pure-mail-redact-{}-{}",
+            std::process::id(),
+            random_hex_8()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let base = dir.join("mail");
+        let fake_sk = ["sk", "-proj-0123456789abcdefghij"].concat();
+        let fake_gh = ["ghp", "_", &"a1B2".repeat(9)].concat();
+        let body = format!("debug key={fake_sk} gh={fake_gh} normal");
+
+        let rec = cmd_send(&base, "pure", &body, Some("hermes"), None).unwrap();
+        assert!(!rec.body.contains(&fake_sk), "returned body leaked sk key");
+        assert!(!rec.body.contains(&fake_gh), "returned body leaked gh token");
+        assert!(rec.body.contains("[REDACTED"), "expected redaction marker in {}", rec.body);
+
+        let raw = fs::read_to_string(base.join("pure/inbox.jsonl")).unwrap();
+        assert!(!raw.contains(&fake_sk), "persisted jsonl leaked sk key");
+        assert!(!raw.contains(&fake_gh), "persisted jsonl leaked gh token");
+        assert!(raw.contains("[REDACTED"), "expected redaction marker in jsonl");
+
+        // Benign body remains untouched.
+        let benign = "status green, 12 tests passed";
+        let rec_ok = cmd_send(&base, "pure", benign, Some("hermes"), None).unwrap();
+        assert_eq!(rec_ok.body, benign);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
