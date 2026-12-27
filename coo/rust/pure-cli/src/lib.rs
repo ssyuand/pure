@@ -986,6 +986,7 @@ pub fn cmd_test(fast: bool, ci: bool) -> i32 {
         "chief-watchdog",
         "chief-core",
         "pure-reflect",
+        "yt-read",
     ] {
         let p = home_dir().join(".local/bin").join(bin);
         if is_executable(&p) {

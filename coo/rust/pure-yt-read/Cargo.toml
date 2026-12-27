@@ -1,0 +1,9 @@
+[package]
+name = "pure-yt-read"
+version = "0.1.0"
+edition = "2024"
+description = "Zero-dependency Rust YouTube video/Shorts reader with explicit source attribution"
+license = "MIT"
+
+[dependencies]
+pure-fsm = { path = "../pure-fsm" }
