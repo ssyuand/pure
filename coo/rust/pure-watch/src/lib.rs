@@ -56,9 +56,9 @@ impl WatchConfig {
 
         Self {
             timeout_s: 3600.0,
-            interval_s: 0.2,
-            coalesce_s: env_f64("PURE_WATCH_COALESCE_S", 1.8),
-            coalesce_max_s: env_f64("PURE_WATCH_COALESCE_MAX_S", 4.5),
+            interval_s: 0.05,
+            coalesce_s: env_f64("PURE_WATCH_COALESCE_S", 0.35),
+            coalesce_max_s: env_f64("PURE_WATCH_COALESCE_MAX_S", 1.0),
             discord_inbox: env_path("CHIEF_DISCORD_INBOX", discord_dir.join("inbox.jsonl")),
             discord_cursor: env_path("CHIEF_DISCORD_INBOX_CURSOR", discord_dir.join("inbox.cursor")),
             report_inbox: env_path("CHIEF_REPORT_INBOX", log_dir.join("inbox.jsonl")),

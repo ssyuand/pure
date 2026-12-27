@@ -32,7 +32,7 @@ extern "C" fn on_stop(_sig: i32) {
     STOP_REQUESTED.store(true, Ordering::SeqCst);
 }
 
-const DEFAULT_ARM_PROMPT: &str = "Auto-arm after boot/resurrection: immediately arm your background Discord hook via ~/.local/bin/pure-watch wait-event --timeout 21600 --interval 0.2 --coalesce 1.8 --coalesce-max 4.5, process any unread messages if present, and stay silent if the inbox is empty.";
+const DEFAULT_ARM_PROMPT: &str = "Auto-arm after boot/resurrection: immediately arm your background Discord hook via ~/.local/bin/pure-watch wait-event --timeout 21600 --interval 0.05 --coalesce 0.35 --coalesce-max 1.0, process any unread messages if present, and stay silent if the inbox is empty.";
 
 fn home_dir() -> PathBuf {
     env::var("HOME")

@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
-const DEFAULT_ARM_PROMPT: &str = "Auto-arm after boot/resurrection: immediately arm your background Discord hook via ~/.local/bin/pure-watch wait-event --timeout 21600 --interval 0.2 --coalesce 1.8 --coalesce-max 4.5, process any unread messages if present, and stay silent if the inbox is empty.";
+const DEFAULT_ARM_PROMPT: &str = "Auto-arm after boot/resurrection: immediately arm your background Discord hook via ~/.local/bin/pure-watch wait-event --timeout 21600 --interval 0.05 --coalesce 0.35 --coalesce-max 1.0, process any unread messages if present, and stay silent if the inbox is empty.";
 
 fn log(msg: &str) {
     println!("{} [chief-watchdog] {msg}", utc_now_iso());

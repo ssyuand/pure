@@ -28,7 +28,7 @@ ARM_COOLDOWN_SEC="${CHIEF_CORE_ARM_COOLDOWN_SEC:-45}"
 ARM_COOLDOWN_FILE="${CHIEF_CORE_ARM_COOLDOWN_FILE:-$HOME/.local/state/tmux-ai/last-auto-arm.ts}"
 ARM_WAIT_EVENT_PATTERN="${CHIEF_CORE_WAIT_EVENT_PATTERN:-(pure-watch|tmux-ai-engine\\.py) wait-event}"
 ARM_TRACK_PATTERN="${CHIEF_CORE_TRACK_PATTERN:-(^|/)agy$}"
-DEFAULT_ARM_PROMPT="Auto-arm after boot/resurrection: immediately arm your background Discord hook via ~/.local/bin/pure-watch wait-event --timeout 21600 --interval 0.2 --coalesce 1.8 --coalesce-max 4.5, process any unread messages if present, and stay silent if the inbox is empty."
+DEFAULT_ARM_PROMPT="Auto-arm after boot/resurrection: immediately arm your background Discord hook via ~/.local/bin/pure-watch wait-event --timeout 21600 --interval 0.05 --coalesce 0.35 --coalesce-max 1.0, process any unread messages if present, and stay silent if the inbox is empty."
 ARM_PROMPT="${CHIEF_CORE_ARM_PROMPT:-$DEFAULT_ARM_PROMPT}"
 
 usage() {

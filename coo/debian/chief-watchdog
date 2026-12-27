@@ -352,7 +352,7 @@ PY
     ARM_COOLDOWN_SEC="${CHIEF_WATCHDOG_ARM_COOLDOWN_SEC:-45}"
     ARM_COOLDOWN_FILE="${CHIEF_WATCHDOG_ARM_COOLDOWN_FILE:-$USER_HOME/.local/state/tmux-ai/last-auto-arm.ts}"
     READY_REGEX="${CHIEF_WATCHDOG_READY_REGEX:-for shortcuts}"
-    ARM_PROMPT="${CHIEF_WATCHDOG_ARM_PROMPT:-Auto-arm after boot/resurrection: immediately arm your background Discord hook via ~/.local/bin/pure-watch wait-event --timeout 21600 --interval 0.2 --coalesce 1.8 --coalesce-max 4.5, process any unread messages if present, and stay silent if the inbox is empty.}"
+    ARM_PROMPT="${CHIEF_WATCHDOG_ARM_PROMPT:-Auto-arm after boot/resurrection: immediately arm your background Discord hook via ~/.local/bin/pure-watch wait-event --timeout 21600 --interval 0.05 --coalesce 0.35 --coalesce-max 1.0, process any unread messages if present, and stay silent if the inbox is empty.}"
     if [[ "$DRY_RUN" -eq 1 ]]; then
       log "[dry-run] would evaluate/auto-arm missing wait-event on Chief pane (socket=$SOCK session=$SESS)"
     else
