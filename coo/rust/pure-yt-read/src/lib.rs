@@ -1,6 +1,6 @@
 //! Zero-dependency YouTube video/Shorts reader with explicit source attribution (`yt-read.py` parity).
 
-pub mod json;
+pub use pure_common::json;
 
 use json::{JsonValue, to_json_compact, to_json_pretty};
 use pure_fsm::redact_secrets;

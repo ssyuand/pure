@@ -1,4 +1,4 @@
-//! Minimal FIPS 180-4 SHA-1 implementation for output hashing parity.
+//! Minimal FIPS 180-4 SHA-1 implementation (zero external crates).
 
 pub fn sha1_hex(data: &[u8]) -> String {
     let mut h: [u32; 5] = [0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476, 0xc3d2e1f0];
@@ -26,6 +26,16 @@ pub fn sha1_hex(data: &[u8]) -> String {
         h[3] = h[3].wrapping_add(d); h[4] = h[4].wrapping_add(e);
     }
     let mut out = String::with_capacity(40);
-    for w in h { out.push_str(&format!("{w:08x}")); }
+    for word in h { out.push_str(&format!("{word:08x}")); }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn rfc3174_vectors() {
+        assert_eq!(sha1_hex(b""), "da39a3ee5e6b4b0d3255bfef95601890afd80709");
+        assert_eq!(sha1_hex(b"abc"), "a9993e364706816aba3e25717850c26c9cd0d89d");
+    }
 }

@@ -1,6 +1,6 @@
 //! Safe off-peak idle context compaction for Chief (`chief-auto-compact` parity).
 
-pub mod json;
+pub use pure_common::json;
 
 use json::{JsonValue, push_json_f64, push_json_str};
 use pure_fsm::write_atomic_private;

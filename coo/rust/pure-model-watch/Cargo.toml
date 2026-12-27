@@ -10,4 +10,5 @@ name = "agy-model-watch"
 path = "src/main.rs"
 
 [dependencies]
+pure-common = { path = "../pure-common" }
 pure-fsm = { path = "../pure-fsm" }

@@ -2,7 +2,7 @@
 //! worker `REPORT`, `chief-events.jsonl`, `PROJECT_MAIL`) and fast `/proc`
 //! descendant PID tracker replacing `chief-core`'s per-2s `python3` fork.
 
-pub mod json;
+pub use pure_common::json;
 
 use json::{JsonValue, push_json_str};
 use pure_fsm::write_atomic_private;

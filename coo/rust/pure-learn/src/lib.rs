@@ -1,7 +1,7 @@
 //! Zero-dependency markdown doc digest & drift tracker (`pure-learn.py` parity).
 
-pub mod json;
-pub mod sha256;
+pub use pure_common::json;
+pub use pure_common::sha256;
 
 use json::{JsonValue, push_json_str};
 use pure_fsm::{redact_secrets, write_atomic_private};

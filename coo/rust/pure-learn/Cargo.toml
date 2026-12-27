@@ -6,4 +6,5 @@ description = "Zero-dependency Rust markdown doc digest and drift tracker"
 license = "MIT"
 
 [dependencies]
+pure-common = { path = "../pure-common" }
 pure-fsm = { path = "../pure-fsm" }

@@ -6,4 +6,5 @@ description = "Zero-dependency Rust subscription-first + Gemini API key fallback
 license = "MIT"
 
 [dependencies]
+pure-common = { path = "../pure-common" }
 pure-fsm = { path = "../pure-fsm" }

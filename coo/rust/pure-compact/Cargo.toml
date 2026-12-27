@@ -10,4 +10,5 @@ name = "chief-auto-compact"
 path = "src/main.rs"
 
 [dependencies]
+pure-common = { path = "../pure-common" }
 pure-fsm = { path = "../pure-fsm" }

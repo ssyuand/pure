@@ -1,7 +1,7 @@
 //! Parameterized read-only SSH/SQLite alert poller bridge for `pure-watchdog`.
 //! Zero hardcoded hostnames, IPs, VM names, or credentials.
 
-pub mod json;
+pub use pure_common::json;
 
 use json::{JsonValue, push_json_str};
 use std::collections::BTreeMap;

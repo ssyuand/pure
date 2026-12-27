@@ -789,14 +789,6 @@ pub fn update_pending_seen_status<T: HttpTransport>(
         for (mid, _, old_em) in &items {
             if is_status_emoji(old_em) {
                 let _ = delete_reaction(cfg, token, transport, mid, old_em);
-                let _ = send_reactions(
-                    cfg,
-                    token,
-                    transport,
-                    mid,
-                    &[SEEN_EMOJI_TEXT.to_string()],
-                    0,
-                );
                 updated = updated.saturating_add(1);
             } else {
                 let _ = delete_reaction(cfg, token, transport, mid, old_em);
@@ -824,8 +816,60 @@ pub fn update_pending_seen_status<T: HttpTransport>(
     Ok(updated)
 }
 
-/// Auto-swaps stale pending `💭` reactions to `👌` when state is `Idle` or `Done`
-/// past `timeout_s` (parity with `chief-discord.py` commit `f01fce6`).
+/// Clears pending status reactions for a single explicitly-reacted message so later
+/// `send` calls do not stamp or overwrite Chief's intentional reaction on it.
+pub fn clear_pending_seen_for_message<T: HttpTransport>(
+    cfg: &Config,
+    token: &SecretToken,
+    transport: &T,
+    msg_id: &str,
+    now_ts: f64,
+) -> Result<bool, DaemonError> {
+    let target = msg_id.trim();
+    if target.is_empty() {
+        return Ok(false);
+    }
+    let path = cfg.data_dir.join("pending-seen.json");
+    if !path.exists() {
+        return Ok(false);
+    }
+    let _lock = FileLock::acquire(&path)
+        .map_err(|e| DaemonError::Storage(format!("pending-seen lock failed: {e}")))?;
+    let now_s = safe_ts(now_ts);
+    let items = read_pending_seen_items(&path, now_s);
+    if items.is_empty() {
+        let _ = fs::remove_file(&path);
+        return Ok(false);
+    }
+
+    let mut removed = Vec::new();
+    let mut kept = Vec::new();
+    for item in items {
+        if item.0 == target {
+            removed.push(item);
+        } else {
+            kept.push(item);
+        }
+    }
+    if removed.is_empty() {
+        return Ok(false);
+    }
+
+    for (mid, _, old_em) in &removed {
+        if is_status_emoji(old_em) {
+            let _ = delete_reaction(cfg, token, transport, mid, old_em);
+        }
+    }
+    if kept.is_empty() {
+        let _ = fs::remove_file(&path);
+    } else {
+        write_pending_seen_items(&path, &kept, now_s)?;
+    }
+    Ok(true)
+}
+
+/// Auto-clears stale pending `💭` reactions when state is `Idle` or `Done`
+/// past `timeout_s` (parity with `chief-discord.py` commit `f01fce6`, without stamping `👌`).
 pub fn reconcile_stale_thinking_reaction<T: HttpTransport>(
     cfg: &Config,
     token: &SecretToken,
@@ -1272,6 +1316,22 @@ fn spawn_attachment_downloads(cfg: &Config, data: &JsonValue, msg_id: &str, is_t
         });
 }
 
+const QUIET_ACK_ROTATION: &[&str] = &["👌", "🫡", "👍", "🤝", "✌️", "✅", "🙌"];
+
+fn pick_rotating_quiet_emoji(data_dir: &Path) -> &'static str {
+    let state_path = data_dir.join("last-quiet-emoji.txt");
+    let prev = fs::read_to_string(&state_path).unwrap_or_default();
+    let prev = prev.trim();
+    let next_idx = QUIET_ACK_ROTATION
+        .iter()
+        .position(|&e| e == prev)
+        .map(|i| (i + 1) % QUIET_ACK_ROTATION.len())
+        .unwrap_or(0);
+    let chosen = QUIET_ACK_ROTATION[next_idx];
+    let _ = write_atomic_private(&state_path, format!("{chosen}\n").as_bytes());
+    chosen
+}
+
 fn spawn_instant_auto_react(
     cfg: &Config,
     token: &SecretToken,
@@ -1286,7 +1346,15 @@ fn spawn_instant_auto_react(
     if msg_id.is_empty() {
         return;
     }
-    let emoji = select_seen_emoji(record);
+    let emoji = if record.audio.is_empty()
+        && record.images.is_empty()
+        && record.files.is_empty()
+        && is_quiet_wrapup_message(&record.content)
+    {
+        pick_rotating_quiet_emoji(&cfg.data_dir)
+    } else {
+        select_seen_emoji(record)
+    };
     let pending_path = cfg.data_dir.join("pending-seen.json");
     let _ = save_pending_seen(&pending_path, &msg_id, emoji, now_unix_secs());
     let cfg_clone = cfg.clone();
@@ -3428,7 +3496,7 @@ mod tests {
         assert_eq!(n_warn, 1);
         assert_eq!(read_pending_seen_items(&pfile, 1020.0)[0].2, "⚠️");
 
-        // 3. Transition done -> swaps ⚠️ -> 👌, removes 🖼️ receipt, removes pending-seen.json, writes typing-stop.ts.
+        // 3. Transition done -> clears ⚠️ and removes 🖼️ receipt without stamping 👌, removes pending-seen.json, writes typing-stop.ts.
         http.calls.borrow_mut().clear();
         let n_done = update_pending_seen_status(&cfg, &tok, &http, "done", 1030.0).unwrap();
         assert_eq!(n_done, 1);
@@ -3444,10 +3512,39 @@ mod tests {
             done_calls,
             vec![
                 (HttpMethod::Delete, "%E2%9A%A0%EF%B8%8F/@me".to_string()),
-                (HttpMethod::Put, "%F0%9F%91%8C/@me".to_string()),
                 (HttpMethod::Delete, "%F0%9F%96%BC%EF%B8%8F/@me".to_string()),
             ]
         );
+
+        // 3b. Explicit react clears only the targeted message's 💭 and leaves others intact.
+        save_pending_seen(&pfile, "91501", "💭", 1040.0).unwrap();
+        save_pending_seen(&pfile, "91502", "💭", 1041.0).unwrap();
+        http.calls.borrow_mut().clear();
+        assert!(!clear_pending_seen_for_message(&cfg, &tok, &http, "99999", 1042.0).unwrap());
+        assert!(http.calls.borrow().is_empty());
+        assert_eq!(read_pending_seen_items(&pfile, 1042.0).len(), 2);
+        assert!(clear_pending_seen_for_message(&cfg, &tok, &http, "91501", 1043.0).unwrap());
+        let clear_calls: Vec<(HttpMethod, String)> = http
+            .calls
+            .borrow()
+            .iter()
+            .map(|c| (c.0, c.1.split("/reactions/").nth(1).unwrap_or("").to_string()))
+            .collect();
+        assert_eq!(
+            clear_calls,
+            vec![(HttpMethod::Delete, "%F0%9F%92%AD/@me".to_string())]
+        );
+        let rem = read_pending_seen_items(&pfile, 1043.0);
+        assert_eq!(rem.len(), 1);
+        assert_eq!(rem[0].0, "91502");
+        let _ = fs::remove_file(&pfile);
+
+        // 3c. Quiet-wrapup rotation never repeats the same emoji back-to-back.
+        let r1 = pick_rotating_quiet_emoji(&cfg.data_dir);
+        let r2 = pick_rotating_quiet_emoji(&cfg.data_dir);
+        let r3 = pick_rotating_quiet_emoji(&cfg.data_dir);
+        assert_ne!(r1, r2);
+        assert_ne!(r2, r3);
 
         // 4. Stale 💭 reconciliation: skip when Working, skip when fresh, heal when Idle & >=90s.
         save_pending_seen(&pfile, "92001", "💭", 2000.0).unwrap();

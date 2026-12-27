@@ -1,6 +1,6 @@
 //! Shared zero-dependency helpers for `chief-watchdog` and `chief-core` (zero inline Python).
 
-pub mod json;
+pub use pure_common::json;
 
 use json::JsonValue;
 use std::collections::BTreeSet;

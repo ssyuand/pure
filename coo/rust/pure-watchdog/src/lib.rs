@@ -1,7 +1,7 @@
 //! Zero-dependency Rust 3-layer FSM watchdog (`systemd`, `disk_free_pct`,
 //! `file_freshness`, `probe`, `alert_bridges`, redacted `SYSTEM_ALERT` emitter).
 
-pub mod json;
+pub use pure_common::json;
 
 use json::{JsonValue, push_json_f64, push_json_str};
 use pure_fsm::{redact_secrets, write_atomic_private};

@@ -1,7 +1,7 @@
 //! Zero-corruption rotating backup & verified restore for Chief's conversation context.
 
-pub mod json;
-pub mod sha256;
+pub use pure_common::json;
+pub use pure_common::sha256;
 pub mod sqlite;
 
 use json::{JsonValue, push_json_f64, push_json_str};

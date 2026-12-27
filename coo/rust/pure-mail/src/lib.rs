@@ -3,7 +3,7 @@
 //! with `0700` dirs, `0600` files, symlink rejection (`O_NOFOLLOW`), blocking `flock(2)`,
 //! and atomic temp-file replacement.
 
-pub mod json;
+pub use pure_common::json;
 
 use json::{JsonValue, push_json_str};
 use std::collections::BTreeMap;

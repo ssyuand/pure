@@ -6,4 +6,5 @@ description = "Zero-dependency Rust async event-driven self-learning loop for pu
 license = "MIT"
 
 [dependencies]
+pure-common = { path = "../pure-common" }
 pure-fsm = { path = "../pure-fsm" }

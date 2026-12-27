@@ -8,3 +8,6 @@ license = "MIT"
 [[bin]]
 name = "chief-context-backup"
 path = "src/main.rs"
+
+[dependencies]
+pure-common = { path = "../pure-common" }

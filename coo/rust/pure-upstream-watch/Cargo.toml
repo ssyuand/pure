@@ -6,4 +6,5 @@ description = "Zero-token Rust upstream GitHub repo commit watcher"
 license = "MIT"
 
 [dependencies]
+pure-common = { path = "../pure-common" }
 pure-fsm = { path = "../pure-fsm" }

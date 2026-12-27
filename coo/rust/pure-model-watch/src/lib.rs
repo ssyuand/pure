@@ -1,6 +1,6 @@
 //! Zero-noise daily radar for newly unlocked Antigravity models (`agy-model-watch` parity).
 
-pub mod json;
+pub use pure_common::json;
 
 use json::{JsonValue, push_json_str};
 use pure_fsm::write_atomic_private;

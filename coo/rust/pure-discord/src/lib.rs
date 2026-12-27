@@ -14,7 +14,7 @@ pub mod crypto;
 pub mod daemon;
 pub mod discord;
 pub mod gateway;
-pub mod json;
+pub use pure_common::json;
 pub mod lock;
 pub mod store;
 pub mod ws;

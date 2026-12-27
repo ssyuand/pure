@@ -1,7 +1,8 @@
 use pure_discord::config::Config;
 use pure_discord::daemon::{
-    DaemonOptions, STOP_REQUESTED, evaluate_health, install_signal_handlers, run_daemon_dry_run,
-    run_daemon_loop, update_pending_seen_status, write_typing_stop_signal,
+    DaemonOptions, STOP_REQUESTED, clear_pending_seen_for_message, evaluate_health,
+    install_signal_handlers, run_daemon_dry_run, run_daemon_loop, update_pending_seen_status,
+    write_typing_stop_signal,
 };
 use pure_discord::discord::{
     CHANNEL_TOPIC_MIN_INTERVAL_S, CurlTransport, MAX_CHUNK_CHARS, build_send_payload,
@@ -516,7 +517,7 @@ fn main() -> ExitCode {
                 Ok(res) => {
                     let now_ts = now_unix_secs();
                     write_typing_stop_signal(&cfg.data_dir, now_ts);
-                    let _ = update_pending_seen_status(&cfg, &token, &transport, "done", now_ts);
+                    let _ = clear_pending_seen_for_message(&cfg, &token, &transport, &message_id, now_ts);
                     println!("{}", res.to_json());
                     ExitCode::SUCCESS
                 }

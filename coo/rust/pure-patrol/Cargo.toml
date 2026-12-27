@@ -6,4 +6,5 @@ description = "Zero-dependency Rust fleet patrol and proactive pulse runner for 
 license = "MIT"
 
 [dependencies]
+pure-common = { path = "../pure-common" }
 pure-fsm = { path = "../pure-fsm" }

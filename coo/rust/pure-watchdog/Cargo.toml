@@ -6,4 +6,5 @@ description = "Zero-dependency Rust 3-layer FSM watchdog (systemd, disk_free_pct
 license = "MIT"
 
 [dependencies]
+pure-common = { path = "../pure-common" }
 pure-fsm = { path = "../pure-fsm" }

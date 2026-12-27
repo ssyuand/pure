@@ -1,0 +1,28 @@
+[workspace]
+resolver = "3"
+members = [
+    "pure-common",
+    "pure-fsm",
+    "pure-discord",
+    "pure-watch",
+    "pure-watchdog",
+    "pure-reply-lint",
+    "pure-mail",
+    "pure-learn",
+    "pure-compact",
+    "pure-tmux-mcp",
+    "pure-alert-poller",
+    "pure-model-watch",
+    "pure-upstream-watch",
+    "pure-guard",
+    "pure-backup",
+    "pure-supervisor",
+    "pure-cli",
+    "pure-reflect",
+    "pure-yt-read",
+    "pure-agy-safe",
+    "pure-patrol",
+    "pure-guards",
+    "pure-engine",
+    "pure-portal",
+]

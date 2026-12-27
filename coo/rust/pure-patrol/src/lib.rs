@@ -1,7 +1,7 @@
 //! Zero-dependency fleet patrol & proactive pulse runner (`tmux-ai-engine.py` parity).
 
-pub mod json;
-pub mod sha1;
+pub use pure_common::json;
+pub use pure_common::sha1;
 
 use json::{JsonValue, to_json_compact, to_json_pretty};
 use pure_fsm::write_atomic_private;

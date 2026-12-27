@@ -8,3 +8,6 @@ license = "MIT"
 [[bin]]
 name = "project-mail"
 path = "src/main.rs"
+
+[dependencies]
+pure-common = { path = "../pure-common" }

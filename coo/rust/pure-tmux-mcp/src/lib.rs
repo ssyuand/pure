@@ -1,6 +1,6 @@
 //! Zero-dependency MCP JSON-RPC 2.0 stdio server for native tmux control (`tmux-mcp.py` parity).
 
-pub mod json;
+pub use pure_common::json;
 
 use json::{JsonValue, push_json_str};
 use std::collections::BTreeMap;

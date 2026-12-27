@@ -1,7 +1,7 @@
 //! Zero-token upstream GitHub commit watcher (`watch-upstream-repos.py` parity).
 //! Zero hardcoded repo names.
 
-pub mod json;
+pub use pure_common::json;
 
 use json::{JsonValue, push_json_str};
 use pure_fsm::write_atomic_private;

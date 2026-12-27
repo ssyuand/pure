@@ -6,4 +6,5 @@ description = "Zero-dependency Rust YouTube video/Shorts reader with explicit so
 license = "MIT"
 
 [dependencies]
+pure-common = { path = "../pure-common" }
 pure-fsm = { path = "../pure-fsm" }

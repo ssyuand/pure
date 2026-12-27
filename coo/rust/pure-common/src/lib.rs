@@ -1,0 +1,7 @@
+//! Shared zero-dependency primitives for the unified Pure Rust workspace.
+
+pub mod fs;
+pub mod json;
+pub mod sha1;
+pub mod sha256;
+pub mod time;

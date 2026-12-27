@@ -1,6 +1,6 @@
 //! Zero-dependency subscription-first + Gemini API key fallback wrapper (`agy-safe` parity).
 
-pub mod json;
+pub use pure_common::json;
 
 use json::{JsonValue, to_json_compact};
 use pure_fsm::redact_secrets as fsm_redact_secrets;

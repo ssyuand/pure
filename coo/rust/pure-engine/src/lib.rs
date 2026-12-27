@@ -1,7 +1,7 @@
 //! Zero-dependency tmux AI agent engine replacing `tmux-ai-engine.py`.
 
-pub mod json;
-pub mod sha1;
+pub use pure_common::json;
+pub use pure_common::sha1;
 
 use json::{JsonValue, to_json_compact, to_json_pretty};
 use pure_fsm::write_atomic_private;

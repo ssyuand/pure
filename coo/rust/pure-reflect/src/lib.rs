@@ -1,8 +1,8 @@
 //! Zero-dependency async event-driven self-learning loop (`pure-reflect.py` parity).
 
-pub mod json;
-pub mod sha1;
-pub mod sha256;
+pub use pure_common::json;
+pub use pure_common::sha1;
+pub use pure_common::sha256;
 
 use json::{JsonValue, to_json_compact, to_json_pretty};
 use pure_fsm::{redact_secrets, write_atomic_private};

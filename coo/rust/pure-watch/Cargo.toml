@@ -6,4 +6,5 @@ description = "Zero-dependency Rust event watcher (Discord burst coalescing, ale
 license = "MIT"
 
 [dependencies]
+pure-common = { path = "../pure-common" }
 pure-fsm = { path = "../pure-fsm" }

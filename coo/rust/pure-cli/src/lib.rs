@@ -1,6 +1,6 @@
 //! Unified control-plane CLI for Pure v2 (`pure` parity, cold Catppuccin Mocha palette).
 
-pub mod json;
+pub use pure_common::json;
 
 use json::{JsonValue, push_json_str};
 use std::collections::BTreeMap;
@@ -979,8 +979,17 @@ pub fn cmd_test(fast: bool, ci: bool) -> i32 {
         results.push((label, if rc == 0 { "PASS" } else { "FAIL" }, ms, summary));
     };
 
-    // 1. All Rust crates cargo test --offline
-    if let Ok(rd) = fs::read_dir(&rust_root) {
+    // 1. All Rust crates cargo test --offline (single workspace run when unified)
+    if rust_root.join("Cargo.toml").is_file() {
+        exec_step(
+            &mut results,
+            "cargo test --workspace".to_string(),
+            "cargo",
+            &["test", "--offline", "--workspace", "-q"],
+            240.0,
+            Some(&rust_root),
+        );
+    } else if let Ok(rd) = fs::read_dir(&rust_root) {
         let mut crates: Vec<PathBuf> = rd
             .filter_map(Result::ok)
             .map(|e| e.path())
