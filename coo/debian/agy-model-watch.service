@@ -5,7 +5,6 @@ Wants=network-online.target
 
 [Service]
 Type=oneshot
-ExecStart=%h/.config/debian/agy-model-watch --check
-Environment=PYTHONUNBUFFERED=1
+ExecStart=%h/.local/bin/agy-model-watch --check
 StandardOutput=journal
 StandardError=journal

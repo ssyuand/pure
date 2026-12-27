@@ -1,0 +1,10 @@
+[package]
+name = "pure-guard"
+version = "0.1.0"
+edition = "2024"
+description = "Zero-dependency Rust single-instance auto-resume wrapper for Chief"
+license = "MIT"
+
+[[bin]]
+name = "chief-guard"
+path = "src/main.rs"

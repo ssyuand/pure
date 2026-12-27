@@ -1,0 +1,9 @@
+[package]
+name = "pure-upstream-watch"
+version = "0.1.0"
+edition = "2024"
+description = "Zero-token Rust upstream GitHub repo commit watcher"
+license = "MIT"
+
+[dependencies]
+pure-fsm = { path = "../pure-fsm" }

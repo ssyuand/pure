@@ -1,0 +1,13 @@
+[package]
+name = "pure-model-watch"
+version = "0.1.0"
+edition = "2024"
+description = "Zero-noise daily Rust radar for newly unlocked Antigravity models"
+license = "MIT"
+
+[[bin]]
+name = "agy-model-watch"
+path = "src/main.rs"
+
+[dependencies]
+pure-fsm = { path = "../pure-fsm" }
