@@ -341,6 +341,94 @@ sys.exit(1)
 PY
   then
     log "WARNING: chief wait-event watcher missing (pattern: $WAIT_EVENT_PATTERN)"
+    ARM_COOLDOWN_SEC="${CHIEF_WATCHDOG_ARM_COOLDOWN_SEC:-45}"
+    ARM_COOLDOWN_FILE="${CHIEF_WATCHDOG_ARM_COOLDOWN_FILE:-$USER_HOME/.local/state/tmux-ai/last-auto-arm.ts}"
+    READY_REGEX="${CHIEF_WATCHDOG_READY_REGEX:-for shortcuts}"
+    ARM_PROMPT="${CHIEF_WATCHDOG_ARM_PROMPT:-Auto-arm after boot/resurrection: immediately arm your background Discord hook via ~/.config/debian/tmux-ai-engine.py wait-event --interval 0.2, process any unread messages if present, and stay silent if the inbox is empty.}"
+    if [[ "$DRY_RUN" -eq 1 ]]; then
+      log "[dry-run] would evaluate/auto-arm missing wait-event on Chief pane (socket=$SOCK session=$SESS)"
+    else
+      wd_now="$(date +%s)"
+      wd_last=0
+      if [[ -f "$ARM_COOLDOWN_FILE" ]]; then
+        wd_last="$(tr -cd '0-9' < "$ARM_COOLDOWN_FILE" 2>/dev/null || echo 0)"
+        [[ -n "$wd_last" ]] || wd_last=0
+      fi
+      if (( wd_now - wd_last < ARM_COOLDOWN_SEC )); then
+        log "SKIPPED_HEAL: Chief pane not safe to auto-arm (reason=cooldown elapsed=$((wd_now - wd_last))s<${ARM_COOLDOWN_SEC}s)"
+      else
+        wd_pane_id="$(run_as_user tmux -L "$SOCK" list-panes -t "=$SESS" -F '#{pane_id}' 2>/dev/null | head -n 1 || true)"
+        if [[ -z "$wd_pane_id" ]]; then
+          log "SKIPPED_HEAL: Chief pane not safe to auto-arm (reason=no_pane socket=$SOCK session=$SESS)"
+        else
+          wd_pane_text="$(run_as_user tmux -L "$SOCK" capture-pane -p -t "$wd_pane_id" 2>/dev/null || true)"
+          wd_reason=""
+          if wd_reason="$(python3 - "$READY_REGEX" "$wd_pane_text" <<'PY'
+import re, sys
+
+ready_rx = sys.argv[1]
+text = sys.argv[2]
+
+if not text.strip():
+    print("not_ready")
+    sys.exit(1)
+
+try:
+    if not re.search(ready_rx, text, re.MULTILINE):
+        print("not_ready")
+        sys.exit(1)
+except re.error:
+    print("not_ready")
+    sys.exit(1)
+
+if "esc to cancel" in text.lower():
+    print("busy")
+    sys.exit(3)
+
+lines = text.splitlines()
+border_idxs = [i for i, ln in enumerate(lines) if len(re.findall(r"─", ln)) >= 10 and set(ln.strip()).issubset({"─", " "})]
+if len(border_idxs) >= 2:
+    b_start, b_end = border_idxs[-2], border_idxs[-1]
+    inner = [ln.strip() for ln in lines[b_start + 1 : b_end] if ln.strip()]
+    placeholders = (
+        "type your message",
+        "ask anything",
+        "send a message",
+        "enter a message",
+    )
+    for ln in inner:
+        if ln.startswith(">") or ln.startswith("❯"):
+            body = ln[1:].strip()
+        else:
+            body = ln
+        if not body:
+            continue
+        low = body.lower().rstrip(".…")
+        if any(low == ph or low.startswith(ph) for ph in placeholders):
+            continue
+        print("user_typing")
+        sys.exit(2)
+
+print("ok")
+sys.exit(0)
+PY
+          )"; then
+            wd_dir="$(dirname "$ARM_COOLDOWN_FILE")"
+            run_as_user mkdir -p -m 700 "$wd_dir" 2>/dev/null || true
+            run_as_user sh -c 'umask 077; tmp="$1.tmp.$$"; printf "%s\n" "$2" > "$tmp" && chmod 600 "$tmp" && mv -f -- "$tmp" "$1"' _ "$ARM_COOLDOWN_FILE" "$wd_now" 2>/dev/null || true
+            if run_as_user tmux -L "$SOCK" send-keys -t "$wd_pane_id" -l -- "$ARM_PROMPT" 2>/dev/null; then
+              sleep 0.2
+              run_as_user tmux -L "$SOCK" send-keys -t "$wd_pane_id" Enter 2>/dev/null || true
+              log "HEALED: auto-armed missing wait-event on Chief pane (socket=$SOCK pane=$wd_pane_id)"
+            else
+              log "SKIPPED_HEAL: failed to send-keys to Chief pane (socket=$SOCK pane=$wd_pane_id)"
+            fi
+          else
+            log "SKIPPED_HEAL: Chief pane not safe to auto-arm (reason=${wd_reason:-not_ready})"
+          fi
+        fi
+      fi
+    fi
   fi
 fi
 

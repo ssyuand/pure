@@ -23,6 +23,9 @@ ERR_LOG="${CHIEF_CORE_ERROR_LOG:-$HOME/.local/state/tmux-ai/errors.log}"
 AUTO_ARM="${CHIEF_CORE_AUTO_ARM:-}"
 READY_REGEX="${CHIEF_CORE_READY_REGEX:-for shortcuts}"
 ARM_TIMEOUT="${CHIEF_CORE_ARM_TIMEOUT:-90}"
+MISSING_GRACE_SEC="${CHIEF_CORE_MISSING_GRACE_SEC:-12}"
+ARM_COOLDOWN_SEC="${CHIEF_CORE_ARM_COOLDOWN_SEC:-45}"
+ARM_COOLDOWN_FILE="${CHIEF_CORE_ARM_COOLDOWN_FILE:-$HOME/.local/state/tmux-ai/last-auto-arm.ts}"
 ARM_WAIT_EVENT_PATTERN="${CHIEF_CORE_WAIT_EVENT_PATTERN:-tmux-ai-engine\\.py wait-event}"
 ARM_TRACK_PATTERN="${CHIEF_CORE_TRACK_PATTERN:-(^|/)agy$}"
 DEFAULT_ARM_PROMPT="Auto-arm after boot/resurrection: immediately arm your background Discord hook via ~/.config/debian/tmux-ai-engine.py wait-event --interval 0.2, process any unread messages if present, and stay silent if the inbox is empty."
@@ -41,6 +44,8 @@ Usage: chief-core [OPTIONS]
   --ready-regex REGEX   Pane readiness regex (default: "for shortcuts")
   --track-pattern REGEX Descendant argv regex to re-arm on respawn (default: "(^|/)agy$")
   --arm-timeout SEC     Auto-arm poll timeout in seconds (default: 90)
+  --missing-grace SEC   Seconds wait-event may be missing before idle auto-heal (default: 12)
+  --arm-cooldown SEC    Shared anti-spam cooldown in seconds (default: 45)
   -h, --help            Show this help
 EOF
 }
@@ -127,6 +132,24 @@ while [[ $# -gt 0 ]]; do
       ARM_TIMEOUT="${1#*=}"
       shift
       ;;
+    --missing-grace)
+      [[ $# -ge 2 ]] || { echo "[chief-core] --missing-grace requires a value" >&2; exit 2; }
+      MISSING_GRACE_SEC="$2"
+      shift 2
+      ;;
+    --missing-grace=*)
+      MISSING_GRACE_SEC="${1#*=}"
+      shift
+      ;;
+    --arm-cooldown)
+      [[ $# -ge 2 ]] || { echo "[chief-core] --arm-cooldown requires a value" >&2; exit 2; }
+      ARM_COOLDOWN_SEC="$2"
+      shift 2
+      ;;
+    --arm-cooldown=*)
+      ARM_COOLDOWN_SEC="${1#*=}"
+      shift
+      ;;
     -h|--help)
       usage
       exit 0
@@ -142,6 +165,8 @@ done
 [[ -n "$SOCK" ]] || { echo "[chief-core] --socket cannot be empty" >&2; exit 2; }
 [[ -n "$SESS" ]] || { echo "[chief-core] --session cannot be empty" >&2; exit 2; }
 [[ "$ARM_TIMEOUT" =~ ^[0-9]+$ && "$ARM_TIMEOUT" -ge 1 ]] || { echo "[chief-core] --arm-timeout must be a positive integer" >&2; exit 2; }
+[[ "$MISSING_GRACE_SEC" =~ ^[0-9]+$ ]] || { echo "[chief-core] --missing-grace must be a non-negative integer" >&2; exit 2; }
+[[ "$ARM_COOLDOWN_SEC" =~ ^[0-9]+$ ]] || { echo "[chief-core] --arm-cooldown must be a non-negative integer" >&2; exit 2; }
 [[ -d "$WORK_DIR" ]] || WORK_DIR="$HOME"
 
 if [[ -z "$AUTO_ARM" ]]; then
@@ -250,10 +275,94 @@ on_stop() {
 trap on_stop TERM INT
 trap cleanup_children EXIT
 
+cooldown_ready() {
+  local now last=0
+  now="$(date +%s)"
+  if [[ -f "$ARM_COOLDOWN_FILE" ]]; then
+    last="$(tr -cd '0-9' < "$ARM_COOLDOWN_FILE" 2>/dev/null || echo 0)"
+    [[ -n "$last" ]] || last=0
+  fi
+  (( now - last >= ARM_COOLDOWN_SEC ))
+}
+
+mark_auto_arm_ts() {
+  local dir tmp now
+  dir="$(dirname "$ARM_COOLDOWN_FILE")"
+  now="$(date +%s)"
+  mkdir -p -m 700 "$dir" 2>/dev/null || true
+  tmp="${ARM_COOLDOWN_FILE}.tmp.$$"
+  (
+    umask 077
+    printf '%s\n' "$now" > "$tmp"
+    chmod 600 "$tmp" 2>/dev/null || true
+    mv -f -- "$tmp" "$ARM_COOLDOWN_FILE"
+  ) 2>/dev/null || rm -f -- "$tmp" 2>/dev/null || true
+}
+
+# Prints reason ("ok", "not_ready", "busy", "user_typing") and returns:
+#   0 = safe to inject auto-arm prompt
+#   1 = not ready
+#   2 = user typing in input box
+#   3 = agent busy ("esc to cancel")
+pane_safe_for_auto_arm() {
+  local pane_text="$1"
+  python3 - "$READY_REGEX" "$pane_text" <<'PY'
+import re, sys
+
+ready_rx = sys.argv[1]
+text = sys.argv[2]
+
+if not text.strip():
+    print("not_ready")
+    sys.exit(1)
+
+try:
+    if not re.search(ready_rx, text, re.MULTILINE):
+        print("not_ready")
+        sys.exit(1)
+except re.error:
+    print("not_ready")
+    sys.exit(1)
+
+if "esc to cancel" in text.lower():
+    print("busy")
+    sys.exit(3)
+
+lines = text.splitlines()
+border_idxs = [i for i, ln in enumerate(lines) if len(re.findall(r"─", ln)) >= 10 and set(ln.strip()).issubset({"─", " "})]
+if len(border_idxs) >= 2:
+    # Inspect the bottom-most bordered input box in agy TUI.
+    b_start, b_end = border_idxs[-2], border_idxs[-1]
+    inner = [ln.strip() for ln in lines[b_start + 1 : b_end] if ln.strip()]
+    placeholders = (
+        "type your message",
+        "ask anything",
+        "send a message",
+        "enter a message",
+    )
+    for ln in inner:
+        if ln.startswith(">") or ln.startswith("❯"):
+            body = ln[1:].strip()
+        else:
+            body = ln
+        if not body:
+            continue
+        low = body.lower().rstrip(".…")
+        if any(low == ph or low.startswith(ph) for ph in placeholders):
+            continue
+        print("user_typing")
+        sys.exit(2)
+
+print("ok")
+sys.exit(0)
+PY
+}
+
 auto_arm_helper() {
   local elapsed=0
   local target_pane=""
   local pane_text=""
+  local reason=""
   while [[ "$elapsed" -lt "$ARM_TIMEOUT" ]]; do
     if ! tmux -L "$SOCK" has-session -t "=$SESS" 2>/dev/null; then
       return 0
@@ -261,11 +370,16 @@ auto_arm_helper() {
     target_pane="$(tmux -L "$SOCK" list-panes -t "=$SESS" -F '#{pane_id}' 2>/dev/null | head -n 1 || true)"
     if [[ -n "$target_pane" ]]; then
       pane_text="$(tmux -L "$SOCK" capture-pane -p -t "$target_pane" 2>/dev/null || true)"
-      if [[ -n "$pane_text" ]] && printf '%s\n' "$pane_text" | grep -qE -- "$READY_REGEX"; then
+      if reason="$(pane_safe_for_auto_arm "$pane_text")"; then
         if [[ -n "$ARM_WAIT_EVENT_PATTERN" ]] && pgrep -f -- "$ARM_WAIT_EVENT_PATTERN" >/dev/null 2>&1; then
           log_info "auto-arm skipped: wait-event already running (socket=$SOCK session=$SESS pane=$target_pane)"
           return 0
         fi
+        if ! cooldown_ready; then
+          log_info "auto-arm skipped: cooldown active (socket=$SOCK session=$SESS pane=$target_pane)"
+          return 0
+        fi
+        mark_auto_arm_ts
         if tmux -L "$SOCK" send-keys -t "$target_pane" -l -- "$ARM_PROMPT" 2>/dev/null; then
           sleep 0.2
           tmux -L "$SOCK" send-keys -t "$target_pane" Enter 2>/dev/null || true
@@ -279,7 +393,7 @@ auto_arm_helper() {
     sleep 1
     elapsed=$((elapsed + 1))
   done
-  log_info "auto-arm timed out after ${ARM_TIMEOUT}s (socket=$SOCK session=$SESS)"
+  log_info "auto-arm timed out after ${ARM_TIMEOUT}s (socket=$SOCK session=$SESS last_reason=${reason:-unknown})"
   return 0
 }
 
@@ -353,6 +467,8 @@ PY
 }
 
 LAST_AGENT_PID=""
+MISSING_SINCE=""
+LAST_SKIP_LOG_TS=0
 if [[ "$AUTO_ARM" == "1" ]]; then
   auto_arm_helper &
   ARM_PID=$!
@@ -396,8 +512,42 @@ while true; do
           ARM_PID=""
         fi
         LAST_AGENT_PID="$cur_agent_pid"
+        MISSING_SINCE=""
         auto_arm_helper &
         ARM_PID=$!
+      fi
+    fi
+  fi
+
+  if [[ "$AUTO_ARM" == "1" && -n "$ARM_WAIT_EVENT_PATTERN" ]]; then
+    if pgrep -f -- "$ARM_WAIT_EVENT_PATTERN" >/dev/null 2>&1; then
+      MISSING_SINCE=""
+    elif [[ -z "${ARM_PID:-}" ]] || ! kill -0 "$ARM_PID" 2>/dev/null; then
+      now_ts="$(date +%s)"
+      if [[ -z "$MISSING_SINCE" ]]; then
+        MISSING_SINCE="$now_ts"
+      elif (( now_ts - MISSING_SINCE >= MISSING_GRACE_SEC )); then
+        if cooldown_ready; then
+          target_pane="$(tmux -L "$SOCK" list-panes -t "=$SESS" -F '#{pane_id}' 2>/dev/null | head -n 1 || true)"
+          if [[ -n "$target_pane" ]]; then
+            pane_text="$(tmux -L "$SOCK" capture-pane -p -t "$target_pane" 2>/dev/null || true)"
+            if heal_reason="$(pane_safe_for_auto_arm "$pane_text")"; then
+              log_info "wait-event missing >=${MISSING_GRACE_SEC}s while idle; auto-healing (socket=$SOCK session=$SESS pane=$target_pane)"
+              mark_auto_arm_ts
+              if tmux -L "$SOCK" send-keys -t "$target_pane" -l -- "$ARM_PROMPT" 2>/dev/null; then
+                sleep 0.2
+                tmux -L "$SOCK" send-keys -t "$target_pane" Enter 2>/dev/null || true
+                log_info "auto-heal prompt sent (socket=$SOCK session=$SESS pane=$target_pane)"
+              else
+                log_info "auto-heal warning: failed to send prompt (socket=$SOCK session=$SESS pane=$target_pane)"
+              fi
+              MISSING_SINCE=""
+            elif (( now_ts - LAST_SKIP_LOG_TS >= ARM_COOLDOWN_SEC )); then
+              log_info "auto-heal deferred: pane not safe (reason=${heal_reason:-unknown} socket=$SOCK session=$SESS pane=$target_pane)"
+              LAST_SKIP_LOG_TS="$now_ts"
+            fi
+          fi
+        fi
       fi
     fi
   fi
