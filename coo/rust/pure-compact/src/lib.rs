@@ -15,6 +15,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 pub const DEFAULT_SOCKET: &str = "chief";
 pub const DEFAULT_SESSION: &str = "chief";
 pub const DEFAULT_IDLE_MINS: f64 = 15.0;
+pub const URGENT_IDLE_MINS_THRESHOLD: f64 = 3.0;
+pub const DEFAULT_COMPACT_FLAG_FILE: &str = "compact-needed.flag";
 pub const DEFAULT_READY_REGEX: &str = "for shortcuts";
 const IDLE_CHILD_PATTERNS: &[&str] = &[
     "wait-event",
@@ -475,6 +477,7 @@ pub struct CompactStatus {
     pub session: String,
     pub pane_id: Option<String>,
     pub idle_mins_threshold: f64,
+    pub compact_flag_active: bool,
     pub last_discord_age_mins: Option<f64>,
     pub busy_children: Vec<BusyChild>,
     pub backup_ok: Option<bool>,
@@ -529,7 +532,8 @@ impl CompactStatus {
         );
         push_json_f64(&mut out, self.idle_mins_threshold);
         out.push_str(&format!(
-            ",\"last_discord_age_mins\":{},\"busy_children\":[{}],\"backup_ok\":{},\"backup_rc\":{},\"disk_compact_ok\":{},\"disk_compact_rc\":{},\"compact_sent\":{}",
+            ",\"compact_flag_active\":{},\"last_discord_age_mins\":{},\"busy_children\":[{}],\"backup_ok\":{},\"backup_rc\":{},\"disk_compact_ok\":{},\"disk_compact_rc\":{},\"compact_sent\":{}",
+            self.compact_flag_active,
             opt_f64(self.last_discord_age_mins),
             kids,
             opt_bool(self.backup_ok),
@@ -563,6 +567,7 @@ pub struct CompactOptions {
     pub idle_mins: f64,
     pub dry_run: bool,
     pub inbox_path: PathBuf,
+    pub flag_path: PathBuf,
     pub status_path: PathBuf,
     pub backup_bin: String,
     pub agy_bin: Option<String>,
@@ -573,12 +578,27 @@ pub struct CompactOptions {
     pub now_s: f64,
 }
 
+pub fn compact_flag_is_active(flag_path: &Path) -> bool {
+    let Ok(raw) = fs::read_to_string(flag_path) else {
+        return false;
+    };
+    !raw.trim().is_empty()
+}
+
 impl CompactOptions {
     pub fn from_env(socket: String, session: String, idle_mins: f64, dry_run: bool) -> Self {
         let home = home_dir();
         let inbox_path = env::var("CHIEF_AUTO_COMPACT_INBOX")
             .map(|s| expand_tilde(&s))
             .unwrap_or_else(|_| home.join(".local/share/chief-discord/inbox.jsonl"));
+        let flag_path = env::var("CHIEF_AUTO_COMPACT_FLAG_FILE")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| expand_tilde(&s))
+            .unwrap_or_else(|| {
+                home.join(".local/share/chief-discord")
+                    .join(DEFAULT_COMPACT_FLAG_FILE)
+            });
         let status_path = env::var("CHIEF_AUTO_COMPACT_STATUS")
             .map(|s| expand_tilde(&s))
             .unwrap_or_else(|_| home.join(".local/state/pure/auto-compact-status.json"));
@@ -601,6 +621,7 @@ impl CompactOptions {
             idle_mins,
             dry_run,
             inbox_path,
+            flag_path,
             status_path,
             backup_bin,
             agy_bin,
@@ -614,6 +635,12 @@ impl CompactOptions {
 }
 
 pub fn execute_auto_compact(opts: &CompactOptions) -> (i32, CompactStatus) {
+    let compact_flag_active = compact_flag_is_active(&opts.flag_path);
+    let effective_idle_mins = if compact_flag_active {
+        opts.idle_mins.min(URGENT_IDLE_MINS_THRESHOLD)
+    } else {
+        opts.idle_mins
+    };
     let mut status = CompactStatus {
         timestamp_utc: format_utc_iso(opts.now_s),
         ok: false,
@@ -622,7 +649,8 @@ pub fn execute_auto_compact(opts: &CompactOptions) -> (i32, CompactStatus) {
         socket: opts.socket.clone(),
         session: opts.session.clone(),
         pane_id: None,
-        idle_mins_threshold: opts.idle_mins,
+        idle_mins_threshold: effective_idle_mins,
+        compact_flag_active,
         last_discord_age_mins: None,
         busy_children: Vec::new(),
         backup_ok: None,
@@ -680,7 +708,7 @@ pub fn execute_auto_compact(opts: &CompactOptions) -> (i32, CompactStatus) {
     // Gate 2: recent Discord activity check
     if let Some(age_mins) = last_discord_age_mins(&opts.inbox_path, opts.now_s) {
         status.last_discord_age_mins = Some((age_mins * 100.0).round() / 100.0);
-        if age_mins < opts.idle_mins {
+        if age_mins < effective_idle_mins {
             status.ok = true;
             status.reason = "recent_activity".to_string();
             save_status(&opts.status_path, &status);
@@ -793,6 +821,13 @@ pub fn execute_auto_compact(opts: &CompactOptions) -> (i32, CompactStatus) {
     } else {
         "compacted_disk_failed".to_string()
     };
+    if compact_flag_active
+        && status.backup_ok == Some(true)
+        && status.disk_compact_ok == Some(true)
+        && status.compact_sent
+    {
+        let _ = fs::remove_file(&opts.flag_path);
+    }
     save_status(&opts.status_path, &status);
     (if disk_ok { 0 } else { 1 }, status)
 }
@@ -813,6 +848,7 @@ pub fn run_selftest() -> i32 {
 
     let log_file = root.join("calls.log");
     let inbox = root.join("inbox.jsonl");
+    let flag_file = root.join("compact-needed.flag");
     let status_path = root.join("state/auto-compact-status.json");
     let pane_text = root.join("pane.txt");
     let backup_rc = root.join("backup.rc");
@@ -854,6 +890,7 @@ pub fn run_selftest() -> i32 {
         idle_mins: 15.0,
         dry_run: false,
         inbox_path: inbox.clone(),
+        flag_path: flag_file.clone(),
         status_path: status_path.clone(),
         backup_bin: fake_backup.to_string_lossy().into_owned(),
         agy_bin,
@@ -1069,6 +1106,205 @@ mod tests {
             Some(empty_dir.to_str().unwrap()),
         );
         assert_eq!(resolved, None);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    fn setup_flag_fixture(tag: &str) -> (PathBuf, PathBuf, PathBuf, PathBuf, PathBuf, PathBuf, PathBuf, PathBuf, f64) {
+        let root = env::temp_dir().join(format!("pure-compact-flag-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        let inbox = root.join("inbox.jsonl");
+        let flag_path = root.join("compact-needed.flag");
+        let status_path = root.join("state/auto-compact-status.json");
+        let pane_text = root.join("pane.txt");
+        let backup_rc = root.join("backup.rc");
+        let fake_tmux = root.join("fake-tmux");
+        let fake_backup = root.join("fake-backup");
+        let fake_agy = root.join("fake-agy");
+
+        fs::write(&pane_text, "Ready\n? for shortcuts\n").unwrap();
+        fs::write(&backup_rc, "0\n").unwrap();
+        write_exec_script(
+            &fake_tmux,
+            &format!(
+                "#!/bin/sh\ncase \"$*\" in\n  *has-session*) exit 0;;\n  *list-panes*) echo '%42|999999|0'; exit 0;;\n  *capture-pane*) cat '{}'; exit 0;;\n  *send-keys*) exit 0;;\nesac\nexit 0\n",
+                pane_text.display()
+            ),
+        );
+        write_exec_script(
+            &fake_backup,
+            &format!("#!/bin/sh\nexit \"$(cat '{}')\"\n", backup_rc.display()),
+        );
+        write_exec_script(&fake_agy, "#!/bin/sh\nexit 0\n");
+
+        (root, inbox, flag_path, status_path, pane_text, backup_rc, fake_tmux, fake_backup, 1_798_000_000.0)
+    }
+
+    #[test]
+    fn compact_flag_absent_keeps_default_threshold() {
+        let (root, inbox, flag_path, status_path, _pane, _brc, fake_tmux, fake_backup, now_s) =
+            setup_flag_fixture("absent");
+        let fake_agy = root.join("fake-agy");
+        // 5 minutes ago: idle under 3m, but recent under 15m
+        let ts_5m = format_utc_iso(now_s - 300.0);
+        fs::write(&inbox, format!("{{\"id\":\"1\",\"ts\":\"{ts_5m}\"}}\n")).unwrap();
+
+        let opts = CompactOptions {
+            socket: "test-sock".to_string(),
+            session: "test-sess".to_string(),
+            idle_mins: DEFAULT_IDLE_MINS,
+            dry_run: false,
+            inbox_path: inbox,
+            flag_path,
+            status_path,
+            backup_bin: fake_backup.to_string_lossy().into_owned(),
+            agy_bin: Some(fake_agy.to_string_lossy().into_owned()),
+            tmux_bin: fake_tmux.to_string_lossy().into_owned(),
+            ready_pattern: DEFAULT_READY_REGEX.to_string(),
+            skip_systemd_check: true,
+            proc_root: root.join("no-proc"),
+            now_s,
+        };
+        let (rc, st) = execute_auto_compact(&opts);
+        assert_eq!(rc, 0);
+        assert!(!st.compact_flag_active);
+        assert_eq!(st.idle_mins_threshold, 15.0);
+        assert_eq!(st.reason, "recent_activity");
+        assert!(!st.compact_sent);
+        let j = st.to_json();
+        assert!(j.contains("\"compact_flag_active\":false"), "json={j}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn compact_flag_present_lowers_threshold_and_removes_on_success() {
+        let (root, inbox, flag_path, status_path, _pane, _brc, fake_tmux, fake_backup, now_s) =
+            setup_flag_fixture("present-ok");
+        let fake_agy = root.join("fake-agy");
+        let ts_5m = format_utc_iso(now_s - 300.0);
+        fs::write(&inbox, format!("{{\"id\":\"1\",\"ts\":\"{ts_5m}\"}}\n")).unwrap();
+        fs::write(
+            &flag_path,
+            "{\"ts\":1797999900,\"last_reply_lag_s\":18.5,\"heartbeat_ms\":120}\n",
+        )
+        .unwrap();
+
+        let opts = CompactOptions {
+            socket: "test-sock".to_string(),
+            session: "test-sess".to_string(),
+            idle_mins: DEFAULT_IDLE_MINS,
+            dry_run: false,
+            inbox_path: inbox,
+            flag_path: flag_path.clone(),
+            status_path,
+            backup_bin: fake_backup.to_string_lossy().into_owned(),
+            agy_bin: Some(fake_agy.to_string_lossy().into_owned()),
+            tmux_bin: fake_tmux.to_string_lossy().into_owned(),
+            ready_pattern: DEFAULT_READY_REGEX.to_string(),
+            skip_systemd_check: true,
+            proc_root: root.join("no-proc"),
+            now_s,
+        };
+        let (rc, st) = execute_auto_compact(&opts);
+        assert_eq!(rc, 0);
+        assert!(st.ok);
+        assert!(st.compact_flag_active);
+        assert_eq!(st.idle_mins_threshold, 3.0);
+        assert_eq!(st.reason, "compacted");
+        assert!(st.compact_sent);
+        assert_eq!(st.backup_ok, Some(true));
+        assert_eq!(st.disk_compact_ok, Some(true));
+        assert!(!flag_path.exists(), "flag must be removed after successful compact");
+        let j = st.to_json();
+        assert!(j.contains("\"compact_flag_active\":true"), "json={j}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn compact_flag_preserved_on_busy_recent_and_failures() {
+        let (root, inbox, flag_path, status_path, pane_text, backup_rc, fake_tmux, fake_backup, now_s) =
+            setup_flag_fixture("preserved");
+        let fake_agy = root.join("fake-agy");
+        let fake_agy_fail = root.join("fake-agy-fail");
+        write_exec_script(&fake_agy_fail, "#!/bin/sh\necho fail >&2\nexit 2\n");
+        let flag_body = "{\"ts\":1797999900,\"last_reply_lag_s\":21.0}\n";
+        fs::write(&flag_path, flag_body).unwrap();
+
+        let make = |agy_bin: Option<String>, idle_mins: f64| CompactOptions {
+            socket: "test-sock".to_string(),
+            session: "test-sess".to_string(),
+            idle_mins,
+            dry_run: false,
+            inbox_path: inbox.clone(),
+            flag_path: flag_path.clone(),
+            status_path: status_path.clone(),
+            backup_bin: fake_backup.to_string_lossy().into_owned(),
+            agy_bin,
+            tmux_bin: fake_tmux.to_string_lossy().into_owned(),
+            ready_pattern: DEFAULT_READY_REGEX.to_string(),
+            skip_systemd_check: true,
+            proc_root: root.join("no-proc"),
+            now_s,
+        };
+
+        // 1. pane_busy keeps flag
+        fs::write(&pane_text, "Running...\n").unwrap();
+        let (rc, st) = execute_auto_compact(&make(Some(fake_agy.to_string_lossy().into_owned()), 15.0));
+        assert_eq!(rc, 0);
+        assert!(st.compact_flag_active);
+        assert_eq!(st.idle_mins_threshold, 3.0);
+        assert_eq!(st.reason, "pane_busy");
+        assert!(flag_path.exists(), "flag must persist on pane_busy");
+
+        // 2. recent_activity (< 3m) keeps flag
+        fs::write(&pane_text, "Ready\n? for shortcuts\n").unwrap();
+        let ts_1m = format_utc_iso(now_s - 60.0);
+        fs::write(&inbox, format!("{{\"id\":\"2\",\"ts\":\"{ts_1m}\"}}\n")).unwrap();
+        let (rc, st) = execute_auto_compact(&make(Some(fake_agy.to_string_lossy().into_owned()), 15.0));
+        assert_eq!(rc, 0);
+        assert!(st.compact_flag_active);
+        assert_eq!(st.reason, "recent_activity");
+        assert!(flag_path.exists(), "flag must persist on recent_activity");
+
+        // 3. backup_failed keeps flag
+        let ts_5m = format_utc_iso(now_s - 300.0);
+        fs::write(&inbox, format!("{{\"id\":\"3\",\"ts\":\"{ts_5m}\"}}\n")).unwrap();
+        fs::write(&backup_rc, "2\n").unwrap();
+        let (rc, st) = execute_auto_compact(&make(Some(fake_agy.to_string_lossy().into_owned()), 15.0));
+        assert_eq!(rc, 1);
+        assert!(st.compact_flag_active);
+        assert_eq!(st.reason, "backup_failed");
+        assert!(flag_path.exists(), "flag must persist on backup_failed");
+
+        // 4. disk_compact_failed keeps flag
+        fs::write(&backup_rc, "0\n").unwrap();
+        let (rc, st) = execute_auto_compact(&make(Some(fake_agy_fail.to_string_lossy().into_owned()), 15.0));
+        assert_eq!(rc, 1);
+        assert!(st.compact_flag_active);
+        assert_eq!(st.reason, "compacted_disk_failed");
+        assert!(flag_path.exists(), "flag must persist on disk_compact_failed");
+
+        // 5. Explicit lower idle_mins is not raised by flag
+        let ts_2m = format_utc_iso(now_s - 120.0);
+        fs::write(&inbox, format!("{{\"id\":\"4\",\"ts\":\"{ts_2m}\"}}\n")).unwrap();
+        let (rc, st) = execute_auto_compact(&make(Some(fake_agy.to_string_lossy().into_owned()), 1.0));
+        assert_eq!(rc, 0);
+        assert!(st.compact_flag_active);
+        assert_eq!(st.idle_mins_threshold, 1.0);
+        assert_eq!(st.reason, "compacted");
+        assert!(!flag_path.exists(), "flag must be removed once compact succeeds");
+
+        // 6. Empty/whitespace flag is treated as inactive
+        fs::write(&flag_path, "   \n").unwrap();
+        let ts_5m_again = format_utc_iso(now_s - 300.0);
+        fs::write(&inbox, format!("{{\"id\":\"5\",\"ts\":\"{ts_5m_again}\"}}\n")).unwrap();
+        let (rc, st) = execute_auto_compact(&make(Some(fake_agy.to_string_lossy().into_owned()), 15.0));
+        assert_eq!(rc, 0);
+        assert!(!st.compact_flag_active);
+        assert_eq!(st.idle_mins_threshold, 15.0);
+        assert_eq!(st.reason, "recent_activity");
+
         let _ = fs::remove_dir_all(&root);
     }
 }
