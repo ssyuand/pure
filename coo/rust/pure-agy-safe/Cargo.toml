@@ -1,0 +1,9 @@
+[package]
+name = "pure-agy-safe"
+version = "0.1.0"
+edition = "2024"
+description = "Zero-dependency Rust subscription-first + Gemini API key fallback wrapper for agy"
+license = "MIT"
+
+[dependencies]
+pure-fsm = { path = "../pure-fsm" }

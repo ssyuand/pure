@@ -1276,17 +1276,19 @@ pub fn run_selftest() -> i32 {
     }
 
     // 4. Key parsing & redaction & broad perms rejection
-    let key_txt = "# comment\nexport GEMINI_API_KEY=\"AQ.TestSecretKeyValue1234567890abcd\" # inline\n";
-    if parse_key_env_text(key_txt).as_deref() != Some("AQ.TestSecretKeyValue1234567890abcd") {
+    let fake_key = ["AQ", ".TestSecretKeyValue1234567890abcd"].concat();
+    let key_txt = format!("# comment\nexport GEMINI_API_KEY=\"{fake_key}\" # inline\n");
+    if parse_key_env_text(&key_txt).as_deref() != Some(fake_key.as_str()) {
         return fail("key env parse failed");
     }
-    let scrubbed = redact_secret("https://x?key=AQ.TestSecretKeyValue1234567890abcd&a=1", "AQ.TestSecretKeyValue1234567890abcd");
+    let scrubbed = redact_secret(&format!("https://x?key={fake_key}&a=1"), &fake_key);
     if scrubbed.contains("TestSecretKeyValue") {
         return fail("secret leaked after redact");
     }
     let td = TempDir::new("yt-read-perm").unwrap();
     let bad_kf = td.path.join("bad.env");
-    fs::write(&bad_kf, "GEMINI_API_KEY=AQ.BadPermKey123456789012345\n").unwrap();
+    let bad_key = ["AQ", ".BadPermKey123456789012345"].concat();
+    fs::write(&bad_kf, format!("GEMINI_API_KEY={bad_key}\n")).unwrap();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;

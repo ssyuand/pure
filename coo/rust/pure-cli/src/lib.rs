@@ -599,7 +599,7 @@ pub fn collect_models(include_quota: bool) -> ModelsStatus {
     let mut out_tokens = 0u64;
     let mut cache_tokens = 0u64;
     let mut quota_raw = None;
-    if let Some(agy_safe) = resolve_tool("agy-safe", true) {
+    if let Some(agy_safe) = resolve_tool("agy-safe", false) {
         let a_s = agy_safe.to_string_lossy().into_owned();
         let (_, out_api, _) = run_cmd_timeout(&a_s, &["api-usage", "--json"], 4.0, None);
         if let Some(obj) = parse_json_obj(&out_api) {
@@ -987,6 +987,7 @@ pub fn cmd_test(fast: bool, ci: bool) -> i32 {
         "chief-core",
         "pure-reflect",
         "yt-read",
+        "agy-safe",
     ] {
         let p = home_dir().join(".local/bin").join(bin);
         if is_executable(&p) {
@@ -1001,10 +1002,6 @@ pub fn cmd_test(fast: bool, ci: bool) -> i32 {
             let ps = p.to_string_lossy().into_owned();
             exec_step(&mut results, format!("{sh} --selftest"), "bash", &[&ps, "--selftest"], 30.0, None);
         }
-    }
-    if let Some(p) = resolve_tool("agy-safe", true) {
-        let ps = p.to_string_lossy().into_owned();
-        exec_step(&mut results, "agy-safe --selftest".into(), "python3", &[&ps, "--selftest"], 60.0, None);
     }
     if fast {
         results.push(("chief-discord.py --selftest".into(), "SKIP", 0, "skipped (--fast)".into()));

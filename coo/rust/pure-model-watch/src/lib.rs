@@ -121,9 +121,9 @@ fn scrubbed_path() -> String {
 pub fn find_model_cli_candidates() -> Vec<(String, PathBuf)> {
     let home = home_dir();
     let raw_cands: Vec<(&str, Option<PathBuf>)> = vec![
-        ("agy-safe", Some(home.join(".config/debian/agy-safe"))),
         ("agy-safe", find_in_path("agy-safe")),
         ("agy-safe", Some(home.join(".local/bin/agy-safe"))),
+        ("agy-safe", Some(home.join(".config/debian/agy-safe"))),
         ("agy", find_in_path("agy")),
         ("agy", Some(home.join(".local/bin/agy"))),
         ("agy", Some(PathBuf::from("/usr/local/bin/agy"))),
