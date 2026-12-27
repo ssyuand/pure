@@ -19,7 +19,7 @@ import stat
 import subprocess
 import sys
 import tempfile
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterator
 
@@ -48,6 +48,66 @@ def validate_slug(value: str, label: str = "project") -> str:
             f"invalid {label} slug {value!r}: must match [A-Za-z0-9._-]+ and not be '.' or '..'"
         )
     return value
+
+
+def _sanitize_slug(raw: str) -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "-", (raw or "").strip()).strip("-.")
+    if not cleaned or cleaned in {".", ".."} or not SLUG_RE.fullmatch(cleaned):
+        return ""
+    return cleaned
+
+
+def detect_sender(cwd: Path | None = None) -> str:
+    """Detect sender slug from git repo root basename, cwd basename, or 'unknown'."""
+    target_cwd = str(cwd) if cwd is not None else None
+    try:
+        res = subprocess.run(
+            ["git", "rev-parse", "--show-toplevel"],
+            cwd=target_cwd,
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+            check=False,
+        )
+        if res.returncode == 0:
+            top = res.stdout.strip()
+            if top:
+                slug = _sanitize_slug(Path(top).name)
+                if slug:
+                    return slug
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+    try:
+        cur_dir = cwd if cwd is not None else Path.cwd()
+        slug = _sanitize_slug(cur_dir.name)
+        if slug:
+            return slug
+    except OSError:
+        pass
+    return DEFAULT_SENDER
+
+
+def _record_thread_id(rec: dict[str, Any]) -> str:
+    tid = rec.get("thread_id")
+    if isinstance(tid, str) and tid:
+        return tid
+    return rec["id"]
+
+
+def _parse_iso_ts(value: Any) -> datetime | None:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    text = value.strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
 
 
 def utc_now_iso() -> str:
@@ -130,6 +190,11 @@ def _validate_record(obj: Any, inbox_path: Path, line_no: int) -> dict[str, Any]
         raise MailError(
             f"corrupted mailbox {inbox_path}:{line_no}: invalid status {obj['status']!r}"
         )
+    for opt_k in ("thread_id", "reply_to"):
+        if opt_k in obj and (not isinstance(obj[opt_k], str) or not obj[opt_k]):
+            raise MailError(
+                f"corrupted mailbox {inbox_path}:{line_no}: field {opt_k!r} must be non-empty string"
+            )
     return obj
 
 
@@ -199,33 +264,93 @@ def _atomic_write_jsonl(proj_dir: Path, inbox_path: Path, records: list[dict[str
         raise
 
 
+def _find_message_thread_id(
+    base_dir: Path,
+    msg_id: str,
+    *,
+    skip_project: str | None = None,
+) -> str | None:
+    _reject_symlink(base_dir, "base directory")
+    if not base_dir.exists() or not base_dir.is_dir():
+        return None
+    for entry in sorted(base_dir.iterdir(), key=lambda p: p.name):
+        if entry.name.startswith(".") or entry.name == skip_project:
+            continue
+        if entry.is_symlink() or not entry.is_dir():
+            continue
+        if not SLUG_RE.fullmatch(entry.name) or entry.name in {".", ".."}:
+            continue
+        inbox_path = entry / "inbox.jsonl"
+        if inbox_path.is_symlink() or not inbox_path.exists():
+            continue
+        try:
+            records = read_messages(inbox_path)
+        except MailError:
+            continue
+        for rec in records:
+            if rec["id"] == msg_id:
+                return _record_thread_id(rec)
+    return None
+
+
 def cmd_send(
     base_dir: Path,
     to: str,
     body: str,
-    sender: str = DEFAULT_SENDER,
+    sender: str | None = None,
+    reply_to: str | None = None,
 ) -> dict[str, Any]:
     to_slug = validate_slug(to, "project")
-    from_slug = validate_slug(sender, "sender")
+    from_slug = validate_slug(sender, "sender") if sender is not None else detect_sender()
     if not body or not body.strip():
         raise MailError("message body must not be empty")
     clean_body = body.rstrip("\r\n")
 
+    if reply_to is not None and (not reply_to or not reply_to.strip()):
+        raise MailError("reply_to msg_id must not be empty")
+
+    # Resolve reply_to before creating target dirs so an unknown reply_to leaves no side effects.
+    proj_dir, inbox_path, lock_path = _project_paths(base_dir, to_slug)
+    inherited_thread_id: str | None = None
+    if reply_to is not None:
+        if proj_dir.exists() and inbox_path.exists():
+            for rec in read_messages(inbox_path):
+                if rec["id"] == reply_to:
+                    inherited_thread_id = _record_thread_id(rec)
+                    break
+        if inherited_thread_id is None:
+            inherited_thread_id = _find_message_thread_id(
+                base_dir, reply_to, skip_project=to_slug
+            )
+        if inherited_thread_id is None and not (proj_dir.exists() and inbox_path.exists()):
+            raise MailError(f"reply_to message {reply_to!r} not found")
+
     is_default_base = base_dir == DEFAULT_BASE_DIR
     _ensure_private_dir(base_dir, chmod_parent_chief=is_default_base)
-    proj_dir, inbox_path, lock_path = _project_paths(base_dir, to_slug)
     _ensure_private_dir(proj_dir)
 
-    record = {
-        "id": make_msg_id(),
-        "ts": utc_now_iso(),
-        "from": from_slug,
-        "to": to_slug,
-        "body": clean_body,
-        "status": "unread",
-    }
+    msg_id = make_msg_id()
     with _project_lock(lock_path):
         records = read_messages(inbox_path)
+        if reply_to is not None and inherited_thread_id is None:
+            for rec in records:
+                if rec["id"] == reply_to:
+                    inherited_thread_id = _record_thread_id(rec)
+                    break
+            if inherited_thread_id is None:
+                raise MailError(f"reply_to message {reply_to!r} not found")
+        thread_id = inherited_thread_id if inherited_thread_id is not None else msg_id
+        record: dict[str, Any] = {
+            "id": msg_id,
+            "ts": utc_now_iso(),
+            "from": from_slug,
+            "to": to_slug,
+            "body": clean_body,
+            "status": "unread",
+            "thread_id": thread_id,
+        }
+        if reply_to is not None:
+            record["reply_to"] = reply_to
         records.append(record)
         _atomic_write_jsonl(proj_dir, inbox_path, records)
     return record
@@ -237,6 +362,93 @@ def cmd_inbox(base_dir: Path, project: str, *, show_all: bool = False) -> list[d
     if show_all:
         return records
     return [rec for rec in records if rec["status"] == "unread"]
+
+
+def cmd_thread(base_dir: Path, project: str, thread_id: str) -> list[dict[str, Any]]:
+    if not thread_id or not thread_id.strip():
+        raise MailError("thread_id must not be empty")
+    _proj_dir, inbox_path, _lock_path = _project_paths(base_dir, project)
+    records = read_messages(inbox_path)
+    matched = [rec for rec in records if _record_thread_id(rec) == thread_id]
+    epoch_min = datetime.min.replace(tzinfo=timezone.utc)
+    matched.sort(key=lambda r: (_parse_iso_ts(r["ts"]) or epoch_min, r["ts"], r["id"]))
+    return matched
+
+
+def cmd_prune(
+    base_dir: Path,
+    *,
+    days: int = 14,
+    project: str | None = None,
+    dry_run: bool = False,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    if days < 0:
+        raise MailError("--days must be >= 0")
+    cutoff = (now or datetime.now(timezone.utc)) - timedelta(days=days)
+
+    _reject_symlink(base_dir, "base directory")
+    if project is not None:
+        slug = validate_slug(project, "project")
+        proj_names = [slug] if base_dir.exists() else []
+    elif not base_dir.exists():
+        proj_names = []
+    else:
+        if not base_dir.is_dir():
+            raise MailError(f"not a directory: {base_dir}")
+        proj_names = []
+        for entry in sorted(base_dir.iterdir(), key=lambda p: p.name):
+            if entry.name.startswith("."):
+                continue
+            _reject_symlink(entry, "project directory")
+            if not entry.is_dir():
+                continue
+            if not SLUG_RE.fullmatch(entry.name) or entry.name in {".", ".."}:
+                raise MailError(
+                    f"invalid project directory name in mailbox root: {entry.name!r}"
+                )
+            proj_names.append(entry.name)
+
+    def _partition(records: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], int]:
+        kept: list[dict[str, Any]] = []
+        pruned = 0
+        for rec in records:
+            if rec["status"] == "read":
+                raw_ts = rec["read_at"] if rec.get("read_at") else rec.get("ts")
+                parsed = _parse_iso_ts(raw_ts)
+                if parsed is not None and parsed < cutoff:
+                    pruned += 1
+                    continue
+            kept.append(rec)
+        return kept, pruned
+
+    rows: list[dict[str, Any]] = []
+    total_pruned = 0
+    total_kept = 0
+    for name in proj_names:
+        proj_dir, inbox_path, lock_path = _project_paths(base_dir, name)
+        if not inbox_path.exists() and not inbox_path.is_symlink():
+            continue
+        if dry_run:
+            records = read_messages(inbox_path)
+            kept, pruned = _partition(records)
+        else:
+            with _project_lock(lock_path):
+                records = read_messages(inbox_path)
+                kept, pruned = _partition(records)
+                if pruned > 0:
+                    _atomic_write_jsonl(proj_dir, inbox_path, kept)
+        rows.append({"project": name, "pruned": pruned, "kept": len(kept)})
+        total_pruned += pruned
+        total_kept += len(kept)
+
+    return {
+        "dry_run": dry_run,
+        "days": days,
+        "total_pruned": total_pruned,
+        "total_kept": total_kept,
+        "projects": rows,
+    }
 
 
 def cmd_ack(base_dir: Path, project: str, msg_id: str) -> tuple[dict[str, Any], bool]:
@@ -297,6 +509,9 @@ def cmd_list(base_dir: Path) -> list[dict[str, Any]]:
 
 def _format_message(rec: dict[str, Any]) -> str:
     extra = f" read_at={rec['read_at']}" if rec.get("read_at") else ""
+    extra += f" thread={_record_thread_id(rec)}"
+    if rec.get("reply_to"):
+        extra += f" reply_to={rec['reply_to']}"
     header = f"[{rec['status']}] {rec['id']}  {rec['ts']}  from={rec['from']}{extra}"
     body_lines = "\n".join(f"  {line}" for line in rec["body"].split("\n"))
     return f"{header}\n{body_lines}"
@@ -318,7 +533,12 @@ def _run_selftest() -> int:
                 msg += f": {detail}"
             print(msg, file=sys.stderr)
 
-    def run_cli(base: Path, *args: str, stdin_text: str | None = None) -> subprocess.CompletedProcess[str]:
+    def run_cli(
+        base: Path,
+        *args: str,
+        stdin_text: str | None = None,
+        cwd: Path | None = None,
+    ) -> subprocess.CompletedProcess[str]:
         env = dict(os.environ)
         env[ENV_BASE_DIR] = str(base)
         return subprocess.run(
@@ -327,6 +547,7 @@ def _run_selftest() -> int:
             capture_output=True,
             text=True,
             env=env,
+            cwd=str(cwd) if cwd is not None else None,
             check=False,
         )
 
@@ -485,6 +706,165 @@ def _run_selftest() -> int:
         check("symlink_inbox_fails", run_cli(base, "inbox", "symproj").returncode != 0)
         check("symlink_send_fails", run_cli(base, "send", "symproj", "hi").returncode != 0)
 
+        # 9. Threading: root -> same-project reply -> reply-to-reply -> cross-project reply + ordering + legacy
+        base_t = Path(tmp) / "mail_thread"
+        r_root = run_cli(base_t, "send", "pure", "root question", "--from", "hermes", "--json")
+        check("thread_root_rc", r_root.returncode == 0, r_root.stderr)
+        root_rec = json.loads(r_root.stdout)
+        check("thread_root_tid_eq_id", root_rec["thread_id"] == root_rec["id"], repr(root_rec))
+        check("thread_root_no_reply_to", "reply_to" not in root_rec, repr(root_rec))
+
+        r_rep1 = run_cli(
+            base_t, "send", "pure", "first reply", "--from", "pure",
+            "--reply-to", root_rec["id"], "--json",
+        )
+        check("thread_rep1_rc", r_rep1.returncode == 0, r_rep1.stderr)
+        rep1_rec = json.loads(r_rep1.stdout)
+        check("thread_rep1_inherits", rep1_rec["thread_id"] == root_rec["id"], repr(rep1_rec))
+        check("thread_rep1_reply_to", rep1_rec["reply_to"] == root_rec["id"], repr(rep1_rec))
+
+        r_rep2 = run_cli(
+            base_t, "send", "pure", "follow up on reply", "--from", "hermes",
+            "--reply-to", rep1_rec["id"], "--json",
+        )
+        check("thread_rep2_rc", r_rep2.returncode == 0, r_rep2.stderr)
+        rep2_rec = json.loads(r_rep2.stdout)
+        check("thread_rep2_inherits_root", rep2_rec["thread_id"] == root_rec["id"], repr(rep2_rec))
+        check("thread_rep2_reply_to", rep2_rec["reply_to"] == rep1_rec["id"], repr(rep2_rec))
+
+        # Cross-project reply inherits root thread_id from pure into a brand-new hermes mailbox
+        r_cross = run_cli(
+            base_t, "send", "hermes", "cross reply", "--from", "pure",
+            "--reply-to", rep1_rec["id"],
+        )
+        check("thread_cross_rc", r_cross.returncode == 0, r_cross.stderr)
+        check("thread_cross_out_tid", f"thread={root_rec['id']}" in r_cross.stdout, repr(r_cross.stdout))
+        check("thread_cross_out_reply", f"reply_to={rep1_rec['id']}" in r_cross.stdout, repr(r_cross.stdout))
+        hermes_thread = json.loads(run_cli(base_t, "thread", "hermes", root_rec["id"], "--json").stdout)
+        check("thread_cross_listed", len(hermes_thread) == 1 and hermes_thread[0]["thread_id"] == root_rec["id"], repr(hermes_thread))
+
+        # Unrelated message does not appear in thread
+        r_other = run_cli(base_t, "send", "pure", "unrelated", "--from", "hermes", "--json")
+        check("thread_other_rc", r_other.returncode == 0, r_other.stderr)
+
+        # Out-of-order file timestamps are still returned sorted by timestamp
+        pure_t_inbox = base_t / "pure" / "inbox.jsonl"
+        pure_recs = read_messages(pure_t_inbox)
+        pure_recs[0]["ts"] = "2026-12-01T00:00:03Z"
+        pure_recs[1]["ts"] = "2026-12-01T00:00:01Z"
+        pure_recs[2]["ts"] = "2026-12-01T00:00:02Z"
+        _atomic_write_jsonl(base_t / "pure", pure_t_inbox, pure_recs)
+        t_json = json.loads(run_cli(base_t, "thread", "pure", root_rec["id"], "--json").stdout)
+        check(
+            "thread_sorted_by_ts",
+            [m["id"] for m in t_json] == [rep1_rec["id"], rep2_rec["id"], root_rec["id"]],
+            repr([(m["id"], m["ts"]) for m in t_json]),
+        )
+        t_txt = run_cli(base_t, "thread", "pure", root_rec["id"])
+        check("thread_text_ok", t_txt.returncode == 0 and f"thread={root_rec['id']}" in t_txt.stdout, repr(t_txt.stdout))
+
+        # Legacy record without thread_id can still be replied to & listed by its id
+        legacy_dir = base_t / "legacy"
+        legacy_dir.mkdir(mode=0o700)
+        legacy_inbox = legacy_dir / "inbox.jsonl"
+        legacy_inbox.write_text(
+            '{"id":"leg-1","ts":"2026-12-01T00:00:00Z","from":"a","to":"legacy","body":"old","status":"unread"}\n',
+            encoding="utf-8",
+        )
+        os.chmod(legacy_inbox, 0o600)
+        r_leg_rep = run_cli(base_t, "send", "legacy", "re legacy", "--from", "b", "--reply-to", "leg-1", "--json")
+        check("thread_legacy_rep_rc", r_leg_rep.returncode == 0, r_leg_rep.stderr)
+        check("thread_legacy_rep_tid", json.loads(r_leg_rep.stdout)["thread_id"] == "leg-1", r_leg_rep.stdout)
+        leg_thread = json.loads(run_cli(base_t, "thread", "legacy", "leg-1", "--json").stdout)
+        check("thread_legacy_count", len(leg_thread) == 2, repr(leg_thread))
+
+        # Negative: unknown reply_to rejected cleanly with no side effects
+        r_bad_reply = run_cli(base_t, "send", "newproj", "oops", "--from", "pure", "--reply-to", "missing-id")
+        check("reject_unknown_reply_to", r_bad_reply.returncode != 0, r_bad_reply.stdout)
+        check("unknown_reply_no_dir", not (base_t / "newproj").exists())
+        check("reject_empty_reply_to", run_cli(base_t, "send", "pure", "oops", "--reply-to", "  ").returncode != 0)
+        check("reject_thread_bad_slug", run_cli(base_t, "thread", "../evil", root_rec["id"]).returncode != 0)
+        check("reject_thread_empty_id", run_cli(base_t, "thread", "pure", "  ").returncode != 0)
+        check("thread_missing_empty", json.loads(run_cli(base_t, "thread", "pure", "no-such-thread", "--json").stdout) == [])
+
+        # 10. Auto --from detection: git repo root, subdir, sanitized name, non-git cwd, explicit override
+        base_f = Path(tmp) / "mail_from"
+        git_repo = Path(tmp) / "My Cool Repo!"
+        git_sub = git_repo / "sub" / "nested"
+        git_sub.mkdir(parents=True)
+        subprocess.run(["git", "init", "-q"], cwd=str(git_repo), check=True)
+        r_git = run_cli(base_f, "send", "pure", "from git root", "--json", cwd=git_repo)
+        check("autofrom_git_rc", r_git.returncode == 0, r_git.stderr)
+        check("autofrom_git_sanitized", json.loads(r_git.stdout)["from"] == "My-Cool-Repo", r_git.stdout)
+        r_sub = run_cli(base_f, "send", "pure", "from git subdir", "--json", cwd=git_sub)
+        check("autofrom_git_sub_rc", r_sub.returncode == 0, r_sub.stderr)
+        check("autofrom_git_sub_root", json.loads(r_sub.stdout)["from"] == "My-Cool-Repo", r_sub.stdout)
+        r_override = run_cli(base_f, "send", "pure", "override", "--from", "custom-src", "--json", cwd=git_repo)
+        check("autofrom_override", json.loads(r_override.stdout)["from"] == "custom-src", r_override.stdout)
+
+        nongit_dir = Path(tmp) / "plain_dir"
+        nongit_dir.mkdir()
+        r_nongit = run_cli(base_f, "send", "pure", "from nongit", "--json", cwd=nongit_dir)
+        check("autofrom_nongit_rc", r_nongit.returncode == 0, r_nongit.stderr)
+        check("autofrom_nongit_cwd", json.loads(r_nongit.stdout)["from"] == "plain_dir", r_nongit.stdout)
+
+        # 11. Prune: dry-run no mutation, drops only old read messages, keeps unread & recent read, --project scoped
+        base_p = Path(tmp) / "mail_prune"
+        now_dt = datetime.now(timezone.utc)
+        old_ts = (now_dt - timedelta(days=20)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        recent_ts = (now_dt - timedelta(days=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        p_pure = base_p / "pure"
+        p_pure.mkdir(parents=True, mode=0o700)
+        p_pure_inbox = p_pure / "inbox.jsonl"
+        _atomic_write_jsonl(
+            p_pure,
+            p_pure_inbox,
+            [
+                {"id": "old-read-ra", "ts": recent_ts, "read_at": old_ts, "from": "a", "to": "pure", "body": "1", "status": "read"},
+                {"id": "old-read-ts", "ts": old_ts, "from": "a", "to": "pure", "body": "2", "status": "read"},
+                {"id": "recent-read", "ts": old_ts, "read_at": recent_ts, "from": "a", "to": "pure", "body": "3", "status": "read"},
+                {"id": "old-unread", "ts": old_ts, "from": "a", "to": "pure", "body": "4", "status": "unread"},
+            ],
+        )
+        p_other = base_p / "other"
+        p_other.mkdir(parents=True, mode=0o700)
+        p_other_inbox = p_other / "inbox.jsonl"
+        _atomic_write_jsonl(
+            p_other,
+            p_other_inbox,
+            [
+                {"id": "other-old-read", "ts": old_ts, "read_at": old_ts, "from": "a", "to": "other", "body": "5", "status": "read"},
+            ],
+        )
+        before_pure_raw = p_pure_inbox.read_text(encoding="utf-8")
+        r_dry = run_cli(base_p, "prune", "--days", "14", "--dry-run", "--json")
+        check("prune_dry_rc", r_dry.returncode == 0, r_dry.stderr)
+        dry_obj = json.loads(r_dry.stdout)
+        check("prune_dry_counts", dry_obj["dry_run"] is True and dry_obj["total_pruned"] == 3 and dry_obj["total_kept"] == 2, repr(dry_obj))
+        check("prune_dry_no_mutation", p_pure_inbox.read_text(encoding="utf-8") == before_pure_raw)
+
+        # Scoped --project prune leaves 'other' untouched
+        r_scoped = run_cli(base_p, "prune", "--days", "14", "--project", "pure", "--json")
+        check("prune_scoped_rc", r_scoped.returncode == 0, r_scoped.stderr)
+        scoped_obj = json.loads(r_scoped.stdout)
+        check("prune_scoped_counts", scoped_obj["total_pruned"] == 2 and scoped_obj["total_kept"] == 2, repr(scoped_obj))
+        kept_ids = [r["id"] for r in read_messages(p_pure_inbox)]
+        check("prune_kept_exact", kept_ids == ["recent-read", "old-unread"], repr(kept_ids))
+        check("prune_perm_0600", stat.S_IMODE(p_pure_inbox.stat().st_mode) == 0o600, oct(stat.S_IMODE(p_pure_inbox.stat().st_mode)))
+        check("prune_other_untouched", len(read_messages(p_other_inbox)) == 1)
+
+        # Full prune removes remaining old read in 'other', idempotent afterwards
+        r_full = run_cli(base_p, "prune", "--days", "14", "--json")
+        check("prune_full_rc", r_full.returncode == 0, r_full.stderr)
+        check("prune_full_counts", json.loads(r_full.stdout)["total_pruned"] == 1, r_full.stdout)
+        check("prune_other_empty", read_messages(p_other_inbox) == [])
+        r_again = run_cli(base_p, "prune", "--days", "14", "--json")
+        check("prune_idempotent", json.loads(r_again.stdout)["total_pruned"] == 0, r_again.stdout)
+
+        # Negative prune args
+        check("reject_prune_neg_days", run_cli(base_p, "prune", "--days", "-1").returncode != 0)
+        check("reject_prune_bad_proj", run_cli(base_p, "prune", "--project", "../evil").returncode != 0)
+
     if failed:
         print(f"SELFTEST_FAIL passed={passed} failed={failed}", file=sys.stderr)
         return 1
@@ -507,13 +887,25 @@ def build_parser() -> argparse.ArgumentParser:
     p_send = sub.add_parser("send", help="Send a message to a project mailbox.")
     p_send.add_argument("to", help="Recipient project slug ([A-Za-z0-9._-]+).")
     p_send.add_argument("body", nargs="?", help="Message body (omit when using --stdin).")
-    p_send.add_argument("--from", dest="sender", default=DEFAULT_SENDER, help="Sender project slug.")
+    p_send.add_argument(
+        "--from",
+        dest="sender",
+        default=None,
+        help="Sender project slug (default: git repo root or cwd basename).",
+    )
+    p_send.add_argument("--reply-to", dest="reply_to", default=None, help="Parent message ID to reply to.")
     p_send.add_argument("--stdin", action="store_true", help="Read message body from stdin.")
+    p_send.add_argument("--json", action="store_true", help="Emit created message JSON.")
 
     p_inbox = sub.add_parser("inbox", help="Show messages in a project mailbox.")
     p_inbox.add_argument("project", help="Project slug.")
     p_inbox.add_argument("--all", action="store_true", help="Include already acked messages.")
     p_inbox.add_argument("--json", action="store_true", help="Emit JSON array.")
+
+    p_thread = sub.add_parser("thread", help="Show all messages in a thread ordered by timestamp.")
+    p_thread.add_argument("project", help="Project slug.")
+    p_thread.add_argument("thread_id", help="Thread ID.")
+    p_thread.add_argument("--json", action="store_true", help="Emit JSON array.")
 
     p_ack = sub.add_parser("ack", help="Mark a message as read.")
     p_ack.add_argument("project", help="Project slug.")
@@ -521,6 +913,12 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_list = sub.add_parser("list", help="List projects with unread/total counts.")
     p_list.add_argument("--json", action="store_true", help="Emit JSON array.")
+
+    p_prune = sub.add_parser("prune", help="Remove old acked messages.")
+    p_prune.add_argument("--days", type=int, default=14, help="Age threshold in days (default: 14).")
+    p_prune.add_argument("--project", default=None, help="Restrict pruning to one project slug.")
+    p_prune.add_argument("--dry-run", action="store_true", help="Report what would be pruned without writing.")
+    p_prune.add_argument("--json", action="store_true", help="Emit JSON summary.")
 
     return parser
 
@@ -547,12 +945,34 @@ def main(argv: list[str] | None = None) -> int:
                 if args.body is None:
                     raise MailError("message body required (pass positional arg or --stdin)")
                 body = args.body
-            rec = cmd_send(base_dir, args.to, body, sender=args.sender)
-            print(f"sent {rec['id']} to={rec['to']} from={rec['from']}")
+            rec = cmd_send(
+                base_dir,
+                args.to,
+                body,
+                sender=args.sender,
+                reply_to=args.reply_to,
+            )
+            if args.json:
+                print(json.dumps(rec, ensure_ascii=False, indent=2))
+            else:
+                suffix = f" reply_to={rec['reply_to']}" if rec.get("reply_to") else ""
+                print(
+                    f"sent {rec['id']} to={rec['to']} from={rec['from']}"
+                    f" thread={rec['thread_id']}{suffix}"
+                )
             return 0
 
         if args.command == "inbox":
             records = cmd_inbox(base_dir, args.project, show_all=args.all)
+            if args.json:
+                print(json.dumps(records, ensure_ascii=False, indent=2))
+            else:
+                for rec in records:
+                    print(_format_message(rec))
+            return 0
+
+        if args.command == "thread":
+            records = cmd_thread(base_dir, args.project, args.thread_id)
             if args.json:
                 print(json.dumps(records, ensure_ascii=False, indent=2))
             else:
@@ -573,6 +993,25 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 for row in rows:
                     print(f"{row['project']}\tunread={row['unread']}\ttotal={row['total']}")
+            return 0
+
+        if args.command == "prune":
+            res = cmd_prune(
+                base_dir,
+                days=args.days,
+                project=args.project,
+                dry_run=args.dry_run,
+            )
+            if args.json:
+                print(json.dumps(res, ensure_ascii=False, indent=2))
+            else:
+                prefix = "[dry-run] " if res["dry_run"] else ""
+                for row in res["projects"]:
+                    print(f"{prefix}{row['project']}\tpruned={row['pruned']}\tkept={row['kept']}")
+                print(
+                    f"{prefix}total\tpruned={res['total_pruned']}"
+                    f"\tkept={res['total_kept']}\tdays={res['days']}"
+                )
             return 0
 
         raise MailError(f"unknown command: {args.command}")

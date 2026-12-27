@@ -39,6 +39,8 @@ DISCORD_INBOX_CURSOR = os.path.join(DISCORD_SHARE_DIR, "inbox.cursor")
 DISCORD_HISTORY_LOG = os.path.join(DISCORD_SHARE_DIR, "history.jsonl")
 CHIEF_EVENTS_LOG = os.path.join(LOG_DIR, "chief-events.jsonl")
 CHIEF_EVENTS_CURSOR = os.path.join(LOG_DIR, "chief-events.cursor")
+PROJECT_MAIL_DIR = os.path.join(os.path.expanduser("~"), ".local", "share", "chief", "mail")
+PROJECT_MAIL_CURSOR = os.path.join(LOG_DIR, "project-mail.cursor")
 PATROL_STATE_FILE = os.path.join(LOG_DIR, "patrol-state.json")
 PROACTIVE_STATE_FILE = os.path.join(LOG_DIR, "proactive-state.json")
 TAIPEI_TZ = timezone(timedelta(hours=8))
@@ -3927,8 +3929,114 @@ def cmd_proactive_pulse(args):
     }, ensure_ascii=False))
 
 
+def _stat_project_mail(mail_dir):
+    """Cheap stat-only signature across <mail_dir>/*/inbox.jsonl without opening files."""
+    if not mail_dir or os.path.islink(mail_dir) or not os.path.isdir(mail_dir):
+        return None
+    sig_parts = []
+    try:
+        entries = sorted(os.scandir(mail_dir), key=lambda e: e.name)
+    except OSError:
+        return None
+    for entry in entries:
+        name = entry.name
+        if name.startswith(".") or name in (".", ".."):
+            continue
+        try:
+            if entry.is_symlink() or not entry.is_dir(follow_symlinks=False):
+                continue
+        except OSError:
+            continue
+        inbox_path = os.path.join(entry.path, "inbox.jsonl")
+        try:
+            st = os.stat(inbox_path, follow_symlinks=False)
+        except OSError:
+            continue
+        if os.path.islink(inbox_path):
+            continue
+        sig_parts.append((name, st.st_ino, st.st_mtime_ns, st.st_size))
+    return tuple(sig_parts)
+
+
+def _scan_project_mail_unread(mail_dir):
+    """Lightweight read-only scan of PROJECT_MAIL_DIR for unread messages.
+
+    Never crashes on missing/unreadable dirs, never follows symlinks, never writes.
+    Returns (projects_list, total_unread, unread_ids_frozenset).
+    """
+    if not mail_dir or os.path.islink(mail_dir) or not os.path.isdir(mail_dir):
+        return [], 0, frozenset()
+    projects = []
+    unread_ids = set()
+    total_unread = 0
+    try:
+        entries = sorted(os.scandir(mail_dir), key=lambda e: e.name)
+    except OSError:
+        return [], 0, frozenset()
+    for entry in entries:
+        name = entry.name
+        if name.startswith(".") or name in (".", ".."):
+            continue
+        try:
+            if entry.is_symlink() or not entry.is_dir(follow_symlinks=False):
+                continue
+        except OSError:
+            continue
+        inbox_path = os.path.join(entry.path, "inbox.jsonl")
+        if os.path.islink(inbox_path):
+            continue
+        count = 0
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            fd = os.open(inbox_path, flags)
+            try:
+                with os.fdopen(fd, "r", encoding="utf-8", closefd=False) as fh:
+                    for raw in fh:
+                        line = raw.strip()
+                        if not line:
+                            continue
+                        try:
+                            rec = json.loads(line)
+                        except ValueError:
+                            continue
+                        if isinstance(rec, dict) and rec.get("status") == "unread":
+                            msg_id = rec.get("id")
+                            if isinstance(msg_id, str) and msg_id:
+                                count += 1
+                                unread_ids.add(f"{name}:{msg_id}")
+            finally:
+                os.close(fd)
+        except OSError:
+            continue
+        if count > 0:
+            projects.append({"project": name, "unread": count})
+            total_unread += count
+    return projects, total_unread, frozenset(unread_ids)
+
+
+def _load_mail_seen_ids(cursor_path):
+    if not cursor_path or not os.path.isfile(cursor_path):
+        return set()
+    try:
+        obj = json.loads(open(cursor_path, "r", encoding="utf-8").read())
+        if isinstance(obj, dict) and isinstance(obj.get("seen_ids"), list):
+            return {x for x in obj["seen_ids"] if isinstance(x, str)}
+    except Exception:
+        pass
+    return set()
+
+
+def _save_mail_seen_ids(cursor_path, ids):
+    if not cursor_path:
+        return
+    try:
+        _atomic_write_json_private(cursor_path, {"seen_ids": sorted(ids)}, mode=0o600)
+    except OSError:
+        pass
+
+
 def cmd_wait_event(args):
-    """Multi-track local supervisor: Discord inbox + persistent worker REPORT + deduped chief-events + screen DONE/WAITING/ERROR/STALLED/PROGRESS (rc=124 on timeout)."""
+    """Multi-track local supervisor: Discord inbox + persistent worker REPORT + deduped chief-events + project-mail + screen DONE/WAITING/ERROR/STALLED/PROGRESS (rc=124 on timeout)."""
     timeout_s = 3600.0
     interval_s = 0.2
     progress_interval_s = 180.0
@@ -3938,6 +4046,10 @@ def cmd_wait_event(args):
     discord_cursor_path = os.environ.get("CHIEF_DISCORD_INBOX_CURSOR", DISCORD_INBOX_CURSOR)
     events_path = os.environ.get("CHIEF_EVENTS_FILE", CHIEF_EVENTS_LOG)
     events_cursor_path = os.environ.get("CHIEF_EVENTS_CURSOR", CHIEF_EVENTS_CURSOR)
+    mail_dir = os.environ.get("PROJECT_MAIL_DIR", PROJECT_MAIL_DIR)
+    mail_cursor_path = os.environ.get("CHIEF_MAIL_CURSOR", "")
+    custom_mail = "PROJECT_MAIL_DIR" in os.environ
+    no_mail = False
     custom_inbox = False
     custom_inbox_cursor = False
     custom_discord = False
@@ -4005,6 +4117,17 @@ def cmd_wait_event(args):
             events_cursor_path = tok.split("=", 1)[1]
             custom_events_cursor = True
             i += 1
+        elif tok == "--no-mail":
+            no_mail = True
+            i += 1
+        elif tok == "--mail-dir" and i + 1 < len(args):
+            mail_dir = args[i + 1]
+            custom_mail = True
+            i += 2
+        elif tok.startswith("--mail-dir="):
+            mail_dir = tok.split("=", 1)[1]
+            custom_mail = True
+            i += 1
         else:
             i += 1
 
@@ -4014,6 +4137,9 @@ def cmd_wait_event(args):
         discord_cursor_path = discord_inbox_path + ".cursor"
     if custom_events and not custom_events_cursor and "CHIEF_EVENTS_CURSOR" not in os.environ:
         events_cursor_path = events_path + ".cursor"
+    if not custom_mail and not mail_cursor_path:
+        mail_cursor_path = PROJECT_MAIL_CURSOR
+    seen_mail_ids = _load_mail_seen_ids(mail_cursor_path) if (not no_mail and mail_cursor_path) else set()
 
     stat_cache = {}
 
@@ -4090,6 +4216,27 @@ def cmd_wait_event(args):
                         _set_cursor_meta(events_cursor_path, "last_patrol_fp", fp)
                 print(json.dumps(ev, ensure_ascii=False))
                 sys.exit(0)
+        # Priority 0d: read-only cross-project mailbox check (stat-gated, no crash if missing, dedups unchanged unread IDs)
+        if not no_mail:
+            m_sig = _stat_project_mail(mail_dir)
+            if force or m_sig != stat_cache.get("project_mail"):
+                stat_cache["project_mail"] = m_sig
+                m_projects, m_total, m_ids = _scan_project_mail_unread(mail_dir)
+                nonlocal seen_mail_ids
+                new_ids = m_ids - seen_mail_ids
+                if new_ids:
+                    seen_mail_ids = set(m_ids)
+                    _save_mail_seen_ids(mail_cursor_path, seen_mail_ids)
+                    print(json.dumps({
+                        "event": "PROJECT_MAIL",
+                        "projects": m_projects,
+                        "total_unread": m_total,
+                    }, ensure_ascii=False))
+                    sys.exit(0)
+                if m_ids != seen_mail_ids:
+                    # Messages were acked/pruned; shrink seen set without emitting empty wakeup
+                    seen_mail_ids = set(m_ids)
+                    _save_mail_seen_ids(mail_cursor_path, seen_mail_ids)
 
     # Check immediately before building tmux baseline / sleeping so zero messages or gap reports are delayed or lost
     check_fast_mailboxes(force=True)
@@ -4301,7 +4448,7 @@ def main():
             "report <done|blocked|need_input|progress> [--target T] [--stdin|<summary>]|"
             "verify <target> [--json]|patrol-check [--no-write] [--cooldown N]|"
             "proactive-pulse [--force] [--min-idle-min N] [--min-gap-min N] [--no-write]|"
-            "wait-event [--timeout N] [--interval N] [--progress-interval N]|"
+            "wait-event [--timeout N] [--interval N] [--progress-interval N] [--no-mail]|"
             "mark-read|send|approve|cancel|dispatch <session> <window> <dir> <cli> [prompt]|"
             "capture <target> [lines]|dismiss <target>|log|errors|errors-rotate [--max-bytes N] [--force] [--path PATH]|errors-clear|clear-errors]",
             file=sys.stderr,
