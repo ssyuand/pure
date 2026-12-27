@@ -1372,6 +1372,33 @@ impl ReactResult {
     }
 }
 
+const REACTION_MAX_429_RETRIES: usize = 2;
+const REACTION_MAX_RETRY_AFTER_S: f64 = 3.0;
+
+fn run_reaction_with_429_retry<F>(mut op: F) -> Result<(), DiscordError>
+where
+    F: FnMut() -> Result<(), DiscordError>,
+{
+    let mut attempt = 0usize;
+    loop {
+        match op() {
+            Ok(()) => return Ok(()),
+            Err(DiscordError::Http {
+                status: 429,
+                retry_after,
+                ..
+            }) if attempt < REACTION_MAX_429_RETRIES => {
+                let wait_s = retry_after
+                    .unwrap_or(0.5)
+                    .clamp(0.05, REACTION_MAX_RETRY_AFTER_S);
+                std::thread::sleep(std::time::Duration::from_secs_f64(wait_s));
+                attempt += 1;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 /// Resolves and sends one or more reactions (`PUT .../reactions/{emoji}/@me`) to a message.
 pub fn send_reactions<T: HttpTransport>(
     cfg: &Config,
@@ -1405,7 +1432,7 @@ pub fn send_reactions<T: HttpTransport>(
         let url = format!(
             "{DISCORD_API_BASE}/channels/{channel_id}/messages/{message_id}/reactions/{encoded}/@me"
         );
-        discord_put(transport, &url, token, None)?;
+        run_reaction_with_429_retry(|| discord_put(transport, &url, token, None).map(|_| ()))?;
     }
 
     Ok(ReactResult {
@@ -1431,11 +1458,11 @@ pub fn delete_reaction<T: HttpTransport>(
     let url = format!(
         "{DISCORD_API_BASE}/channels/{channel_id}/messages/{message_id}/reactions/{encoded}/@me"
     );
-    match discord_delete(transport, &url, token) {
+    run_reaction_with_429_retry(|| match discord_delete(transport, &url, token) {
         Ok(_) => Ok(()),
         Err(DiscordError::Http { status: 404, .. }) => Ok(()),
         Err(e) => Err(e),
-    }
+    })
 }
 
 /// Fires one Discord Typing Indicator (`POST /channels/{channel_id}/typing`).
@@ -2062,5 +2089,36 @@ mod tests {
             }),
         };
         assert!(fetch_gateway_url(&missing_url, &tok).is_err());
+    }
+
+    #[test]
+    fn reaction_429_retry_retries_bounded_and_fails_on_non_429() {
+        let mut attempts = 0usize;
+        let ok = run_reaction_with_429_retry(|| {
+            attempts += 1;
+            if attempts == 1 {
+                Err(DiscordError::Http {
+                    status: 429,
+                    message: "rate limited".into(),
+                    retry_after: Some(0.05),
+                })
+            } else {
+                Ok(())
+            }
+        });
+        assert!(ok.is_ok());
+        assert_eq!(attempts, 2);
+
+        let mut fail_attempts = 0usize;
+        let err = run_reaction_with_429_retry(|| {
+            fail_attempts += 1;
+            Err(DiscordError::Http {
+                status: 403,
+                message: "forbidden".into(),
+                retry_after: None,
+            })
+        });
+        assert!(matches!(err, Err(DiscordError::Http { status: 403, .. })));
+        assert_eq!(fail_attempts, 1);
     }
 }

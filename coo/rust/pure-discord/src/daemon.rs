@@ -172,6 +172,7 @@ pub enum InteractionAction {
 ///    callback endpoint so Discord does not time out.
 /// 3. Appends `[Button: <custom_id>]` or `[Select: <custom_id>] <values>` to
 ///    `cfg.inbox_file` (`0600` + `FileLock`).
+///
 /// Never logs or includes the interaction `token` in errors or inbox records.
 pub fn process_interaction_create<T: HttpTransport>(
     cfg: &Config,
@@ -1375,9 +1376,50 @@ pub fn write_health_telemetry(path: &Path, telemetry: &HealthTelemetry) -> Resul
         .map_err(|e| DaemonError::Storage(format!("write health.json failed: {e}")))
 }
 
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub const DEFAULT_MEDIA_MAX_AGE_S: f64 = 30.0 * 86_400.0;
+const MEDIA_PRUNE_INTERVAL_S: f64 = 3600.0;
+
+/// Removes regular non-hidden files older than `max_age_s` from `<data_dir>/media/`
+/// so downloaded Discord attachments never grow unbounded.
+pub fn prune_stale_media_files(media_dir: &Path, now_ts: f64, max_age_s: f64) -> usize {
+    if max_age_s <= 0.0 {
+        return 0;
+    }
+    let Ok(entries) = fs::read_dir(media_dir) else {
+        return 0;
+    };
+    let mut removed = 0usize;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name_s = name.to_string_lossy();
+        if name_s.starts_with('.') {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.file_type().is_file() {
+            continue;
+        }
+        let Ok(modified) = meta.modified() else {
+            continue;
+        };
+        let Ok(dur) = modified.duration_since(std::time::UNIX_EPOCH) else {
+            continue;
+        };
+        let age = now_ts - dur.as_secs_f64();
+        if age > max_age_s && fs::remove_file(&path).is_ok() {
+            removed = removed.saturating_add(1);
+        }
+    }
+    removed
+}
+
+#[derive(Debug, Default, Clone, PartialEq)]
 pub struct PeriodicTickState {
     pub last_presence_sig: Option<(String, String)>,
+    pub last_media_prune_ts: f64,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -1385,6 +1427,7 @@ pub struct PeriodicTickReport {
     pub watchdog_fired: bool,
     pub presence_healed: bool,
     pub thinking_reconciled: bool,
+    pub media_pruned: usize,
     pub topic_synced: bool,
     pub presence_op3_sent: bool,
     pub health_written: bool,
@@ -1431,6 +1474,18 @@ where
         now_ts,
         STALE_THINKING_REACTION_TIMEOUT_S,
     );
+
+    // 2c. Hourly retention pruning of downloaded media older than 30 days.
+    if tick_state.last_media_prune_ts == 0.0
+        || (now_ts - tick_state.last_media_prune_ts) >= MEDIA_PRUNE_INTERVAL_S
+    {
+        tick_state.last_media_prune_ts = now_ts;
+        report.media_pruned = prune_stale_media_files(
+            &cfg.data_dir.join("media"),
+            now_ts,
+            DEFAULT_MEDIA_MAX_AGE_S,
+        );
+    }
 
     // 3. Channel topic sync if due (best-effort on HTTP error so gateway stays alive).
     let topic_out = sync_channel_topic_if_due(
@@ -2892,6 +2947,20 @@ mod tests {
         write_typing_stop_signal(&cfg.data_dir, 4242.5);
         assert_mode_0600(&cfg.data_dir.join("typing-stop.ts"));
         assert!((read_typing_stop_signal(&cfg.data_dir) - 4242.5).abs() < 0.001);
+
+        // 6. Media retention pruning removes only stale non-hidden regular files.
+        let mdir = cfg.data_dir.join("media");
+        fs::create_dir_all(&mdir).unwrap();
+        let fresh = mdir.join("fresh.png");
+        let hidden = mdir.join(".keep.part");
+        fs::write(&fresh, b"fresh").unwrap();
+        fs::write(&hidden, b"hidden").unwrap();
+        let now_s = now_unix_secs();
+        assert_eq!(prune_stale_media_files(&mdir, now_s, DEFAULT_MEDIA_MAX_AGE_S), 0);
+        // Simulate 31-day-old file by advancing now_ts past max_age_s.
+        assert_eq!(prune_stale_media_files(&mdir, now_s + DEFAULT_MEDIA_MAX_AGE_S + 10.0, DEFAULT_MEDIA_MAX_AGE_S), 1);
+        assert!(!fresh.exists());
+        assert!(hidden.exists());
 
         let _ = fs::remove_dir_all(&cfg.data_dir);
     }
