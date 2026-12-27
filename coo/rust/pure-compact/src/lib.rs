@@ -205,15 +205,62 @@ pub fn run_cmd_timeout(program: &str, args: &[&str], timeout_s: f64) -> (i32, St
     (status.and_then(|s| s.code()).unwrap_or(-1), out_s, err_s)
 }
 
-fn find_in_path(name: &str) -> Option<String> {
-    let path_var = env::var("PATH").ok()?;
-    for dir in path_var.split(':') {
+fn find_in_path_var(name: &str, path_var: Option<&str>) -> Option<PathBuf> {
+    let raw = path_var?;
+    for dir in raw.split(':') {
+        if dir.is_empty() {
+            continue;
+        }
         let cand = Path::new(dir).join(name);
         if is_executable(&cand) {
-            return Some(cand.to_string_lossy().into_owned());
+            return Some(cand);
         }
     }
     None
+}
+
+fn find_in_path(name: &str) -> Option<String> {
+    let path_var = env::var("PATH").ok();
+    find_in_path_var(name, path_var.as_deref()).map(|p| p.to_string_lossy().into_owned())
+}
+
+fn resolve_agy_bin_in(
+    home: &Path,
+    env_agy_bin: Option<&str>,
+    system_agy: &Path,
+    path_var: Option<&str>,
+) -> Option<PathBuf> {
+    if let Some(raw) = env_agy_bin {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return Some(expand_tilde(trimmed));
+        }
+    }
+    let local_agy = home.join(".local/bin/agy");
+    if is_executable(&local_agy) {
+        return Some(local_agy);
+    }
+    if is_executable(system_agy) {
+        return Some(system_agy.to_path_buf());
+    }
+    find_in_path_var("agy", path_var)
+}
+
+pub fn resolve_agy_bin_with(
+    home: &Path,
+    env_agy_bin: Option<&str>,
+    path_var: Option<&str>,
+) -> Option<PathBuf> {
+    resolve_agy_bin_in(home, env_agy_bin, Path::new("/usr/local/bin/agy"), path_var)
+}
+
+pub fn resolve_agy_bin() -> Option<PathBuf> {
+    let env_agy = env::var("CHIEF_AUTO_COMPACT_AGY_BIN")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| env::var("AGY_BIN").ok().filter(|s| !s.trim().is_empty()));
+    let path_var = env::var("PATH").ok();
+    resolve_agy_bin_with(&home_dir(), env_agy.as_deref(), path_var.as_deref())
 }
 
 fn is_executable(path: &Path) -> bool {
@@ -518,7 +565,7 @@ pub struct CompactOptions {
     pub inbox_path: PathBuf,
     pub status_path: PathBuf,
     pub backup_bin: String,
-    pub agy_bin: String,
+    pub agy_bin: Option<String>,
     pub tmux_bin: String,
     pub ready_pattern: String,
     pub skip_systemd_check: bool,
@@ -537,13 +584,7 @@ impl CompactOptions {
             .unwrap_or_else(|_| home.join(".local/state/pure/auto-compact-status.json"));
         let backup_bin = env::var("CHIEF_AUTO_COMPACT_BACKUP_BIN")
             .unwrap_or_else(|_| home.join(".local/bin/chief-context-backup").to_string_lossy().into_owned());
-        let local_agy = home.join(".local/bin/agy");
-        let agy_bin = env::var("CHIEF_AUTO_COMPACT_AGY_BIN")
-            .ok()
-            .filter(|s| !s.is_empty())
-            .or_else(|| find_in_path("agy"))
-            .or_else(|| is_executable(&local_agy).then(|| local_agy.to_string_lossy().into_owned()))
-            .unwrap_or_else(|| "agy".to_string());
+        let agy_bin = resolve_agy_bin().map(|p| p.to_string_lossy().into_owned());
         let tmux_bin = env::var("CHIEF_AUTO_COMPACT_TMUX_BIN")
             .ok()
             .filter(|s| !s.is_empty())
@@ -692,11 +733,21 @@ pub fn execute_auto_compact(opts: &CompactOptions) -> (i32, CompactStatus) {
     }
 
     // Action 2: best-effort disk shrinking of idle historical conversations
-    let (rc_disk, _, err_disk) = run_cmd_timeout(&opts.agy_bin, &["conversations", "compact", "--yes"], 120.0);
-    status.disk_compact_rc = Some(rc_disk);
-    status.disk_compact_ok = Some(rc_disk == 0);
-    if rc_disk != 0 && !err_disk.trim().is_empty() {
-        status.disk_compact_note = Some(err_disk.trim().chars().take(240).collect());
+    if let Some(agy_bin) = &opts.agy_bin {
+        let (rc_disk, _, err_disk) =
+            run_cmd_timeout(agy_bin, &["conversations", "compact", "--yes"], 120.0);
+        status.disk_compact_rc = Some(rc_disk);
+        status.disk_compact_ok = Some(rc_disk == 0);
+        if rc_disk != 0 && !err_disk.trim().is_empty() {
+            status.disk_compact_note = Some(err_disk.trim().chars().take(240).collect());
+        }
+    } else {
+        status.disk_compact_rc = Some(127);
+        status.disk_compact_ok = Some(false);
+        status.disk_compact_note = Some(
+            "agy binary not found (checked AGY_BIN, ~/.local/bin/agy, /usr/local/bin/agy, PATH)"
+                .to_string(),
+        );
     }
 
     // Action 3: send /compact + Enter
@@ -735,10 +786,15 @@ pub fn execute_auto_compact(opts: &CompactOptions) -> (i32, CompactStatus) {
     }
 
     status.compact_sent = true;
-    status.ok = true;
-    status.reason = "compacted".to_string();
+    let disk_ok = status.disk_compact_ok.unwrap_or(true);
+    status.ok = disk_ok;
+    status.reason = if disk_ok {
+        "compacted".to_string()
+    } else {
+        "compacted_disk_failed".to_string()
+    };
     save_status(&opts.status_path, &status);
-    (0, status)
+    (if disk_ok { 0 } else { 1 }, status)
 }
 
 fn write_exec_script(path: &Path, body: &str) {
@@ -792,7 +848,7 @@ pub fn run_selftest() -> i32 {
     let old_ts = format_utc_iso(now_s - 1800.0);
     let recent_ts = format_utc_iso(now_s - 300.0);
 
-    let make_opts = |proc_root: PathBuf| CompactOptions {
+    let make_opts_with_agy = |proc_root: PathBuf, agy_bin: Option<String>| CompactOptions {
         socket: "test-sock".to_string(),
         session: "test-sess".to_string(),
         idle_mins: 15.0,
@@ -800,12 +856,15 @@ pub fn run_selftest() -> i32 {
         inbox_path: inbox.clone(),
         status_path: status_path.clone(),
         backup_bin: fake_backup.to_string_lossy().into_owned(),
-        agy_bin: fake_agy.to_string_lossy().into_owned(),
+        agy_bin,
         tmux_bin: fake_tmux.to_string_lossy().into_owned(),
         ready_pattern: DEFAULT_READY_REGEX.to_string(),
         skip_systemd_check: true,
         proc_root,
         now_s,
+    };
+    let make_opts = |proc_root: PathBuf| {
+        make_opts_with_agy(proc_root, Some(fake_agy.to_string_lossy().into_owned()))
     };
 
     let fail = |msg: &str| -> i32 {
@@ -889,8 +948,41 @@ pub fn run_selftest() -> i32 {
         return fail("busy child not detected");
     }
 
+    // Negative 5: missing agy binary surfaces ok=false, rc=1, disk_compact_rc=127
+    let _ = fs::remove_file(&log_file);
+    fs::write(&pane_text, "Ready\n? for shortcuts\n").unwrap();
+    fs::write(&backup_rc, "0\n").unwrap();
+    fs::write(&inbox, format!("{{\"id\":\"4\",\"ts\":\"{old_ts}\"}}\n")).unwrap();
+    let (rc, st) = execute_auto_compact(&make_opts_with_agy(root.join("no-proc"), None));
+    if rc == 0
+        || st.ok
+        || st.reason != "compacted_disk_failed"
+        || st.disk_compact_ok != Some(false)
+        || st.disk_compact_rc != Some(127)
+        || !st.compact_sent
+    {
+        return fail(&format!("missing agy gate failed: rc={rc} st={}", st.to_json()));
+    }
+
+    // Negative 6: failing agy binary surfaces ok=false, rc=1, disk_compact_rc=2
+    let fake_agy_fail = root.join("fake-agy-fail");
+    write_exec_script(&fake_agy_fail, "#!/bin/sh\necho 'boom' >&2\nexit 2\n");
+    let (rc, st) = execute_auto_compact(&make_opts_with_agy(
+        root.join("no-proc"),
+        Some(fake_agy_fail.to_string_lossy().into_owned()),
+    ));
+    if rc == 0
+        || st.ok
+        || st.reason != "compacted_disk_failed"
+        || st.disk_compact_ok != Some(false)
+        || st.disk_compact_rc != Some(2)
+        || !st.compact_sent
+    {
+        return fail(&format!("failing agy gate failed: rc={rc} st={}", st.to_json()));
+    }
+
     let _ = fs::remove_dir_all(&root);
-    println!("SELFTEST PASS: positive (compact+backup+0600) + negative (recent_activity, backup_failed, pane_busy, child_busy)");
+    println!("SELFTEST PASS: positive (compact+backup+0600) + negative (recent_activity, backup_failed, pane_busy, child_busy, disk_compact_missing, disk_compact_failed)");
     0
 }
 
@@ -901,5 +993,82 @@ mod tests {
     #[test]
     fn selftest_passes_all_gates() {
         assert_eq!(run_selftest(), 0);
+    }
+
+    #[test]
+    fn resolve_agy_bin_finds_local_bin_with_minimal_path() {
+        let root = env::temp_dir().join(format!("pure-compact-res-local-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let local_bin = root.join(".local/bin");
+        fs::create_dir_all(&local_bin).unwrap();
+        let agy_path = local_bin.join("agy");
+        write_exec_script(&agy_path, "#!/bin/sh\nexit 0\n");
+
+        let resolved = resolve_agy_bin_in(
+            &root,
+            None,
+            &root.join("no-system-agy"),
+            Some("/usr/bin:/bin"),
+        );
+        assert_eq!(resolved, Some(agy_path));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn resolve_agy_bin_respects_env_and_fallback_order() {
+        let root = env::temp_dir().join(format!("pure-compact-res-env-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join(".local/bin")).unwrap();
+        let local_agy = root.join(".local/bin/agy");
+        let sys_agy = root.join("usr-local-bin/agy");
+        let path_dir = root.join("path-bin");
+        let path_agy = path_dir.join("agy");
+        fs::create_dir_all(sys_agy.parent().unwrap()).unwrap();
+        fs::create_dir_all(&path_dir).unwrap();
+        write_exec_script(&local_agy, "#!/bin/sh\nexit 0\n");
+        write_exec_script(&sys_agy, "#!/bin/sh\nexit 0\n");
+        write_exec_script(&path_agy, "#!/bin/sh\nexit 0\n");
+
+        // 1. Explicit env override wins
+        let custom = "/custom/path/to/agy";
+        assert_eq!(
+            resolve_agy_bin_in(&root, Some(custom), &sys_agy, Some(path_dir.to_str().unwrap())),
+            Some(PathBuf::from(custom))
+        );
+        // 2. ~/.local/bin/agy beats system and PATH
+        assert_eq!(
+            resolve_agy_bin_in(&root, None, &sys_agy, Some(path_dir.to_str().unwrap())),
+            Some(local_agy.clone())
+        );
+        // 3. system /usr/local/bin/agy beats PATH
+        fs::remove_file(&local_agy).unwrap();
+        assert_eq!(
+            resolve_agy_bin_in(&root, None, &sys_agy, Some(path_dir.to_str().unwrap())),
+            Some(sys_agy.clone())
+        );
+        // 4. PATH is used last
+        fs::remove_file(&sys_agy).unwrap();
+        assert_eq!(
+            resolve_agy_bin_in(&root, None, &sys_agy, Some(path_dir.to_str().unwrap())),
+            Some(path_agy)
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn resolve_agy_bin_returns_none_when_absent() {
+        let root = env::temp_dir().join(format!("pure-compact-res-none-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let empty_dir = root.join("empty");
+        fs::create_dir_all(&empty_dir).unwrap();
+
+        let resolved = resolve_agy_bin_in(
+            &root,
+            None,
+            &root.join("no-system-agy"),
+            Some(empty_dir.to_str().unwrap()),
+        );
+        assert_eq!(resolved, None);
+        let _ = fs::remove_dir_all(&root);
     }
 }

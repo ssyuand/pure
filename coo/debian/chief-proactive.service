@@ -3,6 +3,7 @@ Description=Chief Autonomous Proactive Pulse (Dot-style #chief check-in heartbea
 
 [Service]
 Type=oneshot
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
 ExecStart=%h/.local/bin/pure-patrol proactive-pulse
 Environment=PYTHONUNBUFFERED=1
 StandardOutput=journal
