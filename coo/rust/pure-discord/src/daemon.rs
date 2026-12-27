@@ -1193,8 +1193,8 @@ pub fn is_quiet_wrapup_message(text: &str) -> bool {
 const INTAKE_QUIET_POOL: &[&str] = &["👌", "🫡", "👍", "🤝", "✌️", "✅", "🙌"];
 const INTAKE_BUG_POOL: &[&str] = &["🔧", "🫣", "😅"];
 const INTAKE_ACTION_POOL: &[&str] = &["⚡", "🎯", "💪"];
-const INTAKE_PRAISE_POOL: &[&str] = &["✨", "🙌", "😎"];
-const INTAKE_CASUAL_POOL: &[&str] = &["👀", "👂", "😼", "🫡"];
+const INTAKE_PRAISE_POOL: &[&str] = &["✨", "🙌", "😎", "🥳", "🫶", "💯"];
+const INTAKE_CASUAL_POOL: &[&str] = &["👀", "🫡", "🤝", "✌️", "👍", "🙂", "😄", "💯"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IntakeKind {
@@ -1223,7 +1223,7 @@ pub fn classify_intake_kind(record: &InboxRecord) -> IntakeKind {
     let text = record.content.trim();
     let low = text.to_ascii_lowercase();
 
-    if ["棒", "讚", "厲害", "很好", "滿意", "對對對"]
+    if ["喜歡", "很棒", "棒", "讚", "厲害", "很好", "滿意", "對對對"]
         .iter()
         .any(|k| text.contains(k))
     {
@@ -3884,6 +3884,10 @@ mod tests {
         let b1 = pick_intake_emoji(&mk_txt("壞了"), &cfg.data_dir, 0);
         let b2 = pick_intake_emoji(&mk_txt("bug 卡住"), &cfg.data_dir, 0);
         assert_ne!(b1, b2);
+        assert!(!INTAKE_CASUAL_POOL.contains(&"👂"));
+        assert!(!INTAKE_CASUAL_POOL.contains(&"😼"));
+        assert_eq!(classify_intake_kind(&mk_txt("恩我喜歡")), IntakeKind::Praise);
+        assert!(INTAKE_PRAISE_POOL.contains(&pick_intake_emoji(&mk_txt("恩我喜歡"), &cfg.data_dir, 0)));
 
         // 3d. Self-healing 7s typing loop: fires immediately, refreshes every 7s, stops on signal or max cap.
         let mut fires_cap = 0usize;
