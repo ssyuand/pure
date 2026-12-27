@@ -810,6 +810,7 @@ pub enum HttpMethod {
     Post,
     Patch,
     Put,
+    Delete,
 }
 
 impl HttpMethod {
@@ -819,6 +820,7 @@ impl HttpMethod {
             HttpMethod::Post => "POST",
             HttpMethod::Patch => "PATCH",
             HttpMethod::Put => "PUT",
+            HttpMethod::Delete => "DELETE",
         }
     }
 }
@@ -968,7 +970,7 @@ impl CurlTransport {
         buf.extend_from_slice(b"\nExpect:\n");
         if has_body {
             buf.extend_from_slice(b"Content-Type: application/json\n");
-        } else if method != HttpMethod::Get {
+        } else if !matches!(method, HttpMethod::Get | HttpMethod::Delete) {
             buf.extend_from_slice(b"Content-Length: 0\n");
         }
         ZeroizingBytes(buf)
@@ -1239,6 +1241,21 @@ pub fn discord_put<T: HttpTransport>(
     check_http_success(resp, token)
 }
 
+pub fn discord_delete<T: HttpTransport>(
+    transport: &T,
+    url: &str,
+    token: &SecretToken,
+) -> Result<HttpResponse, DiscordError> {
+    let resp = transport.request(
+        HttpMethod::Delete,
+        url,
+        token,
+        None,
+        DEFAULT_HTTP_TIMEOUT_SECS,
+    )?;
+    check_http_success(resp, token)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SendResult {
     pub chunks: usize,
@@ -1395,6 +1412,43 @@ pub fn send_reactions<T: HttpTransport>(
         message_id,
         emojis: resolved,
     })
+}
+
+/// Deletes the bot's own reaction (`DELETE .../reactions/{emoji}/@me`), ignoring HTTP 404.
+pub fn delete_reaction<T: HttpTransport>(
+    cfg: &Config,
+    token: &SecretToken,
+    transport: &T,
+    raw_msg_id: &str,
+    emoji: &str,
+) -> Result<(), DiscordError> {
+    let channel_id = validate_snowflake_id(&cfg.channel_id)
+        .map_err(|_| DiscordError::InvalidChannelId(cfg.channel_id.clone()))?;
+    let message_id = validate_snowflake_id(raw_msg_id)
+        .map_err(|_| DiscordError::InvalidMessageId(raw_msg_id.to_string()))?;
+    let resolved = resolve_reaction_token(emoji, 0)?;
+    let encoded = encode_reaction_for_url(&resolved);
+    let url = format!(
+        "{DISCORD_API_BASE}/channels/{channel_id}/messages/{message_id}/reactions/{encoded}/@me"
+    );
+    match discord_delete(transport, &url, token) {
+        Ok(_) => Ok(()),
+        Err(DiscordError::Http { status: 404, .. }) => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+/// Fires one Discord Typing Indicator (`POST /channels/{channel_id}/typing`).
+pub fn trigger_typing_once<T: HttpTransport>(
+    cfg: &Config,
+    token: &SecretToken,
+    transport: &T,
+) -> Result<(), DiscordError> {
+    let channel_id = validate_snowflake_id(&cfg.channel_id)
+        .map_err(|_| DiscordError::InvalidChannelId(cfg.channel_id.clone()))?;
+    let url = format!("{DISCORD_API_BASE}/channels/{channel_id}/typing");
+    discord_post(transport, &url, token, "{}")?;
+    Ok(())
 }
 
 #[cfg(test)]

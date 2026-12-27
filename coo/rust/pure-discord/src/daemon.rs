@@ -6,8 +6,8 @@
 use crate::config::Config;
 use crate::discord::{
     CHANNEL_TOPIC_MIN_INTERVAL_S, CurlTransport, DISCORD_API_BASE, HttpTransport, SecretToken,
-    discord_post, fetch_gateway_url, load_bot_token, send_reactions, sync_channel_topic_if_due,
-    validate_snowflake_id,
+    delete_reaction, discord_post, fetch_gateway_url, load_bot_token, send_reactions,
+    sync_channel_topic_if_due, trigger_typing_once, validate_snowflake_id,
 };
 use crate::gateway::{
     AuthMode, DEFAULT_GATEWAY_BASE_URL, GatewayError, GatewayEvent, GatewaySession, GatewayUrl,
@@ -21,7 +21,7 @@ use crate::store::{
     read_snapshot_or_default, reconcile_presence,
 };
 use crate::ws::{build_heartbeat_payload, build_presence_payload};
-use pure_fsm::{ModelCheckReport, redact_secrets, verify_model, write_atomic_private};
+use pure_fsm::{ChatState, ModelCheckReport, redact_secrets, verify_model, write_atomic_private};
 use std::fmt;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -543,134 +543,484 @@ pub fn process_message_create(
     Ok(MessageAction::Enqueued(record))
 }
 
-fn contains_ascii_word(haystack_lower: &str, needle_lower: &str) -> bool {
-    let bytes = haystack_lower.as_bytes();
-    let n = needle_lower.as_bytes();
-    if n.is_empty() || n.len() > bytes.len() {
+const SEEN_EMOJI_TEXT: &str = "👌";
+const SEEN_EMOJI_THINKING: &str = "💭";
+const SEEN_EMOJI_WORKING: &str = "⚙️";
+const SEEN_EMOJI_WARN: &str = "⚠️";
+const SEEN_EMOJI_IMAGE: &str = "🖼️";
+const SEEN_EMOJI_AUDIO: &str = "🎧";
+const PENDING_SEEN_MAX_AGE_S: f64 = 3600.0;
+const PENDING_SEEN_MAX_ITEMS: usize = 12;
+pub const STALE_THINKING_REACTION_TIMEOUT_S: f64 = 90.0;
+const TYPING_FOLLOWUP_DELAY_SECS: u64 = 7;
+
+fn is_status_emoji(emoji: &str) -> bool {
+    matches!(
+        emoji,
+        SEEN_EMOJI_THINKING | SEEN_EMOJI_WORKING | SEEN_EMOJI_WARN
+    )
+}
+
+fn read_pending_seen_items(path: &Path, now_s: f64) -> Vec<(String, f64, String)> {
+    let mut items: Vec<(String, f64, String)> = Vec::new();
+    let Ok(raw) = fs::read_to_string(path) else {
+        return items;
+    };
+    let Ok(val) = crate::json::parse(&raw) else {
+        return items;
+    };
+    let Some(obj) = val.as_object() else {
+        return items;
+    };
+    let fallback_ts = obj
+        .get("ts")
+        .and_then(JsonValue::as_f64)
+        .unwrap_or(now_s);
+    let fallback_em = obj
+        .get("emoji")
+        .and_then(JsonValue::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(SEEN_EMOJI_TEXT);
+    if let Some(arr) = obj.get("items").and_then(JsonValue::as_array) {
+        for it in arr {
+            let Some(it_obj) = it.as_object() else {
+                continue;
+            };
+            let id = it_obj
+                .get("id")
+                .and_then(JsonValue::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            let its = it_obj
+                .get("ts")
+                .and_then(JsonValue::as_f64)
+                .unwrap_or(fallback_ts);
+            let iem = it_obj
+                .get("emoji")
+                .and_then(JsonValue::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(SEEN_EMOJI_TEXT);
+            if !id.is_empty() && (now_s - its) <= PENDING_SEEN_MAX_AGE_S {
+                items.push((id.to_string(), safe_ts(its), iem.to_string()));
+            }
+        }
+    } else if let Some(mids) = obj.get("message_ids").and_then(JsonValue::as_array) {
+        if (now_s - fallback_ts) <= PENDING_SEEN_MAX_AGE_S {
+            for m in mids {
+                if let Some(s) = m.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    items.push((s.to_string(), safe_ts(fallback_ts), fallback_em.to_string()));
+                }
+            }
+        }
+    } else if let Some(single) = obj
+        .get("message_id")
+        .and_then(JsonValue::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && (now_s - fallback_ts) <= PENDING_SEEN_MAX_AGE_S
+    {
+        items.push((single.to_string(), safe_ts(fallback_ts), fallback_em.to_string()));
+    }
+    items
+}
+
+fn write_pending_seen_items(
+    path: &Path,
+    items: &[(String, f64, String)],
+    now_s: f64,
+) -> Result<(), DaemonError> {
+    if items.is_empty() {
+        let _ = fs::remove_file(path);
+        return Ok(());
+    }
+    let (last_id, _, last_em) = &items[items.len() - 1];
+    let mut out = String::with_capacity(256);
+    out.push_str("{\"message_id\":");
+    push_json_str(&mut out, last_id);
+    out.push_str(",\"message_ids\":[");
+    for (idx, (id, _, _)) in items.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        push_json_str(&mut out, id);
+    }
+    out.push_str("],\"emoji\":");
+    push_json_str(&mut out, last_em);
+    out.push_str(",\"items\":[");
+    for (idx, (id, its, iem)) in items.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        out.push_str("{\"id\":");
+        push_json_str(&mut out, id);
+        out.push_str(",\"ts\":");
+        push_json_f64(&mut out, *its);
+        out.push_str(",\"emoji\":");
+        push_json_str(&mut out, iem);
+        out.push('}');
+    }
+    out.push_str("],\"ts\":");
+    push_json_f64(&mut out, now_s);
+    out.push_str("}\n");
+    write_atomic_private(path, out.as_bytes())
+        .map_err(|e| DaemonError::Storage(format!("write pending-seen failed: {e}")))
+}
+
+/// Writes monotonic/epoch stop timestamp to `<data_dir>/typing-stop.ts` (`0600`)
+/// so any active typing indicator exits cleanly without ghost typing.
+pub fn write_typing_stop_signal(data_dir: &Path, now_ts: f64) {
+    let path = data_dir.join("typing-stop.ts");
+    let body = format!("{:.6}\n", safe_ts(now_ts));
+    let _ = write_atomic_private(&path, body.as_bytes());
+}
+
+/// Reads `<data_dir>/typing-stop.ts` (returns `0.0` when missing or corrupt).
+pub fn read_typing_stop_signal(data_dir: &Path) -> f64 {
+    let path = data_dir.join("typing-stop.ts");
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|s| s.trim().parse::<f64>().ok())
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .unwrap_or(0.0)
+}
+
+/// Decides whether the daemon should emit a live Discord typing indicator.
+/// Quiet wrap-ups (`好`, `ok`, `收到`, etc.) and test gateways skip typing.
+pub fn should_auto_typing(
+    record: &InboxRecord,
+    is_test_gateway: bool,
+    env_val: Option<&str>,
+) -> bool {
+    if record.files.is_empty()
+        && record.images.is_empty()
+        && record.audio.is_empty()
+        && is_quiet_wrapup_message(&record.content)
+    {
         return false;
     }
-    let mut start = 0usize;
-    while let Some(rel) = haystack_lower[start..].find(needle_lower) {
-        let pos = start + rel;
-        let before_ok = pos == 0 || !bytes[pos - 1].is_ascii_alphanumeric();
-        let after = pos + n.len();
-        let after_ok = after == bytes.len() || !bytes[after].is_ascii_alphanumeric();
-        if before_ok && after_ok {
-            return true;
+    match env_val.map(str::trim) {
+        Some("0") | Some("false") | Some("FALSE") | Some("off") | Some("OFF") => false,
+        Some("1") | Some("true") | Some("TRUE") | Some("on") | Some("ON") => true,
+        _ => !is_test_gateway,
+    }
+}
+
+fn spawn_typing_indicator(
+    cfg: &Config,
+    token: &SecretToken,
+    record: &InboxRecord,
+    is_test_gateway: bool,
+) {
+    let env_val = std::env::var("PURE_DISCORD_AUTO_TYPING").ok();
+    if !should_auto_typing(record, is_test_gateway, env_val.as_deref()) {
+        return;
+    }
+    let started_ts = now_unix_secs();
+    let cfg_clone = cfg.clone();
+    let tok_clone = token.clone();
+    let _ = std::thread::Builder::new()
+        .name("pure-typing".to_string())
+        .spawn(move || {
+            let transport = CurlTransport::new();
+            let _ = trigger_typing_once(&cfg_clone, &tok_clone, &transport);
+            std::thread::sleep(Duration::from_secs(TYPING_FOLLOWUP_DELAY_SECS));
+            if read_typing_stop_signal(&cfg_clone.data_dir) < started_ts {
+                let _ = trigger_typing_once(&cfg_clone, &tok_clone, &transport);
+            }
+        });
+}
+
+/// Swaps active 3-stage status reactions (`💭`, `⚙️`, `⚠️`) in `pending-seen.json`
+/// natively in Rust (`working` -> `⚙️`, `warn` -> `⚠️`, `done` -> `👌`).
+pub fn update_pending_seen_status<T: HttpTransport>(
+    cfg: &Config,
+    token: &SecretToken,
+    transport: &T,
+    status: &str,
+    now_ts: f64,
+) -> Result<usize, DaemonError> {
+    let target_em = match status.trim().to_ascii_lowercase().as_str() {
+        "working" | "work" => SEEN_EMOJI_WORKING,
+        "warn" | "warning" => SEEN_EMOJI_WARN,
+        "done" | "ok" | "idle" => SEEN_EMOJI_TEXT,
+        other => {
+            return Err(DaemonError::Config(format!(
+                "invalid status reaction '{other}' (expected working|warn|done)"
+            )));
         }
-        start = pos + 1;
-    }
-    false
-}
-
-fn contains_any_substr(haystack: &str, needles: &[&str]) -> bool {
-    needles.iter().any(|k| haystack.contains(k))
-}
-
-fn contains_any_ascii_word(haystack_lower: &str, words: &[&str]) -> bool {
-    words.iter().any(|w| contains_ascii_word(haystack_lower, w))
-}
-
-fn reaction_seed(msg_id: &str, content: &str) -> usize {
-    if let Ok(n) = msg_id.trim().parse::<u64>() {
-        return (n ^ (n >> 22)) as usize;
-    }
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for b in msg_id.trim().bytes().chain(content.trim().bytes()) {
-        h ^= u64::from(b);
-        h = h.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    h as usize
-}
-
-/// Classifies an incoming authorized Discord record into a context-logical
-/// category and rotating Unicode emoji (zero LLM latency).
-pub fn pick_instant_reaction_for_record(record: &InboxRecord) -> (&'static str, &'static str) {
-    const IMAGE_EMOJIS: &[&str] = &["🖼️", "👀", "🔎"];
-    const VIDEO_EMOJIS: &[&str] = &["📺", "🎬", "👀"];
-    const LINK_FILE_EMOJIS: &[&str] = &["🔗", "📖", "👀"];
-    const LAUGH_EMOJIS: &[&str] = &["😂", "🤣", "😆", "😹"];
-    const THANKS_EMOJIS: &[&str] = &["🫶", "🤝", "❤️", "🙌"];
-    const BUG_EMOJIS: &[&str] = &["🛠️", "🔧", "🚨", "👀"];
-    const SHOCK_EMOJIS: &[&str] = &["🤯", "😳", "😱", "👀"];
-    const QUESTION_EMOJIS: &[&str] = &["🤔", "🧐", "🔍", "🧠", "💭"];
-    const PRAISE_EMOJIS: &[&str] = &["🏆", "💯", "😎", "🥳", "🙌"];
-    const ACTION_EMOJIS: &[&str] = &["⚡", "🚀", "🔥", "⚙️", "🫡"];
-    const GREETING_EMOJIS: &[&str] = &["👋", "🫡", "👀", "😎"];
-    const ACK_EMOJIS: &[&str] = &["👌", "👍", "🫡", "🤝"];
-
-    let trimmed = record.content.trim();
-    let lower = trimmed.to_ascii_lowercase();
-
-    let (category, pool): (&'static str, &'static [&'static str]) = if !record.images.is_empty() {
-        ("image", IMAGE_EMOJIS)
-    } else if contains_any_substr(&lower, &["youtube.com", "youtu.be", "bilibili.com", "tiktok.com"]) {
-        ("video", VIDEO_EMOJIS)
-    } else if !record.files.is_empty()
-        || !record.audio.is_empty()
-        || contains_any_substr(&lower, &["http://", "https://"])
-    {
-        ("link_file", LINK_FILE_EMOJIS)
-    } else if contains_any_substr(trimmed, &["哈哈", "好笑", "搞笑", "笑死"])
-        || contains_any_ascii_word(&lower, &["lol", "lmao", "xd"])
-    {
-        ("laugh", LAUGH_EMOJIS)
-    } else if contains_any_substr(trimmed, &["謝謝", "感謝", "辛苦"])
-        || contains_any_ascii_word(&lower, &["thanks", "thx"])
-    {
-        ("thanks", THANKS_EMOJIS)
-    } else if contains_any_substr(
-        trimmed,
-        &["壞", "掛了", "卡死", "卡住", "死機", "報錯", "出錯", "斷線", "沒反應", "不理", "太慢", "失憶"],
-    ) || contains_any_ascii_word(&lower, &["bug", "error", "fail", "crash", "lag"])
-    {
-        ("bug", BUG_EMOJIS)
-    } else if contains_any_substr(trimmed, &["真的假", "太扯", "誇張", "居然", "竟然", "蛤"])
-        || contains_any_ascii_word(&lower, &["wtf", "omg"])
-    {
-        ("shock", SHOCK_EMOJIS)
-    } else if contains_any_substr(
-        trimmed,
-        &["?", "？", "怎麼", "為啥", "為什麼", "是不是", "哪裡", "哪有", "是啥", "啥模型", "嗎", "多少", "查", "檢查"],
-    ) || contains_any_ascii_word(&lower, &["usage", "status"])
-    {
-        ("question", QUESTION_EMOJIS)
-    } else if contains_any_substr(
-        trimmed,
-        &["可以可以", "讚", "超棒", "好棒", "完美", "漂亮", "牛", "好強", "太強", "成功", "通過", "過了"],
-    ) || contains_any_ascii_word(&lower, &["nice", "awesome", "great", "gg"])
-        || lower.contains("good job")
-    {
-        ("praise", PRAISE_EMOJIS)
-    } else if contains_any_substr(
-        trimmed,
-        &["修", "改", "寫", "做", "建", "加", "刪", "清", "切", "換", "重啟", "啟動", "測試", "部署", "推", "衝", "上線", "改善", "優化", "幫我", "學", "整理"],
-    ) {
-        ("action", ACTION_EMOJIS)
-    } else if contains_any_substr(trimmed, &["早安", "午安", "晚安", "哈囉", "嗨", "在嗎", "人呢"])
-        || contains_any_ascii_word(&lower, &["hi", "hello", "hey"])
-    {
-        ("greeting", GREETING_EMOJIS)
-    } else {
-        ("ack", ACK_EMOJIS)
     };
+    let is_done = target_em == SEEN_EMOJI_TEXT;
+    if is_done {
+        write_typing_stop_signal(&cfg.data_dir, now_ts);
+    }
+    let path = cfg.data_dir.join("pending-seen.json");
+    if !path.exists() {
+        return Ok(0);
+    }
+    let _lock = FileLock::acquire(&path)
+        .map_err(|e| DaemonError::Storage(format!("pending-seen lock failed: {e}")))?;
+    let now_s = safe_ts(now_ts);
+    let mut items = read_pending_seen_items(&path, now_s);
+    if items.is_empty() {
+        let _ = fs::remove_file(&path);
+        return Ok(0);
+    }
 
-    let seed = reaction_seed(&record.id, trimmed);
-    let emoji = pool[seed % pool.len()];
-    (category, emoji)
+    let mut updated = 0usize;
+    if is_done {
+        for (mid, _, old_em) in &items {
+            if is_status_emoji(old_em) {
+                let _ = delete_reaction(cfg, token, transport, mid, old_em);
+                let _ = send_reactions(
+                    cfg,
+                    token,
+                    transport,
+                    mid,
+                    &[SEEN_EMOJI_TEXT.to_string()],
+                    0,
+                );
+                updated = updated.saturating_add(1);
+            } else {
+                let _ = delete_reaction(cfg, token, transport, mid, old_em);
+            }
+        }
+        let _ = fs::remove_file(&path);
+    } else {
+        for (mid, _, old_em) in &mut items {
+            if is_status_emoji(old_em) && old_em != target_em {
+                let _ = delete_reaction(cfg, token, transport, mid, old_em);
+                let _ = send_reactions(
+                    cfg,
+                    token,
+                    transport,
+                    mid,
+                    &[target_em.to_string()],
+                    0,
+                );
+                *old_em = target_em.to_string();
+                updated = updated.saturating_add(1);
+            }
+        }
+        write_pending_seen_items(&path, &items, now_s)?;
+    }
+    Ok(updated)
 }
 
-/// Decides whether the daemon should send an immediate keyword reaction for `MESSAGE_CREATE`.
-/// Defaults to `false` so Chief chooses context-aware reactions after reading the message.
-/// Set `PURE_DISCORD_AUTO_REACT=1` to opt back in.
+/// Auto-swaps stale pending `💭` reactions to `👌` when state is `Idle` or `Done`
+/// past `timeout_s` (parity with `chief-discord.py` commit `f01fce6`).
+pub fn reconcile_stale_thinking_reaction<T: HttpTransport>(
+    cfg: &Config,
+    token: &SecretToken,
+    transport: &T,
+    snap_state: ChatState,
+    now_ts: f64,
+    timeout_s: f64,
+) -> bool {
+    if !matches!(snap_state, ChatState::Idle | ChatState::Done) {
+        return false;
+    }
+    let path = cfg.data_dir.join("pending-seen.json");
+    if !path.is_file() {
+        return false;
+    }
+    let now_s = safe_ts(now_ts);
+    let items = read_pending_seen_items(&path, now_s);
+    let thinking: Vec<&(String, f64, String)> = items
+        .iter()
+        .filter(|(_, _, em)| em == SEEN_EMOJI_THINKING)
+        .collect();
+    if thinking.is_empty() {
+        return false;
+    }
+    if thinking.iter().any(|(_, ts, _)| (now_s - *ts) < timeout_s) {
+        return false;
+    }
+    update_pending_seen_status(cfg, token, transport, "done", now_s)
+        .map(|n| n > 0)
+        .unwrap_or(false)
+}
+
+/// Exact parity with `chief-discord.py`'s `is_quiet_wrapup_message()`.
+pub fn is_quiet_wrapup_message(text: &str) -> bool {
+    const QUIET_WRAPUP: &[&str] = &[
+        "好",
+        "好的",
+        "可以",
+        "對",
+        "很棒",
+        "很好",
+        "ok",
+        "收到",
+        "了解",
+        "就這樣吧",
+        "就這樣",
+        "沒事",
+        "沒事了",
+        "算了",
+        "停",
+        "停下來",
+        "效果我很滿意",
+    ];
+    let trimmed = text.trim().trim_end_matches(|c: char| {
+        matches!(
+            c,
+            ' ' | '\t' | '\r' | '\n' | '.' | '。' | '!' | '！' | '~' | '～' | ',' | '，' | '…' | '、'
+        )
+    });
+    let cleaned = trimmed.trim();
+    if cleaned.is_empty() {
+        return false;
+    }
+    let low = cleaned.to_ascii_lowercase();
+    QUIET_WRAPUP.iter().any(|w| low == *w)
+}
+
+/// Exact parity with `chief-discord.py`'s `select_seen_emoji()`:
+/// `🎧` audio, `🖼️` image, `👌` quiet wrap-up, `💭` active text (transitions via `chief-discord.py`).
+pub fn select_seen_emoji(record: &InboxRecord) -> &'static str {
+    if !record.audio.is_empty() {
+        return SEEN_EMOJI_AUDIO;
+    }
+    if !record.images.is_empty() {
+        return SEEN_EMOJI_IMAGE;
+    }
+    let quiet = record.files.is_empty() && is_quiet_wrapup_message(&record.content);
+    if quiet {
+        SEEN_EMOJI_TEXT
+    } else {
+        SEEN_EMOJI_THINKING
+    }
+}
+
+/// Persists `pending-seen.json` (`0600` + `FileLock`) using the exact schema read by
+/// `chief-discord.py` (`status working|warn|done` and `send` auto-transition `💭 -> ⚙️/⚠️ -> 👌`).
+pub fn save_pending_seen(
+    path: &Path,
+    msg_id: &str,
+    emoji: &str,
+    now_ts: f64,
+) -> Result<(), DaemonError> {
+    let mid = msg_id.trim();
+    if mid.is_empty() {
+        return Ok(());
+    }
+    let em = if emoji.trim().is_empty() {
+        SEEN_EMOJI_TEXT
+    } else {
+        emoji.trim()
+    };
+    let _lock = FileLock::acquire(path)
+        .map_err(|e| DaemonError::Storage(format!("pending-seen lock failed: {e}")))?;
+
+    let now_s = safe_ts(now_ts);
+    let mut items: Vec<(String, f64, String)> = Vec::new();
+    if let Ok(raw) = fs::read_to_string(path)
+        && let Ok(val) = crate::json::parse(&raw)
+        && let Some(obj) = val.as_object()
+    {
+        let fallback_ts = obj
+            .get("ts")
+            .and_then(JsonValue::as_f64)
+            .unwrap_or(now_s);
+        let fallback_em = obj
+            .get("emoji")
+            .and_then(JsonValue::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(SEEN_EMOJI_TEXT);
+        if let Some(arr) = obj.get("items").and_then(JsonValue::as_array) {
+            for it in arr {
+                let Some(it_obj) = it.as_object() else {
+                    continue;
+                };
+                let id = it_obj
+                    .get("id")
+                    .and_then(JsonValue::as_str)
+                    .map(str::trim)
+                    .unwrap_or("");
+                let its = it_obj
+                    .get("ts")
+                    .and_then(JsonValue::as_f64)
+                    .unwrap_or(fallback_ts);
+                let iem = it_obj
+                    .get("emoji")
+                    .and_then(JsonValue::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(SEEN_EMOJI_TEXT);
+                if !id.is_empty() && (now_s - its) <= PENDING_SEEN_MAX_AGE_S {
+                    items.push((id.to_string(), safe_ts(its), iem.to_string()));
+                }
+            }
+        } else if let Some(mids) = obj.get("message_ids").and_then(JsonValue::as_array) {
+            if (now_s - fallback_ts) <= PENDING_SEEN_MAX_AGE_S {
+                for m in mids {
+                    if let Some(s) = m.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                        items.push((s.to_string(), safe_ts(fallback_ts), fallback_em.to_string()));
+                    }
+                }
+            }
+        } else if let Some(single) = obj
+            .get("message_id")
+            .and_then(JsonValue::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            && (now_s - fallback_ts) <= PENDING_SEEN_MAX_AGE_S
+        {
+            items.push((single.to_string(), safe_ts(fallback_ts), fallback_em.to_string()));
+        }
+    }
+
+    items.retain(|(id, _, _)| id != mid);
+    items.push((mid.to_string(), now_s, em.to_string()));
+    if items.len() > PENDING_SEEN_MAX_ITEMS {
+        let drop_n = items.len() - PENDING_SEEN_MAX_ITEMS;
+        items.drain(0..drop_n);
+    }
+
+    let mut out = String::with_capacity(256);
+    out.push_str("{\"message_id\":");
+    push_json_str(&mut out, mid);
+    out.push_str(",\"message_ids\":[");
+    for (idx, (id, _, _)) in items.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        push_json_str(&mut out, id);
+    }
+    out.push_str("],\"emoji\":");
+    push_json_str(&mut out, em);
+    out.push_str(",\"items\":[");
+    for (idx, (id, its, iem)) in items.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        out.push_str("{\"id\":");
+        push_json_str(&mut out, id);
+        out.push_str(",\"ts\":");
+        push_json_f64(&mut out, *its);
+        out.push_str(",\"emoji\":");
+        push_json_str(&mut out, iem);
+        out.push('}');
+    }
+    out.push_str("],\"ts\":");
+    push_json_f64(&mut out, now_s);
+    out.push_str("}\n");
+
+    write_atomic_private(path, out.as_bytes())
+        .map_err(|e| DaemonError::Storage(format!("write pending-seen failed: {e}")))?;
+    Ok(())
+}
+
+/// Enables the original 3-stage receipt reaction (`💭` / `🖼️` / `🎧` / `👌`) in production
+/// by default; disabled on test gateway overrides unless `PURE_DISCORD_AUTO_REACT=1`.
 pub fn should_auto_react(is_test_gateway: bool, env_val: Option<&str>) -> bool {
     match env_val.map(str::trim) {
-        Some("1") | Some("true") | Some("TRUE") | Some("on") | Some("ON") => true,
         Some("0") | Some("false") | Some("FALSE") | Some("off") | Some("OFF") => false,
-        _ => {
-            let _ = is_test_gateway;
-            false
-        }
+        Some("1") | Some("true") | Some("TRUE") | Some("on") | Some("ON") => true,
+        _ => !is_test_gateway,
     }
 }
 
@@ -867,12 +1217,14 @@ fn spawn_instant_auto_react(
     if msg_id.is_empty() {
         return;
     }
-    let (_category, emoji) = pick_instant_reaction_for_record(record);
+    let emoji = select_seen_emoji(record);
+    let pending_path = cfg.data_dir.join("pending-seen.json");
+    let _ = save_pending_seen(&pending_path, &msg_id, emoji, now_unix_secs());
     let cfg_clone = cfg.clone();
     let tok_clone = token.clone();
     let emoji_owned = emoji.to_string();
     let _ = std::thread::Builder::new()
-        .name("pure-auto-react".to_string())
+        .name("pure-seen-put".to_string())
         .spawn(move || {
             let transport = CurlTransport::new();
             let _ = send_reactions(&cfg_clone, &tok_clone, &transport, &msg_id, &[emoji_owned], 0);
@@ -1032,6 +1384,7 @@ pub struct PeriodicTickState {
 pub struct PeriodicTickReport {
     pub watchdog_fired: bool,
     pub presence_healed: bool,
+    pub thinking_reconciled: bool,
     pub topic_synced: bool,
     pub presence_op3_sent: bool,
     pub health_written: bool,
@@ -1068,6 +1421,16 @@ where
     let rec = reconcile_presence(&snap, &cfg.presence_file)
         .map_err(|e| DaemonError::Storage(format!("reconcile_presence failed: {e}")))?;
     report.presence_healed = rec.healed;
+
+    // 2b. Reconcile stale pending 💭 reactions to 👌 when idle/done past 90s.
+    report.thinking_reconciled = reconcile_stale_thinking_reaction(
+        cfg,
+        token,
+        transport,
+        snap.state,
+        now_ts,
+        STALE_THINKING_REACTION_TIMEOUT_S,
+    );
 
     // 3. Channel topic sync if due (best-effort on HTTP error so gateway stays alive).
     let topic_out = sync_channel_topic_if_due(
@@ -1500,6 +1863,12 @@ pub fn run_daemon_loop<T: HttpTransport>(
                                         Ok(MessageAction::Enqueued(rec)) => {
                                             let is_test_gw = opts.gateway_url_override.is_some();
                                             spawn_instant_auto_react(
+                                                cfg,
+                                                token,
+                                                &rec,
+                                                is_test_gw,
+                                            );
+                                            spawn_typing_indicator(
                                                 cfg,
                                                 token,
                                                 &rec,
@@ -2349,44 +2718,43 @@ mod tests {
             }
         };
 
-        // All 12 context-logical categories (positive checks).
-        assert_eq!(pick_instant_reaction_for_record(&mk("100", "看這張", vec!["a.png"], vec![], vec![])).0, "image");
-        assert_eq!(pick_instant_reaction_for_record(&mk("101", "https://www.youtube.com/watch?v=abc", vec![], vec![], vec![])).0, "video");
-        assert_eq!(pick_instant_reaction_for_record(&mk("102", "https://example.com/doc", vec![], vec![], vec![])).0, "link_file");
-        assert_eq!(pick_instant_reaction_for_record(&mk("103", "聽這段", vec![], vec!["v.ogg"], vec![])).0, "link_file");
-        assert_eq!(pick_instant_reaction_for_record(&mk("104", "附檔在這", vec![], vec![], vec!["a.txt"])).0, "link_file");
-        assert_eq!(pick_instant_reaction_for_record(&mk("105", "好好笑 LOL", vec![], vec![], vec![])).0, "laugh");
-        assert_eq!(pick_instant_reaction_for_record(&mk("106", "謝謝辛苦了", vec![], vec![], vec![])).0, "thanks");
-        assert_eq!(pick_instant_reaction_for_record(&mk("107", "怎麼這麼太慢又壞了", vec![], vec![], vec![])).0, "bug");
-        assert_eq!(pick_instant_reaction_for_record(&mk("108", "真的假的太扯", vec![], vec![], vec![])).0, "shock");
-        assert_eq!(pick_instant_reaction_for_record(&mk("109", "你現在用的啥模型", vec![], vec![], vec![])).0, "question");
-        assert_eq!(pick_instant_reaction_for_record(&mk("110", "可以可以很不錯", vec![], vec![], vec![])).0, "praise");
-        assert_eq!(pick_instant_reaction_for_record(&mk("111", "你去幫我修一下", vec![], vec![], vec![])).0, "action");
-        assert_eq!(pick_instant_reaction_for_record(&mk("112", "幫我整理一下筆記", vec![], vec![], vec![])).0, "action");
-        assert_eq!(pick_instant_reaction_for_record(&mk("113", "Hi 早安", vec![], vec![], vec![])).0, "greeting");
-        assert_eq!(pick_instant_reaction_for_record(&mk("114", "收到知道了", vec![], vec![], vec![])).0, "ack");
+        // Exact parity with chief-discord.py 3-stage receipt selection.
+        assert_eq!(select_seen_emoji(&mk("1", "聽一下", vec![], vec!["a.ogg"], vec![])), "🎧");
+        assert_eq!(select_seen_emoji(&mk("2", "看這張", vec!["a.png"], vec![], vec![])), "🖼️");
+        assert_eq!(select_seen_emoji(&mk("3", "好", vec![], vec![], vec![])), "👌");
+        assert_eq!(select_seen_emoji(&mk("4", "OK!", vec![], vec![], vec![])), "👌");
+        assert_eq!(select_seen_emoji(&mk("5", "收到。", vec![], vec![], vec![])), "👌");
+        assert_eq!(select_seen_emoji(&mk("6", "直播守衛根本沒必要", vec![], vec![], vec![])), "💭");
+        assert_eq!(select_seen_emoji(&mk("7", "好", vec![], vec![], vec!["doc.pdf"])), "💭");
+        assert_eq!(select_seen_emoji(&mk("8", "好?", vec![], vec![], vec![])), "💭");
 
-        // Word-boundary negative checks (avoid false matches inside English words).
-        assert_eq!(pick_instant_reaction_for_record(&mk("200", "this is fine", vec![], vec![], vec![])).0, "ack");
-        assert_eq!(pick_instant_reaction_for_record(&mk("201", "egg", vec![], vec![], vec![])).0, "ack");
-        assert_eq!(pick_instant_reaction_for_record(&mk("202", "shift", vec![], vec![], vec![])).0, "ack");
-        assert_eq!(pick_instant_reaction_for_record(&mk("203", "GG", vec![], vec![], vec![])).0, "praise");
+        // pending-seen.json persistence (0600, exact schema, dedup, TTL pruning, cap=12).
+        let dir = temp_cfg("pending-seen", "1", "2").data_dir;
+        let pfile = dir.join("pending-seen.json");
+        save_pending_seen(&pfile, "9001", "💭", 1000.0).unwrap();
+        assert_mode_0600(&pfile);
+        // Stale entry older than 3600s is pruned on next save.
+        save_pending_seen(&pfile, "9002", "🖼️", 5000.0).unwrap();
+        let val = json::parse(&fs::read_to_string(&pfile).unwrap()).unwrap();
+        let obj = val.as_object().unwrap();
+        assert_eq!(obj.get("message_id").and_then(JsonValue::as_str), Some("9002"));
+        assert_eq!(obj.get("emoji").and_then(JsonValue::as_str), Some("🖼️"));
+        let items = obj.get("items").and_then(JsonValue::as_array).unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].as_object().unwrap().get("id").and_then(JsonValue::as_str), Some("9002"));
+        // Cap at 12 items.
+        for i in 1..=15 {
+            save_pending_seen(&pfile, &format!("80{i:02}"), "💭", 5000.0 + i as f64).unwrap();
+        }
+        let val2 = json::parse(&fs::read_to_string(&pfile).unwrap()).unwrap();
+        assert_eq!(val2.as_object().unwrap().get("items").and_then(JsonValue::as_array).unwrap().len(), 12);
+        let _ = fs::remove_dir_all(&dir);
 
-        // Rotating emoji variety across distinct message IDs.
-        let (_, e1) = pick_instant_reaction_for_record(&mk("1586753154404319251", "收到", vec![], vec![], vec![]));
-        let (_, e2) = pick_instant_reaction_for_record(&mk("1586753154404319252", "收到", vec![], vec![], vec![]));
-        assert_ne!(e1, e2);
-
-        // Non-numeric / empty ID never panics.
-        let (cat_empty, _e_empty) = pick_instant_reaction_for_record(&mk("abc", "hello", vec![], vec![], vec![]));
-        assert_eq!(cat_empty, "greeting");
-
-        // Gating: OFF by default so Chief chooses context-aware reactions; opt-in via =1.
-        assert!(!should_auto_react(false, None));
+        // Gating: enabled by default in prod, disabled in test gateway unless overridden.
+        assert!(should_auto_react(false, None));
         assert!(!should_auto_react(true, None));
         assert!(!should_auto_react(false, Some("0")));
         assert!(!should_auto_react(false, Some("off")));
-        assert!(should_auto_react(false, Some("1")));
         assert!(should_auto_react(true, Some("1")));
     }
 
@@ -2431,5 +2799,100 @@ mod tests {
         assert!(!should_auto_download(true, None));
         assert!(!should_auto_download(false, Some("0")));
         assert!(should_auto_download(true, Some("1")));
+    }
+
+    #[test]
+    fn status_reaction_transitions_stale_reconcile_and_typing_guards() {
+        let cfg = temp_cfg("status-lifecycle", "555666", "111222");
+        let tok = SecretToken::new("mock-bot-token-lifecycle").unwrap();
+        let http = MockHttp::new();
+        let pfile = cfg.data_dir.join("pending-seen.json");
+
+        // 1. Seed 💭 (status) + 🖼️ (non-status). Transition working -> preserves 🖼️, swaps 💭 -> ⚙️.
+        save_pending_seen(&pfile, "91001", "💭", 1000.0).unwrap();
+        save_pending_seen(&pfile, "91002", "🖼️", 1000.0).unwrap();
+        let n_work = update_pending_seen_status(&cfg, &tok, &http, "working", 1010.0).unwrap();
+        assert_eq!(n_work, 1);
+        let calls_w: Vec<(HttpMethod, String)> = http
+            .calls
+            .borrow()
+            .iter()
+            .map(|c| (c.0, c.1.split("/reactions/").nth(1).unwrap_or("").to_string()))
+            .collect();
+        assert_eq!(
+            calls_w,
+            vec![
+                (HttpMethod::Delete, "%F0%9F%92%AD/@me".to_string()),
+                (HttpMethod::Put, "%E2%9A%99%EF%B8%8F/@me".to_string()),
+            ]
+        );
+        let items_after_work = read_pending_seen_items(&pfile, 1010.0);
+        assert_eq!(items_after_work.len(), 2);
+        assert_eq!(items_after_work[0].2, "⚙️");
+        assert_eq!(items_after_work[1].2, "🖼️");
+
+        // 2. Transition warn -> swaps ⚙️ -> ⚠️ (🖼️ still preserved).
+        http.calls.borrow_mut().clear();
+        let n_warn = update_pending_seen_status(&cfg, &tok, &http, "warn", 1020.0).unwrap();
+        assert_eq!(n_warn, 1);
+        assert_eq!(read_pending_seen_items(&pfile, 1020.0)[0].2, "⚠️");
+
+        // 3. Transition done -> swaps ⚠️ -> 👌, removes 🖼️ receipt, removes pending-seen.json, writes typing-stop.ts.
+        http.calls.borrow_mut().clear();
+        let n_done = update_pending_seen_status(&cfg, &tok, &http, "done", 1030.0).unwrap();
+        assert_eq!(n_done, 1);
+        assert!(!pfile.exists());
+        assert!(read_typing_stop_signal(&cfg.data_dir) >= 1030.0);
+        let done_calls: Vec<(HttpMethod, String)> = http
+            .calls
+            .borrow()
+            .iter()
+            .map(|c| (c.0, c.1.split("/reactions/").nth(1).unwrap_or("").to_string()))
+            .collect();
+        assert_eq!(
+            done_calls,
+            vec![
+                (HttpMethod::Delete, "%E2%9A%A0%EF%B8%8F/@me".to_string()),
+                (HttpMethod::Put, "%F0%9F%91%8C/@me".to_string()),
+                (HttpMethod::Delete, "%F0%9F%96%BC%EF%B8%8F/@me".to_string()),
+            ]
+        );
+
+        // 4. Stale 💭 reconciliation: skip when Working, skip when fresh, heal when Idle & >=90s.
+        save_pending_seen(&pfile, "92001", "💭", 2000.0).unwrap();
+        http.calls.borrow_mut().clear();
+        assert!(!reconcile_stale_thinking_reaction(&cfg, &tok, &http, ChatState::Working, 2500.0, 90.0));
+        assert!(!reconcile_stale_thinking_reaction(&cfg, &tok, &http, ChatState::Idle, 2050.0, 90.0));
+        assert!(http.calls.borrow().is_empty());
+        assert!(reconcile_stale_thinking_reaction(&cfg, &tok, &http, ChatState::Idle, 2100.0, 90.0));
+        assert!(!pfile.exists());
+
+        // Only 🖼️ does not trigger stale 💭 reconciliation.
+        save_pending_seen(&pfile, "92002", "🖼️", 2000.0).unwrap();
+        http.calls.borrow_mut().clear();
+        assert!(!reconcile_stale_thinking_reaction(&cfg, &tok, &http, ChatState::Idle, 2500.0, 90.0));
+        assert!(http.calls.borrow().is_empty());
+
+        // 5. Typing guards & signal permissions.
+        let mk = |c: &str, files: Vec<&str>| InboxRecord {
+            id: "1".to_string(),
+            ts: "0".to_string(),
+            author: "syuan".to_string(),
+            content: c.to_string(),
+            images: vec![],
+            audio: vec![],
+            files: files.into_iter().map(str::to_string).collect(),
+        };
+        assert!(!should_auto_typing(&mk("好", vec![]), false, None));
+        assert!(!should_auto_typing(&mk("OK!", vec![]), false, None));
+        assert!(should_auto_typing(&mk("幫我查一下", vec![]), false, None));
+        assert!(!should_auto_typing(&mk("幫我查一下", vec![]), true, None));
+        assert!(should_auto_typing(&mk("幫我查一下", vec![]), true, Some("1")));
+        assert!(!should_auto_typing(&mk("幫我查一下", vec![]), false, Some("0")));
+        write_typing_stop_signal(&cfg.data_dir, 4242.5);
+        assert_mode_0600(&cfg.data_dir.join("typing-stop.ts"));
+        assert!((read_typing_stop_signal(&cfg.data_dir) - 4242.5).abs() < 0.001);
+
+        let _ = fs::remove_dir_all(&cfg.data_dir);
     }
 }

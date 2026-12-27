@@ -1,6 +1,7 @@
 use pure_discord::config::Config;
 use pure_discord::daemon::{
     DaemonOptions, STOP_REQUESTED, install_signal_handlers, run_daemon_dry_run, run_daemon_loop,
+    update_pending_seen_status, write_typing_stop_signal,
 };
 use pure_discord::discord::{
     CHANNEL_TOPIC_MIN_INTERVAL_S, CurlTransport, MAX_CHUNK_CHARS, build_send_payload,
@@ -340,6 +341,16 @@ fn main() -> ExitCode {
         }
         Command::Status { status_key, reason } => match apply_status(&cfg, &status_key, &reason) {
             Ok(res) => {
+                if let Some(token) = load_bot_token(&cfg) {
+                    let transport = CurlTransport::new();
+                    let _ = update_pending_seen_status(
+                        &cfg,
+                        &token,
+                        &transport,
+                        &status_key,
+                        now_unix_secs(),
+                    );
+                }
                 println!("{}", res.to_json());
                 ExitCode::SUCCESS
             }
@@ -434,6 +445,9 @@ fn main() -> ExitCode {
                 now_unix_secs(),
             ) {
                 Ok(res) => {
+                    let now_ts = now_unix_secs();
+                    write_typing_stop_signal(&cfg.data_dir, now_ts);
+                    let _ = update_pending_seen_status(&cfg, &token, &transport, "done", now_ts);
                     println!("{}", res.to_json());
                     ExitCode::SUCCESS
                 }
@@ -458,6 +472,9 @@ fn main() -> ExitCode {
                 mood_seed_from_clock(),
             ) {
                 Ok(res) => {
+                    let now_ts = now_unix_secs();
+                    write_typing_stop_signal(&cfg.data_dir, now_ts);
+                    let _ = update_pending_seen_status(&cfg, &token, &transport, "done", now_ts);
                     println!("{}", res.to_json());
                     ExitCode::SUCCESS
                 }
