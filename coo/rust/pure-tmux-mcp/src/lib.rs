@@ -78,6 +78,10 @@ fn engine_path() -> String {
         return ov;
     }
     let home = env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
+    let rs_bin = PathBuf::from(&home).join(".local/bin/pure-engine");
+    if rs_bin.is_file() {
+        return rs_bin.to_string_lossy().into_owned();
+    }
     PathBuf::from(home)
         .join(".config/debian/tmux-ai-engine.py")
         .to_string_lossy()

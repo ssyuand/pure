@@ -1,0 +1,9 @@
+[package]
+name = "pure-engine"
+version = "0.1.0"
+edition = "2024"
+description = "Zero-dependency Rust tmux AI agent engine replacing tmux-ai-engine.py"
+license = "MIT"
+
+[dependencies]
+pure-fsm = { path = "../pure-fsm" }

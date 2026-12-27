@@ -192,16 +192,23 @@ fn main() -> ExitCode {
             }
         }
         "logs" => {
-            let Some(eng) = resolve_tool("tmux-ai-engine.py", true) else {
-                eprintln!("ERROR: tmux-ai-engine.py not found");
+            let (prog, prefix): (String, Vec<String>) = if let Some(rs) = resolve_tool("pure-engine", false) {
+                (rs.to_string_lossy().into_owned(), Vec::new())
+            } else if let Some(eng) = resolve_tool("tmux-ai-engine.py", true) {
+                ("python3".to_string(), vec![eng.to_string_lossy().into_owned()])
+            } else {
+                eprintln!("ERROR: pure-engine / tmux-ai-engine.py not found");
                 return ExitCode::from(1);
             };
-            let es = eng.to_string_lossy().into_owned();
             if args[1..].iter().any(|a| a == "--clear-stale") {
-                return passthrough("python3", &[es, "errors-clear".into()]);
+                let mut full = prefix.clone();
+                full.push("errors-clear".into());
+                return passthrough(&prog, &full);
             }
             if args[1..].iter().any(|a| a == "--rotate") {
-                return passthrough("python3", &[es, "errors-rotate".into()]);
+                let mut full = prefix.clone();
+                full.push("errors-rotate".into());
+                return passthrough(&prog, &full);
             }
             let mut tail = 40usize;
             for i in 1..args.len() {
@@ -211,7 +218,10 @@ fn main() -> ExitCode {
                     tail = v.parse().unwrap_or(40).max(1);
                 }
             }
-            let (rc, out, err) = pure_cli::run_cmd_timeout("python3", &[&es, "errors"], 5.0, None);
+            let mut full = prefix;
+            full.push("errors".into());
+            let arg_refs: Vec<&str> = full.iter().map(String::as_str).collect();
+            let (rc, out, err) = pure_cli::run_cmd_timeout(&prog, &arg_refs, 5.0, None);
             let lines: Vec<&str> = out.lines().collect();
             let start = lines.len().saturating_sub(tail);
             for ln in &lines[start..] {

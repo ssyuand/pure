@@ -1,2 +1,2 @@
 #!/usr/bin/env bash
-exec "$HOME/.config/debian/tmux-ai-engine.py" wait-event "$@"
+exec "$HOME/.local/bin/pure-engine" wait-event "$@"

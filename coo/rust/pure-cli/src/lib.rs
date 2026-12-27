@@ -1011,6 +1011,7 @@ pub fn cmd_test(fast: bool, ci: bool) -> i32 {
         "agy-safe",
         "pure-patrol",
         "pure-guards",
+        "pure-engine",
     ] {
         let p = home_dir().join(".local/bin").join(bin);
         if is_executable(&p) {
