@@ -1,0 +1,9 @@
+[package]
+name = "pure-learn"
+version = "0.1.0"
+edition = "2024"
+description = "Zero-dependency Rust markdown doc digest and drift tracker"
+license = "MIT"
+
+[dependencies]
+pure-fsm = { path = "../pure-fsm" }

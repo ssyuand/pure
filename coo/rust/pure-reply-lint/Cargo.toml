@@ -1,0 +1,10 @@
+[package]
+name = "pure-reply-lint"
+version = "0.1.0"
+edition = "2024"
+description = "Zero-dependency Rust output linter for AGENTS.md §1 style rules"
+license = "MIT"
+
+[[bin]]
+name = "reply-lint"
+path = "src/main.rs"

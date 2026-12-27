@@ -820,18 +820,147 @@ fn redact_key_query_param(input: &str) -> String {
     String::from_utf8(out).expect("ASCII-boundary redaction preserves valid UTF-8")
 }
 
-/// Redacts common secret formats (`Bearer`, `sk-`, `AIza`, `AQ.`, Discord 3-segment tokens,
-/// `Bot <token>`, Discord webhooks, interaction callbacks, and `?key=`/`&key=` query values).
+fn redact_pem_private_keys(input: &str) -> String {
+    const BEGIN_PREFIX: &str = "-----BEGIN ";
+    const BEGIN_SUFFIX: &str = "PRIVATE KEY-----";
+    const END_PREFIX: &str = "-----END ";
+    const END_SUFFIX: &str = "PRIVATE KEY-----";
+
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(b_rel) = rest.find(BEGIN_PREFIX) {
+        out.push_str(&rest[..b_rel]);
+        let after_begin = &rest[b_rel + BEGIN_PREFIX.len()..];
+        let Some(bs_rel) = after_begin.find(BEGIN_SUFFIX) else {
+            out.push_str(&rest[b_rel..]);
+            return out;
+        };
+        let label = &after_begin[..bs_rel];
+        let valid_label = label
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b' ');
+        if !valid_label {
+            out.push_str(BEGIN_PREFIX);
+            rest = after_begin;
+            continue;
+        }
+        let body_start = &after_begin[bs_rel + BEGIN_SUFFIX.len()..];
+        let end_marker = format!("{END_PREFIX}{label}{END_SUFFIX}");
+        if let Some(e_rel) = body_start.find(&end_marker) {
+            out.push_str("[REDACTED:PRIVATE_KEY]");
+            rest = &body_start[e_rel + end_marker.len()..];
+        } else {
+            // Also check any generic END ... PRIVATE KEY----- marker before EOF.
+            let mut scan = body_start;
+            let mut found_end = None;
+            while let Some(ep) = scan.find(END_PREFIX) {
+                let after_ep = &scan[ep + END_PREFIX.len()..];
+                if let Some(es) = after_ep.find(END_SUFFIX)
+                    && after_ep[..es]
+                        .bytes()
+                        .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b' ')
+                {
+                    let offset = (body_start.len() - scan.len()) + ep + END_PREFIX.len() + es + END_SUFFIX.len();
+                    found_end = Some(offset);
+                    break;
+                }
+                scan = after_ep;
+            }
+            if let Some(end_off) = found_end {
+                out.push_str("[REDACTED:PRIVATE_KEY]");
+                rest = &body_start[end_off..];
+            } else {
+                out.push_str(&rest[b_rel..]);
+                return out;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn is_sensitive_kv_key(key: &str) -> bool {
+    let upper = key.to_ascii_uppercase();
+    upper == "API_KEY"
+        || upper.ends_with("_API_KEY")
+        || upper.ends_with("_TOKEN")
+        || upper == "SECRET"
+        || upper.ends_with("_SECRET")
+        || upper == "PASSWORD"
+        || upper.ends_with("_PASSWORD")
+}
+
+fn redact_sensitive_kv(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if is_ident_byte(bytes[i]) {
+            let key_start = i;
+            let prev_is_ident = key_start > 0 && is_ident_byte(bytes[key_start - 1]);
+            let mut key_end = key_start;
+            while key_end < bytes.len() && is_ident_byte(bytes[key_end]) {
+                key_end += 1;
+            }
+            let key_str = &input[key_start..key_end];
+            if !prev_is_ident && is_sensitive_kv_key(key_str) {
+                let sep_len = if bytes.get(key_end) == Some(&b'=') {
+                    1
+                } else if bytes[key_end..].starts_with(b": ") {
+                    2
+                } else {
+                    0
+                };
+                if sep_len > 0 {
+                    let val_start = key_end + sep_len;
+                    let mut val_end = val_start;
+                    while val_end < bytes.len()
+                        && !bytes[val_end].is_ascii_whitespace()
+                        && !matches!(bytes[val_end], b',' | b';' | b'"' | b'\'' | b')' | b']' | b'}')
+                    {
+                        val_end += 1;
+                    }
+                    let val_slice = &bytes[val_start..val_end];
+                    if val_slice.len() >= 6 && !val_slice.starts_with(b"[REDACTED") {
+                        out.extend_from_slice(&bytes[key_start..key_end]);
+                        out.extend_from_slice(&bytes[key_end..val_start]);
+                        out.extend_from_slice(b"[REDACTED]");
+                        i = val_end;
+                        continue;
+                    }
+                }
+            }
+            out.extend_from_slice(&bytes[key_start..key_end]);
+            i = key_end;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).expect("ASCII-boundary redaction preserves valid UTF-8")
+}
+
+/// Redacts common secret formats (PEM private keys, `Bearer`, `sk-`, `AIza`, `AQ.`,
+/// GitHub tokens `ghp_`/`github_pat_`/`gho_`/`ghu_`/`ghs_`/`ghr_`, Discord 3-segment tokens,
+/// `Bot <token>`, Discord webhooks, interaction callbacks, `?key=`/`&key=`, and sensitive `KEY=VALUE`).
 pub fn redact_secrets(input: &str) -> String {
-    let s = redact_webhooks(input);
+    let s = redact_pem_private_keys(input);
+    let s = redact_webhooks(&s);
     let s = redact_interaction_callbacks(&s);
     let s = redact_bot_tokens(&s);
     let s = redact_bearer_tokens(&s);
     let s = redact_prefixed_keys(&s, b"AIza", 20, false, false, b"[REDACTED_GEMINI_KEY]");
     let s = redact_prefixed_keys(&s, b"sk-", 16, false, true, b"[REDACTED_API_KEY]");
     let s = redact_prefixed_keys(&s, b"AQ.", 16, true, true, b"[REDACTED_TOKEN]");
+    let s = redact_prefixed_keys(&s, b"ghp_", 16, false, false, b"[REDACTED_TOKEN]");
+    let s = redact_prefixed_keys(&s, b"github_pat_", 16, false, false, b"[REDACTED_TOKEN]");
+    let s = redact_prefixed_keys(&s, b"gho_", 16, false, false, b"[REDACTED_TOKEN]");
+    let s = redact_prefixed_keys(&s, b"ghu_", 16, false, false, b"[REDACTED_TOKEN]");
+    let s = redact_prefixed_keys(&s, b"ghs_", 16, false, false, b"[REDACTED_TOKEN]");
+    let s = redact_prefixed_keys(&s, b"ghr_", 16, false, false, b"[REDACTED_TOKEN]");
     let s = redact_three_segment_tokens(&s);
-    redact_key_query_param(&s)
+    let s = redact_key_query_param(&s);
+    redact_sensitive_kv(&s)
 }
 
 fn truncate_chars(s: &str, max_chars: usize) -> String {
@@ -2248,5 +2377,47 @@ stateDiagram-v2
             start_task(&after, "t-next", ChatState::Working, "dup", 4.0, Some("m"), "e3").unwrap();
         assert_eq!(dup, after);
         assert!(dup_evts.is_empty());
+    }
+
+    #[test]
+    fn redact_secrets_handles_github_pem_and_sensitive_kv() {
+        let ghp = ["ghp_", "0123456789abcdef0123456789abcdef0123"].concat();
+        let pat = ["github_pat_", "11ABCDEFG_0123456789abcdef0123456789"].concat();
+        let pem = ["-----BEGIN ", "RSA PRIVATE KEY-----\nMIIE_SYNTHETIC\n-----END ", "RSA PRIVATE KEY-----"].concat();
+        let gen_pem = ["-----BEGIN ", "PRIVATE KEY-----\nSYNTHETIC_DER\n-----END ", "PRIVATE KEY-----"].concat();
+
+        let sample = format!(
+            "gh={ghp} pat={pat}\n{pem}\n{gen_pem}\napi_key=SYNTHETIC_SECRET_VALUE_123456\nDISCORD_BOT_TOKEN=SYNTHETIC_BOT_TOKEN_987654\nDB_PASSWORD=SyntheticPassword999\nstatus=active timeout=30 state=HEALTHY rc=0 port=8445 path=/tmp/foo"
+        );
+        let out = redact_secrets(&sample);
+
+        for leaked in [
+            ghp.as_str(),
+            pat.as_str(),
+            "MIIE_SYNTHETIC",
+            "SYNTHETIC_DER",
+            "SYNTHETIC_SECRET_VALUE_123456",
+            "SYNTHETIC_BOT_TOKEN_987654",
+            "SyntheticPassword999",
+        ] {
+            assert!(!out.contains(leaked), "secret leaked: {leaked}\nout={out}");
+        }
+        assert!(out.contains("[REDACTED_TOKEN]"));
+        assert!(out.contains("[REDACTED:PRIVATE_KEY]"));
+        assert!(out.contains("api_key=[REDACTED]"));
+        assert!(out.contains("DISCORD_BOT_TOKEN=[REDACTED]"));
+        assert!(out.contains("DB_PASSWORD=[REDACTED]"));
+
+        // Non-sensitive kv pairs must remain untouched.
+        for ok_kv in [
+            "status=active",
+            "timeout=30",
+            "state=HEALTHY",
+            "rc=0",
+            "port=8445",
+            "path=/tmp/foo",
+        ] {
+            assert!(out.contains(ok_kv), "non-sensitive kv clobbered: {ok_kv}\nout={out}");
+        }
     }
 }

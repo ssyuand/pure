@@ -1,0 +1,10 @@
+[package]
+name = "pure-mail"
+version = "0.1.0"
+edition = "2024"
+description = "Zero-dependency Rust cross-project plain-text JSONL mailbox CLI"
+license = "MIT"
+
+[[bin]]
+name = "project-mail"
+path = "src/main.rs"
