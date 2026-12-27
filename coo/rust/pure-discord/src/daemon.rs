@@ -5,8 +5,9 @@
 
 use crate::config::Config;
 use crate::discord::{
-    CHANNEL_TOPIC_MIN_INTERVAL_S, DISCORD_API_BASE, HttpTransport, SecretToken, discord_post,
-    fetch_gateway_url, load_bot_token, sync_channel_topic_if_due, validate_snowflake_id,
+    CHANNEL_TOPIC_MIN_INTERVAL_S, CurlTransport, DISCORD_API_BASE, HttpTransport, SecretToken,
+    discord_post, fetch_gateway_url, load_bot_token, send_reactions, sync_channel_topic_if_due,
+    validate_snowflake_id,
 };
 use crate::gateway::{
     AuthMode, DEFAULT_GATEWAY_BASE_URL, GatewayError, GatewayEvent, GatewaySession, GatewayUrl,
@@ -540,6 +541,85 @@ pub fn process_message_create(
     };
     append_inbox_record(&cfg.inbox_file, &record)?;
     Ok(MessageAction::Enqueued(record))
+}
+
+/// Chooses an immediate mood reaction token and deterministic rotating seed for
+/// an incoming authorized Discord message (zero LLM latency).
+pub fn pick_instant_reaction(content: &str, msg_id: &str) -> (&'static str, usize) {
+    let trimmed = content.trim();
+    let mood = if trimmed.contains('?')
+        || trimmed.contains('？')
+        || trimmed.contains("怎麼")
+        || trimmed.contains("為啥")
+        || trimmed.contains("為什麼")
+        || trimmed.contains("是不是")
+        || trimmed.contains("哪裡")
+        || trimmed.contains("哪有")
+        || trimmed.contains("嗎")
+    {
+        "mood:think"
+    } else if trimmed.contains("快")
+        || trimmed.contains("修")
+        || trimmed.contains("改")
+        || trimmed.contains("啟動")
+        || trimmed.contains("測試")
+        || trimmed.contains("部署")
+        || trimmed.contains("衝")
+    {
+        "mood:fire"
+    } else {
+        "mood:ack"
+    };
+
+    let seed = msg_id
+        .trim()
+        .bytes()
+        .rev()
+        .take(4)
+        .filter(|b| b.is_ascii_digit())
+        .fold(0usize, |acc, b| acc.wrapping_mul(10).wrapping_add((b - b'0') as usize));
+    let final_seed = if seed == 0 && !trimmed.is_empty() {
+        trimmed.len()
+    } else {
+        seed
+    };
+    (mood, final_seed)
+}
+
+/// Decides whether the daemon should send an immediate reaction for `MESSAGE_CREATE`.
+/// Disabled automatically for test gateway overrides unless `PURE_DISCORD_AUTO_REACT=1`.
+pub fn should_auto_react(is_test_gateway: bool, env_val: Option<&str>) -> bool {
+    match env_val.map(str::trim) {
+        Some("0") | Some("false") | Some("FALSE") | Some("off") | Some("OFF") => false,
+        Some("1") | Some("true") | Some("TRUE") | Some("on") | Some("ON") => true,
+        _ => !is_test_gateway,
+    }
+}
+
+fn spawn_instant_auto_react(
+    cfg: &Config,
+    token: &SecretToken,
+    record: &InboxRecord,
+    is_test_gateway: bool,
+) {
+    let env_val = std::env::var("PURE_DISCORD_AUTO_REACT").ok();
+    if !should_auto_react(is_test_gateway, env_val.as_deref()) {
+        return;
+    }
+    let msg_id = record.id.trim().to_string();
+    if msg_id.is_empty() {
+        return;
+    }
+    let (mood, seed) = pick_instant_reaction(&record.content, &msg_id);
+    let cfg_clone = cfg.clone();
+    let tok_clone = token.clone();
+    let emoji = mood.to_string();
+    let _ = std::thread::Builder::new()
+        .name("pure-auto-react".to_string())
+        .spawn(move || {
+            let transport = CurlTransport::new();
+            let _ = send_reactions(&cfg_clone, &tok_clone, &transport, &msg_id, &[emoji], seed);
+        });
 }
 
 /// Telemetry persisted atomically to `health.json` (`0600`, zero secrets).
@@ -1160,7 +1240,13 @@ pub fn run_daemon_loop<T: HttpTransport>(
                                 }
                                 "MESSAGE_CREATE" => {
                                     match process_message_create(cfg, &data, &session.bot_user_id) {
-                                        Ok(MessageAction::Enqueued(_)) => {
+                                        Ok(MessageAction::Enqueued(rec)) => {
+                                            spawn_instant_auto_react(
+                                                cfg,
+                                                token,
+                                                &rec,
+                                                opts.gateway_url_override.is_some(),
+                                            );
                                             health.messages_in =
                                                 health.messages_in.saturating_add(1);
                                             health.sync_from_runtime(&session, &hb, ts);
@@ -1983,5 +2069,29 @@ mod tests {
         assert!(!inbox_raw.contains(secret_ix_token));
 
         let _ = fs::remove_dir_all(&cfg.data_dir);
+    }
+
+    #[test]
+    fn instant_auto_react_mood_picker_and_gating() {
+        assert_eq!(pick_instant_reaction("怎麼這麼慢？", "1586753085429129438").0, "mood:think");
+        assert_eq!(pick_instant_reaction("你去修好吧", "1586753140542279713").0, "mood:fire");
+        assert_eq!(pick_instant_reaction("好", "1586753154404319252").0, "mood:ack");
+
+        // Rotating seeds vary across distinct message IDs.
+        let (_, s1) = pick_instant_reaction("好", "1586753154404319252");
+        let (_, s2) = pick_instant_reaction("好", "1586753154404319253");
+        assert_ne!(s1, s2);
+
+        // Non-numeric or empty ID never panics.
+        let (m, s_empty) = pick_instant_reaction("hello", "abc");
+        assert_eq!(m, "mood:ack");
+        assert_eq!(s_empty, 5);
+
+        // Gating: enabled by default in prod, disabled in test gateway unless overridden.
+        assert!(should_auto_react(false, None));
+        assert!(!should_auto_react(true, None));
+        assert!(!should_auto_react(false, Some("0")));
+        assert!(!should_auto_react(false, Some("off")));
+        assert!(should_auto_react(true, Some("1")));
     }
 }
