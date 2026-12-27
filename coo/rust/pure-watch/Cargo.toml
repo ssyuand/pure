@@ -1,0 +1,9 @@
+[package]
+name = "pure-watch"
+version = "0.1.0"
+edition = "2024"
+description = "Zero-dependency Rust event watcher (Discord burst coalescing, alerts, project-mail) and /proc agent PID tracker"
+license = "MIT"
+
+[dependencies]
+pure-fsm = { path = "../pure-fsm" }

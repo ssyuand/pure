@@ -26,9 +26,9 @@ ARM_TIMEOUT="${CHIEF_CORE_ARM_TIMEOUT:-90}"
 MISSING_GRACE_SEC="${CHIEF_CORE_MISSING_GRACE_SEC:-12}"
 ARM_COOLDOWN_SEC="${CHIEF_CORE_ARM_COOLDOWN_SEC:-45}"
 ARM_COOLDOWN_FILE="${CHIEF_CORE_ARM_COOLDOWN_FILE:-$HOME/.local/state/tmux-ai/last-auto-arm.ts}"
-ARM_WAIT_EVENT_PATTERN="${CHIEF_CORE_WAIT_EVENT_PATTERN:-tmux-ai-engine\\.py wait-event}"
+ARM_WAIT_EVENT_PATTERN="${CHIEF_CORE_WAIT_EVENT_PATTERN:-(pure-watch|tmux-ai-engine\\.py) wait-event}"
 ARM_TRACK_PATTERN="${CHIEF_CORE_TRACK_PATTERN:-(^|/)agy$}"
-DEFAULT_ARM_PROMPT="Auto-arm after boot/resurrection: immediately arm your background Discord hook via ~/.config/debian/tmux-ai-engine.py wait-event --interval 0.2, process any unread messages if present, and stay silent if the inbox is empty."
+DEFAULT_ARM_PROMPT="Auto-arm after boot/resurrection: immediately arm your background Discord hook via ~/.local/bin/pure-watch wait-event --timeout 21600 --interval 0.2 --coalesce 1.8 --coalesce-max 4.5, process any unread messages if present, and stay silent if the inbox is empty."
 ARM_PROMPT="${CHIEF_CORE_ARM_PROMPT:-$DEFAULT_ARM_PROMPT}"
 
 usage() {
@@ -400,6 +400,10 @@ auto_arm_helper() {
 find_pane_tracked_pid() {
   local root_pid="$1"
   [[ -n "$root_pid" && "$root_pid" =~ ^[0-9]+$ && -n "$ARM_TRACK_PATTERN" ]] || return 0
+  if [[ -x "$HOME/.local/bin/pure-watch" ]]; then
+    "$HOME/.local/bin/pure-watch" find-pane-pid "$root_pid" "$ARM_TRACK_PATTERN" 2>/dev/null || true
+    return 0
+  fi
   command -v python3 >/dev/null 2>&1 || return 0
   python3 - "$root_pid" "$ARM_TRACK_PATTERN" <<'PY' 2>/dev/null || true
 import os, re, sys

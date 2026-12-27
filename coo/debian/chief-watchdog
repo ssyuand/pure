@@ -256,7 +256,7 @@ if [[ "$SKIP_DISCORD" -eq 0 ]]; then
   DISCORD_CLI="${CHIEF_WATCHDOG_DISCORD_CLI:-$USER_HOME/.config/debian/chief-discord.py}"
   ACK_MAX_AGE_S="${CHIEF_WATCHDOG_ACK_MAX_AGE_S:-90}"
   INBOX_MAX_LAG_S="${CHIEF_WATCHDOG_INBOX_MAX_LAG_S:-180}"
-  WAIT_EVENT_PATTERN="${CHIEF_WATCHDOG_WAIT_EVENT_PATTERN:-tmux-ai-engine.py wait-event}"
+  WAIT_EVENT_PATTERN="${CHIEF_WATCHDOG_WAIT_EVENT_PATTERN:-pure-watch wait-event|tmux-ai-engine.py wait-event}"
 
   health_json=""
   if [[ -x "$DISCORD_RUST_BIN" && "$DISCORD_CLI" == "$USER_HOME/.config/debian/chief-discord.py" ]]; then
@@ -337,7 +337,8 @@ for entry in os.listdir("/proc"):
             continue
         argv = [p.decode("utf-8", "ignore") for p in raw.split(b"\x00") if p]
         joined = " ".join(argv)
-        if pattern in joined:
+        pats = [p.strip() for p in pattern.split("|") if p.strip()]
+        if any(p in joined for p in pats):
             # Skip shell wrappers that only carry the pattern in -c or script invocation
             if os.path.basename(argv[0]) in ("bash", "sh", "zsh") and "-c" in argv:
                 continue
@@ -351,7 +352,7 @@ PY
     ARM_COOLDOWN_SEC="${CHIEF_WATCHDOG_ARM_COOLDOWN_SEC:-45}"
     ARM_COOLDOWN_FILE="${CHIEF_WATCHDOG_ARM_COOLDOWN_FILE:-$USER_HOME/.local/state/tmux-ai/last-auto-arm.ts}"
     READY_REGEX="${CHIEF_WATCHDOG_READY_REGEX:-for shortcuts}"
-    ARM_PROMPT="${CHIEF_WATCHDOG_ARM_PROMPT:-Auto-arm after boot/resurrection: immediately arm your background Discord hook via ~/.config/debian/tmux-ai-engine.py wait-event --interval 0.2, process any unread messages if present, and stay silent if the inbox is empty.}"
+    ARM_PROMPT="${CHIEF_WATCHDOG_ARM_PROMPT:-Auto-arm after boot/resurrection: immediately arm your background Discord hook via ~/.local/bin/pure-watch wait-event --timeout 21600 --interval 0.2 --coalesce 1.8 --coalesce-max 4.5, process any unread messages if present, and stay silent if the inbox is empty.}"
     if [[ "$DRY_RUN" -eq 1 ]]; then
       log "[dry-run] would evaluate/auto-arm missing wait-event on Chief pane (socket=$SOCK session=$SESS)"
     else
