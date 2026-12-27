@@ -738,10 +738,25 @@ def _run_selftest_impl():
         for bad_lbl in ("🚀 開通新客戶", "✓ 已私訊", "⏳ 正在重寫...", "✅ 已私訊", "📝 記客戶報價", "⚡ 派發任務"):
             assert _has_button_emoji(bad_lbl), f"emoji detector missed {bad_lbl}"
 
-        # Negative 16b: malformed --button spec rejected with non-zero exit
+        # Negative 16b: malformed --button spec & emoji buttons rejected with non-zero exit
         assert cmd_send(["--button", "broken-no-pipes", "hi"], cfg) == 1
         assert cmd_send(["--button", "bad|invalidstyle|id1", "hi"], cfg) == 1
         assert cmd_send(["--button", "badlink|link||ftp://nope", "hi"], cfg) == 1
+        assert cmd_send(["--button", "🚀 開通新客戶|primary|act:emoji", "hi"], cfg) == 1
+        assert cmd_send(["--button", "✓ 已私訊|success|act:check", "hi"], cfg) == 1
+        for bad_comp_json in (
+            json.dumps([{"type": 1, "components": [{"type": 2, "style": 1, "label": "🔥 Deploy", "custom_id": "act:x"}]}]),
+            json.dumps([{"type": 1, "components": [{"type": 3, "custom_id": "sel:x", "placeholder": "🔎 選一個", "options": [{"label": "A", "value": "a"}]}]}]),
+            json.dumps([{"type": 1, "components": [{"type": 3, "custom_id": "sel:x", "options": [{"label": "⚡ A", "value": "a"}]}]}]),
+            json.dumps([{"type": 1, "components": [{"type": 3, "custom_id": "sel:x", "options": [{"label": "A", "value": "a", "description": "✅ 說明"}]}]}]),
+        ):
+            assert cmd_send(["--components-json", bad_comp_json, "hi"], cfg) == 1, bad_comp_json
+        # Positive 16b+: plain-text raw --components-json (type=2 + type=3) passes validation
+        clean_comp_rows = validate_components_payload([
+            {"type": 1, "components": [{"type": 2, "style": 1, "label": "Deploy", "custom_id": "act:ok"}]},
+            {"type": 1, "components": [{"type": 3, "custom_id": "sel:ok", "placeholder": "選一個", "options": [{"label": "選項A", "value": "a", "description": "純文字說明"}]}]},
+        ])
+        assert len(clean_comp_rows) == 2
 
         # Positive 16c: INTERACTION_CREATE type 3 modal:onboard_client -> type 9 MODAL callback still supported if explicitly invoked
         cb_log = []
@@ -786,8 +801,8 @@ def _run_selftest_impl():
         inbox_after_sent = len([ln for ln in open(cfg["inbox_file"], encoding="utf-8") if ln.strip()])
         assert inbox_after_sent == inbox_before_ix, "lead:sent must NOT wake Chief in inbox.jsonl"
 
-        # Legacy emoji button click also normalizes to plain emoji-free label
-        legacy_lead_row = build_button_components(["✅ 已私訊|success|lead:sent:uid_legacy"])
+        # Legacy emoji button click (already-posted Discord message) still normalizes to plain emoji-free label
+        legacy_lead_row = [{"type": 1, "components": [{"type": 2, "style": 3, "label": "✅ 已私訊", "custom_id": "lead:sent:uid_legacy"}]}]
         legacy_updated = _update_lead_components(legacy_lead_row, "lead:sent:uid_legacy", "sent", ok=True)
         assert legacy_updated[0]["components"][0]["label"] == "已標記：已私訊"
         assert not _has_button_emoji(legacy_updated[0]["components"][0]["label"])
@@ -3879,6 +3894,36 @@ def _run_selftest_impl():
             assert len(gate_sent) == before_n, f"send_fn was called despite secret leak ({expect_label})"
             assert expect_label in stderr_out, stderr_out
             assert bad_msg not in stderr_out and gate_token not in stderr_out, stderr_out
+
+        # Negative 43d: secrets inside embed payloads (detect_send_secret_leaks & cmd_edit) are blocked (rc=2)
+        embed_secret = "sk-" + "proj-" + "Z9y8X7w6V5u4T3s2R1q0P9o8"
+        embed_clean = [{"title": "狀態更新", "description": "單元測試全數通過", "fields": [{"name": "commit", "value": "a27500d"}]}]
+        assert detect_send_secret_leaks("", cfg=gate_cfg, embeds=embed_clean) == []
+        embed_bad_list = [
+            {"title": "ok", "fields": [{"name": "env", "value": f"KEY={embed_secret}"}]},
+            {"title": f"token {gate_token}", "description": "clean"},
+            {"title": "ok", "footer": {"text": "DISCORD_" + "BOT_TOKEN=" + "\"abc123456789xyz\""}},
+        ]
+        assert "api_sk_key" in detect_send_secret_leaks("", cfg=gate_cfg, embeds=[embed_bad_list[0]])
+        assert "configured_secret" in detect_send_secret_leaks("", cfg=gate_cfg, embeds=[embed_bad_list[1]])
+        assert "discord_bot_token" in detect_send_secret_leaks("", cfg=gate_cfg, embeds=[embed_bad_list[2]])
+
+        edit_calls = []
+        def _gate_patch_fn(u, t, p):
+            edit_calls.append(p)
+            return 200, {"id": "777001"}
+
+        assert cmd_edit(["777001", "--embed-title", "狀態更新", "--field", "commit|a27500d"], gate_cfg, patch_fn=_gate_patch_fn) == 0
+        assert len(edit_calls) == 1
+        err_buf = io.StringIO()
+        with contextlib.redirect_stderr(err_buf):
+            rc_emb_blk = cmd_edit(
+                ["777001", "--embed-title", "狀態更新", "--field", f"leaked|{embed_secret}"],
+                gate_cfg,
+                patch_fn=_gate_patch_fn,
+            )
+        assert rc_emb_blk == 2 and len(edit_calls) == 1, (rc_emb_blk, len(edit_calls))
+        assert "api_sk_key" in err_buf.getvalue() and embed_secret not in err_buf.getvalue(), err_buf.getvalue()
 
         # Negative 43c: --stdin payload starting with raw PEM header is blocked (rc=2, zero send calls)
         raw_pem = "-" * 5 + "BEGIN PRIVATE KEY" + "-" * 5 + "\nMIIEvAIBADAN\n"

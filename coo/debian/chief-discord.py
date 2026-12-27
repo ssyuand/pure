@@ -486,12 +486,37 @@ SEND_SECRET_PATTERNS = (
 )
 
 
-def detect_send_secret_leaks(text, cfg=None):
-    """Fail-closed detector for secret leaks in outbound Discord send payloads.
+def _collect_payload_strings(obj, out):
+    """Recursively collect unescaped string fragments from a JSON-like payload."""
+    if obj is None:
+        return
+    if isinstance(obj, str):
+        if obj:
+            out.append(obj)
+    elif isinstance(obj, dict):
+        for k, v in obj.items():
+            _collect_payload_strings(k, out)
+            _collect_payload_strings(v, out)
+    elif isinstance(obj, (list, tuple)):
+        for item in obj:
+            _collect_payload_strings(item, out)
+    else:
+        s = str(obj)
+        if s:
+            out.append(s)
 
-    Returns a sorted list of matched category labels (never secret values).
+
+def detect_send_secret_leaks(text, cfg=None, *, embeds=None):
+    """Fail-closed detector for secret leaks in outbound Discord text/embed payloads.
+
+    Returns a list of matched category labels (never secret values).
     """
-    raw = str(text or "")
+    parts = []
+    if text:
+        parts.append(str(text))
+    if embeds is not None:
+        _collect_payload_strings(embeds, parts)
+    raw = "\n".join(parts)
     if not raw:
         return []
     hits = []
@@ -4059,6 +4084,8 @@ def parse_button_spec(spec):
     style_name = parts[1].lower()
     if not label or len(label) > 80:
         raise ValueError(f"button label must be 1..80 chars in '{spec}'")
+    if _has_button_emoji(label):
+        raise ValueError(f"emojis are forbidden in button label '{label}'")
     if style_name not in BUTTON_STYLE_MAP:
         raise ValueError(f"invalid button style '{parts[1]}' (allowed: primary, secondary, success, danger, link)")
     style_int = BUTTON_STYLE_MAP[style_name]
@@ -4097,6 +4124,41 @@ def validate_components_payload(components):
         inner = row.get("components")
         if not isinstance(inner, list) or not inner or len(inner) > 5:
             raise ValueError(f"components[{idx}].components must contain 1..5 components")
+        for c_idx, comp in enumerate(inner):
+            if not isinstance(comp, dict):
+                raise ValueError(f"components[{idx}].components[{c_idx}] must be an object")
+            ctype = comp.get("type")
+            if ctype == 2:
+                lbl = comp.get("label")
+                if isinstance(lbl, str) and _has_button_emoji(lbl):
+                    raise ValueError(
+                        f"emojis are forbidden in button label '{lbl}' "
+                        f"(components[{idx}].components[{c_idx}])"
+                    )
+            elif ctype == 3:
+                placeholder = comp.get("placeholder")
+                if isinstance(placeholder, str) and _has_button_emoji(placeholder):
+                    raise ValueError(
+                        f"emojis are forbidden in select placeholder '{placeholder}' "
+                        f"(components[{idx}].components[{c_idx}])"
+                    )
+                opts = comp.get("options")
+                if isinstance(opts, list):
+                    for o_idx, opt in enumerate(opts):
+                        if not isinstance(opt, dict):
+                            continue
+                        o_lbl = opt.get("label")
+                        if isinstance(o_lbl, str) and _has_button_emoji(o_lbl):
+                            raise ValueError(
+                                f"emojis are forbidden in select label '{o_lbl}' "
+                                f"(components[{idx}].components[{c_idx}].options[{o_idx}])"
+                            )
+                        o_desc = opt.get("description")
+                        if isinstance(o_desc, str) and _has_button_emoji(o_desc):
+                            raise ValueError(
+                                f"emojis are forbidden in select description '{o_desc}' "
+                                f"(components[{idx}].components[{c_idx}].options[{o_idx}])"
+                            )
     return components
 
 
@@ -8456,6 +8518,22 @@ def cmd_edit(args, cfg, *, patch_fn=None):
         print(f"Error: invalid button/select/components spec: {exc}", file=sys.stderr)
         return 1
 
+    raw_text = sys.stdin.read() if use_stdin else " ".join(pos)
+    raw_embeds = {}
+    if embed_title is not None:
+        raw_embeds["title"] = str(embed_title)
+    if embed_desc is not None:
+        raw_embeds["description"] = str(embed_desc)
+    if field_specs:
+        raw_embeds["fields"] = list(field_specs)
+    secret_hits = detect_send_secret_leaks(raw_text, cfg=cfg, embeds=raw_embeds or None)
+    if secret_hits:
+        print(
+            f"Error: edit blocked by secret-leak guard ({', '.join(secret_hits)})",
+            file=sys.stderr,
+        )
+        return 2
+
     try:
         parsed_fields = normalize_embed_fields([parse_embed_field_spec(s) for s in field_specs]) if field_specs else []
     except Exception as exc:
@@ -8471,7 +8549,7 @@ def cmd_edit(args, cfg, *, patch_fn=None):
             return 1
 
     payload = {}
-    text = redact_secrets(sys.stdin.read() if use_stdin else " ".join(pos)).strip()
+    text = redact_secrets(raw_text).strip()
     if text:
         payload["content"] = text[:2000]
     if embed_title is not None or embed_desc is not None or parsed_fields or clear_fields:
