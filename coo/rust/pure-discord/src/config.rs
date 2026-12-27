@@ -19,10 +19,12 @@ pub struct Config {
     pub presence_file: PathBuf,
     pub topic_state_file: PathBuf,
     pub inbox_file: PathBuf,
+    pub history_file: PathBuf,
     pub health_file: PathBuf,
     pub env_file: PathBuf,
     pub fallback_env_file: Option<PathBuf>,
     pub channel_id: String,
+    pub guild_id: String,
     pub owner_user_id: String,
     pub allowed_user_ids: BTreeSet<String>,
 }
@@ -39,6 +41,7 @@ impl Config {
         let presence_file = data_dir.join("presence.json");
         let topic_state_file = data_dir.join("topic-state.json");
         let inbox_file = data_dir.join("inbox.jsonl");
+        let history_file = data_dir.join("history.jsonl");
         let health_file = data_dir.join("health.json");
         let env_file = data_dir.join("chief-discord.env");
         Self {
@@ -48,10 +51,12 @@ impl Config {
             presence_file,
             topic_state_file,
             inbox_file,
+            history_file,
             health_file,
             env_file,
             fallback_env_file: None,
             channel_id,
+            guild_id: String::new(),
             owner_user_id: String::new(),
             allowed_user_ids: BTreeSet::new(),
         }
@@ -117,6 +122,7 @@ impl Config {
     ) -> Self {
         // Extract only routing/ACL IDs; discard all tokens/secrets immediately.
         let mut channel_id = String::new();
+        let mut guild_id = String::new();
         let mut owner_user_id = String::new();
         let mut allowed_raw = String::new();
 
@@ -127,6 +133,9 @@ impl Config {
             if let Some(val) = read_kv_key(path, "DISCORD_CHANNEL_ID") {
                 channel_id = val;
             }
+            if let Some(val) = read_kv_key(path, "DISCORD_GUILD_ID") {
+                guild_id = val;
+            }
             if let Some(val) = read_kv_key(path, "DISCORD_OWNER_USER_ID") {
                 owner_user_id = val;
             }
@@ -136,6 +145,9 @@ impl Config {
         }
         if let Some(val) = non_empty_env("DISCORD_CHANNEL_ID") {
             channel_id = val;
+        }
+        if let Some(val) = non_empty_env("DISCORD_GUILD_ID") {
+            guild_id = val;
         }
         if let Some(val) = non_empty_env("DISCORD_OWNER_USER_ID") {
             owner_user_id = val;
@@ -149,6 +161,7 @@ impl Config {
         let mut cfg = Self::with_channel_id(data_dir.to_path_buf(), channel_id);
         cfg.env_file = env_path.to_path_buf();
         cfg.fallback_env_file = fallback_env_path.map(Path::to_path_buf);
+        cfg.guild_id = guild_id.trim().to_string();
         cfg.owner_user_id = owner_user_id.trim().to_string();
         cfg.allowed_user_ids = allowed_user_ids;
         cfg

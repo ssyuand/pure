@@ -4,6 +4,7 @@
 //! atomic `health.json` (`0600`) telemetry, and `--dry-run` preflight.
 
 use crate::config::Config;
+use crate::crypto::sha1_hex;
 use crate::discord::{
     CHANNEL_TOPIC_MIN_INTERVAL_S, DISCORD_API_BASE, HttpTransport, KeepAliveTransport,
     SecretToken, build_send_payload, delete_reaction, discord_post, fetch_gateway_url,
@@ -167,14 +168,88 @@ pub enum InteractionAction {
     Enqueued(InboxRecord),
 }
 
-/// Processes a Discord Gateway `INTERACTION_CREATE` dispatch payload (buttons
-/// `component_type=2` and select menus `component_type=3`):
-/// 1. Enforces strict channel, bot/self, and fail-closed owner/allowlist ACL.
-/// 2. Immediately POSTs `{"type":6}` (`DEFERRED_UPDATE_MESSAGE`) to the interaction
-///    callback endpoint so Discord does not time out.
-/// 3. Appends `[Button: <custom_id>]` or `[Select: <custom_id>] <values>` to
-///    `cfg.inbox_file` (`0600` + `FileLock`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReactionAction {
+    IgnoredChannel,
+    IgnoredBot,
+    IgnoredUnallowedUser,
+    Enqueued(InboxRecord),
+}
+
+fn extract_interaction_author(
+    member_obj: Option<&BTreeMapRef<'_>>,
+    user_obj: Option<&BTreeMapRef<'_>>,
+) -> String {
+    member_obj
+        .and_then(|m| {
+            m.get("nick")
+                .and_then(JsonValue::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(|| {
+            user_obj.and_then(|u| {
+                u.get("global_name")
+                    .and_then(JsonValue::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| {
+                        u.get("username")
+                            .and_then(JsonValue::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                    })
+            })
+        })
+        .unwrap_or("syuan")
+        .to_string()
+}
+
+fn extract_modal_fields(ix_data: Option<&BTreeMapRef<'_>>) -> Vec<(String, String)> {
+    let mut fields = Vec::new();
+    let Some(rows) = ix_data
+        .and_then(|d| d.get("components"))
+        .and_then(JsonValue::as_array)
+    else {
+        return fields;
+    };
+    for row in rows {
+        let Some(comps) = row
+            .as_object()
+            .and_then(|r| r.get("components"))
+            .and_then(JsonValue::as_array)
+        else {
+            continue;
+        };
+        for comp in comps {
+            let Some(c_obj) = comp.as_object() else {
+                continue;
+            };
+            let fid = c_obj
+                .get("custom_id")
+                .and_then(JsonValue::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            if !fid.is_empty() {
+                let raw_val = c_obj
+                    .get("value")
+                    .and_then(JsonValue::as_str)
+                    .map(str::trim)
+                    .unwrap_or("");
+                fields.push((fid.to_string(), redact_secrets(raw_val)));
+            }
+        }
+    }
+    fields
+}
+
+/// Processes a Discord Gateway `INTERACTION_CREATE` dispatch payload:
+/// - Type 3 (`MESSAGE_COMPONENT`): buttons (`component_type=2`) & select menus (`component_type=3`),
+///   ACKed with `{"type":6}` (`DEFERRED_UPDATE_MESSAGE`).
+/// - Type 5 (`MODAL_SUBMIT`): extracts `data.components[*].components[*]`, secret-redacts values,
+///   ACKed with an ephemeral type 4 reply so Discord closes the modal cleanly.
 ///
+/// Enforces strict channel, bot/self, and fail-closed owner/allowlist ACL.
 /// Never logs or includes the interaction `token` in errors or inbox records.
 pub fn process_interaction_create<T: HttpTransport>(
     cfg: &Config,
@@ -225,9 +300,9 @@ pub fn process_interaction_create<T: HttpTransport>(
         return Ok(InteractionAction::IgnoredUnallowedUser);
     }
 
-    // 4. Only handle interaction type 3 (MESSAGE_COMPONENT).
+    // 4. Handle interaction type 3 (MESSAGE_COMPONENT) and type 5 (MODAL_SUBMIT).
     let ix_type = obj.get("type").and_then(JsonValue::as_u64_exact).unwrap_or(0);
-    if ix_type != 3 {
+    if ix_type != 3 && ix_type != 5 {
         return Ok(InteractionAction::IgnoredUnsupported);
     }
 
@@ -246,10 +321,6 @@ pub fn process_interaction_create<T: HttpTransport>(
         .ok_or_else(|| DaemonError::Gateway("missing or invalid interaction token".into()))?;
 
     let ix_data = obj.get("data").and_then(JsonValue::as_object);
-    let component_type = ix_data
-        .and_then(|d| d.get("component_type"))
-        .and_then(JsonValue::as_u64_exact)
-        .unwrap_or(2);
     let custom_id = ix_data
         .and_then(|d| d.get("custom_id"))
         .and_then(JsonValue::as_str)
@@ -259,6 +330,74 @@ pub fn process_interaction_create<T: HttpTransport>(
         return Ok(InteractionAction::IgnoredUnsupported);
     }
 
+    let author = extract_interaction_author(member_obj, user_obj);
+    let ts = format!("{:.3}", now_unix_secs());
+    let cb_url = format!("{DISCORD_API_BASE}/interactions/{ix_id}/{ix_token}/callback");
+
+    if ix_type == 5 {
+        let fields = extract_modal_fields(ix_data);
+        let summary_parts: Vec<String> = fields
+            .iter()
+            .filter(|(_, v)| !v.is_empty())
+            .map(|(k, v)| {
+                let short: String = v.chars().take(80).collect();
+                format!("{k}={short}")
+            })
+            .collect();
+        let summary_str = if summary_parts.is_empty() {
+            "(empty)".to_string()
+        } else {
+            summary_parts.join(" | ")
+        };
+        let content = format!("[Modal {custom_id}] {summary_str}");
+
+        let cb_payload = "{\"type\":4,\"data\":{\"content\":\"已收到表單，轉交大總管處理中\",\"flags\":64}}";
+        if let Err(err) = discord_post(transport, &cb_url, bot_token, cb_payload) {
+            let safe_err = err.to_string().replace(ix_token, "[REDACTED]");
+            return Err(DaemonError::Gateway(format!(
+                "interaction modal callback failed: {}",
+                redact_secrets(&safe_err)
+            )));
+        }
+
+        let record = InboxRecord {
+            id: format!("ix-{ix_id}"),
+            ts,
+            author,
+            content,
+            images: Vec::new(),
+            audio: Vec::new(),
+            files: Vec::new(),
+        };
+        let mut line = String::with_capacity(record.content.len() + 256);
+        line.push_str("{\"id\":");
+        push_json_str(&mut line, &record.id);
+        line.push_str(",\"ts\":");
+        push_json_str(&mut line, &record.ts);
+        line.push_str(",\"author\":");
+        push_json_str(&mut line, &record.author);
+        line.push_str(",\"content\":");
+        push_json_str(&mut line, &record.content);
+        line.push_str(",\"images\":[],\"audio\":[],\"files\":[],\"event_type\":\"modal_submit\",\"custom_id\":");
+        push_json_str(&mut line, custom_id);
+        line.push_str(",\"fields\":{");
+        for (idx, (k, v)) in fields.iter().enumerate() {
+            if idx > 0 {
+                line.push(',');
+            }
+            push_json_str(&mut line, k);
+            line.push(':');
+            push_json_str(&mut line, v);
+        }
+        line.push_str("}}");
+        append_inbox_json_line(&cfg.inbox_file, &line)?;
+        return Ok(InteractionAction::Enqueued(record));
+    }
+
+    let component_type = ix_data
+        .and_then(|d| d.get("component_type"))
+        .and_then(JsonValue::as_u64_exact)
+        .unwrap_or(2);
     let content = match component_type {
         2 => format!("[Button: {custom_id}]"),
         3 => {
@@ -285,7 +424,6 @@ pub fn process_interaction_create<T: HttpTransport>(
 
     // 5. Immediately ACK Discord with type 6 (DEFERRED_UPDATE_MESSAGE).
     // Never include `ix_token` in any error message.
-    let cb_url = format!("{DISCORD_API_BASE}/interactions/{ix_id}/{ix_token}/callback");
     if let Err(err) = discord_post(transport, &cb_url, bot_token, "{\"type\":6}") {
         let safe_err = err.to_string().replace(ix_token, "[REDACTED]");
         return Err(DaemonError::Gateway(format!(
@@ -295,33 +433,9 @@ pub fn process_interaction_create<T: HttpTransport>(
     }
 
     // 6. Enqueue to inbox.jsonl (0600 + FileLock).
-    let author = member_obj
-        .and_then(|m| {
-            m.get("nick")
-                .and_then(JsonValue::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-        })
-        .or_else(|| {
-            user_obj.and_then(|u| {
-                u.get("global_name")
-                    .and_then(JsonValue::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .or_else(|| {
-                        u.get("username")
-                            .and_then(JsonValue::as_str)
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                    })
-            })
-        })
-        .unwrap_or("syuan")
-        .to_string();
-
     let record = InboxRecord {
         id: format!("ix-{ix_id}"),
-        ts: format!("{:.3}", now_unix_secs()),
+        ts,
         author,
         content,
         images: Vec::new(),
@@ -330,6 +444,227 @@ pub fn process_interaction_create<T: HttpTransport>(
     };
     append_inbox_record(&cfg.inbox_file, &record)?;
     Ok(InteractionAction::Enqueued(record))
+}
+
+fn lookup_history_preview(history_file: &Path, target_mid: &str, max_lines: usize, max_chars: usize) -> String {
+    let target = target_mid.trim();
+    if target.is_empty() {
+        return String::new();
+    }
+    let Ok(raw) = fs::read_to_string(history_file) else {
+        return String::new();
+    };
+    let lines: Vec<&str> = raw.lines().filter(|l| !l.trim().is_empty()).collect();
+    for line in lines.iter().rev().take(max_lines) {
+        let Ok(val) = crate::json::parse(line) else {
+            continue;
+        };
+        let Some(obj) = val.as_object() else {
+            continue;
+        };
+        let id = obj.get("id").and_then(JsonValue::as_str).map(str::trim).unwrap_or("");
+        if id != target {
+            continue;
+        }
+        let text = obj
+            .get("content")
+            .and_then(JsonValue::as_str)
+            .or_else(|| obj.get("embeds_text").and_then(JsonValue::as_str))
+            .unwrap_or("")
+            .trim();
+        if text.is_empty() {
+            return String::new();
+        }
+        let single_line: String = text
+            .chars()
+            .map(|c| if c == '\n' || c == '\r' { ' ' } else { c })
+            .take(max_chars)
+            .collect();
+        return redact_secrets(single_line.trim());
+    }
+    String::new()
+}
+
+/// Processes a Discord Gateway `MESSAGE_REACTION_ADD` dispatch payload with strict
+/// channel filter, bot/self guard, and fail-closed owner/allowlist ACL, appending a
+/// compact reaction event matching `chief-discord.py`'s shape to `cfg.inbox_file`.
+pub fn process_reaction_add(
+    cfg: &Config,
+    data: &JsonValue,
+    bot_user_id: &str,
+) -> Result<ReactionAction, DaemonError> {
+    let Some(obj) = data.as_object() else {
+        return Ok(ReactionAction::IgnoredChannel);
+    };
+
+    // 1. Strict channel filter.
+    let expected_ch = cfg.channel_id.trim();
+    let ev_ch = obj
+        .get("channel_id")
+        .and_then(JsonValue::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if expected_ch.is_empty() || ev_ch != expected_ch {
+        return Ok(ReactionAction::IgnoredChannel);
+    }
+
+    // 2. Anti-loop bot & self guard.
+    let user_id = obj
+        .get("user_id")
+        .and_then(JsonValue::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    let member_obj = obj.get("member").and_then(JsonValue::as_object);
+    let user_obj = member_obj
+        .and_then(|m| m.get("user"))
+        .and_then(JsonValue::as_object);
+    let is_bot = user_obj
+        .and_then(|u| u.get("bot"))
+        .and_then(JsonValue::as_bool)
+        .unwrap_or(false);
+    if user_id.is_empty()
+        || is_bot
+        || (!bot_user_id.trim().is_empty() && user_id == bot_user_id.trim())
+    {
+        return Ok(ReactionAction::IgnoredBot);
+    }
+
+    // 3. Fail-closed authorization guard.
+    if !cfg.is_authorized_user(user_id) {
+        return Ok(ReactionAction::IgnoredUnallowedUser);
+    }
+
+    // 4. Extract emoji and author.
+    let emoji_obj = obj.get("emoji").and_then(JsonValue::as_object);
+    let emoji_name = emoji_obj
+        .and_then(|e| e.get("name"))
+        .and_then(JsonValue::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    let emoji_id = emoji_obj
+        .and_then(|e| e.get("id"))
+        .and_then(JsonValue::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    let emoji = if !emoji_id.is_empty() && !emoji_name.is_empty() {
+        format!(":{emoji_name}:")
+    } else if !emoji_name.is_empty() {
+        emoji_name.to_string()
+    } else {
+        "reaction".to_string()
+    };
+
+    let author = extract_interaction_author(member_obj, user_obj);
+    let target_mid = obj
+        .get("message_id")
+        .and_then(JsonValue::as_str)
+        .map(str::trim)
+        .unwrap_or("")
+        .to_string();
+    let target_preview = lookup_history_preview(&cfg.history_file, &target_mid, 100, 80);
+    let content = if !target_preview.is_empty() {
+        format!("[Reaction {emoji} on: {target_preview}]")
+    } else {
+        format!("[Reaction {emoji} on msg {target_mid}]")
+    };
+
+    let now_s = now_unix_secs();
+    let now_ms = (now_s * 1000.0).max(0.0) as u64;
+    let hash6: String = sha1_hex(emoji.as_bytes()).chars().take(6).collect();
+    let rid = format!("react_{target_mid}_{user_id}_{hash6}_{now_ms}");
+    let ts = format!("{now_s:.3}");
+
+    let record = InboxRecord {
+        id: rid,
+        ts,
+        author,
+        content,
+        images: Vec::new(),
+        audio: Vec::new(),
+        files: Vec::new(),
+    };
+
+    let mut line = String::with_capacity(record.content.len() + 256);
+    line.push_str("{\"id\":");
+    push_json_str(&mut line, &record.id);
+    line.push_str(",\"ts\":");
+    push_json_str(&mut line, &record.ts);
+    line.push_str(",\"author\":");
+    push_json_str(&mut line, &record.author);
+    line.push_str(",\"author_id\":");
+    push_json_str(&mut line, user_id);
+    line.push_str(",\"content\":");
+    push_json_str(&mut line, &record.content);
+    line.push_str(",\"images\":[],\"audio\":[],\"files\":[],\"kind\":\"reaction\",\"emoji\":");
+    push_json_str(&mut line, &emoji);
+    line.push_str(",\"target_message_id\":");
+    push_json_str(&mut line, &target_mid);
+    line.push_str(",\"target_preview\":");
+    push_json_str(&mut line, &target_preview);
+    line.push('}');
+    append_inbox_json_line(&cfg.inbox_file, &line)?;
+    Ok(ReactionAction::Enqueued(record))
+}
+
+/// Returns true when a `MESSAGE_CREATE` payload was authored by this bot itself
+/// (non-webhook) inside the configured target channel.
+pub fn is_own_bot_channel_message(cfg: &Config, data: &JsonValue, bot_user_id: &str) -> bool {
+    let bot_uid = bot_user_id.trim();
+    let expected_ch = cfg.channel_id.trim();
+    if bot_uid.is_empty() || expected_ch.is_empty() {
+        return false;
+    }
+    let Some(obj) = data.as_object() else {
+        return false;
+    };
+    let msg_ch = obj
+        .get("channel_id")
+        .and_then(JsonValue::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if msg_ch != expected_ch {
+        return false;
+    }
+    if let Some(wh) = obj.get("webhook_id") {
+        let is_webhook = match wh {
+            JsonValue::Null => false,
+            JsonValue::String(s) => !s.trim().is_empty(),
+            _ => true,
+        };
+        if is_webhook {
+            return false;
+        }
+    }
+    let author_id = obj
+        .get("author")
+        .and_then(JsonValue::as_object)
+        .and_then(|a| a.get("id"))
+        .and_then(JsonValue::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    author_id == bot_uid
+}
+
+/// Auto-clears typing and pending transient status reactions (`💭`/`⚙️`/`⚠️`) when
+/// the bot's own message appears in the target channel, unless `no-settle-guard.json`
+/// is active within TTL. Leaves semantic/explicit reactions untouched.
+pub fn handle_own_bot_message_create<T: HttpTransport>(
+    cfg: &Config,
+    token: &SecretToken,
+    transport: &T,
+    data: &JsonValue,
+    bot_user_id: &str,
+    now_ts: f64,
+) -> bool {
+    if !is_own_bot_channel_message(cfg, data, bot_user_id) {
+        return false;
+    }
+    if is_no_settle_active(&cfg.data_dir, now_ts) {
+        return false;
+    }
+    write_typing_stop_signal(&cfg.data_dir, now_ts);
+    let _ = update_pending_seen_status(cfg, token, transport, "done", now_ts);
+    true
 }
 
 fn ensure_private_parent(path: &Path) -> Result<(), DaemonError> {
@@ -354,10 +689,15 @@ fn ensure_private_parent(path: &Path) -> Result<(), DaemonError> {
 /// Appends one single-line JSON record to `inbox.jsonl` (`0600`) under an exclusive `FileLock`
 /// and calls `sync_data()` (`fsync`).
 pub fn append_inbox_record(path: &Path, record: &InboxRecord) -> Result<(), DaemonError> {
+    append_inbox_json_line(path, &record.to_json())
+}
+
+fn append_inbox_json_line(path: &Path, json_line: &str) -> Result<(), DaemonError> {
     let _lock = FileLock::acquire(path)
         .map_err(|e| DaemonError::Storage(format!("inbox lock failed: {e}")))?;
     ensure_private_parent(path)?;
-    let mut line = record.to_json();
+    let mut line = String::with_capacity(json_line.len() + 1);
+    line.push_str(json_line);
     line.push('\n');
 
     let mut opts = OpenOptions::new();
@@ -571,6 +911,8 @@ const SEEN_EMOJI_FILE: &str = "📎";
 const PENDING_SEEN_MAX_AGE_S: f64 = 3600.0;
 const PENDING_SEEN_MAX_ITEMS: usize = 12;
 pub const STALE_THINKING_REACTION_TIMEOUT_S: f64 = 90.0;
+pub const AUTO_WORKING_DELAY_SECS: f64 = 4.0;
+pub const DEFAULT_NO_SETTLE_GUARD_SECS: f64 = 10.0;
 pub const TYPING_REFRESH_INTERVAL_SECS: u64 = 7;
 pub const TYPING_MAX_DURATION_SECS: u64 = 90;
 pub const DEFAULT_SILENCE_GUARD_SECS: u64 = 0;
@@ -692,8 +1034,10 @@ fn write_pending_seen_items(
         .map_err(|e| DaemonError::Storage(format!("write pending-seen failed: {e}")))
 }
 
-/// Writes monotonic/epoch stop timestamp to `<data_dir>/typing-stop.ts` (`0600`)
+/// Writes Unix epoch stop timestamp to `<data_dir>/typing-stop.ts` (`0600`)
 /// so any active typing indicator exits cleanly without ghost typing.
+/// Note: Rust `pure-discord` uses Unix epoch seconds consistently across write/read/compare;
+/// legacy Python `chief-discord.py` writes `time.monotonic()` to the same file.
 pub fn write_typing_stop_signal(data_dir: &Path, now_ts: f64) {
     let path = data_dir.join("typing-stop.ts");
     let body = format!("{:.6}\n", safe_ts(now_ts));
@@ -708,6 +1052,142 @@ pub fn read_typing_stop_signal(data_dir: &Path) -> f64 {
         .and_then(|s| s.trim().parse::<f64>().ok())
         .filter(|v| v.is_finite() && *v >= 0.0)
         .unwrap_or(0.0)
+}
+
+/// Records a short TTL window in `<data_dir>/no-settle-guard.json` (`0600`) so the
+/// daemon's own `MESSAGE_CREATE` echo handler skips clearing pending status emojis
+/// for `--no-settle` sends.
+pub fn mark_no_settle_window(data_dir: &Path, duration_s: f64, now_ts: f64) {
+    let path = data_dir.join("no-settle-guard.json");
+    let until = safe_ts(now_ts + duration_s.max(1.0));
+    let mut out = String::with_capacity(48);
+    out.push_str("{\"until\":");
+    push_json_f64(&mut out, until);
+    out.push_str("}\n");
+    let _ = write_atomic_private(&path, out.as_bytes());
+}
+
+/// Returns `true` when `<data_dir>/no-settle-guard.json` is active at `now_ts`.
+pub fn is_no_settle_active(data_dir: &Path, now_ts: f64) -> bool {
+    let path = data_dir.join("no-settle-guard.json");
+    let Ok(raw) = fs::read_to_string(path) else {
+        return false;
+    };
+    let Ok(val) = crate::json::parse(&raw) else {
+        return false;
+    };
+    val.as_object()
+        .and_then(|o| o.get("until"))
+        .and_then(JsonValue::as_f64)
+        .is_some_and(|until| until >= safe_ts(now_ts))
+}
+
+/// Returns the most recent valid Discord snowflake ID from `inbox.jsonl`, or `None`.
+pub fn latest_inbox_message_id(inbox_file: &Path) -> Option<String> {
+    let raw = fs::read_to_string(inbox_file).ok()?;
+    for line in raw.lines().rev() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(val) = crate::json::parse(trimmed) else {
+            continue;
+        };
+        let Some(id) = val
+            .as_object()
+            .and_then(|o| o.get("id"))
+            .and_then(JsonValue::as_str)
+            .map(str::trim)
+        else {
+            continue;
+        };
+        if let Ok(valid) = validate_snowflake_id(id) {
+            return Some(valid);
+        }
+    }
+    None
+}
+
+/// Reads the last `limit` valid JSON records from `history.jsonl` (clamped to `1..=500`).
+pub fn read_history_tail(history_file: &Path, limit: usize) -> Vec<JsonValue> {
+    let cap = limit.clamp(1, 500);
+    let Ok(raw) = fs::read_to_string(history_file) else {
+        return Vec::new();
+    };
+    let mut records = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Ok(val) = crate::json::parse(trimmed)
+            && val.as_object().is_some()
+        {
+            records.push(val);
+        }
+    }
+    let start = records.len().saturating_sub(cap);
+    records.into_iter().skip(start).collect()
+}
+
+/// Formats `history.jsonl` tail as compact JSON array.
+pub fn format_history_json(records: &[JsonValue]) -> String {
+    let mut out = String::with_capacity(records.len() * 160 + 2);
+    out.push('[');
+    for (idx, val) in records.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        crate::json::push_json_value(&mut out, val);
+    }
+    out.push(']');
+    out
+}
+
+/// Formats `history.jsonl` tail in human-readable form matching `chief-discord.py`.
+pub fn format_history_human(records: &[JsonValue]) -> String {
+    if records.is_empty() {
+        return "(no #chief Discord history recorded yet)\n".to_string();
+    }
+    let mut out = String::with_capacity(records.len() * 120);
+    for r in records {
+        let Some(obj) = r.as_object() else {
+            continue;
+        };
+        let raw_ts = obj.get("ts").and_then(JsonValue::as_str).unwrap_or("");
+        let ts: String = raw_ts.chars().take(19).collect::<String>().replace('T', " ");
+        let is_webhook = obj
+            .get("is_webhook")
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(false);
+        let is_bot = obj
+            .get("is_bot")
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(false);
+        let role = if is_webhook {
+            "webhook"
+        } else if is_bot {
+            "bot"
+        } else {
+            "human"
+        };
+        let author = obj
+            .get("author")
+            .and_then(JsonValue::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("unknown");
+        let content = obj
+            .get("content")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("")
+            .trim();
+        if content.is_empty() {
+            out.push_str(&format!("[{ts}] ({role}) {author}:\n"));
+        } else {
+            out.push_str(&format!("[{ts}] ({role}) {author}: {content}\n"));
+        }
+    }
+    out
 }
 
 /// Decides whether the daemon should emit a live Discord typing indicator.
@@ -1001,13 +1481,39 @@ fn spawn_silence_guard(
 }
 
 /// Swaps active 3-stage status reactions (`💭`, `⚙️`, `⚠️`) in `pending-seen.json`
-/// natively in Rust (`working` -> `⚙️`, `warn` -> `⚠️`, `done` -> `👌`).
+/// natively in Rust (`working` -> `⚙️`, `warn` -> `⚠️`, `done` -> clears transient status).
 pub fn update_pending_seen_status<T: HttpTransport>(
     cfg: &Config,
     token: &SecretToken,
     transport: &T,
     status: &str,
     now_ts: f64,
+) -> Result<usize, DaemonError> {
+    update_pending_seen_status_inner(cfg, token, transport, status, now_ts, None, false)
+}
+
+/// Like [`update_pending_seen_status`], with optional explicit `--msg ID` target and
+/// fallback to the latest valid Discord snowflake in `inbox.jsonl` when `pending-seen.json`
+/// has no active status emoji.
+pub fn update_pending_seen_status_with_target<T: HttpTransport>(
+    cfg: &Config,
+    token: &SecretToken,
+    transport: &T,
+    status: &str,
+    now_ts: f64,
+    target_msg: Option<&str>,
+) -> Result<usize, DaemonError> {
+    update_pending_seen_status_inner(cfg, token, transport, status, now_ts, target_msg, true)
+}
+
+fn update_pending_seen_status_inner<T: HttpTransport>(
+    cfg: &Config,
+    token: &SecretToken,
+    transport: &T,
+    status: &str,
+    now_ts: f64,
+    target_msg: Option<&str>,
+    fallback_to_latest_inbox: bool,
 ) -> Result<usize, DaemonError> {
     let target_em = match status.trim().to_ascii_lowercase().as_str() {
         "working" | "work" => SEEN_EMOJI_WORKING,
@@ -1023,49 +1529,185 @@ pub fn update_pending_seen_status<T: HttpTransport>(
     if is_done {
         write_typing_stop_signal(&cfg.data_dir, now_ts);
     }
-    let path = cfg.data_dir.join("pending-seen.json");
-    if !path.exists() {
-        return Ok(0);
-    }
-    let _lock = FileLock::acquire(&path)
-        .map_err(|e| DaemonError::Storage(format!("pending-seen lock failed: {e}")))?;
     let now_s = safe_ts(now_ts);
-    let mut items = read_pending_seen_items(&path, now_s);
-    if items.is_empty() {
-        let _ = fs::remove_file(&path);
-        return Ok(0);
-    }
+    let path = cfg.data_dir.join("pending-seen.json");
 
-    let mut updated = 0usize;
-    if is_done {
-        // Only clear transient status emojis (`💭`/`⚙️`/`⚠️`); leave semantic intake mood
-        // emojis and media receipt emojis intact so messages never go blank after reply.
-        for (mid, _, old_em) in &items {
-            if is_status_emoji(old_em) {
-                let _ = delete_reaction(cfg, token, transport, mid, old_em);
-                updated = updated.saturating_add(1);
+    // Explicit --msg target path.
+    if let Some(raw_mid) = target_msg {
+        let mid = validate_snowflake_id(raw_mid)
+            .map_err(|_| DaemonError::Config(format!("invalid --msg id '{raw_mid}'")))?;
+        if is_done {
+            let cleared = clear_pending_seen_for_message(cfg, token, transport, &mid, now_s)?;
+            if !cleared {
+                for em in [SEEN_EMOJI_THINKING, SEEN_EMOJI_WORKING, SEEN_EMOJI_WARN] {
+                    let _ = delete_reaction(cfg, token, transport, &mid, em);
+                }
+            }
+            return Ok(1);
+        }
+        let _lock = FileLock::acquire(&path)
+            .map_err(|e| DaemonError::Storage(format!("pending-seen lock failed: {e}")))?;
+        let mut items = read_pending_seen_items(&path, now_s);
+        let mut found = false;
+        for (item_id, item_ts, old_em) in &mut items {
+            if item_id == &mid {
+                found = true;
+                if is_status_emoji(old_em) && old_em != target_em {
+                    let _ = delete_reaction(cfg, token, transport, &mid, old_em);
+                }
+                if old_em != target_em {
+                    let _ = send_reactions(
+                        cfg,
+                        token,
+                        transport,
+                        &mid,
+                        &[target_em.to_string()],
+                        0,
+                    );
+                    *old_em = target_em.to_string();
+                    *item_ts = now_s;
+                }
             }
         }
-        let _ = fs::remove_file(&path);
-    } else {
-        for (mid, _, old_em) in &mut items {
-            if is_status_emoji(old_em) && old_em != target_em {
-                let _ = delete_reaction(cfg, token, transport, mid, old_em);
-                let _ = send_reactions(
-                    cfg,
-                    token,
-                    transport,
-                    mid,
-                    &[target_em.to_string()],
-                    0,
-                );
-                *old_em = target_em.to_string();
-                updated = updated.saturating_add(1);
+        if !found {
+            for em in [SEEN_EMOJI_THINKING, SEEN_EMOJI_WORKING, SEEN_EMOJI_WARN] {
+                if em != target_em {
+                    let _ = delete_reaction(cfg, token, transport, &mid, em);
+                }
+            }
+            let _ = send_reactions(cfg, token, transport, &mid, &[target_em.to_string()], 0);
+            items.push((mid, now_s, target_em.to_string()));
+            if items.len() > PENDING_SEEN_MAX_ITEMS {
+                let drop_n = items.len() - PENDING_SEEN_MAX_ITEMS;
+                items.drain(0..drop_n);
             }
         }
         write_pending_seen_items(&path, &items, now_s)?;
+        return Ok(1);
     }
+
+    let mut updated = 0usize;
+    if path.exists() {
+        let _lock = FileLock::acquire(&path)
+            .map_err(|e| DaemonError::Storage(format!("pending-seen lock failed: {e}")))?;
+        let mut items = read_pending_seen_items(&path, now_s);
+        if items.is_empty() {
+            let _ = fs::remove_file(&path);
+        } else if is_done {
+            // Only clear transient status emojis (`💭`/`⚙️`/`⚠️`); leave semantic intake mood
+            // emojis and media receipt emojis intact so messages never go blank after reply.
+            for (mid, _, old_em) in &items {
+                if is_status_emoji(old_em) {
+                    let _ = delete_reaction(cfg, token, transport, mid, old_em);
+                    updated = updated.saturating_add(1);
+                }
+            }
+            let _ = fs::remove_file(&path);
+        } else {
+            for (mid, _, old_em) in &mut items {
+                if is_status_emoji(old_em) && old_em != target_em {
+                    let _ = delete_reaction(cfg, token, transport, mid, old_em);
+                    let _ = send_reactions(
+                        cfg,
+                        token,
+                        transport,
+                        mid,
+                        &[target_em.to_string()],
+                        0,
+                    );
+                    *old_em = target_em.to_string();
+                    updated = updated.saturating_add(1);
+                }
+            }
+            write_pending_seen_items(&path, &items, now_s)?;
+        }
+    }
+
+    // Fallback to latest valid user message in inbox.jsonl when pending-seen.json has no status emoji.
+    if fallback_to_latest_inbox
+        && !is_done
+        && updated == 0
+        && let Some(latest_mid) = latest_inbox_message_id(&cfg.inbox_file)
+    {
+        let _lock = FileLock::acquire(&path)
+            .map_err(|e| DaemonError::Storage(format!("pending-seen lock failed: {e}")))?;
+        let mut items = read_pending_seen_items(&path, now_s);
+        let already_target = items
+            .iter()
+            .any(|(id, _, em)| id == &latest_mid && em == target_em);
+        if !already_target {
+            for em in [SEEN_EMOJI_THINKING, SEEN_EMOJI_WORKING, SEEN_EMOJI_WARN] {
+                if em != target_em {
+                    let _ = delete_reaction(cfg, token, transport, &latest_mid, em);
+                }
+            }
+            let _ = send_reactions(
+                cfg,
+                token,
+                transport,
+                &latest_mid,
+                &[target_em.to_string()],
+                0,
+            );
+            items.retain(|(id, _, _)| id != &latest_mid);
+            items.push((latest_mid, now_s, target_em.to_string()));
+            if items.len() > PENDING_SEEN_MAX_ITEMS {
+                let drop_n = items.len() - PENDING_SEEN_MAX_ITEMS;
+                items.drain(0..drop_n);
+            }
+            write_pending_seen_items(&path, &items, now_s)?;
+            updated = 1;
+        }
+    }
+
     Ok(updated)
+}
+
+/// Automatically promotes `💭` -> `⚙️` once `inbox.cursor` has caught up past the queued
+/// message (`unread_count == 0`), at least [`AUTO_WORKING_DELAY_SECS`] have elapsed since
+/// receipt, and `typing-stop.ts` has NOT updated past receipt. Never touches semantic
+/// reactions, media receipts (`🎧`/`🖼️`/`📎`), or `⚠️` warning states.
+pub fn maybe_promote_thinking_to_working<T: HttpTransport>(
+    cfg: &Config,
+    token: &SecretToken,
+    transport: &T,
+    now_ts: f64,
+) -> Result<bool, DaemonError> {
+    let path = cfg.data_dir.join("pending-seen.json");
+    if !path.is_file() {
+        return Ok(false);
+    }
+    let now_s = safe_ts(now_ts);
+    let items = read_pending_seen_items(&path, now_s);
+    if items.is_empty() {
+        return Ok(false);
+    }
+    // Never downgrade an explicit ⚠️ warning status.
+    if items.iter().any(|(_, _, em)| em == SEEN_EMOJI_WARN) {
+        return Ok(false);
+    }
+    let latest_thinking_ts = items
+        .iter()
+        .filter(|(_, _, em)| em == SEEN_EMOJI_THINKING)
+        .map(|(_, ts, _)| *ts)
+        .reduce(f64::max);
+    let Some(receipt_ts) = latest_thinking_ts else {
+        return Ok(false);
+    };
+    if (now_s - receipt_ts) < AUTO_WORKING_DELAY_SECS {
+        return Ok(false);
+    }
+    let stop_ts = read_typing_stop_signal(&cfg.data_dir);
+    if stop_ts >= receipt_ts {
+        return Ok(false);
+    }
+    let cursor_path = resolve_inbox_cursor_path(cfg);
+    let stats = get_inbox_stats(&cfg.inbox_file, &cursor_path, now_s);
+    if !stats.exists || stats.total_lines == 0 || stats.unread_count != 0 {
+        return Ok(false);
+    }
+    let n = update_pending_seen_status(cfg, token, transport, "working", now_s)?;
+    Ok(n > 0)
 }
 
 /// Clears pending status reactions for a single explicitly-reacted message so later
@@ -2112,6 +2754,15 @@ pub fn get_inbox_stats(inbox_file: &Path, cursor_file: &Path, now_ts: f64) -> In
     stats
 }
 
+pub fn resolve_inbox_cursor_path(cfg: &Config) -> std::path::PathBuf {
+    std::env::var("CHIEF_DISCORD_INBOX_CURSOR")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| cfg.data_dir.join("inbox.cursor"))
+}
+
 /// Evaluates `chief-discord` daemon & inbox health (byte-parity with Python `evaluate_health()`).
 pub fn evaluate_health(
     cfg: &Config,
@@ -2122,12 +2773,7 @@ pub fn evaluate_health(
     let svc = service_state
         .map(str::to_string)
         .unwrap_or_else(query_service_active);
-    let cursor_path = std::env::var("CHIEF_DISCORD_INBOX_CURSOR")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| cfg.data_dir.join("inbox.cursor"));
+    let cursor_path = resolve_inbox_cursor_path(cfg);
     let inbox = get_inbox_stats(&cfg.inbox_file, &cursor_path, now_ts);
 
     let mut reasons: Vec<String> = Vec::new();
@@ -2599,11 +3245,25 @@ pub fn run_daemon_loop<T: HttpTransport>(
         hb.reset_connection(None);
         let mut next_hb_mono: Option<f64> = None;
         let mut next_tick_mono: Option<f64> = None;
+        let mut next_auto_work_mono: f64 = mono_secs(origin) + 1.0;
         let mut tick_state = PeriodicTickState::default();
         let mut fatal_exit = false;
 
         while !stop_flag.load(Ordering::SeqCst) && !ws.is_closed() {
             let now_m = mono_secs(origin);
+
+            // Lightweight ~1s auto-promotion check: 💭 -> ⚙️ once Chief consumed inbox & >= 4s elapsed.
+            if health.state == "READY" && now_m >= next_auto_work_mono {
+                next_auto_work_mono = now_m + 1.0;
+                if opts.gateway_url_override.is_none() {
+                    let _ = maybe_promote_thinking_to_working(
+                        cfg,
+                        token,
+                        hot_transport.as_ref(),
+                        now_unix_secs(),
+                    );
+                }
+            }
 
             // Periodic 30s maintenance tick while READY.
             if health.state == "READY"
@@ -2838,6 +3498,44 @@ pub fn run_daemon_loop<T: HttpTransport>(
                                                 &rec.id,
                                                 is_test_gw,
                                             );
+                                            health.messages_in =
+                                                health.messages_in.saturating_add(1);
+                                            health.sync_from_runtime(&session, &hb, ts);
+                                            let _ =
+                                                write_health_telemetry(&cfg.health_file, &health);
+                                        }
+                                        Ok(MessageAction::IgnoredBot) => {
+                                            if is_own_bot_channel_message(
+                                                cfg,
+                                                &data,
+                                                &session.bot_user_id,
+                                            ) && !is_no_settle_active(&cfg.data_dir, ts)
+                                            {
+                                                write_typing_stop_signal(&cfg.data_dir, ts);
+                                                let cfg_c = cfg.clone();
+                                                let tok_c = token.clone();
+                                                let tr_c = Arc::clone(&hot_transport);
+                                                let _ = std::thread::Builder::new()
+                                                    .name("pure-bot-echo-clear".to_string())
+                                                    .spawn(move || {
+                                                        let _ = update_pending_seen_status(
+                                                            &cfg_c, &tok_c, &tr_c, "done", ts,
+                                                        );
+                                                    });
+                                            }
+                                        }
+                                        Ok(_) => {}
+                                        Err(err) => {
+                                            health.set_error(&err.to_string());
+                                            health.sync_from_runtime(&session, &hb, ts);
+                                            let _ =
+                                                write_health_telemetry(&cfg.health_file, &health);
+                                        }
+                                    }
+                                }
+                                "MESSAGE_REACTION_ADD" => {
+                                    match process_reaction_add(cfg, &data, &session.bot_user_id) {
+                                        Ok(ReactionAction::Enqueued(_)) => {
                                             health.messages_in =
                                                 health.messages_in.saturating_add(1);
                                             health.sync_from_runtime(&session, &hb, ts);
@@ -4021,6 +4719,332 @@ mod tests {
         let r_lag = evaluate_health(&cfg, now, Some("active"), false);
         assert!(!r_lag.ok);
         assert!(r_lag.reasons.iter().any(|r| r.contains("unread inbox lag")));
+
+        let _ = fs::remove_dir_all(&cfg.data_dir);
+    }
+
+    #[cfg(unix)]
+    fn write_caught_up_cursor(inbox_file: &Path, cursor_file: &Path) {
+        use std::os::unix::fs::MetadataExt;
+        let meta = fs::metadata(inbox_file).unwrap();
+        let body = format!("{{\"inode\":{},\"offset\":{}}}\n", meta.ino(), meta.len());
+        fs::write(cursor_file, body).unwrap();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn auto_promote_thinking_to_working_gates_correctly() {
+        let cfg = temp_cfg("auto-working", "555666", "111222");
+        let tok = SecretToken::new("mock-bot-token-autowork").unwrap();
+        let http = MockHttp::new();
+        let pfile = cfg.data_dir.join("pending-seen.json");
+        let cursor_file = cfg.data_dir.join("inbox.cursor");
+
+        let rec = InboxRecord {
+            id: "92001".to_string(),
+            ts: "1000.0".to_string(),
+            author: "syuan".to_string(),
+            content: "do work".to_string(),
+            images: vec![],
+            audio: vec![],
+            files: vec![],
+        };
+        append_inbox_record(&cfg.inbox_file, &rec).unwrap();
+        save_pending_seen(&pfile, "92001", "💭", 1000.0).unwrap();
+        save_pending_seen(&pfile, "92002", "🖼️", 1000.0).unwrap();
+
+        // 1. Unread (no cursor yet) -> stays 💭.
+        assert!(!maybe_promote_thinking_to_working(&cfg, &tok, &http, 1010.0).unwrap());
+        assert!(http.calls.borrow().is_empty());
+
+        // 2. Caught up, but < 4s elapsed -> stays 💭.
+        write_caught_up_cursor(&cfg.inbox_file, &cursor_file);
+        assert!(!maybe_promote_thinking_to_working(&cfg, &tok, &http, 1003.5).unwrap());
+        assert!(http.calls.borrow().is_empty());
+
+        // 3. Caught up, >= 4s elapsed, typing-stop updated past receipt -> does NOT swap.
+        write_typing_stop_signal(&cfg.data_dir, 1001.0);
+        assert!(!maybe_promote_thinking_to_working(&cfg, &tok, &http, 1010.0).unwrap());
+        assert!(http.calls.borrow().is_empty());
+
+        // 4. Caught up, >= 4s elapsed, typing-stop older than receipt -> swaps 💭 -> ⚙️, preserves 🖼️.
+        write_typing_stop_signal(&cfg.data_dir, 999.0);
+        assert!(maybe_promote_thinking_to_working(&cfg, &tok, &http, 1004.5).unwrap());
+        let calls: Vec<(HttpMethod, String)> = http
+            .calls
+            .borrow()
+            .iter()
+            .map(|c| (c.0, c.1.split("/reactions/").nth(1).unwrap_or("").to_string()))
+            .collect();
+        assert_eq!(
+            calls,
+            vec![
+                (HttpMethod::Delete, "%F0%9F%92%AD/@me".to_string()),
+                (HttpMethod::Put, "%E2%9A%99%EF%B8%8F/@me".to_string()),
+            ]
+        );
+        let items = read_pending_seen_items(&pfile, 1005.0);
+        assert_eq!(items[0].2, "⚙️");
+        assert_eq!(items[1].2, "🖼️");
+
+        // 5. Media-only / already-working / ⚠️ present -> no-op.
+        http.calls.borrow_mut().clear();
+        assert!(!maybe_promote_thinking_to_working(&cfg, &tok, &http, 1020.0).unwrap());
+        save_pending_seen(&pfile, "92003", "💭", 1020.0).unwrap();
+        save_pending_seen(&pfile, "92004", "⚠️", 1020.0).unwrap();
+        assert!(!maybe_promote_thinking_to_working(&cfg, &tok, &http, 1030.0).unwrap());
+        assert!(http.calls.borrow().is_empty());
+
+        let _ = fs::remove_dir_all(&cfg.data_dir);
+    }
+
+    #[test]
+    fn own_bot_message_create_auto_clears_unless_no_settle_guard() {
+        let cfg = temp_cfg("bot-echo-clear", "555666", "111222");
+        let tok = SecretToken::new("mock-bot-token-echo").unwrap();
+        let http = MockHttp::new();
+        let pfile = cfg.data_dir.join("pending-seen.json");
+        let bot_uid = "999888777";
+
+        let bot_msg = json::parse(&format!(
+            r#"{{"id":"101","channel_id":"555666","author":{{"id":"{bot_uid}","bot":true}},"content":"done"}}"#
+        ))
+        .unwrap();
+        let other_bot = json::parse(
+            r#"{"id":"102","channel_id":"555666","author":{"id":"444444","bot":true},"content":"other"}"#,
+        )
+        .unwrap();
+        let wrong_ch = json::parse(&format!(
+            r#"{{"id":"103","channel_id":"999999","author":{{"id":"{bot_uid}","bot":true}},"content":"elsewhere"}}"#
+        ))
+        .unwrap();
+
+        // Other bot / wrong channel -> ignored.
+        save_pending_seen(&pfile, "93001", "⚙️", 2000.0).unwrap();
+        assert!(!handle_own_bot_message_create(&cfg, &tok, &http, &other_bot, bot_uid, 2005.0));
+        assert!(!handle_own_bot_message_create(&cfg, &tok, &http, &wrong_ch, bot_uid, 2005.0));
+        assert!(pfile.exists());
+
+        // Active no-settle guard -> skips clearing.
+        mark_no_settle_window(&cfg.data_dir, 10.0, 2005.0);
+        assert!(is_no_settle_active(&cfg.data_dir, 2010.0));
+        assert!(!handle_own_bot_message_create(&cfg, &tok, &http, &bot_msg, bot_uid, 2010.0));
+        assert!(pfile.exists());
+
+        // After guard expires -> stops typing & clears transient status emoji, keeps 🖼️.
+        save_pending_seen(&pfile, "93002", "🖼️", 2000.0).unwrap();
+        assert!(handle_own_bot_message_create(&cfg, &tok, &http, &bot_msg, bot_uid, 2020.0));
+        assert!(!pfile.exists());
+        assert!(read_typing_stop_signal(&cfg.data_dir) >= 2020.0);
+        let calls: Vec<(HttpMethod, String)> = http
+            .calls
+            .borrow()
+            .iter()
+            .map(|c| (c.0, c.1.split("/reactions/").nth(1).unwrap_or("").to_string()))
+            .collect();
+        assert_eq!(
+            calls,
+            vec![(HttpMethod::Delete, "%E2%9A%99%EF%B8%8F/@me".to_string())]
+        );
+
+        let _ = fs::remove_dir_all(&cfg.data_dir);
+    }
+
+    #[test]
+    fn process_reaction_add_acl_and_inbox_shape() {
+        let owner_id = "987654321098765432";
+        let cfg = temp_cfg("react-add", "123456789012345678", owner_id);
+        fs::write(
+            &cfg.history_file,
+            r#"{"id":"555000111222333444","content":"deploy finished cleanly"}"#,
+        )
+        .unwrap();
+
+        // Wrong channel -> ignored.
+        let wrong_ch = json::parse(&format!(
+            r#"{{"channel_id":"999","user_id":"{owner_id}","message_id":"555000111222333444","emoji":{{"name":"👍"}}}}"#
+        ))
+        .unwrap();
+        assert_eq!(
+            process_reaction_add(&cfg, &wrong_ch, "bot999").unwrap(),
+            ReactionAction::IgnoredChannel
+        );
+
+        // Unauthorized user -> ignored.
+        let unauth = json::parse(
+            r#"{"channel_id":"123456789012345678","user_id":"777777777777777777","message_id":"555000111222333444","emoji":{"name":"👍"}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            process_reaction_add(&cfg, &unauth, "bot999").unwrap(),
+            ReactionAction::IgnoredUnallowedUser
+        );
+
+        // Bot self-reaction -> ignored.
+        let self_bot = json::parse(
+            r#"{"channel_id":"123456789012345678","user_id":"bot999","message_id":"555000111222333444","emoji":{"name":"👍"}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            process_reaction_add(&cfg, &self_bot, "bot999").unwrap(),
+            ReactionAction::IgnoredBot
+        );
+        assert!(!cfg.inbox_file.exists());
+
+        // Authorized owner reaction -> enqueued with history preview & 0600 mode.
+        let ok_ev = json::parse(&format!(
+            r#"{{"channel_id":"123456789012345678","user_id":"{owner_id}","message_id":"555000111222333444","member":{{"nick":"syuan","user":{{"id":"{owner_id}","bot":false}}}},"emoji":{{"name":"🔥"}}}}"#
+        ))
+        .unwrap();
+        match process_reaction_add(&cfg, &ok_ev, "bot999").unwrap() {
+            ReactionAction::Enqueued(rec) => {
+                assert!(rec.id.starts_with("react_555000111222333444_"));
+                assert_eq!(rec.content, "[Reaction 🔥 on: deploy finished cleanly]");
+            }
+            other => panic!("expected Enqueued, got {other:?}"),
+        }
+        assert_mode_0600(&cfg.inbox_file);
+        let raw = fs::read_to_string(&cfg.inbox_file).unwrap();
+        let parsed = json::parse(raw.trim()).unwrap();
+        let obj = parsed.as_object().unwrap();
+        assert_eq!(obj.get("kind").and_then(JsonValue::as_str), Some("reaction"));
+        assert_eq!(obj.get("emoji").and_then(JsonValue::as_str), Some("🔥"));
+        assert_eq!(
+            obj.get("target_message_id").and_then(JsonValue::as_str),
+            Some("555000111222333444")
+        );
+
+        let _ = fs::remove_dir_all(&cfg.data_dir);
+    }
+
+    #[test]
+    fn process_interaction_create_modal_submit_and_acl() {
+        let owner_id = "987654321098765432";
+        let cfg = temp_cfg("ix-modal", "123456789012345678", owner_id);
+        let tok = SecretToken::new("fake_bot_token_12345").unwrap();
+        let http = MockInteractionHttp::default();
+        let secret_ix_token = "super_secret_modal_token_abc";
+
+        let modal = json::parse(&format!(
+            r#"{{"id":"223456789012345678","token":"{secret_ix_token}","type":5,"channel_id":"123456789012345678","member":{{"nick":"syuan-m","user":{{"id":"{owner_id}","username":"syuan"}}}},"data":{{"custom_id":"modal:quick_task","components":[{{"type":1,"components":[{{"type":4,"custom_id":"title","value":"fix bug"}}]}},{{"type":1,"components":[{{"type":4,"custom_id":"note","value":"urgent"}}]}} ]}}}}"#
+        ))
+        .unwrap();
+
+        // Negative: unauthorized user modal submit -> ignored without callback.
+        let unauth_modal = json::parse(&format!(
+            r#"{{"id":"223456789012345679","token":"{secret_ix_token}","type":5,"channel_id":"123456789012345678","member":{{"user":{{"id":"777777777777777777"}}}},"data":{{"custom_id":"modal:quick_task","components":[]}}}}"#
+        ))
+        .unwrap();
+        assert_eq!(
+            process_interaction_create(&cfg, &tok, &http, &unauth_modal, "bot999").unwrap(),
+            InteractionAction::IgnoredUnallowedUser
+        );
+        assert!(http.calls.lock().unwrap().is_empty());
+
+        match process_interaction_create(&cfg, &tok, &http, &modal, "bot999").unwrap() {
+            InteractionAction::Enqueued(rec) => {
+                assert_eq!(rec.id, "ix-223456789012345678");
+                assert_eq!(rec.author, "syuan-m");
+                assert_eq!(rec.content, "[Modal modal:quick_task] title=fix bug | note=urgent");
+            }
+            other => panic!("expected Enqueued modal, got {other:?}"),
+        }
+        assert_mode_0600(&cfg.inbox_file);
+        let raw = fs::read_to_string(&cfg.inbox_file).unwrap();
+        assert!(!raw.contains(secret_ix_token));
+        let parsed = json::parse(raw.trim()).unwrap();
+        let obj = parsed.as_object().unwrap();
+        assert_eq!(
+            obj.get("event_type").and_then(JsonValue::as_str),
+            Some("modal_submit")
+        );
+        assert_eq!(
+            obj.get("custom_id").and_then(JsonValue::as_str),
+            Some("modal:quick_task")
+        );
+        let fields = obj.get("fields").and_then(JsonValue::as_object).unwrap();
+        assert_eq!(fields.get("title").and_then(JsonValue::as_str), Some("fix bug"));
+        assert_eq!(fields.get("note").and_then(JsonValue::as_str), Some("urgent"));
+
+        // Verify ephemeral type 4 callback was sent.
+        let calls = http.calls.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        let body = calls[0].2.as_deref().unwrap_or("");
+        assert!(body.contains("\"type\":4"), "body={body}");
+        assert!(body.contains("\"flags\":64"), "body={body}");
+
+        let _ = fs::remove_dir_all(&cfg.data_dir);
+    }
+
+    #[test]
+    fn status_with_target_and_latest_inbox_fallback() {
+        let cfg = temp_cfg("status-fallback", "555666", "111222");
+        let tok = SecretToken::new("mock-bot-token-statusfb").unwrap();
+        let http = MockHttp::new();
+        let rec = InboxRecord {
+            id: "940011223344556677".to_string(),
+            ts: "1000.0".to_string(),
+            author: "syuan".to_string(),
+            content: "hello".to_string(),
+            images: vec![],
+            audio: vec![],
+            files: vec![],
+        };
+        append_inbox_record(&cfg.inbox_file, &rec).unwrap();
+
+        // No pending-seen.json -> falls back to latest valid snowflake in inbox.jsonl.
+        let n = update_pending_seen_status_with_target(&cfg, &tok, &http, "working", 1010.0, None)
+            .unwrap();
+        assert_eq!(n, 1);
+        let pfile = cfg.data_dir.join("pending-seen.json");
+        let items = read_pending_seen_items(&pfile, 1010.0);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].0, "940011223344556677");
+        assert_eq!(items[0].2, "⚙️");
+
+        // Explicit --msg targets specified snowflake.
+        http.calls.borrow_mut().clear();
+        let n2 = update_pending_seen_status_with_target(
+            &cfg,
+            &tok,
+            &http,
+            "warn",
+            1020.0,
+            Some("950011223344556688"),
+        )
+        .unwrap();
+        assert_eq!(n2, 1);
+        assert!(
+            http.calls
+                .borrow()
+                .iter()
+                .any(|c| c.0 == HttpMethod::Put && c.1.contains("950011223344556688"))
+        );
+
+        let _ = fs::remove_dir_all(&cfg.data_dir);
+    }
+
+    #[test]
+    fn history_tail_and_formatting() {
+        let cfg = temp_cfg("history-tail", "555666", "111222");
+        assert!(read_history_tail(&cfg.history_file, 5).is_empty());
+        assert!(format_history_human(&[]).contains("no #chief Discord history"));
+
+        fs::write(
+            &cfg.history_file,
+            "{\"id\":\"1\",\"ts\":\"2026-12-27T10:00:00+08:00\",\"author\":\"syuan\",\"content\":\"one\"}\n\
+             {\"id\":\"2\",\"ts\":\"2026-12-27T10:01:00+08:00\",\"author\":\"bot\",\"is_bot\":true,\"content\":\"two\"}\n\
+             not json\n\
+             {\"id\":\"3\",\"ts\":\"2026-12-27T10:02:00+08:00\",\"author\":\"wh\",\"is_webhook\":true,\"content\":\"three\"}\n",
+        )
+        .unwrap();
+        let tail = read_history_tail(&cfg.history_file, 2);
+        assert_eq!(tail.len(), 2);
+        let j = format_history_json(&tail);
+        assert!(j.contains("\"two\"") && j.contains("\"three\"") && !j.contains("\"one\""));
+        let h = format_history_human(&tail);
+        assert!(h.contains("(bot) bot: two"));
+        assert!(h.contains("(webhook) wh: three"));
 
         let _ = fs::remove_dir_all(&cfg.data_dir);
     }

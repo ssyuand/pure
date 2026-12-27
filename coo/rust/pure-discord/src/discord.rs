@@ -2104,6 +2104,20 @@ pub fn send_message_chunks<T: HttpTransport>(
     reply_to: Option<&str>,
     now_ts: f64,
 ) -> Result<SendResult, DiscordError> {
+    send_message_chunks_opts(cfg, token, transport, text, reply_to, now_ts, true)
+}
+
+/// Like [`send_message_chunks`], with explicit control over whether to auto-settle
+/// `WORKING`/`RECEIVED` -> `IDLE` (pass `settle = false` for `--no-settle`).
+pub fn send_message_chunks_opts<T: HttpTransport>(
+    cfg: &Config,
+    token: &SecretToken,
+    transport: &T,
+    text: &str,
+    reply_to: Option<&str>,
+    now_ts: f64,
+    settle: bool,
+) -> Result<SendResult, DiscordError> {
     let channel_id = validate_snowflake_id(&cfg.channel_id)
         .map_err(|_| DiscordError::InvalidChannelId(cfg.channel_id.clone()))?;
     let valid_reply = match reply_to {
@@ -2143,8 +2157,12 @@ pub fn send_message_chunks<T: HttpTransport>(
         message_ids.push(msg_id);
     }
 
-    let settled = settle_state_on_send_at(cfg, now_ts)
-        .map_err(|e| DiscordError::Storage(e.to_string()))?;
+    let settled = if settle {
+        settle_state_on_send_at(cfg, now_ts)
+            .map_err(|e| DiscordError::Storage(e.to_string()))?
+    } else {
+        false
+    };
 
     Ok(SendResult {
         chunks: chunks.len(),
@@ -2253,7 +2271,8 @@ fn is_valid_guild_emoji_token(tok: &str) -> bool {
 }
 
 /// Loads optional cached custom server emojis from `<data_dir>/guild-emojis.json`.
-/// Accepts either `["name:id", ...]` or `[{"name": "...", "id": "..."}]`.
+/// Accepts `["name:id", ...]`, `[{"name": "...", "id": "..."}]`, or the synced object
+/// wrapper `{"guild_id": "...", "emojis": [...]}`.
 /// Degrades gracefully to an empty list on missing, unreadable, or corrupt JSON.
 pub fn load_guild_emojis(data_dir: &Path) -> Vec<String> {
     let path = data_dir.join("guild-emojis.json");
@@ -2263,7 +2282,15 @@ pub fn load_guild_emojis(data_dir: &Path) -> Vec<String> {
     let Ok(parsed) = json::parse(&raw) else {
         return Vec::new();
     };
-    let Some(arr) = parsed.as_array() else {
+    let arr = if let Some(a) = parsed.as_array() {
+        a
+    } else if let Some(a) = parsed
+        .as_object()
+        .and_then(|o| o.get("emojis"))
+        .and_then(JsonValue::as_array)
+    {
+        a
+    } else {
         return Vec::new();
     };
     let mut out = Vec::new();
@@ -2287,6 +2314,183 @@ pub fn load_guild_emojis(data_dir: &Path) -> Vec<String> {
             out.push(tok);
         }
     }
+    out
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GuildEmojiSyncResult {
+    pub guild_id: String,
+    pub count: usize,
+    pub names: Vec<String>,
+    pub file: String,
+}
+
+impl GuildEmojiSyncResult {
+    pub fn to_json(&self) -> String {
+        let mut out = String::with_capacity(192);
+        out.push_str("{\"ok\":true,\"synced\":true,\"guild_id\":");
+        push_json_str(&mut out, &self.guild_id);
+        out.push_str(",\"count\":");
+        out.push_str(&self.count.to_string());
+        out.push_str(",\"names\":[");
+        for (idx, n) in self.names.iter().enumerate() {
+            if idx > 0 {
+                out.push(',');
+            }
+            push_json_str(&mut out, n);
+        }
+        out.push_str("],\"file\":");
+        push_json_str(&mut out, &self.file);
+        out.push('}');
+        out
+    }
+}
+
+/// Fetches custom guild emojis from `/guilds/{guild_id}/emojis` (resolving `guild_id`
+/// from `/channels/{channel_id}` when `cfg.guild_id` is empty) and writes
+/// `<data_dir>/guild-emojis.json` atomically (`0600`).
+pub fn sync_guild_emojis<T: HttpTransport>(
+    cfg: &Config,
+    token: &SecretToken,
+    transport: &T,
+    now_ts: f64,
+) -> Result<GuildEmojiSyncResult, DiscordError> {
+    let guild_id = if !cfg.guild_id.trim().is_empty() {
+        validate_snowflake_id(&cfg.guild_id)
+            .map_err(|_| DiscordError::InvalidChannelId(cfg.guild_id.clone()))?
+    } else {
+        let ch_id = validate_snowflake_id(&cfg.channel_id)
+            .map_err(|_| DiscordError::InvalidChannelId(cfg.channel_id.clone()))?;
+        let ch_url = format!("{DISCORD_API_BASE}/channels/{ch_id}");
+        let resp = discord_get(transport, &ch_url, token)?;
+        let parsed = json::parse(&resp.body).map_err(|e| {
+            DiscordError::Transport(format!("invalid JSON from /channels/{ch_id}: {e}"))
+        })?;
+        let gid = parsed
+            .as_object()
+            .and_then(|o| o.get("guild_id"))
+            .and_then(JsonValue::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        validate_snowflake_id(gid).map_err(|_| {
+            DiscordError::Transport("channel metadata missing valid guild_id".to_string())
+        })?
+    };
+
+    let url = format!("{DISCORD_API_BASE}/guilds/{guild_id}/emojis");
+    let resp = discord_get(transport, &url, token)?;
+    let parsed = json::parse(&resp.body).map_err(|e| {
+        DiscordError::Transport(format!("invalid JSON from /guilds/{guild_id}/emojis: {e}"))
+    })?;
+    let raw_arr = parsed.as_array().ok_or_else(|| {
+        DiscordError::Transport("expected array from /guilds/{guild_id}/emojis".to_string())
+    })?;
+
+    let mut names = Vec::new();
+    let mut items_json = String::with_capacity(raw_arr.len() * 96 + 2);
+    items_json.push('[');
+    let mut count = 0usize;
+    for raw in raw_arr {
+        let Some(obj) = raw.as_object() else {
+            continue;
+        };
+        let eid = obj
+            .get("id")
+            .and_then(JsonValue::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        let ename = obj
+            .get("name")
+            .and_then(JsonValue::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        if eid.is_empty() || ename.is_empty() {
+            continue;
+        }
+        let animated = obj
+            .get("animated")
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(false);
+        let available = obj
+            .get("available")
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(true);
+        let tok_str = format!("{ename}:{eid}");
+        if count > 0 {
+            items_json.push(',');
+        }
+        items_json.push_str("{\"id\":");
+        push_json_str(&mut items_json, eid);
+        items_json.push_str(",\"name\":");
+        push_json_str(&mut items_json, ename);
+        items_json.push_str(",\"animated\":");
+        items_json.push_str(if animated { "true" } else { "false" });
+        items_json.push_str(",\"available\":");
+        items_json.push_str(if available { "true" } else { "false" });
+        items_json.push_str(",\"token\":");
+        push_json_str(&mut items_json, &tok_str);
+        items_json.push('}');
+        names.push(ename.to_string());
+        count += 1;
+    }
+    items_json.push(']');
+
+    let out_path = cfg.data_dir.join("guild-emojis.json");
+    let mut body = String::with_capacity(items_json.len() + 128);
+    body.push_str("{\"guild_id\":");
+    push_json_str(&mut body, &guild_id);
+    body.push_str(",\"synced_at\":");
+    let synced_at = format!("{now_ts:.0}");
+    push_json_str(&mut body, &synced_at);
+    body.push_str(",\"count\":");
+    body.push_str(&count.to_string());
+    body.push_str(",\"emojis\":");
+    body.push_str(&items_json);
+    body.push_str("}\n");
+
+    let _lock = FileLock::acquire(&out_path).map_err(|e| DiscordError::Storage(e.to_string()))?;
+    write_atomic_private(&out_path, body.as_bytes())
+        .map_err(|e| DiscordError::Storage(e.to_string()))?;
+
+    Ok(GuildEmojiSyncResult {
+        guild_id,
+        count,
+        names,
+        file: out_path.display().to_string(),
+    })
+}
+
+/// Formats `pure-discord emojis list` JSON matching `chief-discord.py`'s shape.
+pub fn format_emojis_list_json(data_dir: &Path) -> String {
+    let cached = load_guild_emojis(data_dir);
+    let mut out = String::with_capacity(1024);
+    out.push_str("{\"ok\":true,\"moods\":{");
+    for (m_idx, (mood, emojis)) in REACTION_MOODS.iter().enumerate() {
+        if m_idx > 0 {
+            out.push(',');
+        }
+        push_json_str(&mut out, mood);
+        out.push_str(":[");
+        for (e_idx, em) in emojis.iter().enumerate() {
+            if e_idx > 0 {
+                out.push(',');
+            }
+            push_json_str(&mut out, em);
+        }
+        out.push(']');
+    }
+    out.push_str("},\"mood_count\":");
+    out.push_str(&REACTION_MOODS.len().to_string());
+    out.push_str(",\"guild_emojis\":[");
+    for (idx, g) in cached.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        push_json_str(&mut out, g);
+    }
+    out.push_str("],\"guild_emoji_count\":");
+    out.push_str(&cached.len().to_string());
+    out.push('}');
     out
 }
 
@@ -3072,6 +3276,40 @@ mod tests {
     }
 
     #[test]
+    fn send_no_settle_does_not_transition_working_to_idle() {
+        let cfg = temp_cfg("send-no-settle", "123456789");
+        let tok = fake_token();
+        let mock = MockTransport::ok_with_id("950");
+
+        apply_status_at(&cfg, "working", "still working", 700.0).unwrap();
+        assert_eq!(
+            read_snapshot_or_default(&cfg.state_snapshot_file).state,
+            ChatState::Working
+        );
+
+        // Negative: settle=false (--no-settle) MUST NOT settle state even with empty active_tasks.
+        let res_no_settle =
+            send_message_chunks_opts(&cfg, &tok, &mock, "interim ping", None, 705.0, false)
+                .unwrap();
+        assert!(!res_no_settle.settled);
+        assert_eq!(
+            read_snapshot_or_default(&cfg.state_snapshot_file).state,
+            ChatState::Working
+        );
+
+        // Positive: settle=true (normal send) settles WORKING -> IDLE.
+        let res_settle =
+            send_message_chunks_opts(&cfg, &tok, &mock, "final reply", None, 710.0, true).unwrap();
+        assert!(res_settle.settled);
+        assert_eq!(
+            read_snapshot_or_default(&cfg.state_snapshot_file).state,
+            ChatState::Idle
+        );
+
+        let _ = fs::remove_dir_all(&cfg.data_dir);
+    }
+
+    #[test]
     fn reaction_resolution_and_url_encoding_match_discord_spec() {
         assert_eq!(encode_reaction_for_url("👌"), "%F0%9F%91%8C");
         assert_eq!(encode_reaction_for_url("⚙️"), "%E2%9A%99%EF%B8%8F");
@@ -3626,6 +3864,78 @@ mod tests {
                 "dup:123456789012345678".to_string(),
             ]
         );
+
+        // Object wrapper format matching chief-discord.py `emojis sync` output.
+        fs::write(
+            &path,
+            r#"{"guild_id":"111222333444555666","synced_at":"1700000000","count":1,"emojis":[{"id":"123456789012345678","name":"chief_ok","animated":false,"available":true,"token":"chief_ok:123456789012345678"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            load_guild_emojis(&cfg.data_dir),
+            vec!["chief_ok:123456789012345678".to_string()]
+        );
+
+        let _ = fs::remove_dir_all(&cfg.data_dir);
+    }
+
+    #[test]
+    fn sync_guild_emojis_resolves_guild_id_and_writes_0600() {
+        struct GuildMock(RefCell<Vec<String>>);
+        impl HttpTransport for GuildMock {
+            fn request(
+                &self,
+                _method: HttpMethod,
+                url: &str,
+                _token: &SecretToken,
+                _json_body: Option<&str>,
+                _timeout_secs: u64,
+            ) -> Result<HttpResponse, DiscordError> {
+                self.0.borrow_mut().push(url.to_string());
+                if url.contains("/channels/") {
+                    Ok(HttpResponse {
+                        status: 200,
+                        body: r#"{"id":"555666","guild_id":"999888777666555444"}"#.to_string(),
+                        retry_after: None,
+                        ratelimit: RateLimitHeaders::default(),
+                        is_cloudflare_429: false,
+                    })
+                } else {
+                    Ok(HttpResponse {
+                        status: 200,
+                        body: r#"[{"id":"123456789012345678","name":"ship_it","animated":false,"available":true}]"#.to_string(),
+                        retry_after: None,
+                        ratelimit: RateLimitHeaders::default(),
+                        is_cloudflare_429: false,
+                    })
+                }
+            }
+        }
+
+        let cfg = temp_cfg("guild-sync", "555666");
+        let tok = fake_token();
+        let mock = GuildMock(RefCell::new(Vec::new()));
+        let res = sync_guild_emojis(&cfg, &tok, &mock, 1700000123.0).unwrap();
+        assert_eq!(res.guild_id, "999888777666555444");
+        assert_eq!(res.count, 1);
+        assert_eq!(res.names, vec!["ship_it".to_string()]);
+        assert_eq!(
+            load_guild_emojis(&cfg.data_dir),
+            vec!["ship_it:123456789012345678".to_string()]
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(cfg.data_dir.join("guild-emojis.json"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        let list_json = format_emojis_list_json(&cfg.data_dir);
+        assert!(list_json.contains("\"mood_count\":12"));
+        assert!(list_json.contains("ship_it:123456789012345678"));
 
         let _ = fs::remove_dir_all(&cfg.data_dir);
     }

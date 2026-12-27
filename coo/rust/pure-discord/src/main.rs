@@ -1,13 +1,15 @@
 use pure_discord::config::Config;
 use pure_discord::daemon::{
-    DaemonOptions, STOP_REQUESTED, clear_pending_seen_for_message, evaluate_health,
-    install_signal_handlers, run_daemon_dry_run, run_daemon_loop, update_pending_seen_status,
-    write_typing_stop_signal,
+    DEFAULT_NO_SETTLE_GUARD_SECS, DaemonOptions, STOP_REQUESTED, clear_pending_seen_for_message,
+    evaluate_health, format_history_human, format_history_json, install_signal_handlers,
+    mark_no_settle_window, read_history_tail, run_daemon_dry_run, run_daemon_loop,
+    update_pending_seen_status, update_pending_seen_status_with_target, write_typing_stop_signal,
 };
 use pure_discord::discord::{
     CHANNEL_TOPIC_MIN_INTERVAL_S, KeepAliveTransport, MAX_CHUNK_CHARS, build_send_payload,
-    chunk_message, load_bot_token, resolve_reaction_token, send_message_chunks, send_reactions,
-    sync_channel_topic_if_due, validate_snowflake_id,
+    chunk_message, format_emojis_list_json, load_bot_token, resolve_reaction_token,
+    send_message_chunks_opts, send_reactions, sync_guild_emojis, sync_channel_topic_if_due,
+    validate_snowflake_id,
 };
 use pure_discord::store::{
     apply_status, now_unix_secs, read_snapshot_or_default, reconcile_presence,
@@ -22,12 +24,15 @@ fn print_usage() {
     eprintln!(
         "usage:\n  \
          pure-discord state [--json|--mermaid]\n  \
-         pure-discord status <working|warn|done> [--reason TEXT]\n  \
+         pure-discord status <working|warn|done> [--reason TEXT] [--msg ID]\n  \
          pure-discord reconcile\n  \
          pure-discord verify\n  \
          pure-discord health [--json]\n  \
-         pure-discord send [--reply-to ID] [--no-settle] [--dry-run] (<TEXT...> | --stdin)\n  \
+         pure-discord send [--reply-to ID] [--react EMOJI]... [--no-settle] [--dry-run] (<TEXT...> | --stdin)\n  \
          pure-discord react <MSG_ID> <EMOJI> [EMOJI...]\n  \
+         pure-discord emojis [list|sync]\n  \
+         pure-discord typing-stop\n  \
+         pure-discord history [N] [--json]\n  \
          pure-discord topic [--dry-run] [--min-interval SECS]\n  \
          pure-discord daemon [--dry-run]"
     );
@@ -42,6 +47,7 @@ enum Command {
     Status {
         status_key: String,
         reason: String,
+        msg_id: Option<String>,
     },
     Reconcile,
     Verify,
@@ -50,6 +56,7 @@ enum Command {
     },
     Send {
         reply_to: Option<String>,
+        react_emojis: Vec<String>,
         use_stdin: bool,
         no_settle: bool,
         dry_run: bool,
@@ -58,6 +65,14 @@ enum Command {
     React {
         message_id: String,
         emojis: Vec<String>,
+    },
+    Emojis {
+        sync: bool,
+    },
+    TypingStop,
+    History {
+        limit: usize,
+        as_json: bool,
     },
     Topic {
         dry_run: bool,
@@ -100,6 +115,7 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
         }
         "status" => {
             let mut reason = String::new();
+            let mut msg_id: Option<String> = None;
             let mut positional = Vec::new();
             let mut i = 0;
             while i < rest.len() {
@@ -110,9 +126,27 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
                     };
                     reason = val.clone();
                     i += 2;
+                } else if let Some(val) = arg.strip_prefix("--reason=") {
+                    reason = val.to_string();
+                    i += 1;
+                } else if arg == "--msg" {
+                    let Some(val) = rest.get(i + 1) else {
+                        return Err("--msg requires a numeric message ID".to_string());
+                    };
+                    msg_id = Some(
+                        validate_snowflake_id(val)
+                            .map_err(|_| format!("invalid --msg '{val}' (expected numeric ID)"))?,
+                    );
+                    i += 2;
+                } else if let Some(val) = arg.strip_prefix("--msg=") {
+                    msg_id = Some(
+                        validate_snowflake_id(val)
+                            .map_err(|_| format!("invalid --msg '{val}' (expected numeric ID)"))?,
+                    );
+                    i += 1;
                 } else if arg.starts_with('-') {
                     return Err(format!(
-                        "unknown status flag '{arg}' (expected [--reason TEXT])"
+                        "unknown status flag '{arg}' (expected [--reason TEXT] [--msg ID])"
                     ));
                 } else {
                     positional.push(arg.to_string());
@@ -120,7 +154,9 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
                 }
             }
             if positional.len() != 1 {
-                return Err("status requires <working|warn|done> [--reason TEXT]".to_string());
+                return Err(
+                    "status requires <working|warn|done> [--reason TEXT] [--msg ID]".to_string(),
+                );
             }
             let status_key = positional[0].trim().to_ascii_lowercase();
             if !matches!(status_key.as_str(), "working" | "warn" | "done") {
@@ -129,7 +165,11 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
                     positional[0]
                 ));
             }
-            Ok(Command::Status { status_key, reason })
+            Ok(Command::Status {
+                status_key,
+                reason,
+                msg_id,
+            })
         }
         "reconcile" => {
             if !rest.is_empty() {
@@ -155,6 +195,7 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
         }
         "send" => {
             let mut reply_to: Option<String> = None;
+            let mut react_emojis: Vec<String> = Vec::new();
             let mut use_stdin = false;
             let mut no_settle = false;
             let mut dry_run = false;
@@ -177,6 +218,17 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
                             .map_err(|_| format!("invalid --reply-to '{val}' (expected numeric ID)"))?,
                     );
                     i += 1;
+                } else if arg == "--react" {
+                    let Some(val) = rest.get(i + 1) else {
+                        return Err("--react requires an emoji or mood token".to_string());
+                    };
+                    resolve_reaction_token(val, 0).map_err(|e| e.to_string())?;
+                    react_emojis.push(val.clone());
+                    i += 2;
+                } else if let Some(val) = arg.strip_prefix("--react=") {
+                    resolve_reaction_token(val, 0).map_err(|e| e.to_string())?;
+                    react_emojis.push(val.to_string());
+                    i += 1;
                 } else if arg == "--stdin" {
                     use_stdin = true;
                     i += 1;
@@ -191,7 +243,7 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
                     break;
                 } else if arg.starts_with('-') {
                     return Err(format!(
-                        "unknown send flag '{arg}' (expected [--reply-to ID] [--no-settle] [--dry-run] [--stdin])"
+                        "unknown send flag '{arg}' (expected [--reply-to ID] [--react EMOJI] [--no-settle] [--dry-run] [--stdin])"
                     ));
                 } else {
                     positional.push(arg.to_string());
@@ -206,6 +258,7 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
             }
             Ok(Command::Send {
                 reply_to,
+                react_emojis,
                 use_stdin,
                 no_settle,
                 dry_run,
@@ -225,6 +278,46 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
                 message_id,
                 emojis: rest[1..].to_vec(),
             })
+        }
+        "emojis" => {
+            if rest.len() > 1 {
+                return Err("emojis usage: emojis [list|sync]".to_string());
+            }
+            let sub_em = rest.first().map(|s| s.trim().to_ascii_lowercase());
+            match sub_em.as_deref() {
+                None | Some("list") => Ok(Command::Emojis { sync: false }),
+                Some("sync") => Ok(Command::Emojis { sync: true }),
+                Some(other) => Err(format!(
+                    "unknown emojis action '{other}' (expected list or sync)"
+                )),
+            }
+        }
+        "typing-stop" => {
+            if !rest.is_empty() {
+                return Err(format!("unexpected argument '{}' for typing-stop", rest[0]));
+            }
+            Ok(Command::TypingStop)
+        }
+        "history" => {
+            let mut limit = 20usize;
+            let mut as_json = false;
+            let mut saw_limit = false;
+            for arg in rest {
+                if arg == "--json" {
+                    as_json = true;
+                } else if !saw_limit && arg.bytes().all(|b| b.is_ascii_digit()) && !arg.is_empty() {
+                    let parsed: usize = arg
+                        .parse()
+                        .map_err(|_| format!("invalid history count '{arg}'"))?;
+                    limit = parsed.clamp(1, 500);
+                    saw_limit = true;
+                } else {
+                    return Err(format!(
+                        "unknown history argument '{arg}' (expected [N] [--json])"
+                    ));
+                }
+            }
+            Ok(Command::History { limit, as_json })
         }
         "topic" => {
             let mut dry_run = false;
@@ -366,16 +459,21 @@ fn main() -> ExitCode {
             }
             ExitCode::SUCCESS
         }
-        Command::Status { status_key, reason } => match apply_status(&cfg, &status_key, &reason) {
+        Command::Status {
+            status_key,
+            reason,
+            msg_id,
+        } => match apply_status(&cfg, &status_key, &reason) {
             Ok(res) => {
                 if let Some(token) = load_bot_token(&cfg) {
                     let transport = KeepAliveTransport::new();
-                    let _ = update_pending_seen_status(
+                    let _ = update_pending_seen_status_with_target(
                         &cfg,
                         &token,
                         &transport,
                         &status_key,
                         now_unix_secs(),
+                        msg_id.as_deref(),
                     );
                 }
                 println!("{}", res.to_json());
@@ -430,6 +528,7 @@ fn main() -> ExitCode {
         }
         Command::Send {
             reply_to,
+            react_emojis,
             use_stdin,
             no_settle,
             dry_run,
@@ -464,8 +563,21 @@ fn main() -> ExitCode {
                         }
                     }
                 }
+                let react_field = if !react_emojis.is_empty() {
+                    let mut buf = String::from(",\"react\":[");
+                    for (idx, em) in react_emojis.iter().enumerate() {
+                        if idx > 0 {
+                            buf.push(',');
+                        }
+                        pure_discord::json::push_json_str(&mut buf, em);
+                    }
+                    buf.push(']');
+                    buf
+                } else {
+                    String::new()
+                };
                 println!(
-                    "{{\"ok\":true,\"dry_run\":true,\"chunks\":{},\"payloads\":[{}]}}",
+                    "{{\"ok\":true,\"dry_run\":true,\"chunks\":{},\"payloads\":[{}]{react_field}}}",
                     payloads.len(),
                     payloads.join(",")
                 );
@@ -477,19 +589,41 @@ fn main() -> ExitCode {
                 return ExitCode::from(1);
             };
             let transport = KeepAliveTransport::new();
-            match send_message_chunks(
+            if no_settle {
+                mark_no_settle_window(&cfg.data_dir, DEFAULT_NO_SETTLE_GUARD_SECS, now_unix_secs());
+            }
+            match send_message_chunks_opts(
                 &cfg,
                 &token,
                 &transport,
                 &message_text,
                 reply_to.as_deref(),
                 now_unix_secs(),
+                !no_settle,
             ) {
                 Ok(res) => {
+                    let now_ts = now_unix_secs();
                     if !no_settle {
-                        let now_ts = now_unix_secs();
                         write_typing_stop_signal(&cfg.data_dir, now_ts);
-                        let _ = update_pending_seen_status(&cfg, &token, &transport, "done", now_ts);
+                        let _ =
+                            update_pending_seen_status(&cfg, &token, &transport, "done", now_ts);
+                    }
+                    if !react_emojis.is_empty()
+                        && let Some(ref target_mid) = reply_to
+                    {
+                        if let Err(err) = send_reactions(
+                            &cfg,
+                            &token,
+                            &transport,
+                            target_mid,
+                            &react_emojis,
+                            mood_seed_from_clock(),
+                        ) {
+                            eprintln!("warning: --react failed: {err}");
+                        }
+                        let _ = clear_pending_seen_for_message(
+                            &cfg, &token, &transport, target_mid, now_ts,
+                        );
                     }
                     println!("{}", res.to_json());
                     ExitCode::SUCCESS
@@ -526,6 +660,50 @@ fn main() -> ExitCode {
                     ExitCode::from(1)
                 }
             }
+        }
+        Command::Emojis { sync } => {
+            if !sync {
+                println!("{}", format_emojis_list_json(&cfg.data_dir));
+                return ExitCode::SUCCESS;
+            }
+            let Some(token) = load_bot_token(&cfg) else {
+                eprintln!("error: DISCORD_BOT_TOKEN not configured");
+                return ExitCode::from(1);
+            };
+            let transport = KeepAliveTransport::new();
+            match sync_guild_emojis(&cfg, &token, &transport, now_unix_secs()) {
+                Ok(res) => {
+                    println!("{}", res.to_json());
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("error: {}", redact_secrets(&err.to_string()));
+                    ExitCode::from(1)
+                }
+            }
+        }
+        Command::TypingStop => {
+            let now_ts = now_unix_secs();
+            write_typing_stop_signal(&cfg.data_dir, now_ts);
+            let cleared = if let Some(token) = load_bot_token(&cfg) {
+                let transport = KeepAliveTransport::new();
+                update_pending_seen_status(&cfg, &token, &transport, "done", now_ts).unwrap_or(0)
+            } else {
+                0
+            };
+            println!(
+                "{{\"ok\":true,\"typing_stopped\":true,\"cleared_seen\":{cleared},\"clock\":\"epoch\"}}"
+            );
+            ExitCode::SUCCESS
+        }
+        Command::History { limit, as_json } => {
+            let records = read_history_tail(&cfg.history_file, limit);
+            if as_json {
+                println!("{}", format_history_json(&records));
+            } else {
+                print!("{}", format_history_human(&records));
+            }
+            ExitCode::SUCCESS
         }
         Command::Topic {
             dry_run,
@@ -623,13 +801,15 @@ mod tests {
             Command::Status {
                 status_key: "working".to_string(),
                 reason: "fix bug".to_string(),
+                msg_id: None,
             }
         );
         assert_eq!(
-            parse_args(&s(&["status", "--reason", "ok", "DONE"])).unwrap(),
+            parse_args(&s(&["status", "--reason", "ok", "DONE", "--msg", "123456"])).unwrap(),
             Command::Status {
                 status_key: "done".to_string(),
                 reason: "ok".to_string(),
+                msg_id: Some("123456".to_string()),
             }
         );
         assert_eq!(parse_args(&s(&["reconcile"])).unwrap(), Command::Reconcile);
@@ -647,6 +827,7 @@ mod tests {
             parse_args(&s(&["send", "--reply-to", "12345", "hello", "world"])).unwrap(),
             Command::Send {
                 reply_to: Some("12345".to_string()),
+                react_emojis: vec![],
                 use_stdin: false,
                 no_settle: false,
                 dry_run: false,
@@ -654,9 +835,30 @@ mod tests {
             }
         );
         assert_eq!(
+            parse_args(&s(&[
+                "send",
+                "--reply-to",
+                "12345",
+                "--react",
+                "⚡",
+                "--react=mood:win",
+                "done"
+            ]))
+            .unwrap(),
+            Command::Send {
+                reply_to: Some("12345".to_string()),
+                react_emojis: s(&["⚡", "mood:win"]),
+                use_stdin: false,
+                no_settle: false,
+                dry_run: false,
+                text: "done".to_string(),
+            }
+        );
+        assert_eq!(
             parse_args(&s(&["send", "--reply-to=999", "--stdin", "--dry-run"])).unwrap(),
             Command::Send {
                 reply_to: Some("999".to_string()),
+                react_emojis: vec![],
                 use_stdin: true,
                 no_settle: false,
                 dry_run: true,
@@ -667,10 +869,41 @@ mod tests {
             parse_args(&s(&["send", "--no-settle", "alert"])).unwrap(),
             Command::Send {
                 reply_to: None,
+                react_emojis: vec![],
                 use_stdin: false,
                 no_settle: true,
                 dry_run: false,
                 text: "alert".to_string(),
+            }
+        );
+        assert_eq!(
+            parse_args(&s(&["emojis"])).unwrap(),
+            Command::Emojis { sync: false }
+        );
+        assert_eq!(
+            parse_args(&s(&["emojis", "list"])).unwrap(),
+            Command::Emojis { sync: false }
+        );
+        assert_eq!(
+            parse_args(&s(&["emojis", "sync"])).unwrap(),
+            Command::Emojis { sync: true }
+        );
+        assert_eq!(
+            parse_args(&s(&["typing-stop"])).unwrap(),
+            Command::TypingStop
+        );
+        assert_eq!(
+            parse_args(&s(&["history"])).unwrap(),
+            Command::History {
+                limit: 20,
+                as_json: false
+            }
+        );
+        assert_eq!(
+            parse_args(&s(&["history", "5", "--json"])).unwrap(),
+            Command::History {
+                limit: 5,
+                as_json: true
             }
         );
         assert_eq!(
@@ -714,6 +947,8 @@ mod tests {
             s(&["status"]),
             s(&["status", "invalid"]),
             s(&["status", "working", "--reason"]),
+            s(&["status", "working", "--msg"]),
+            s(&["status", "working", "--msg", "not-numeric"]),
             s(&["status", "working", "--bogus"]),
             s(&["status", "working", "warn"]),
             s(&["reconcile", "--extra"]),
@@ -721,8 +956,15 @@ mod tests {
             s(&["send"]),
             s(&["send", "--reply-to"]),
             s(&["send", "--reply-to", "not-numeric", "hi"]),
+            s(&["send", "--react"]),
+            s(&["send", "--react", "mood:unknown", "hi"]),
             s(&["send", "--stdin", "extra text"]),
             s(&["send", "--unknown", "hi"]),
+            s(&["emojis", "delete"]),
+            s(&["emojis", "list", "extra"]),
+            s(&["typing-stop", "extra"]),
+            s(&["history", "abc"]),
+            s(&["history", "5", "10"]),
             s(&["react"]),
             s(&["react", "12345"]),
             s(&["react", "abc", "👌"]),
