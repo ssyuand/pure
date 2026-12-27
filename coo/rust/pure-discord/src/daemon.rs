@@ -2314,6 +2314,7 @@ pub struct HealthTelemetry {
     pub heartbeat_interval_s: Option<f64>,
     pub heartbeat_ms: Option<u64>,
     pub last_reply_lag_s: Option<f64>,
+    pub reply_lag_samples: Vec<f64>,
     pub last_hb_sent_ts: Option<f64>,
     pub last_ack_ts: Option<f64>,
     pub missed_acks: u32,
@@ -2338,6 +2339,7 @@ impl HealthTelemetry {
             heartbeat_interval_s: None,
             heartbeat_ms: None,
             last_reply_lag_s: None,
+            reply_lag_samples: Vec::new(),
             last_hb_sent_ts: None,
             last_ack_ts: None,
             missed_acks: 0,
@@ -2365,6 +2367,19 @@ impl HealthTelemetry {
         self.last_ack_ts = hb.ack_ts;
         self.missed_acks = hb.missed_acks;
         self.reconnects = session.reconnects;
+    }
+
+    pub fn record_reply_lag(&mut self, lag_s: f64) {
+        if !lag_s.is_finite() || lag_s < 0.0 {
+            return;
+        }
+        let rounded = (lag_s * 1000.0).round() / 1000.0;
+        self.last_reply_lag_s = Some(rounded);
+        self.reply_lag_samples.push(rounded);
+        if self.reply_lag_samples.len() > REPLY_LAG_WINDOW_CAP {
+            let excess = self.reply_lag_samples.len() - REPLY_LAG_WINDOW_CAP;
+            self.reply_lag_samples.drain(0..excess);
+        }
     }
 
     pub fn set_error(&mut self, raw_error: &str) {
@@ -2414,6 +2429,26 @@ impl HealthTelemetry {
             Some(v) => push_json_f64(&mut out, (v * 1000.0).round() / 1000.0),
             None => out.push_str("null"),
         }
+        let (lag_count, lag_p50, lag_p95) = reply_lag_percentiles(&self.reply_lag_samples);
+        out.push_str(",\"reply_lag_samples\":[");
+        for (i, v) in self.reply_lag_samples.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            push_json_f64(&mut out, (v * 1000.0).round() / 1000.0);
+        }
+        out.push_str("],\"reply_lag_count\":");
+        out.push_str(&lag_count.to_string());
+        out.push_str(",\"reply_lag_p50_s\":");
+        match lag_p50 {
+            Some(v) => push_json_f64(&mut out, v),
+            None => out.push_str("null"),
+        }
+        out.push_str(",\"reply_lag_p95_s\":");
+        match lag_p95 {
+            Some(v) => push_json_f64(&mut out, v),
+            None => out.push_str("null"),
+        }
         out.push_str(",\"last_hb_sent_ts\":");
         match self.last_hb_sent_ts {
             Some(ts) => push_json_f64(&mut out, ts),
@@ -2446,9 +2481,42 @@ pub const HEALTH_ACK_MAX_AGE_S: f64 = 90.0;
 pub const HEALTH_INBOX_MAX_LAG_S: f64 = 180.0;
 pub const HEALTH_HEARTBEAT_SLOW_MS: u64 = 1000;
 pub const HEALTH_REPLY_LAG_SLOW_S: f64 = 12.0;
+pub const HEALTH_REPLY_LAG_P50_SLOW_S: f64 = 8.0;
+pub const HEALTH_REPLY_LAG_MIN_SAMPLES: usize = 3;
+pub const REPLY_LAG_WINDOW_CAP: usize = 20;
 pub const HEALTH_REPLY_LAG_MAX_PAIR_S: f64 = 300.0;
 pub const COMPACT_FLAG_COOLDOWN_S: f64 = 300.0;
 pub const COMPACT_NEEDED_FLAG_FILE: &str = "compact-needed.flag";
+
+/// Computes `(count, p50_s, p95_s)` over finite non-negative reply-lag samples
+/// using nearest-rank percentiles.
+pub fn reply_lag_percentiles(samples: &[f64]) -> (usize, Option<f64>, Option<f64>) {
+    let mut valid: Vec<f64> = samples
+        .iter()
+        .copied()
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .collect();
+    let n = valid.len();
+    if n == 0 {
+        return (0, None, None);
+    }
+    valid.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let pct = |p: usize| -> f64 {
+        let rank = (p * n).div_ceil(100).clamp(1, n);
+        (valid[rank - 1] * 1000.0).round() / 1000.0
+    };
+    (n, Some(pct(50)), Some(pct(95)))
+}
+
+/// Returns `true` only when there are at least `HEALTH_REPLY_LAG_MIN_SAMPLES` samples
+/// and either `p95_s > HEALTH_REPLY_LAG_SLOW_S` or `p50_s > HEALTH_REPLY_LAG_P50_SLOW_S`.
+pub fn reply_lag_is_slow(count: usize, p50_s: Option<f64>, p95_s: Option<f64>) -> bool {
+    if count < HEALTH_REPLY_LAG_MIN_SAMPLES {
+        return false;
+    }
+    p95_s.is_some_and(|v| v > HEALTH_REPLY_LAG_SLOW_S)
+        || p50_s.is_some_and(|v| v > HEALTH_REPLY_LAG_P50_SLOW_S)
+}
 
 /// Records the latest queued user message timestamp for reply-lag pairing.
 pub fn record_user_msg_ts(pending: &mut Option<f64>, ts: f64) {
@@ -2474,19 +2542,18 @@ pub fn consume_reply_lag(pending: &mut Option<f64>, bot_ts: f64) -> Option<f64> 
 }
 
 /// Atomically writes `<data_dir>/compact-needed.flag` (mode `0600`) when
-/// `last_reply_lag_s > HEALTH_REPLY_LAG_SLOW_S` and outside the 5-minute cooldown.
+/// the rolling reply-lag window breaches P50/P95 thresholds (`count >= 3` and
+/// `p95 > 12.0s` or `p50 > 8.0s`) and outside the 5-minute cooldown.
 /// Returns `Ok(true)` if the flag was written, `Ok(false)` if skipped.
 pub fn maybe_write_compact_needed_flag(
     data_dir: &Path,
     now_ts: f64,
-    last_reply_lag_s: Option<f64>,
+    reply_lag_samples: &[f64],
     heartbeat_ms: Option<u64>,
     last_written_ts: &mut Option<f64>,
 ) -> Result<bool, DaemonError> {
-    let Some(lag) = last_reply_lag_s else {
-        return Ok(false);
-    };
-    if !lag.is_finite() || lag <= HEALTH_REPLY_LAG_SLOW_S {
+    let (count, p50_s, p95_s) = reply_lag_percentiles(reply_lag_samples);
+    if !reply_lag_is_slow(count, p50_s, p95_s) {
         return Ok(false);
     }
     if let Some(prev) = *last_written_ts
@@ -2494,12 +2561,32 @@ pub fn maybe_write_compact_needed_flag(
     {
         return Ok(false);
     }
+    let last_lag = reply_lag_samples
+        .iter()
+        .rev()
+        .copied()
+        .find(|v| v.is_finite() && *v >= 0.0);
     let flag_path = data_dir.join(COMPACT_NEEDED_FLAG_FILE);
-    let mut out = String::with_capacity(128);
+    let mut out = String::with_capacity(192);
     out.push_str("{\"ts\":");
     push_json_f64(&mut out, safe_ts(now_ts));
     out.push_str(",\"last_reply_lag_s\":");
-    push_json_f64(&mut out, (lag * 1000.0).round() / 1000.0);
+    match last_lag {
+        Some(v) => push_json_f64(&mut out, (v * 1000.0).round() / 1000.0),
+        None => out.push_str("null"),
+    }
+    out.push_str(",\"reply_lag_count\":");
+    out.push_str(&count.to_string());
+    out.push_str(",\"reply_lag_p50_s\":");
+    match p50_s {
+        Some(v) => push_json_f64(&mut out, v),
+        None => out.push_str("null"),
+    }
+    out.push_str(",\"reply_lag_p95_s\":");
+    match p95_s {
+        Some(v) => push_json_f64(&mut out, v),
+        None => out.push_str("null"),
+    }
     out.push_str(",\"heartbeat_ms\":");
     match heartbeat_ms {
         Some(ms) => out.push_str(&ms.to_string()),
@@ -2533,6 +2620,9 @@ pub struct HealthReport {
     pub uptime_s: Option<f64>,
     pub heartbeat_ms: Option<u64>,
     pub last_reply_lag_s: Option<f64>,
+    pub reply_lag_count: usize,
+    pub reply_lag_p50_s: Option<f64>,
+    pub reply_lag_p95_s: Option<f64>,
     pub ack_age_s: Option<f64>,
     pub missed_acks: u32,
     pub reconnects: u64,
@@ -2586,6 +2676,18 @@ impl HealthReport {
         }
         out.push_str(",\"last_reply_lag_s\":");
         match self.last_reply_lag_s {
+            Some(v) => push_json_f64(&mut out, (v * 1000.0).round() / 1000.0),
+            None => out.push_str("null"),
+        }
+        out.push_str(",\"reply_lag_count\":");
+        out.push_str(&self.reply_lag_count.to_string());
+        out.push_str(",\"reply_lag_p50_s\":");
+        match self.reply_lag_p50_s {
+            Some(v) => push_json_f64(&mut out, (v * 1000.0).round() / 1000.0),
+            None => out.push_str("null"),
+        }
+        out.push_str(",\"reply_lag_p95_s\":");
+        match self.reply_lag_p95_s {
             Some(v) => push_json_f64(&mut out, (v * 1000.0).round() / 1000.0),
             None => out.push_str("null"),
         }
@@ -2884,6 +2986,9 @@ pub fn evaluate_health(
     let mut uptime_s: Option<f64> = None;
     let mut heartbeat_ms: Option<u64> = None;
     let mut last_reply_lag_s: Option<f64> = None;
+    let mut reply_lag_count: usize = 0;
+    let mut reply_lag_p50_s: Option<f64> = None;
+    let mut reply_lag_p95_s: Option<f64> = None;
     let mut ack_age_s: Option<f64> = None;
     let mut missed_acks: u32 = 0;
     let mut reconnects: u64 = 0;
@@ -2942,11 +3047,29 @@ pub fn evaluate_health(
                 .and_then(JsonValue::as_f64)
                 .filter(|v| v.is_finite() && *v >= 0.0)
                 .map(|v| (v * 1000.0).round() / 1000.0);
-            if let Some(rlag) = last_reply_lag_s
-                && rlag > HEALTH_REPLY_LAG_SLOW_S
-            {
+            let mut lag_samples: Vec<f64> = obj
+                .get("reply_lag_samples")
+                .and_then(JsonValue::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(JsonValue::as_f64)
+                        .filter(|v| v.is_finite() && *v >= 0.0)
+                        .collect()
+                })
+                .unwrap_or_default();
+            if lag_samples.len() > REPLY_LAG_WINDOW_CAP {
+                let excess = lag_samples.len() - REPLY_LAG_WINDOW_CAP;
+                lag_samples.drain(0..excess);
+            }
+            let (cnt, p50, p95) = reply_lag_percentiles(&lag_samples);
+            reply_lag_count = cnt;
+            reply_lag_p50_s = p50;
+            reply_lag_p95_s = p95;
+            if reply_lag_is_slow(reply_lag_count, reply_lag_p50_s, reply_lag_p95_s) {
+                let p50_val = reply_lag_p50_s.unwrap_or(0.0);
+                let p95_val = reply_lag_p95_s.unwrap_or(0.0);
                 warnings.push(format!(
-                    "slow_reply_lag ({rlag:.1}s > {HEALTH_REPLY_LAG_SLOW_S:.0}s)"
+                    "slow_reply_lag (n={reply_lag_count} p50={p50_val:.1}s p95={p95_val:.1}s; thr p50>{HEALTH_REPLY_LAG_P50_SLOW_S:.0}s or p95>{HEALTH_REPLY_LAG_SLOW_S:.0}s)"
                 ));
             }
             reconnects = obj
@@ -3009,6 +3132,9 @@ pub fn evaluate_health(
         uptime_s,
         heartbeat_ms,
         last_reply_lag_s,
+        reply_lag_count,
+        reply_lag_p50_s,
+        reply_lag_p95_s,
         ack_age_s,
         missed_acks,
         reconnects,
@@ -3641,11 +3767,11 @@ pub fn run_daemon_loop<T: HttpTransport>(
                                                     &mut pending_user_msg_ts,
                                                     ts,
                                                 ) {
-                                                    health.last_reply_lag_s = Some(lag);
+                                                    health.record_reply_lag(lag);
                                                     let _ = maybe_write_compact_needed_flag(
                                                         &cfg.data_dir,
                                                         ts,
-                                                        health.last_reply_lag_s,
+                                                        &health.reply_lag_samples,
                                                         health.heartbeat_ms,
                                                         &mut last_compact_flag_ts,
                                                     );
@@ -4874,47 +5000,53 @@ mod tests {
         let cfg = temp_cfg("health-latency", "555666", "111222");
         let now = 2_000_000.0;
 
-        // 1. User msg at t=100, bot reply at t=103.5 -> last_reply_lag_s == 3.5 -> PASS, no flag.
+        // 1. Single 18.0s outlier spike -> NO slow_reply_lag WARN, NO compact flag.
         let mut pending = None;
         let mut last_flag = None;
         record_user_msg_ts(&mut pending, 100.0);
-        let lag_ok = consume_reply_lag(&mut pending, 103.5);
-        assert_eq!(lag_ok, Some(3.5));
+        let lag_spike = consume_reply_lag(&mut pending, 118.0);
+        assert_eq!(lag_spike, Some(18.0));
         assert!(pending.is_none(), "pending must reset once paired");
 
         let mut h = HealthTelemetry::new(now - 60.0);
         h.state = "READY".to_string();
         h.last_ack_ts = Some(now - 10.0);
         h.heartbeat_ms = Some(220);
-        h.last_reply_lag_s = lag_ok;
+        h.record_reply_lag(lag_spike.unwrap());
         h.session_active = true;
         write_health_telemetry(&cfg.health_file, &h).unwrap();
-        let wrote_ok = maybe_write_compact_needed_flag(
+
+        let wrote_single = maybe_write_compact_needed_flag(
             &cfg.data_dir,
-            103.5,
-            h.last_reply_lag_s,
+            118.0,
+            &h.reply_lag_samples,
             h.heartbeat_ms,
             &mut last_flag,
         )
         .unwrap();
-        assert!(!wrote_ok);
+        assert!(!wrote_single, "single outlier spike must not write flag");
         assert!(!cfg.data_dir.join(COMPACT_NEEDED_FLAG_FILE).exists());
 
-        let r_ok = evaluate_health(&cfg, now, Some("active"), true);
-        assert!(r_ok.ok);
-        assert!(r_ok.reasons.is_empty(), "reasons={:?}", r_ok.reasons);
-        assert_eq!(r_ok.last_reply_lag_s, Some(3.5));
-        assert_eq!(r_ok.heartbeat_ms, Some(220));
-        assert!(r_ok.to_json().contains("\"status\":\"PASS\""));
+        let r_single = evaluate_health(&cfg, now, Some("active"), true);
+        assert!(r_single.ok);
+        assert!(r_single.reasons.is_empty(), "single spike reasons={:?}", r_single.reasons);
+        assert_eq!(r_single.last_reply_lag_s, Some(18.0));
+        assert_eq!(r_single.reply_lag_count, 1);
+        assert_eq!(r_single.reply_lag_p50_s, Some(18.0));
+        assert_eq!(r_single.reply_lag_p95_s, Some(18.0));
+        assert!(r_single.to_json().contains("\"status\":\"PASS\""));
 
-        // 2. User msg at t=100, bot reply at t=118.0 -> last_reply_lag_s == 18.0 -> slow_reply_lag WARN + flag.
-        record_user_msg_ts(&mut pending, 100.0);
-        let lag_slow = consume_reply_lag(&mut pending, 118.0);
-        assert_eq!(lag_slow, Some(18.0));
-        h.last_reply_lag_s = lag_slow;
+        // 2. 3 samples [2.0, 3.0, 18.0] (P50=3.0, P95=18.0) -> triggers slow_reply_lag WARN + flag!
+        h.reply_lag_samples.clear();
+        for s in [2.0, 3.0, 18.0] {
+            h.record_reply_lag(s);
+        }
         write_health_telemetry(&cfg.health_file, &h).unwrap();
         let r_slow_lag = evaluate_health(&cfg, now, Some("active"), true);
         assert!(r_slow_lag.ok, "slow latency should keep ok=true");
+        assert_eq!(r_slow_lag.reply_lag_count, 3);
+        assert_eq!(r_slow_lag.reply_lag_p50_s, Some(3.0));
+        assert_eq!(r_slow_lag.reply_lag_p95_s, Some(18.0));
         assert!(
             r_slow_lag
                 .reasons
@@ -4927,8 +5059,8 @@ mod tests {
 
         let wrote_flag = maybe_write_compact_needed_flag(
             &cfg.data_dir,
-            118.0,
-            h.last_reply_lag_s,
+            200.0,
+            &h.reply_lag_samples,
             h.heartbeat_ms,
             &mut last_flag,
         )
@@ -4937,8 +5069,10 @@ mod tests {
         let flag_path = cfg.data_dir.join(COMPACT_NEEDED_FLAG_FILE);
         assert!(flag_path.exists());
         let flag_raw = fs::read_to_string(&flag_path).unwrap();
-        assert!(flag_raw.contains("\"last_reply_lag_s\":18"));
-        assert!(flag_raw.contains("\"heartbeat_ms\":220"));
+        assert!(flag_raw.contains("\"reply_lag_count\":3"), "flag={flag_raw}");
+        assert!(flag_raw.contains("\"reply_lag_p50_s\":3"), "flag={flag_raw}");
+        assert!(flag_raw.contains("\"reply_lag_p95_s\":18"), "flag={flag_raw}");
+        assert!(flag_raw.contains("\"heartbeat_ms\":220"), "flag={flag_raw}");
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -4949,8 +5083,8 @@ mod tests {
         // Within 5-minute cooldown -> must NOT rewrite flag.
         let wrote_cooldown = maybe_write_compact_needed_flag(
             &cfg.data_dir,
-            118.0 + 120.0,
-            Some(25.0),
+            200.0 + 120.0,
+            &[2.0, 3.0, 25.0],
             h.heartbeat_ms,
             &mut last_flag,
         )
@@ -4960,20 +5094,52 @@ mod tests {
         // After 5-minute cooldown -> writes again.
         let wrote_after = maybe_write_compact_needed_flag(
             &cfg.data_dir,
-            118.0 + COMPACT_FLAG_COOLDOWN_S,
-            Some(25.0),
+            200.0 + COMPACT_FLAG_COOLDOWN_S,
+            &[2.0, 3.0, 25.0],
             h.heartbeat_ms,
             &mut last_flag,
         )
         .unwrap();
         assert!(wrote_after);
 
-        // 3. Stale > 300s user msg is ignored and cleared.
+        // 3. 5 healthy samples [2.0, 2.5, 3.0, 3.2, 4.0] -> PASS, NO flag.
+        h.reply_lag_samples.clear();
+        for s in [2.0, 2.5, 3.0, 3.2, 4.0] {
+            h.record_reply_lag(s);
+        }
+        write_health_telemetry(&cfg.health_file, &h).unwrap();
+        let wrote_healthy = maybe_write_compact_needed_flag(
+            &cfg.data_dir,
+            600.0,
+            &h.reply_lag_samples,
+            h.heartbeat_ms,
+            &mut last_flag,
+        )
+        .unwrap();
+        assert!(!wrote_healthy);
+        let r_ok = evaluate_health(&cfg, now, Some("active"), true);
+        assert!(r_ok.ok);
+        assert!(r_ok.reasons.is_empty(), "reasons={:?}", r_ok.reasons);
+        assert_eq!(r_ok.reply_lag_count, 5);
+        assert_eq!(r_ok.reply_lag_p50_s, Some(3.0));
+        assert_eq!(r_ok.reply_lag_p95_s, Some(4.0));
+        assert!(r_ok.to_json().contains("\"status\":\"PASS\""));
+
+        // 4. Stale > 300s user msg is ignored and cleared.
         record_user_msg_ts(&mut pending, 100.0);
         assert_eq!(consume_reply_lag(&mut pending, 450.0), None);
         assert!(pending.is_none());
 
-        // 4. heartbeat_ms == 1500 -> slow_heartbeat WARN.
+        // 5. Rolling window caps at REPLY_LAG_WINDOW_CAP (20).
+        h.reply_lag_samples.clear();
+        for i in 0..25 {
+            h.record_reply_lag(i as f64);
+        }
+        assert_eq!(h.reply_lag_samples.len(), REPLY_LAG_WINDOW_CAP);
+        assert_eq!(h.reply_lag_samples.first(), Some(&5.0));
+
+        // 6. heartbeat_ms == 1500 -> slow_heartbeat WARN.
+        h.reply_lag_samples.clear();
         h.last_reply_lag_s = Some(3.5);
         h.heartbeat_ms = Some(1500);
         write_health_telemetry(&cfg.health_file, &h).unwrap();
