@@ -12,6 +12,16 @@ No agent framework, no message broker, no database server: zero-crate Rust (`pur
 
 ---
 
+## Pure v1.0.0 Highlights
+
+- **Unified 25-crate zero-dependency Rust workspace**: single `Cargo.lock` and `target/` with shared `pure-common` — no external crates at runtime or build time.
+- **`pure-discord` low-latency bridge**: persistent keep-alive HTTPS (`3.4x–3.8x` faster than cold `curl`), 7s self-healing typing refresh, semantic intake reactions, rolling 5-emoji recency buffer with persistent per-mood anti-repeat, smart 12s real-state silence-guard (60s cooldown), dynamic `X-RateLimit-Bucket` / `Reset-After` tracking, and Cloudflare HTML `429`/`1015` protection.
+- **Fast default listener tuning**: `pure-watch wait-event --interval 0.05 --coalesce 0.35 --coalesce-max 1.0` paired with a concise, conversational `#chief` rhythm.
+- **Native Rust control plane**: `pure-hub` (`--status` `18ms -> 7ms`), `pure hygiene`, `pure setup`, `pure-engine`, `pure-portal`, `pure-guards`, `pure-patrol`, `pure-agy-safe`, `pure-reflect`, `pure-watch`, `pure-watchdog`, and `pure-supervisor`.
+- **Verified gates**: pure Rust CI (`.github/workflows/ci.yml`), `pure test --fast --ci` **22/22 PASS** (0 skip, 0 fail), and `pure doctor` **4/4 PASS**.
+
+---
+
 ## Verified Numbers
 
 Syntax checks, the full unified `pure test --ci` self-test suite, and a public-hygiene scan (no private IPs or credential-shaped strings) run on every push and pull request via [GitHub Actions](.github/workflows/ci.yml).
@@ -24,7 +34,7 @@ Syntax checks, the full unified `pure test --ci` self-test suite, and a public-h
 | Rust Discord daemon (`pure-discord`, edition 2024, zero external crates) | **41 / 41 PASS (39 lib + 2 bin) · 0 clippy warnings · 1.3 MB release binary** | `cargo test --manifest-path coo/rust/pure-discord/Cargo.toml` |
 | Cross-harness rule SSOT (Antigravity · Claude Code ×2 · Codex) | **4 / 4 linked, 0 drift** | `coo/debian/sync-agent-rules.sh --check` |
 | Real-time progress watcher | **1.5 s poll / 2.0 s min PATCH interval**, zero LLM calls | `PROGRESS_WATCH_POLL_S`, `PROGRESS_WATCH_MIN_PATCH_S` |
-| Event bus wakeup polling | **0.2 s default** (`wait-event --interval 0.2`) | `tmux-ai-engine.py` |
+| Event bus wakeup polling | **0.05 s default** (`wait-event --interval 0.05 --coalesce 0.35 --coalesce-max 1.0`) | `pure-watch` |
 | Gateway liveness | zombie socket declared after **2 missed heartbeat ACKs** | `HeartbeatTracker` |
 | Concurrency safety | cross-process registry locking via **`fcntl.flock`** | `chief-discord.py` registry lock |
 | Third-party runtime dependencies | **0** (stdlib only, hand-rolled RFC 6455 WebSocket) | `grep -hE '^(import\|from) ' coo/debian/*.py` |
