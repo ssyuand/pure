@@ -1,0 +1,13 @@
+[package]
+name = "pure-hub"
+version = "0.1.0"
+edition = "2024"
+description = "Zero-dependency native Rust tmux AI hub replacing tmux-hub"
+license = "MIT"
+
+[[bin]]
+name = "pure-hub"
+path = "src/main.rs"
+
+[dependencies]
+pure-common = { path = "../pure-common" }

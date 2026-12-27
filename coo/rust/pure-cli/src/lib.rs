@@ -871,7 +871,15 @@ pub fn gather_status(include_quota: bool) -> FullStatus {
 pub fn cmd_doctor(fix: bool) -> i32 {
     println!("{}", paint("◉ PURE v2 DOCTOR", &[BOLD, MAUVE]));
     let mut checks: Vec<(&str, String, Vec<String>, bool)> = Vec::new();
-    if let Some(hub) = resolve_tool("tmux-hub", true) {
+    let hub_local = home_dir().join(".local/bin/pure-hub");
+    if is_executable(&hub_local) {
+        checks.push((
+            "pure-hub --doctor",
+            hub_local.to_string_lossy().into_owned(),
+            vec!["--doctor".into(), if fix { "--fix" } else { "--check" }.into()],
+            false,
+        ));
+    } else if let Some(hub) = resolve_tool("tmux-hub", true) {
         checks.push((
             "tmux-hub --doctor",
             hub.to_string_lossy().into_owned(),
@@ -1024,6 +1032,7 @@ pub fn cmd_test(fast: bool, ci: bool) -> i32 {
         "pure-guards",
         "pure-engine",
         "pure-portal",
+        "pure-hub",
     ] {
         let p = home_dir().join(".local/bin").join(bin);
         if is_executable(&p) {

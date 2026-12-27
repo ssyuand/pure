@@ -1,0 +1,860 @@
+//! Native Rust system doctor replacing `doctor_run` and `doctor_fix` from `tmux-hub`.
+
+use crate::{
+    C_BLUE, C_BOLD, C_DIM, C_GREEN, C_RED, C_RESET, C_SKY, C_YELLOW, display_width, home_dir,
+    is_executable, is_native_bin, pad_dw, read_key_safe, run_cmd, self_exe_path, which,
+};
+use std::fs;
+use std::io::{IsTerminal, Write};
+use std::path::Path;
+use std::time::{Instant, SystemTime};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Level {
+    Pass,
+    Warn,
+    Fail,
+}
+
+struct Check {
+    group: &'static str,
+    level: Level,
+    label: String,
+    detail: String,
+}
+
+fn push(results: &mut Vec<Check>, group: &'static str, level: Level, label: impl Into<String>, detail: impl Into<String>) {
+    results.push(Check {
+        group,
+        level,
+        label: label.into(),
+        detail: detail.into(),
+    });
+}
+
+fn truncate_chars(s: &str, max: usize) -> String {
+    s.chars().take(max).collect()
+}
+
+#[cfg(unix)]
+fn pty_wheel_probe(probe_name: &str) -> Result<String, String> {
+    use std::ffi::{CStr, c_char, c_int};
+    use std::os::unix::io::{FromRawFd, RawFd};
+    use std::os::unix::process::CommandExt;
+    use std::process::{Command, Stdio};
+
+    #[cfg(target_os = "linux")]
+    const TIOCSWINSZ: u64 = 0x5414;
+    #[cfg(target_os = "linux")]
+    const TIOCSCTTY: u64 = 0x540E;
+    #[cfg(target_os = "macos")]
+    const TIOCSWINSZ: u64 = 0x8008_7467;
+    #[cfg(target_os = "macos")]
+    const TIOCSCTTY: u64 = 0x2000_7461;
+
+    const O_RDWR: c_int = 2;
+    #[cfg(target_os = "linux")]
+    const O_NOCTTY: c_int = 0x100;
+    #[cfg(target_os = "macos")]
+    const O_NOCTTY: c_int = 0x20000;
+    const POLLIN: i16 = 0x1;
+
+    #[repr(C)]
+    struct Winsize {
+        ws_row: u16,
+        ws_col: u16,
+        ws_xpixel: u16,
+        ws_ypixel: u16,
+    }
+    #[repr(C)]
+    struct PollFd {
+        fd: c_int,
+        events: i16,
+        revents: i16,
+    }
+
+    unsafe extern "C" {
+        fn posix_openpt(flags: c_int) -> c_int;
+        fn grantpt(fd: c_int) -> c_int;
+        fn unlockpt(fd: c_int) -> c_int;
+        fn ptsname(fd: c_int) -> *const c_char;
+        fn open(path: *const c_char, oflag: c_int, ...) -> c_int;
+        fn close(fd: c_int) -> c_int;
+        fn dup2(oldfd: c_int, newfd: c_int) -> c_int;
+        fn setsid() -> c_int;
+        fn ioctl(fd: c_int, req: u64, ...) -> c_int;
+        fn poll(fds: *mut PollFd, nfds: usize, timeout: c_int) -> c_int;
+        fn read(fd: c_int, buf: *mut u8, count: usize) -> isize;
+        fn write(fd: c_int, buf: *const u8, count: usize) -> isize;
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = probe_name;
+        return Err("unsupported OS".to_string());
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        let master: RawFd = unsafe { posix_openpt(O_RDWR | O_NOCTTY) };
+        if master < 0 {
+            return Err("posix_openpt failed".to_string());
+        }
+        if unsafe { grantpt(master) } != 0 || unsafe { unlockpt(master) } != 0 {
+            unsafe { close(master) };
+            return Err("grantpt/unlockpt failed".to_string());
+        }
+        let name_ptr = unsafe { ptsname(master) };
+        if name_ptr.is_null() {
+            unsafe { close(master) };
+            return Err("ptsname null".to_string());
+        }
+        let slave_name = unsafe { CStr::from_ptr(name_ptr) }.to_owned();
+        let slave = unsafe { open(slave_name.as_ptr(), O_RDWR | O_NOCTTY) };
+        if slave < 0 {
+            unsafe { close(master) };
+            return Err("open slave pty failed".to_string());
+        }
+        let ws = Winsize { ws_row: 20, ws_col: 120, ws_xpixel: 0, ws_ypixel: 0 };
+        unsafe { ioctl(master, TIOCSWINSZ, &ws) };
+
+        let slave_in = unsafe { std::fs::File::from_raw_fd(slave) };
+        let slave_out = slave_in.try_clone().map_err(|e| format!("clone slave: {e}"))?;
+        let slave_err = slave_in.try_clone().map_err(|e| format!("clone slave err: {e}"))?;
+
+        let mut cmd = Command::new("tmux");
+        cmd.env("TERM", "xterm-256color")
+            .env_remove("TMUX")
+            .args(["attach-session", "-t", probe_name])
+            .stdin(Stdio::from(slave_in))
+            .stdout(Stdio::from(slave_out))
+            .stderr(Stdio::from(slave_err));
+        unsafe {
+            cmd.pre_exec(move || {
+                let _ = setsid();
+                let _ = ioctl(0, TIOCSCTTY, 0 as c_int);
+                let _ = dup2(0, 1);
+                let _ = dup2(0, 2);
+                Ok(())
+            });
+        }
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(e) => {
+                unsafe { close(master) };
+                return Err(format!("spawn tmux attach: {e}"));
+            }
+        };
+
+        let drain_for = |dur_ms: u64| {
+            let end = Instant::now() + std::time::Duration::from_millis(dur_ms);
+            let mut buf = [0u8; 4096];
+            while Instant::now() < end {
+                let mut pfd = PollFd { fd: master, events: POLLIN, revents: 0 };
+                if unsafe { poll(&mut pfd, 1, 50) } > 0 {
+                    if (pfd.revents & POLLIN) != 0 {
+                        let n = unsafe { read(master, buf.as_mut_ptr(), buf.len()) };
+                        if n <= 0 {
+                            break;
+                        }
+                    } else {
+                        break;
+                    }
+                }
+            }
+        };
+
+        // Drain initial output for up to 500ms.
+        drain_for(500);
+        // Send SGR wheel-up event and keep draining so tmux never blocks writing to PTY.
+        let wheel = b"\x1b[<64;20;10M";
+        unsafe {
+            let _ = write(master, wheel.as_ptr(), wheel.len());
+        }
+        drain_for(300);
+        let (_, pm, _) = run_cmd(
+            "tmux",
+            &["display-message", "-t", &format!("{probe_name}:1.1"), "-p", "#{pane_in_mode}|#{scroll_position}"],
+        );
+        // Clean exit copy-mode + detach, with hard timeout so doctor can never hang.
+        let quit = b"q\x02d";
+        unsafe {
+            let _ = write(master, quit.as_ptr(), quit.len());
+        }
+        drain_for(80);
+        let _ = run_cmd("tmux", &["detach-client", "-s", probe_name]);
+        unsafe { close(master) };
+        let wait_end = Instant::now() + std::time::Duration::from_millis(500);
+        while Instant::now() < wait_end {
+            match child.try_wait() {
+                Ok(Some(_)) => break,
+                Ok(None) => std::thread::sleep(std::time::Duration::from_millis(20)),
+                Err(_) => break,
+            }
+        }
+        if matches!(child.try_wait(), Ok(None)) {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        Ok(pm.trim().to_string())
+    }
+}
+
+pub fn doctor_fix() {
+    let home = home_dir();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for rel in [
+            ".config/debian/tmux-hub",
+            ".config/debian/tmux-ai-engine.py",
+            ".config/debian/tmux-mcp.py",
+            ".config/debian/chief-core",
+            ".config/debian/chief-portal",
+            ".local/bin/chief",
+            ".local/bin/chief-watch",
+            ".local/bin/pure-hub",
+        ] {
+            let p = home.join(rel);
+            if let Ok(meta) = fs::metadata(&p) {
+                let mut perms = meta.permissions();
+                perms.set_mode(perms.mode() | 0o111);
+                let _ = fs::set_permissions(&p, perms);
+            }
+        }
+    }
+    if which("tmux").is_some() && run_cmd("tmux", &["info"]).0 == 0 {
+        let conf = home.join(".tmux.conf").to_string_lossy().into_owned();
+        let _ = run_cmd("tmux", &["source-file", &conf]);
+        let _ = run_cmd("tmux", &["set", "-g", "mouse", "off", ";", "set", "-g", "mouse", "on"]);
+        let (_, clients, _) = run_cmd("tmux", &["list-clients", "-F", "#{client_name}"]);
+        for cname in clients.lines() {
+            let c = cname.trim();
+            if !c.is_empty() {
+                let _ = run_cmd("tmux", &["refresh-client", "-S", "-t", c]);
+            }
+        }
+    }
+}
+
+fn check_native_or_bash(results: &mut Vec<Check>, group: &'static str, label: &str, path: &Path, ok_native: &str, ok_script: &str) {
+    if is_executable(path) {
+        if is_native_bin(path) {
+            push(results, group, Level::Pass, label, ok_native);
+        } else {
+            let ps = path.to_string_lossy().into_owned();
+            let (rc, out, err) = run_cmd("bash", &["-n", &ps]);
+            if rc == 0 {
+                push(results, group, Level::Pass, label, ok_script);
+            } else {
+                let msg = if !err.trim().is_empty() { err } else { out };
+                push(results, group, Level::Fail, label, truncate_chars(msg.trim(), 42));
+            }
+        }
+    } else {
+        push(results, group, Level::Fail, label, "missing or not executable");
+    }
+}
+
+fn check_native_or_py_timer(
+    results: &mut Vec<Check>,
+    group: &'static str,
+    label: &str,
+    bin: &Path,
+    svc: &Path,
+    tmr: &Path,
+    timer_name: &str,
+) {
+    let is_macos = cfg!(target_os = "macos");
+    let have_units = is_macos || (svc.is_file() && tmr.is_file());
+    if !is_executable(bin) || !have_units {
+        push(results, group, Level::Fail, label, "missing binary or unit file(s)");
+        return;
+    }
+    let native = is_native_bin(bin);
+    if !native {
+        let bs = bin.to_string_lossy().into_owned();
+        let code = format!("import ast; ast.parse(open({bs:?}, encoding='utf-8').read())");
+        let (rc, _, err) = run_cmd("python3", &["-c", &code]);
+        if rc != 0 {
+            push(results, group, Level::Fail, label, format!("syntax error: {}", truncate_chars(err.trim(), 36)));
+            return;
+        }
+    }
+    if is_macos {
+        push(
+            results,
+            group,
+            Level::Pass,
+            label,
+            if native { "executable (native, no systemd)" } else { "executable + syntax ok (no systemd)" },
+        );
+    } else if which("systemctl").is_some() {
+        let (rc, out, _) = run_cmd("systemctl", &["--user", "is-enabled", timer_name]);
+        if rc == 0 && out.trim() == "enabled" {
+            push(
+                results,
+                group,
+                Level::Pass,
+                label,
+                if native { "executable (native) + timer enabled" } else { "executable + timer enabled" },
+            );
+        } else {
+            let st = out.trim();
+            let det = if st.is_empty() { format!("timer=rc={rc}") } else { format!("timer={st}") };
+            push(results, group, Level::Fail, label, det);
+        }
+    } else {
+        push(results, group, Level::Warn, label, "executable + units (no systemctl)");
+    }
+}
+
+pub fn doctor_run(is_check: bool) -> i32 {
+    let home = home_dir();
+    let self_path = self_exe_path();
+    let is_macos = cfg!(target_os = "macos");
+    let mut results: Vec<Check> = Vec::new();
+
+    // 1. Core tools
+    let tools: &[(&str, &[&str], bool)] = &[
+        ("tmux", &["tmux"], true),
+        ("python3", &["python3"], true),
+        ("fzf", &["fzf"], true),
+        ("fd", &["fd", "fdfind"], false),
+        ("bat", &["bat", "batcat"], false),
+        ("rg", &["rg"], false),
+        ("htop", &["htop"], false),
+        ("nvim", &["nvim"], false),
+    ];
+    for (label, alts, req) in tools {
+        if let Some(found) = alts.iter().find(|a| which(a).is_some()) {
+            if *label == "tmux" {
+                let (_, out, _) = run_cmd("tmux", &["-V"]);
+                let ver = out.trim();
+                push(&mut results, "Tools", Level::Pass, "tmux core", if ver.is_empty() { "installed" } else { ver });
+            } else {
+                push(&mut results, "Tools", Level::Pass, *label, *found);
+            }
+        } else {
+            push(&mut results, "Tools", if *req { Level::Fail } else { Level::Warn }, *label, "not found");
+        }
+    }
+
+    // 2. Scripts & binary
+    check_native_or_bash(&mut results, "Scripts", "tmux-hub syntax", &self_path, "executable (native)", "bash -n ok");
+    let cw = home.join(".local/bin/chief-watch");
+    push(
+        &mut results,
+        "Scripts",
+        if is_executable(&cw) { Level::Pass } else { Level::Warn },
+        "chief-watch",
+        if is_executable(&cw) { "executable" } else { "missing +x" },
+    );
+
+    // 3. Live tmux server, mouse, bindings & PTY probe
+    if run_cmd("tmux", &["info"]).0 == 0 {
+        let mouse = run_cmd("tmux", &["show-options", "-gqv", "mouse"]).1.trim().to_string();
+        push(
+            &mut results,
+            "Mouse",
+            if mouse == "on" { Level::Pass } else { Level::Fail },
+            "global mouse",
+            format!("mouse={}", if mouse.is_empty() { "off" } else { &mouse }),
+        );
+
+        let tf_init = run_cmd("tmux", &["show-options", "-gqv", "@sys_tf_init"]).1.trim().to_string();
+        let tf_all = run_cmd("tmux", &["show-options", "-gs", "terminal-features"]).1;
+        let tf_cnt = tf_all.lines().filter(|l| !l.trim().is_empty()).count();
+        push(
+            &mut results,
+            "Mouse",
+            if tf_cnt <= 14 { Level::Pass } else { Level::Warn },
+            "terminal-features",
+            format!("{tf_cnt} rules (guard={})", if tf_init.is_empty() { "0" } else { &tf_init }),
+        );
+
+        let clients = run_cmd("tmux", &["list-clients", "-F", "#{client_name}|#{client_termname}|#{client_termfeatures}|#{client_flags}"]).1;
+        if !clients.trim().is_empty() {
+            for ln in clients.lines() {
+                let parts: Vec<&str> = ln.split('|').collect();
+                if parts.len() >= 3 {
+                    let has_m = parts[2].split(',').any(|f| f == "mouse");
+                    push(
+                        &mut results,
+                        "Mouse",
+                        if has_m { Level::Pass } else { Level::Fail },
+                        format!("client {}", parts[0]),
+                        format!("{} ({})", parts[1], if has_m { "mouse" } else { "no-mouse" }),
+                    );
+                }
+            }
+        } else {
+            push(&mut results, "Mouse", Level::Warn, "clients", "no attached client");
+        }
+
+        let keys_root = run_cmd("tmux", &["list-keys", "-T", "root"]).1;
+        let needed = [
+            "WheelUpPane",
+            "MouseDown1Pane",
+            "MouseDrag1Pane",
+            "MouseDown1Status",
+            "MouseDown1StatusLeft",
+            "MouseDown1StatusRight",
+        ];
+        let missing: Vec<&str> = needed.into_iter().filter(|k| !keys_root.contains(k)).collect();
+        push(
+            &mut results,
+            "Mouse",
+            if missing.is_empty() { Level::Pass } else { Level::Fail },
+            "mouse bindings",
+            if missing.is_empty() {
+                "all 6 core bindings ok".to_string()
+            } else {
+                format!("missing: {}", missing.join(", "))
+            },
+        );
+
+        let pos = run_cmd("tmux", &["show-options", "-gqv", "status-position"]).1.trim().to_string();
+        push(
+            &mut results,
+            "Bar",
+            if pos == "top" { Level::Pass } else { Level::Fail },
+            "status-position",
+            format!("status-position={}", if pos.is_empty() { "unset" } else { &pos }),
+        );
+
+        let fmt0 = run_cmd("tmux", &["show-options", "-gqv", "status-format[0]"]).1;
+        let fmt0_exp = run_cmd("tmux", &["display-message", "-p", "#{T:status-format[0]}"]).1;
+        let no_tab_x = !fmt0.contains('×') && !fmt0.contains("close_");
+        let cleaned_exp = strip_tmux_styles(&fmt0_exp);
+        let no_fmt_leak = !cleaned_exp.contains("bg=#");
+        push(
+            &mut results,
+            "Bar",
+            if no_tab_x && no_fmt_leak { Level::Pass } else { Level::Fail },
+            "minimal tab format",
+            if no_tab_x && no_fmt_leak { "no tab X, clean expand" } else { "format leak or tab X found" },
+        );
+
+        let orange_hex = ["#", "fab387"].concat();
+        let mut orange_hits = Vec::new();
+        for fname in ["tmux.conf", "chief-tmux.conf", "chief-portal", "tmux-ai-engine.py", "tmux-hub"] {
+            let fpath = home.join(".config/debian").join(fname);
+            if let Ok(txt) = fs::read_to_string(&fpath)
+                && txt.contains(&orange_hex)
+            {
+                orange_hits.push(fname);
+            }
+        }
+        push(
+            &mut results,
+            "Theme",
+            if orange_hits.is_empty() { Level::Pass } else { Level::Fail },
+            "Catppuccin cold",
+            if orange_hits.is_empty() {
+                "zero orange".to_string()
+            } else {
+                format!("orange in: {}", orange_hits.join(", "))
+            },
+        );
+
+        let non_mouse_root = keys_root
+            .lines()
+            .filter(|ln| {
+                !ln.trim().is_empty()
+                    && !ln.contains("Mouse")
+                    && !ln.contains("Wheel")
+                    && !ln.contains("Click")
+            })
+            .count();
+        push(
+            &mut results,
+            "Keys",
+            if non_mouse_root == 16 { Level::Pass } else { Level::Fail },
+            "root hotkeys",
+            format!("{non_mouse_root} bindings (expected 16)"),
+        );
+
+        let (rc_cp, cp_keys, _) = run_cmd("tmux", &["list-keys", "-T", "chief-popup"]);
+        let cp_cnt = if rc_cp == 0 {
+            cp_keys.lines().filter(|l| !l.trim().is_empty()).count()
+        } else {
+            0
+        };
+        push(
+            &mut results,
+            "Keys",
+            if cp_cnt > 0 { Level::Pass } else { Level::Fail },
+            "chief-popup table",
+            if cp_cnt > 0 { format!("{cp_cnt} bindings active") } else { "missing chief-popup table".to_string() },
+        );
+
+        let t0 = Instant::now();
+        let (rc_st, _, _) = run_cmd(&self_path.to_string_lossy(), &["--status", &home.to_string_lossy(), "190"]);
+        let ms = t0.elapsed().as_millis();
+        push(
+            &mut results,
+            "Bar",
+            if rc_st == 0 && ms < 250 { Level::Pass } else { Level::Warn },
+            "--status latency",
+            format!("{ms}ms"),
+        );
+
+        // PTY mouse wheel probe
+        let probe = "__doctor_probe";
+        let existing = run_cmd("tmux", &["list-sessions", "-F", "#{session_name}"]).1;
+        if existing.lines().any(|l| l == probe) {
+            let _ = run_cmd("tmux", &["kill-session", "-t", &format!("={probe}")]);
+        }
+        if run_cmd("tmux", &["new-session", "-d", "-s", probe, "seq 1 40; sleep 15"]).0 == 0 {
+            match pty_wheel_probe(probe) {
+                Ok(pm) => {
+                    let ok = pm.starts_with("1|");
+                    push(
+                        &mut results,
+                        "Mouse",
+                        if ok { Level::Pass } else { Level::Fail },
+                        "PTY wheel probe",
+                        if ok { format!("copy-mode ({pm})") } else { format!("failed ({pm})") },
+                    );
+                }
+                Err(e) => {
+                    push(&mut results, "Mouse", Level::Fail, "PTY wheel probe", truncate_chars(&e, 40));
+                }
+            }
+            let _ = run_cmd("tmux", &["kill-session", "-t", &format!("={probe}")]);
+        }
+    } else {
+        push(&mut results, "Mouse", Level::Warn, "tmux server", "offline");
+    }
+
+    // 4. Plugins & auto-save snapshot
+    let pdir = home.join(".tmux/plugins");
+    for pl in ["tpm", "tmux-resurrect", "tmux-continuum"] {
+        let ok = pdir.join(pl).is_dir();
+        push(&mut results, "Plugins", if ok { Level::Pass } else { Level::Warn }, pl, if ok { "installed" } else { "missing" });
+    }
+    let last_snap = home.join(".local/share/tmux/resurrect/last");
+    if let Ok(meta) = fs::metadata(&last_snap)
+        && let Ok(mtime) = meta.modified()
+    {
+        let age_m = SystemTime::now().duration_since(mtime).map_or(0, |d| d.as_secs() / 60);
+        push(&mut results, "Backup", Level::Pass, "resurrect snapshot", format!("{age_m}m ago"));
+    } else {
+        push(&mut results, "Backup", Level::Warn, "resurrect snapshot", "none yet (auto-saves every 15m)");
+    }
+
+    // 5. ~/pure sync check
+    let pure_deb = home.join("pure/coo/debian");
+    if pure_deb.is_dir() {
+        let (rc_d, _, _) = run_cmd(
+            "diff",
+            &[
+                "-rq",
+                "--exclude=.backups",
+                "--exclude=backup-*",
+                "--exclude=gitconfig",
+                "--exclude=__pycache__",
+                &home.join(".config/debian").to_string_lossy(),
+                &pure_deb.to_string_lossy(),
+            ],
+        );
+        push(
+            &mut results,
+            "Sync",
+            if rc_d == 0 { Level::Pass } else { Level::Warn },
+            "~/pure sync",
+            if rc_d == 0 { "identical" } else { "diff detected" },
+        );
+    }
+
+    // 6. Global agent rules SSOT check
+    let rules_master = fs::canonicalize(home.join("pure/coo/gemini/plugins/syuan-core/rules/AGENTS.md")).ok();
+    let rule_targets = [
+        ("gemini", home.join(".gemini/config/plugins/syuan-core/rules/AGENTS.md")),
+        ("claude", home.join(".claude/CLAUDE.md")),
+        ("home", home.join("CLAUDE.md")),
+        ("codex", home.join(".codex/AGENTS.md")),
+    ];
+    let mut bad_rules = Vec::new();
+    match rules_master {
+        Some(ref master) if master.is_file() => {
+            for (lbl, path) in &rule_targets {
+                let is_link = fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink());
+                let real = fs::canonicalize(path).ok();
+                if !is_link || real.as_ref() != Some(master) {
+                    bad_rules.push(*lbl);
+                }
+            }
+        }
+        _ => bad_rules.push("master-missing"),
+    }
+    if fs::symlink_metadata(home.join(".gemini/GEMINI.md")).is_ok() {
+        bad_rules.push("GEMINI.md-dup");
+    }
+    push(
+        &mut results,
+        "Rules",
+        if bad_rules.is_empty() { Level::Pass } else { Level::Fail },
+        "global agent rules",
+        if bad_rules.is_empty() {
+            format!("{}/{} linked to ~/pure", rule_targets.len(), rule_targets.len())
+        } else {
+            format!("drift: {}", bad_rules.join(", "))
+        },
+    );
+
+    // 7. Isolated Chief of Staff supervisor
+    let chief_conf = home.join(".config/debian/chief-tmux.conf");
+    push(&mut results, "Chief", if chief_conf.is_file() { Level::Pass } else { Level::Fail }, "chief-tmux.conf", if chief_conf.is_file() { "present" } else { "missing" });
+    check_native_or_bash(&mut results, "Chief", "chief-core", &home.join(".config/debian/chief-core"), "executable (native)", "executable + bash -n ok");
+    let cp_local = home.join(".local/bin/chief-portal");
+    let chief_portal = if is_executable(&cp_local) { cp_local } else { home.join(".config/debian/chief-portal") };
+    check_native_or_bash(&mut results, "Chief", "chief-portal", &chief_portal, "executable (native)", "executable + bash -n ok");
+
+    if is_macos {
+        let la_dir = home.join("Library/LaunchAgents");
+        for label in ["com.pure.chief-discord", "com.pure.tmux-fleet-patrol", "com.pure.chief-proactive"] {
+            let p = la_dir.join(format!("{label}.plist"));
+            push(&mut results, "Launchd", if p.is_file() { Level::Pass } else { Level::Warn }, label, if p.is_file() { "plist present" } else { "missing (run ./launch.sh --dotfiles)" });
+        }
+        push(&mut results, "Chief", Level::Pass, "chief-core.service", "macOS: N/A (systemd-only)");
+        push(&mut results, "Chief", Level::Pass, "chief-watchdog", "macOS: N/A (systemd-only)");
+    } else {
+        let sys_chief_unit = Path::new("/etc/systemd/system/chief-core.service");
+        let legacy_user_unit = home.join(".config/systemd/user/chief-core.service");
+        if legacy_user_unit.exists() {
+            push(&mut results, "Chief", Level::Fail, "chief-core.service", "duplicate legacy user unit present");
+        } else if !sys_chief_unit.is_file() {
+            push(&mut results, "Chief", Level::Fail, "chief-core.service", "PID 1 unit missing");
+        } else if which("systemctl").is_some() {
+            let (rc_en, out_en, _) = run_cmd("systemctl", &["is-enabled", "chief-core.service"]);
+            let (_, out_sh, _) = run_cmd("systemctl", &["show", "chief-core.service", "-p", "OOMScoreAdjust", "-p", "StartLimitIntervalUSec"]);
+            let en_ok = rc_en == 0 && out_en.trim() == "enabled";
+            let oom_ok = out_sh.contains("OOMScoreAdjust=-900");
+            let sl_ok = out_sh.contains("StartLimitIntervalUSec=0");
+            if en_ok && oom_ok && sl_ok {
+                push(&mut results, "Chief", Level::Pass, "chief-core.service", "PID 1 enabled · OOM=-900 · no start-limit");
+            } else {
+                let mut bad = Vec::new();
+                if !en_ok {
+                    bad.push(format!("state={}", if out_en.trim().is_empty() { format!("rc={rc_en}") } else { out_en.trim().to_string() }));
+                }
+                if !oom_ok { bad.push("OOM!=-900".to_string()); }
+                if !sl_ok { bad.push("StartLimit!=0".to_string()); }
+                push(&mut results, "Chief", Level::Fail, "chief-core.service", bad.join(", "));
+            }
+        } else {
+            push(&mut results, "Chief", Level::Warn, "chief-core.service", "unit present (no systemctl)");
+        }
+
+        let wd_bin = Path::new("/usr/local/sbin/chief-watchdog");
+        let wd_svc = Path::new("/etc/systemd/system/chief-watchdog.service");
+        let wd_tmr = Path::new("/etc/systemd/system/chief-watchdog.timer");
+        if is_executable(wd_bin) && wd_svc.is_file() && wd_tmr.is_file() {
+            check_native_or_bash(
+                &mut results,
+                "Chief",
+                "chief-watchdog",
+                wd_bin,
+                "installed (native) + 60s timer present",
+                "installed + 60s timer present",
+            );
+        } else {
+            push(&mut results, "Chief", Level::Fail, "chief-watchdog", "missing /usr/local/sbin/chief-watchdog or timer");
+        }
+    }
+
+    let chief_bin = home.join(".local/bin/chief");
+    push(
+        &mut results,
+        "Chief",
+        if is_executable(&chief_bin) { Level::Pass } else { Level::Warn },
+        "chief launcher",
+        if is_executable(&chief_bin) { "executable" } else { "missing +x" },
+    );
+
+    // 8. Model watch radar
+    let mw_local = home.join(".local/bin/agy-model-watch");
+    let mw_bin = if is_executable(&mw_local) { mw_local } else { home.join(".config/debian/agy-model-watch") };
+    if is_executable(&mw_bin) {
+        if is_native_bin(&mw_bin) {
+            push(&mut results, "Models", Level::Pass, "agy-model-watch", "executable (native)");
+        } else {
+            let bs = mw_bin.to_string_lossy().into_owned();
+            let code = format!("import ast; ast.parse(open({bs:?}, encoding='utf-8').read())");
+            let (rc, _, err) = run_cmd("python3", &["-c", &code]);
+            push(
+                &mut results,
+                "Models",
+                if rc == 0 { Level::Pass } else { Level::Fail },
+                "agy-model-watch",
+                if rc == 0 { "executable + syntax ok".to_string() } else { format!("syntax error: {}", truncate_chars(err.trim(), 36)) },
+            );
+        }
+    } else {
+        push(&mut results, "Models", Level::Fail, "agy-model-watch", "missing or not executable");
+    }
+
+    let mw_svc = home.join(".config/systemd/user/agy-model-watch.service");
+    let mw_tmr = home.join(".config/systemd/user/agy-model-watch.timer");
+    if is_macos {
+        push(&mut results, "Models", Level::Pass, "model-watch timer", "macOS: N/A (systemd-only)");
+    } else if mw_svc.is_file() && mw_tmr.is_file() {
+        if which("systemctl").is_some() {
+            let (rc, out, _) = run_cmd("systemctl", &["--user", "is-enabled", "agy-model-watch.timer"]);
+            if rc == 0 && out.trim() == "enabled" {
+                push(&mut results, "Models", Level::Pass, "model-watch timer", "daily timer enabled");
+            } else {
+                push(&mut results, "Models", Level::Fail, "model-watch timer", format!("state={}", if out.trim().is_empty() { format!("rc={rc}") } else { out.trim().to_string() }));
+            }
+        } else {
+            push(&mut results, "Models", Level::Warn, "model-watch timer", "units present (no systemctl)");
+        }
+    } else {
+        push(&mut results, "Models", Level::Fail, "model-watch timer", "unit file(s) missing");
+    }
+
+    // 9. Unified Pure control-plane CLI & context backup
+    let pure_bin = home.join(".local/bin/pure");
+    if is_executable(&pure_bin) {
+        if is_native_bin(&pure_bin) {
+            push(&mut results, "Pure", Level::Pass, "pure CLI", "executable (native)");
+        } else {
+            let bs = pure_bin.to_string_lossy().into_owned();
+            let code = format!("import ast; ast.parse(open({bs:?}, encoding='utf-8').read())");
+            let (rc, _, err) = run_cmd("python3", &["-c", &code]);
+            push(
+                &mut results,
+                "Pure",
+                if rc == 0 { Level::Pass } else { Level::Fail },
+                "pure CLI",
+                if rc == 0 { "executable + syntax ok".to_string() } else { format!("syntax error: {}", truncate_chars(err.trim(), 36)) },
+            );
+        }
+    } else {
+        push(&mut results, "Pure", Level::Fail, "pure CLI", "missing or not executable");
+    }
+
+    check_native_or_py_timer(
+        &mut results,
+        "Backup",
+        "chief-context-backup",
+        &home.join(".local/bin/chief-context-backup"),
+        &home.join(".config/systemd/user/chief-context-backup.service"),
+        &home.join(".config/systemd/user/chief-context-backup.timer"),
+        "chief-context-backup.timer",
+    );
+
+    let cac_local = home.join(".local/bin/chief-auto-compact");
+    let cac_bin = if is_executable(&cac_local) { cac_local } else { home.join(".config/debian/chief-auto-compact") };
+    check_native_or_py_timer(
+        &mut results,
+        "Backup",
+        "chief-auto-compact",
+        &cac_bin,
+        &home.join(".config/systemd/user/chief-auto-compact.service"),
+        &home.join(".config/systemd/user/chief-auto-compact.timer"),
+        "chief-auto-compact.timer",
+    );
+
+    let fails = results.iter().filter(|r| r.level == Level::Fail).count();
+    let warns = results.iter().filter(|r| r.level == Level::Warn).count();
+    let passes = results.iter().filter(|r| r.level == Level::Pass).count();
+
+    if is_check {
+        for r in &results {
+            let tag = match r.level {
+                Level::Pass => "[OK]",
+                Level::Warn => "[WARN]",
+                Level::Fail => "[FAIL]",
+            };
+            println!("{tag:6} [{}] {}: {}", r.group, r.label, r.detail);
+        }
+        println!("SUMMARY pass={passes} warn={warns} fail={fails}");
+        return i32::from(fails > 0);
+    }
+
+    let w = 76usize;
+    let title_bar = "\x1b[48;2;36;94;219m\x1b[38;2;255;255;255m\x1b[1m";
+    println!();
+    println!("  {title_bar}{}{C_RESET}", pad_dw(" ✦ tmux System Doctor", w - 1));
+    let sum_col = if fails > 0 { C_RED } else if warns > 0 { C_YELLOW } else { C_GREEN };
+    println!("  {sum_col}{C_BOLD}  Result: {passes} pass · {warns} warn · {fails} fail{C_RESET}\n");
+    println!("  {C_BLUE}┌{}┐{C_RESET}", "─".repeat(w));
+    for r in &results {
+        let icon = match r.level {
+            Level::Pass => format!("{C_GREEN}✦ PASS{C_RESET}"),
+            Level::Warn => format!("{C_YELLOW}! WARN{C_RESET}"),
+            Level::Fail => format!("{C_RED}✗ FAIL{C_RESET}"),
+        };
+        let mut line = format!(
+            "{icon}  {C_SKY}{}{C_RESET} {} {C_DIM}{}{C_RESET}",
+            pad_dw(r.group, 7),
+            pad_dw(&r.label, 21),
+            r.detail
+        );
+        let dw = display_width(&line);
+        if dw > w - 2 {
+            let over = dw - (w - 2);
+            let keep = r.detail.chars().count().saturating_sub(over + 1);
+            let det_cut = if keep > 0 {
+                format!("{}…", r.detail.chars().take(keep).collect::<String>())
+            } else {
+                r.detail.clone()
+            };
+            line = format!(
+                "{icon}  {C_SKY}{}{C_RESET} {} {C_DIM}{det_cut}{C_RESET}",
+                pad_dw(r.group, 7),
+                pad_dw(&r.label, 21)
+            );
+        }
+        println!("  {C_BLUE}│{C_RESET} {} {C_BLUE}│{C_RESET}", pad_dw(&line, w - 2));
+    }
+    println!("  {C_BLUE}└{}┘{C_RESET}", "─".repeat(w));
+    println!("\n  {C_SKY}[r]{C_RESET} Fix & reload mouse/config   {C_DIM}[q/Esc] Close{C_RESET}");
+    i32::from(fails > 0)
+}
+
+fn strip_tmux_styles(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '#' && chars.peek() == Some(&'[') {
+            chars.next();
+            for inner in chars.by_ref() {
+                if inner == ']' {
+                    break;
+                }
+            }
+            continue;
+        }
+        out.push(c);
+    }
+    out
+}
+
+pub fn cmd_doctor(sub: &str) -> i32 {
+    match sub {
+        "--check" | "-c" => doctor_run(true),
+        "--fix" | "-f" => {
+            doctor_fix();
+            doctor_run(true)
+        }
+        _ => {
+            if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
+                return doctor_run(false);
+            }
+            loop {
+                print!("\x1b[2J\x1b[H");
+                let _ = doctor_run(false);
+                let _ = std::io::stdout().flush();
+                match read_key_safe().as_deref() {
+                    Some("r") | Some("R") => doctor_fix(),
+                    Some("q") | Some("Q") | Some("ESC") | None => return 0,
+                    _ => {}
+                }
+            }
+        }
+    }
+}

@@ -72,6 +72,13 @@ name = "pure-guards"
 version = "0.1.0"
 
 [[package]]
+name = "pure-hub"
+version = "0.1.0"
+dependencies = [
+ "pure-common",
+]
+
+[[package]]
 name = "pure-learn"
 version = "0.1.0"
 dependencies = [

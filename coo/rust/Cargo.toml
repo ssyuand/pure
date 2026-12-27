@@ -25,4 +25,5 @@ members = [
     "pure-guards",
     "pure-engine",
     "pure-portal",
+    "pure-hub",
 ]

@@ -62,7 +62,8 @@ pub fn run_chief(args: &[String]) -> i32 {
             .args(["-L", "chief", "attach-session", "-t", "=chief"]);
         return exec_replace(cmd);
     }
-    let hub = home_dir().join(".config/debian/tmux-hub");
+    let pure_hub = home_dir().join(".local/bin/pure-hub");
+    let hub = if pure_hub.is_file() { pure_hub } else { home_dir().join(".config/debian/tmux-hub") };
     if hub.is_file() {
         let mut cmd = Command::new(hub);
         cmd.arg(if env::var("TMUX").is_ok_and(|t| !t.is_empty()) { "--assistant" } else { "--assistant-boot" });
@@ -99,7 +100,8 @@ fn ensure_chief_up(sock: &str, sess: &str) -> bool {
                 std::thread::sleep(Duration::from_millis(200));
             }
         }
-        let hub = home_dir().join(".config/debian/tmux-hub");
+        let pure_hub = home_dir().join(".local/bin/pure-hub");
+        let hub = if pure_hub.is_file() { pure_hub } else { home_dir().join(".config/debian/tmux-hub") };
         if hub.is_file() {
             let _ = Command::new(hub)
                 .env("CHIEF_TMUX_SOCKET", sock).env("CHIEF_TMUX_SESSION", sess)
