@@ -45,6 +45,7 @@ Applies to every agent across every workspace on this machine. Project `AGENTS.m
 
 ## 4. Multi-Agent Coordination
 - **Active turn-in (tmux workers)**: run `python3 ~/.config/debian/tmux-ai-engine.py report <done|blocked|need_input> "<1-line English summary>"`, then emit a concise English technical turn-in (metrics, paths, commit SHA).
+- **Cross-project mailbox (`project-mail`)**: communicate across independent project sessions (Antigravity, Claude Code, Codex) via `~/.local/bin/project-mail` (`send <to> <body> [--from <sender>] [--stdin]`, `inbox <project> [--all] [--json]`, `ack <project> <msg_id>`, `list [--json]`; storage `~/.local/share/chief/mail/<project>/inbox.jsonl`, 0700/0600, `flock`).
 - **Single writer per repo**: use `git worktree` for parallel non-overlapping tasks; prefer `git reset --hard` + fresh context over nursing a derailed loop.
 - **Lean XML delegation**: `<context>` → `<preflight>` → `<task>` (WHAT + invariants + acceptance) → `<verification>` → `<constraints>`. Pass multiline prompts via `subprocess.run` or `--stdin <<'EOF'`; verify `working` state within 3s.
 - **Dual-axis review**: verify independently (`verify <target>` + diff/tests) and report **Standards** (hygiene, scope, conventions, tests) and **Spec** (requirements, invariants, acceptance) separately before reporting done.
