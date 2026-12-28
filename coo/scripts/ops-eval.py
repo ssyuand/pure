@@ -9,7 +9,9 @@ iff zero checks FAIL.
 
 from __future__ import annotations
 
+import argparse
 import json
+import os
 import pathlib
 import re
 import subprocess
@@ -20,6 +22,21 @@ import time
 HOME = pathlib.Path.home()
 PURE_REPO = pathlib.Path(__file__).resolve().parents[2]
 LOCAL_BIN = HOME / ".local/bin"
+RELEASE_BIN = PURE_REPO / "coo/rust/target/release"
+
+
+def find_bin(*names: str) -> pathlib.Path | None:
+    dirs: list[pathlib.Path] = []
+    env_dir = os.environ.get("PURE_BIN_DIR", "").strip()
+    if env_dir:
+        dirs.append(pathlib.Path(env_dir).expanduser())
+    dirs.extend([LOCAL_BIN, RELEASE_BIN])
+    for d in dirs:
+        for name in names:
+            cand = d / name
+            if cand.is_file() and os.access(cand, os.X_OK):
+                return cand
+    return None
 PRIV_IP_RE = re.compile(
     r"\b(?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}"
     r"|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}"
@@ -78,6 +95,11 @@ def eval_local_target(spec: dict) -> tuple[str, str]:
 
 
 def main() -> int:
+    parser = argparse.ArgumentParser(description="Fast regression eval suite for historical pitfalls & hard guards.")
+    parser.add_argument("--ci", action="store_true", help="Skip live-host-only checks (systemd/daemon/local private config).")
+    args = parser.parse_args()
+    ci_mode = bool(args.ci)
+
     t0 = time.monotonic()
     results: list[tuple[str, str, str]] = []
 
@@ -90,15 +112,17 @@ def main() -> int:
 
     # 1. reply-lint built-in selftest
     def c_reply_lint_selftest():
-        bin_p = LOCAL_BIN / "reply-lint"
-        if not bin_p.is_file():
-            return "FAIL", f"missing {bin_p}"
+        bin_p = find_bin("reply-lint", "pure-reply-lint")
+        if bin_p is None:
+            return "FAIL", "missing reply-lint / pure-reply-lint"
         r = run([str(bin_p), "--selftest"])
         return ("PASS", r.stdout.strip()) if r.returncode == 0 else ("FAIL", (r.stdout + r.stderr).strip()[:160])
 
     # 2. Simplified Chinese leak guard (negative + positive + code/URL exclusions)
     def c_reply_lint_sc():
-        bin_p = LOCAL_BIN / "reply-lint"
+        bin_p = find_bin("reply-lint", "pure-reply-lint")
+        if bin_p is None:
+            return "FAIL", "missing reply-lint / pure-reply-lint"
         neg = run([str(bin_p), "-"], stdin="其实這個沒差。\n这个运营方案\n")
         if neg.returncode != 1 or "simplified_chinese:" not in neg.stdout or " | fix=" not in neg.stdout:
             return "FAIL", f"SC leak or fix hint missing: rc={neg.returncode} out={neg.stdout!r}"
@@ -114,7 +138,9 @@ def main() -> int:
 
     # 3. reply-lint style guards (backticked URL, pipe table, EN trivial_defer, absolute)
     def c_reply_lint_style():
-        bin_p = LOCAL_BIN / "reply-lint"
+        bin_p = find_bin("reply-lint", "pure-reply-lint")
+        if bin_p is None:
+            return "FAIL", "missing reply-lint / pure-reply-lint"
         neg = run(
             [str(bin_p), "-"],
             stdin="See `https://example.com`.\nWant me to commit?\n100% done.\n| a | b |\n| --- | --- |\n",
@@ -133,9 +159,9 @@ def main() -> int:
 
     # 4. pure-patrol selftest + proactive-pulse stale-source hard guard
     def c_pure_patrol_pulse_guard():
-        bin_p = LOCAL_BIN / "pure-patrol"
-        if not bin_p.is_file():
-            return "FAIL", f"missing {bin_p}"
+        bin_p = find_bin("pure-patrol")
+        if bin_p is None:
+            return "FAIL", "missing pure-patrol"
         st = run([str(bin_p), "--selftest"])
         if st.returncode != 0:
             return "FAIL", f"selftest failed: {(st.stdout + st.stderr).strip()[:160]}"
@@ -183,8 +209,10 @@ def main() -> int:
 
     # 5. Live pure-discord health reports listener_alive & deaf honestly
     def c_discord_health():
-        bin_p = LOCAL_BIN / "pure-discord"
-        if not bin_p.is_file():
+        if ci_mode:
+            return "SKIP", "ci mode"
+        bin_p = find_bin("pure-discord")
+        if bin_p is None:
             return "SKIP", "pure-discord not installed"
         r = run([str(bin_p), "health", "--json"])
         if not r.stdout.strip():
@@ -199,6 +227,8 @@ def main() -> int:
 
     # 6. pure-watchdog config contains enabled chief-listener probe
     def c_watchdog_listener():
+        if ci_mode:
+            return "SKIP", "ci mode"
         wd = HOME / ".config/pure/watchdog.json"
         if not wd.is_file():
             return "SKIP", "watchdog.json absent"
@@ -208,6 +238,8 @@ def main() -> int:
 
     # 7. learn-sources.json zero missing source paths
     def c_learn_sources():
+        if ci_mode:
+            return "SKIP", "ci mode"
         ls = HOME / ".config/pure/learn-sources.json"
         if not ls.is_file():
             return "SKIP", "learn-sources.json absent"
@@ -238,6 +270,8 @@ def main() -> int:
 
     # 10. chief-proactive.timer must stay disabled (fails honestly if unexpectedly re-enabled)
     def c_proactive_timer():
+        if ci_mode:
+            return "SKIP", "ci mode"
         r = run(["systemctl", "--user", "is-enabled", "chief-proactive.timer"])
         state = (r.stdout or r.stderr).strip()
         if state in ("disabled", "not-found"):
@@ -351,9 +385,9 @@ def main() -> int:
 
     # 14. pure-patrol unlogged actionable owner task detector (isolated temp files)
     def c_unlogged_tasks():
-        bin_p = LOCAL_BIN / "pure-patrol"
-        if not bin_p.is_file():
-            return "FAIL", f"missing {bin_p}"
+        bin_p = find_bin("pure-patrol")
+        if bin_p is None:
+            return "FAIL", "missing pure-patrol"
         with tempfile.TemporaryDirectory(prefix="ops-eval-unlogged-") as td:
             td_p = pathlib.Path(td)
             inbox = td_p / "inbox.jsonl"
@@ -427,7 +461,9 @@ def main() -> int:
 
     # Optional private host-specific invariants from ~/.config/pure/eval-targets.json
     targets_file = HOME / ".config/pure/eval-targets.json"
-    if targets_file.is_file():
+    if ci_mode:
+        results.append(("SKIP", "local:eval-targets.json", "ci mode"))
+    elif targets_file.is_file():
         cfg = json.loads(targets_file.read_text(encoding="utf-8"))
         for spec in cfg.get("targets", []):
             if not spec.get("enabled", True):

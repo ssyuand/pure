@@ -1,0 +1,67 @@
+#!/usr/bin/env bash
+# Fast local pre-push guard for ssyuand/pure.
+# Install: ln -sf ../../coo/scripts/pre-push .git/hooks/pre-push
+set -euo pipefail
+
+ROOT="$(git rev-parse --show-toplevel)"
+ZERO_SHA="0000000000000000000000000000000000000000"
+
+resolve_pure_bin() {
+  if [[ -n "${PURE_BIN:-}" && -x "$PURE_BIN" ]]; then
+    printf '%s\n' "$PURE_BIN"
+  elif [[ -x "$HOME/.local/bin/pure" ]]; then
+    printf '%s\n' "$HOME/.local/bin/pure"
+  elif [[ -x "$ROOT/coo/rust/target/release/pure" ]]; then
+    printf '%s\n' "$ROOT/coo/rust/target/release/pure"
+  else
+    return 1
+  fi
+}
+
+# 1. Secret / private-IP hygiene gate (fail-closed)
+if PURE_BIN_RESOLVED="$(resolve_pure_bin)"; then
+  PURE_REPO="$ROOT" "$PURE_BIN_RESOLVED" hygiene
+else
+  echo "pre-push: ERROR: 'pure' binary not found (build pure-cli or set PURE_BIN)" >&2
+  exit 1
+fi
+
+# 2. Fast regression eval suite (fail-closed)
+if [[ -n "${PURE_EVAL_CI:-}" ]]; then
+  python3 "$ROOT/coo/scripts/ops-eval.py" --ci
+else
+  python3 "$ROOT/coo/scripts/ops-eval.py"
+fi
+
+# 3. Test-First Commit Ratchet (warning-only so inline Rust #[cfg(test)] commits are not blocked)
+ran_ratchet=0
+if [[ ! -t 0 ]]; then
+  while read -r _local_ref local_sha _remote_ref remote_sha; do
+    [[ -z "${local_sha:-}" || "$local_sha" == "$ZERO_SHA" ]] && continue
+    base="$remote_sha"
+    if [[ -z "$base" || "$base" == "$ZERO_SHA" ]]; then
+      if git -C "$ROOT" rev-parse --verify -q '@{u}' >/dev/null 2>&1; then
+        base="$(git -C "$ROOT" rev-parse '@{u}')"
+      elif git -C "$ROOT" rev-parse --verify -q "${local_sha}~1" >/dev/null 2>&1; then
+        base="${local_sha}~1"
+      else
+        continue
+      fi
+    fi
+    [[ "$base" == "$local_sha" ]] && continue
+    python3 "$ROOT/coo/scripts/check-test-ratchet.py" --warn --repo "$ROOT" --base "$base" --head "$local_sha"
+    ran_ratchet=1
+  done
+fi
+
+if [[ "$ran_ratchet" -eq 0 ]]; then
+  if git -C "$ROOT" rev-parse --verify -q '@{u}' >/dev/null 2>&1; then
+    upstream="$(git -C "$ROOT" rev-parse '@{u}')"
+    head_sha="$(git -C "$ROOT" rev-parse HEAD)"
+    if [[ "$upstream" != "$head_sha" ]]; then
+      python3 "$ROOT/coo/scripts/check-test-ratchet.py" --warn --repo "$ROOT" --base "$upstream" --head "$head_sha"
+    fi
+  fi
+fi
+
+exit 0

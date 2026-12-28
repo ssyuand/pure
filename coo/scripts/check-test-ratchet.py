@@ -255,6 +255,7 @@ def main() -> int:
     parser.add_argument("--base", help="Base git ref (exclusive)")
     parser.add_argument("--head", default="HEAD", help="Head git ref (inclusive)")
     parser.add_argument("--allow-no-tests", action="store_true", help="Explicit opt-out for impl-only ranges")
+    parser.add_argument("--warn", action="store_true", help="Warn on violations and exit 0 (git errors still exit 1)")
     parser.add_argument("--json", action="store_true", help="Emit JSON output")
     parser.add_argument("--selftest", action="store_true", help="Run temp-repo positive/negative self-tests")
     args = parser.parse_args()
@@ -268,9 +269,18 @@ def main() -> int:
     if args.json:
         print(json.dumps(res, ensure_ascii=False))
     else:
-        status = "PASS" if res["ok"] else "FAIL"
+        if res["ok"]:
+            status = "PASS"
+        elif args.warn:
+            status = "WARN"
+        else:
+            status = "FAIL"
         print(f"TEST_RATCHET {status} commits={res['commits']} test_before_impl={res.get('test_commit_before_impl', False)} violations={res['violations']}")
-    return 0 if res["ok"] else 1
+    if res["ok"]:
+        return 0
+    if args.warn and res.get("reason") != "git_log_failed":
+        return 0
+    return 1
 
 
 if __name__ == "__main__":
