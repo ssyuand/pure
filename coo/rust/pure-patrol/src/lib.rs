@@ -202,15 +202,25 @@ pub fn parse_iso_epoch(ts: &str) -> Option<f64> {
     let mut tz_off = 0i64;
     if idx < b.len() {
         let rest = &s[idx..];
-        if rest != "Z" && rest != "z"
-            && (rest.starts_with('+') || rest.starts_with('-'))
-            && rest.len() >= 6
-            && rest.as_bytes()[3] == b':'
-        {
+        if rest == "Z" || rest == "z" {
+            tz_off = 0;
+        } else if rest.starts_with('+') || rest.starts_with('-') {
             let sign = if rest.starts_with('-') { -1 } else { 1 };
-            let th: i64 = rest[1..3].parse().ok()?;
-            let tm: i64 = rest[4..6].parse().ok()?;
+            let (th, tm) = if rest.len() >= 6 && rest.as_bytes()[3] == b':' {
+                (rest[1..3].parse::<i64>().ok()?, rest[4..6].parse::<i64>().ok()?)
+            } else if rest.len() >= 5
+                && rest.as_bytes()[1..5].iter().all(|c| c.is_ascii_digit())
+            {
+                (rest[1..3].parse::<i64>().ok()?, rest[3..5].parse::<i64>().ok()?)
+            } else {
+                return None;
+            };
+            if !(0..=23).contains(&th) || !(0..=59).contains(&tm) {
+                return None;
+            }
             tz_off = sign * (th * 3600 + tm * 60);
+        } else {
+            return None;
         }
     }
     Some((days_from_civil(y, mo, d) * 86_400 + hh * 3600 + mm * 60 + ss - tz_off) as f64 + frac)
@@ -296,8 +306,27 @@ fn is_chief_pane(sess: &str, win_idx: &str) -> bool {
     sess == "assistant" && win_idx == "1"
 }
 
-fn is_ignored_session(sess: &str, win_idx: &str) -> bool {
-    sess == "chief-popup" || sess == "janenut" || is_chief_pane(sess, win_idx)
+fn load_ignored_sessions(cfg_path: Option<&Path>) -> BTreeSet<String> {
+    let mut set = BTreeSet::new();
+    set.insert("chief-popup".to_string());
+    let path = cfg_path
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home_dir().join(".config/pure/patrol.json"));
+    if let Ok(raw) = fs::read_to_string(&path)
+        && let Ok(JsonValue::Object(obj)) = json::parse(&raw)
+        && let Some(arr) = obj.get("ignored_sessions").and_then(JsonValue::as_array)
+    {
+        for item in arr {
+            if let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                set.insert(s.to_string());
+            }
+        }
+    }
+    set
+}
+
+fn is_ignored_session(sess: &str, win_idx: &str, ignored: &BTreeSet<String>) -> bool {
+    ignored.contains(sess) || is_chief_pane(sess, win_idx)
 }
 
 fn has_spinner(s: &str) -> bool {
@@ -737,7 +766,7 @@ pub fn check_unlogged_owner_tasks(
     let logged = load_logged_src_msgs(tasks_path);
     let min_age_s = min_age_min.max(0.0) * 60.0;
     let max_age_s = max_age_hours.max(0.0) * 3600.0;
-    let mut findings = Vec::new();
+    let mut findings: Vec<(f64, UnloggedTaskFinding)> = Vec::new();
     let mut seen_ids = BTreeSet::new();
 
     for ln in raw.lines() {
@@ -772,14 +801,19 @@ pub fn check_unlogged_owner_tasks(
             continue;
         }
         let preview: String = content.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(80).collect();
-        findings.push(UnloggedTaskFinding {
-            msg_id: msg_id.to_string(),
-            ts: ts_str.to_string(),
-            age_min: round1((age_s / 60.0).max(0.0)),
-            preview,
-        });
+        findings.push((
+            msg_ep,
+            UnloggedTaskFinding {
+                msg_id: msg_id.to_string(),
+                ts: ts_str.to_string(),
+                age_min: round1((age_s / 60.0).max(0.0)),
+                preview,
+            },
+        ));
     }
-    findings
+    // Sort newest-first so capped alerts always surface the latest unlogged asks.
+    findings.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| b.1.msg_id.cmp(&a.1.msg_id)));
+    findings.into_iter().map(|(_, f)| f).collect()
 }
 
 pub fn format_unlogged_tasks_json(findings: &[UnloggedTaskFinding], min_age_min: f64, max_age_hours: f64) -> JsonValue {
@@ -846,6 +880,7 @@ pub fn run_patrol_check(opts: &PatrolOptions) -> (i32, JsonValue) {
     }
     let desc_map = build_descendant_ai_map(&pane_pids);
     let unresolved = latest_unresolved_worker_reports(&default_inbox_log(), now);
+    let ignored_sessions = load_ignored_sessions(opts.repos_file.as_deref());
     let mut working_paths = Vec::new();
     let mut issues: Vec<JsonValue> = Vec::new();
 
@@ -864,7 +899,7 @@ pub fn run_patrol_check(opts: &PatrolOptions) -> (i32, JsonValue) {
         if st == "working" && !ppath.is_empty() {
             working_paths.push(fs::canonicalize(&ppath).unwrap_or_else(|_| PathBuf::from(&ppath)));
         }
-        if is_ignored_session(&sess, &widx) { continue; }
+        if is_ignored_session(&sess, &widx, &ignored_sessions) { continue; }
         let wlabel = if !wname.is_empty() { format!("{sess}:{wname}") } else { format!("{sess}:{widx}") };
         if st == "waiting" {
             let mut m = BTreeMap::new();
@@ -1507,6 +1542,52 @@ mod tests {
         .unwrap();
         let f2 = check_unlogged_owner_tasks(&inbox, &tasks, now, 15.0, 24.0);
         assert!(f2.is_empty(), "expected m1 cleared after logging, got {f2:?}");
+
+        // 4. Newest-first ordering & fingerprint change when newer message arrives.
+        let mut batch = String::new();
+        for i in 0..12 {
+            let hh = 10 + (i * 10) / 60;
+            let mm = (i * 10) % 60;
+            batch.push_str(&format!(
+                "{{\"id\":\"n{i:02}\",\"ts\":\"2026-12-28T{hh:02}:{mm:02}:00+00:00\",\"author\":\"owner\",\"content\":\"幫我檢查項目 {i:02}\"}}\n"
+            ));
+        }
+        fs::write(&inbox, &batch).unwrap();
+        let tasks_empty = td.join("tasks-empty.jsonl");
+        let now_batch = parse_iso_epoch("2026-12-28T12:30:00+00:00").unwrap();
+        let f_12 = check_unlogged_owner_tasks(&inbox, &tasks_empty, now_batch, 15.0, 24.0);
+        let ids_12: Vec<&str> = f_12.iter().take(10).map(|u| u.msg_id.as_str()).collect();
+        assert_eq!(ids_12, vec!["n11", "n10", "n09", "n08", "n07", "n06", "n05", "n04", "n03", "n02"]);
+
+        let mk_issue = |fs_slice: &[UnloggedTaskFinding]| {
+            let mut m = BTreeMap::new();
+            m.insert("kind".to_string(), JsonValue::String("unlogged_owner_task".to_string()));
+            m.insert("msg_ids".to_string(), JsonValue::Array(fs_slice.iter().take(10).map(|u| JsonValue::String(u.msg_id.clone())).collect()));
+            vec![JsonValue::Object(m)]
+        };
+        let fp1 = compute_patrol_fingerprint(&mk_issue(&f_12));
+        batch.push_str("{\"id\":\"n12\",\"ts\":\"2026-12-28T12:00:00+00:00\",\"author\":\"owner\",\"content\":\"幫我檢查最新項目 12\"}\n");
+        fs::write(&inbox, &batch).unwrap();
+        let f_13 = check_unlogged_owner_tasks(&inbox, &tasks_empty, now_batch, 15.0, 24.0);
+        assert_eq!(f_13[0].msg_id, "n12");
+        let fp2 = compute_patrol_fingerprint(&mk_issue(&f_13));
+        assert_ne!(fp1, fp2, "new unlogged msg must change fingerprint");
+
+        // 5. No-colon RFC3339 offsets (+0800, -0530) and invalid offset rejection.
+        let t_utc = parse_iso_epoch("2026-12-28T11:00:00Z").unwrap();
+        assert_eq!(parse_iso_epoch("2026-12-28T19:00:00+0800"), Some(t_utc));
+        assert_eq!(parse_iso_epoch("2026-12-28T05:30:00-0530"), Some(t_utc));
+        assert_eq!(parse_iso_epoch("2026-12-28T19:00:00+2500"), None);
+        assert_eq!(parse_iso_epoch("2026-12-28T19:00:00+0860"), None);
+        assert_eq!(parse_iso_epoch("2026-12-28T19:00:00BOGUS"), None);
+
+        // 6. Configurable ignored_sessions (no hardcoded private session names).
+        let pcfg = td.join("patrol.json");
+        fs::write(&pcfg, "{\"ignored_sessions\":[\"custom-ignore\"]}\n").unwrap();
+        let ign = load_ignored_sessions(Some(&pcfg));
+        assert!(is_ignored_session("chief-popup", "0", &ign));
+        assert!(is_ignored_session("custom-ignore", "0", &ign));
+        assert!(!is_ignored_session("other-proj", "0", &ign));
 
         let _ = fs::remove_dir_all(&td);
     }

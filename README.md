@@ -29,7 +29,7 @@ Start here when diagnosing an incident or verifying a harness change:
 | Entry Point | Purpose | Run / Read |
 |---|---|---|
 | [**`SYMPTOM-MAP.md`**](coo/gemini/plugins/syuan-core/docs/SYMPTOM-MAP.md) | Generic symptom -> root cause -> 1-line check -> fix -> guard template (keep private host maps in private repos / `*.local.md`) | Read first on any failure |
-| [**`ops-eval.py`**](coo/scripts/ops-eval.py) | Historical pitfalls regression eval suite (runs in **<300 ms**; loads optional local `~/.config/pure/eval-targets.json` for private invariants) | `python3 coo/scripts/ops-eval.py` |
+| [**`ops-eval.py`**](coo/scripts/ops-eval.py) | Historical pitfalls regression eval suite (runs in **<500 ms**; loads optional local `~/.config/pure/eval-targets.json` for private invariants) | `python3 coo/scripts/ops-eval.py` |
 | [**`check-test-ratchet.py`**](coo/scripts/check-test-ratchet.py) | Test-first commit ratchet verifying tests precede impl commits and locked assertions are not weakened | `python3 coo/scripts/check-test-ratchet.py --base <ref> --head HEAD` |
 | [**`pure-reply-lint`**](coo/rust/pure-reply-lint/) | Output linter emitting actionable ` \| fix=` hints across style, backticked URLs, pipe tables, and Simplified Chinese leaks | `reply-lint --selftest` |
 | [**`ENFORCEMENT.md`**](coo/gemini/plugins/syuan-core/docs/ENFORCEMENT.md) | Honest status matrix distinguishing `HARD-CHECKED` code guards from `POLICY-ONLY` rules | Audit before claiming enforcement |

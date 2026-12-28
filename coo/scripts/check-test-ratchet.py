@@ -115,10 +115,15 @@ def evaluate_range(
             for dln in r_diff.stdout.splitlines():
                 if dln.startswith("+++") or dln.startswith("---"):
                     continue
-                if dln.startswith("+") and ASSERT_RE.search(dln[1:]):
-                    added += 1
-                elif dln.startswith("-") and ASSERT_RE.search(dln[1:]):
-                    removed += 1
+                if dln.startswith("+") or dln.startswith("-"):
+                    body = dln[1:]
+                    if body.lstrip().startswith(("#", "//", "*")):
+                        continue
+                    if ASSERT_RE.search(body):
+                        if dln.startswith("+"):
+                            added += 1
+                        else:
+                            removed += 1
             if removed > added:
                 diff_n = removed - added
                 assertions_removed_total += diff_n
@@ -220,7 +225,27 @@ def run_selftest() -> int:
             print(f"SELFTEST_FAIL neg2 opt-out: {res_opt}", file=sys.stderr)
             return 1
 
-    print("SELFTEST_OK positive=1 negative=2 opt_out=1")
+    # Scenario 4 (Positive comment cleanup): removing `# assert ...` comment is NOT flagged.
+    with tempfile.TemporaryDirectory(prefix="ratchet-cmt-") as td:
+        repo = pathlib.Path(td)
+        base = _init_repo(repo)
+        (repo / "tests").mkdir()
+        (repo / "tests/test_calc.py").write_text(
+            "# assert old comment\ndef test_ok():\n    assert 1 == 1\n",
+            encoding="utf-8",
+        )
+        git(repo, "add", "tests/test_calc.py")
+        git(repo, "commit", "-m", "test: init")
+        base_cmt = git(repo, "rev-parse", "HEAD").stdout.strip()
+        (repo / "tests/test_calc.py").write_text("def test_ok():\n    assert 1 == 1\n", encoding="utf-8")
+        git(repo, "add", "tests/test_calc.py")
+        git(repo, "commit", "-m", "chore: drop comment")
+        res_cmt = evaluate_range(repo, base_cmt, "HEAD")
+        if res_cmt["assertions_removed"] != 0:
+            print(f"SELFTEST_FAIL comment cleanup false positive: {res_cmt}", file=sys.stderr)
+            return 1
+
+    print("SELFTEST_OK positive=2 negative=2 opt_out=1")
     return 0
 
 

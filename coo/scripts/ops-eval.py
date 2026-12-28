@@ -236,13 +236,13 @@ def main() -> int:
             "forbid_private_ips": True,
         })
 
-    # 10. chief-proactive.timer disabled check (prevents accidental stale re-enable)
+    # 10. chief-proactive.timer must stay disabled (fails honestly if unexpectedly re-enabled)
     def c_proactive_timer():
         r = run(["systemctl", "--user", "is-enabled", "chief-proactive.timer"])
         state = (r.stdout or r.stderr).strip()
         if state in ("disabled", "not-found"):
             return "PASS", f"chief-proactive.timer={state}"
-        return "PASS", f"chief-proactive.timer={state} (guarded by pure-patrol stale_history_source)"
+        return "FAIL", f"chief-proactive.timer unexpectedly {state}"
 
     # 11. Test-First Commit Ratchet selftest (temp repos: pos + 2 neg + opt-out)
     def c_test_ratchet():
@@ -299,14 +299,55 @@ def main() -> int:
             rok = invoke(["set", "--ledger", ledger, "--id", "t-open", "--status", "done", "--evidence", "sha:abc1234"])
             if rok[0] != 0:
                 return "FAIL", f"done with evidence failed: {rok[2].strip()}"
+            # Reopening clears stale evidence
+            rre = invoke(["set", "--ledger", ledger, "--id", "t-open", "--status", "open"])
+            if rre[0] != 0:
+                return "FAIL", f"reopen failed: {rre[2].strip()}"
+            rl_re = invoke(["list", "--ledger", ledger, "--open", "--json"])
+            re_rec = next((it for it in json.loads(rl_re[1]) if it.get("id") == "t-open"), {})
+            if re_rec.get("evidence") != "":
+                return "FAIL", f"reopen kept stale evidence: {re_rec}"
+            rok2 = invoke(["set", "--ledger", ledger, "--id", "t-open", "--status", "done", "--evidence", "sha:abc1234"])
+            if rok2[0] != 0:
+                return "FAIL", f"re-close failed: {rok2[2].strip()}"
             rl2 = invoke(["list", "--ledger", ledger, "--open", "--json"])
             ids2 = {it.get("id") for it in json.loads(rl2[1])}
             if ids2 != {"t-blk"}:
                 return "FAIL", f"done item stayed in --open: {ids2}"
+            # Secret redaction: Discord token, Google API key, AQ. key must be redacted
+            fake_disc = ".".join(["MTIzNDU2Nzg5MDEyMzQ1Njc4", "GhIjKl", "MnOpQrStUvWxYz0123456789"])
+            fake_gapi = "AIza" + "SyA123456789012345678901234567890123"
+            fake_aq = "AQ." + "AbCdEfGhIjKlMnOpQrStUvWxYz0123456"
+            r_sec = invoke(["add", "--ledger", ledger, "--id", "t-sec", "--title", f"{fake_disc} {fake_gapi} {fake_aq}", "--src-msg", "123"])
+            if r_sec[0] != 0:
+                return "FAIL", f"secret test add failed: {r_sec[2]}"
+            raw_ledger = pathlib.Path(ledger).read_text(encoding="utf-8")
+            for leak in (fake_disc, fake_gapi, fake_aq):
+                if leak in raw_ledger:
+                    return "FAIL", "secret leaked into tasks.jsonl"
+            # check --inbox exact ID match (negative substring test: "123" must NOT match "99123456")
+            fake_inbox = pathlib.Path(td) / "inbox.jsonl"
+            fake_inbox.write_text('{"id":"99123456","content":"unrelated"}\n', encoding="utf-8")
+            r_sub = invoke(["check", "--ledger", ledger, "--stale-hours", "2", "--inbox", str(fake_inbox), "--json"])
+            j_sub = json.loads(r_sub[1])
+            if r_sub[0] == 0 or "t-sec:123" not in j_sub.get("missing_src_msg", []):
+                return "FAIL", f"src_msg substring false pass: rc={r_sub[0]} {j_sub}"
+            # Tampered empty-evidence done row MUST fail check
+            tamp = pathlib.Path(td) / "tampered.jsonl"
+            tamp.write_text(
+                '{"op":"add","id":"x1","title":"x","status":"open","ts":"2026-12-28T00:00:00Z"}\n'
+                '{"op":"set","id":"x1","status":"done","evidence":"","ts":"2026-12-28T01:00:00Z"}\n',
+                encoding="utf-8",
+            )
+            r_tamp = invoke(["check", "--ledger", str(tamp), "--json"])
+            j_tamp = json.loads(r_tamp[1])
+            if r_tamp[0] == 0 or "x1:done" not in j_tamp.get("missing_evidence", []):
+                return "FAIL", f"tampered empty-evidence done not caught: rc={r_tamp[0]} {j_tamp}"
+            r_clean = invoke(["set", "--ledger", ledger, "--id", "t-sec", "--status", "done", "--evidence", "sha:secok"])
             rc = invoke(["check", "--ledger", ledger, "--stale-hours", "2"])
-            if rc[0] != 0:
+            if r_clean[0] != 0 or rc[0] != 0:
                 return "FAIL", f"check failed unexpectedly: {rc[1]} {rc[2]}".strip()[:160]
-        return "PASS", "add/list ok + done/dropped without evidence rejected + evidence close cleared --open"
+        return "PASS", "evidence gate + reopen clears evidence + secret redaction + exact src_msg + tampered check"
 
     # 14. pure-patrol unlogged actionable owner task detector (isolated temp files)
     def c_unlogged_tasks():
@@ -347,7 +388,24 @@ def main() -> int:
             j_clr = json.loads(r_clr.stdout)
             if r_clr.returncode != 0 or j_clr.get("count") != 0:
                 return "FAIL", f"expected cleared (rc=0, count=0), got rc={r_clr.returncode} {j_clr}"
-        return "PASS", "unlogged m1 flagged, acks/recent ignored, cleared on src_msg match"
+            # Newest-first ordering + no-colon +0800 offset check
+            inbox2 = td_p / "inbox2.jsonl"
+            tasks_empty = td_p / "tasks-empty.jsonl"
+            inbox2.write_text(
+                '{"id":"old1","ts":"2026-12-28T16:00:00+0800","author":"owner","content":"幫我檢查舊項目"}\n'
+                '{"id":"new1","ts":"2026-12-28T17:30:00+0800","author":"owner","content":"幫我檢查新項目"}\n',
+                encoding="utf-8",
+            )
+            r_ord = run([
+                str(bin_p), "unlogged-tasks",
+                "--inbox-file", str(inbox2), "--tasks-file", str(tasks_empty),
+                "--min-age-min", "15", "--max-age-hours", "24",
+                "--now-epoch", now_ep,
+            ])
+            j_ord = json.loads(r_ord.stdout)
+            if [u.get("id") for u in j_ord.get("unlogged", [])] != ["new1", "old1"]:
+                return "FAIL", f"expected newest-first with +0800 parsing, got {j_ord}"
+        return "PASS", "unlogged flagged, acks/recent ignored, cleared on src_msg, newest-first +0800 ok"
 
     for name, fn in [
         ("reply-lint-selftest", c_reply_lint_selftest),

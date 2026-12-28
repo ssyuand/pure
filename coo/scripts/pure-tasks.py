@@ -29,6 +29,9 @@ SECRET_RES = [
     re.compile(r"sk-[A-Za-z0-9_-]{16,}"),
     re.compile(r"gh[pousr]_[A-Za-z0-9]{20,}"),
     re.compile(r"xox[baprs]-[A-Za-z0-9-]{16,}"),
+    re.compile(r"AIza[0-9A-Za-z_-]{35}"),
+    re.compile(r"AQ\.[A-Za-z0-9._-]{20,}"),
+    re.compile(r"[MN][A-Za-z0-9_-]{23,}\.[A-Za-z0-9_-]{6}\.[A-Za-z0-9_-]{24,}"),
     re.compile(r"(?i)bearer\s+[A-Za-z0-9._\-]{16,}"),
     re.compile(r"https://discord(?:app)?\.com/api/webhooks/\d+/[A-Za-z0-9_-]+"),
 ]
@@ -107,10 +110,12 @@ def replay_ledger(ledger: pathlib.Path) -> dict[str, dict]:
                 }
             elif op == "set" and tid in tasks:
                 rec = tasks[tid]
-                if ev.get("status"):
-                    rec["status"] = str(ev["status"])
-                if ev.get("evidence"):
+                new_status = str(ev["status"]) if ev.get("status") else rec["status"]
+                rec["status"] = new_status
+                if "evidence" in ev and ev.get("evidence"):
                     rec["evidence"] = str(ev["evidence"])
+                elif new_status in ADD_STATUSES:
+                    rec["evidence"] = ""
                 if ev.get("note"):
                     rec["note"] = str(ev["note"])
                 if ts:
@@ -276,14 +281,25 @@ def cmd_check(args: argparse.Namespace) -> int:
     open_count = 0
     missing_src: list[str] = []
 
-    inbox_text = ""
+    inbox_ids: set[str] = set()
     inbox_checked = False
     if args.inbox:
         ip = pathlib.Path(args.inbox).expanduser()
         if ip.is_file():
-            inbox_text = ip.read_text(encoding="utf-8", errors="ignore")
+            with ip.open("r", encoding="utf-8", errors="ignore") as f:
+                for ln in f:
+                    s = ln.strip()
+                    if not s:
+                        continue
+                    try:
+                        rec = json.loads(s)
+                    except json.JSONDecodeError:
+                        continue
+                    if isinstance(rec, dict) and rec.get("id") is not None:
+                        inbox_ids.add(str(rec["id"]).strip())
             inbox_checked = True
 
+    missing_evidence: list[str] = []
     for rec in tasks.values():
         st = rec["status"]
         if st == "blocked_owner":
@@ -293,11 +309,14 @@ def cmd_check(args: argparse.Namespace) -> int:
             ah = age_hours(rec.get("updated_ts") or rec.get("created_ts") or "", now)
             if ah is not None and ah >= args.stale_hours:
                 stale_open.append({"id": rec["id"], "age_hours": round(ah, 2), "title": rec["title"]})
+        elif st in TERMINAL_EVIDENCE_STATUSES:
+            if not str(rec.get("evidence") or "").strip():
+                missing_evidence.append(f"{rec['id']}:{st}")
         if st in ADD_STATUSES and inbox_checked and rec.get("src_msg"):
-            if rec["src_msg"] not in inbox_text:
+            if str(rec["src_msg"]).strip() not in inbox_ids:
                 missing_src.append(f"{rec['id']}:{rec['src_msg']}")
 
-    ok = len(stale_open) == 0 and len(missing_src) == 0
+    ok = len(stale_open) == 0 and len(missing_src) == 0 and len(missing_evidence) == 0
     summary = {
         "ok": ok,
         "open": open_count,
@@ -306,6 +325,7 @@ def cmd_check(args: argparse.Namespace) -> int:
         "stale_open": stale_open,
         "inbox_checked": inbox_checked,
         "missing_src_msg": missing_src,
+        "missing_evidence": missing_evidence,
     }
     if args.json:
         print(json.dumps(summary, ensure_ascii=False))
@@ -313,12 +333,14 @@ def cmd_check(args: argparse.Namespace) -> int:
         tag = "PASS" if ok else "FAIL"
         print(
             f"TASKS_CHECK {tag} open={open_count} blocked_owner={blocked_count} "
-            f"stale_open={len(stale_open)} missing_src={len(missing_src)}"
+            f"stale_open={len(stale_open)} missing_src={len(missing_src)} missing_evidence={len(missing_evidence)}"
         )
         for item in stale_open:
             print(f"  STALE {item['id']} ({item['age_hours']}h): {item['title']}")
         for m in missing_src:
             print(f"  MISSING_SRC {m}")
+        for me in missing_evidence:
+            print(f"  MISSING_EVIDENCE {me}")
     return 0 if ok else 1
 
 
