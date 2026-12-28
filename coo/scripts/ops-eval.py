@@ -535,13 +535,22 @@ def main() -> int:
             return "FAIL", (r_sc.stdout + r_sc.stderr).strip()[:160]
         return "PASS", f"{r_st.stdout.strip()} + {r_sc.stdout.strip()}"
 
-    # 16. Offline skill behavioral eval fixture harness (5 playbooks, 0 tokens)
+    # 16. Offline skill behavioral eval fixture harness + source_hash lock (5 playbooks, 0 tokens)
     def c_skill_evals():
         script = PURE_REPO / "coo/evals/skills/run-skill-evals.py"
-        if not script.is_file():
-            return "FAIL", f"missing {script}"
-        r = run([sys.executable, str(script), "--selftest"], timeout=15)
-        return ("PASS", r.stdout.strip()) if r.returncode == 0 else ("FAIL", (r.stdout + r.stderr).strip()[:160])
+        tests = PURE_REPO / "coo/evals/skills/test_skill_evals.py"
+        if not script.is_file() or not tests.is_file():
+            return "FAIL", f"missing {script} or {tests}"
+        r_st = run([sys.executable, str(script), "--selftest"], timeout=15)
+        if r_st.returncode != 0:
+            return "FAIL", f"selftest: {(r_st.stdout + r_st.stderr).strip()[:160]}"
+        r_hh = run([sys.executable, str(script), "--check-hashes"], timeout=15)
+        if r_hh.returncode != 0:
+            return "FAIL", f"check-hashes: {(r_hh.stdout + r_hh.stderr).strip()[:160]}"
+        r_ut = run([sys.executable, str(tests)], timeout=15)
+        if r_ut.returncode != 0:
+            return "FAIL", f"tests: {(r_ut.stdout + r_ut.stderr).strip()[:160]}"
+        return "PASS", f"{r_st.stdout.strip()} + {r_hh.stdout.strip()} + unit/mut ok"
 
     # 17. agy PreToolUse hook guard (secret redaction + reply-lint on pure-discord send + fail-open)
     def c_agy_hook_guard():
