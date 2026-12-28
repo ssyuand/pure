@@ -397,10 +397,54 @@ fn make_symlink(target: &Path, link: &Path) -> Result<(), String> {
     }
 }
 
+fn resolve_master_rules_path(home: &Path) -> PathBuf {
+    if let Ok(ov) = env::var("AGENT_RULES_MASTER")
+        && !ov.trim().is_empty()
+    {
+        return PathBuf::from(ov.trim());
+    }
+    if let Ok(repo) = env::var("PURE_REPO")
+        && !repo.trim().is_empty()
+    {
+        return PathBuf::from(repo.trim()).join("coo/gemini/plugins/syuan-core/rules/AGENTS.md");
+    }
+    let home_master = home.join("pure/coo/gemini/plugins/syuan-core/rules/AGENTS.md");
+    if home_master.is_file() {
+        return home_master;
+    }
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .map(|p| p.join("coo/gemini/plugins/syuan-core/rules/AGENTS.md"))
+        .unwrap_or(home_master)
+}
+
+struct SyncRulesOverrides<'a> {
+    home: &'a Path,
+    master: Option<&'a Path>,
+    skills_src: Option<&'a Path>,
+    skills_dst: Option<&'a Path>,
+    overlay: Option<&'a Path>,
+}
+
 pub fn run_sync_rules(args: &[String]) -> i32 {
     if args.first().is_some_and(|a| a == "--selftest") {
         return run_sync_rules_selftest();
     }
+    let home = home_dir();
+    run_sync_rules_with_env(
+        args,
+        &SyncRulesOverrides {
+            home: &home,
+            master: None,
+            skills_src: None,
+            skills_dst: None,
+            overlay: None,
+        },
+    )
+}
+
+fn run_sync_rules_with_env(args: &[String], ov: &SyncRulesOverrides<'_>) -> i32 {
     let mut mode = "sync";
     let mut mode_set = false;
     let mut arg_path = String::new();
@@ -445,10 +489,11 @@ pub fn run_sync_rules(args: &[String]) -> i32 {
         return 2;
     }
 
-    let home = home_dir();
-    let master = env::var("AGENT_RULES_MASTER")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| home.join("pure/coo/gemini/plugins/syuan-core/rules/AGENTS.md"));
+    let home = ov.home;
+    let master = ov
+        .master
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| resolve_master_rules_path(home));
     if !master.is_file() {
         eprintln!("[FAIL] master rules file missing: {}", master.display());
         return 1;
@@ -465,21 +510,27 @@ pub fn run_sync_rules(args: &[String]) -> i32 {
         home.join(".codex/AGENTS.md"),
     ];
     let gemini_md = home.join(".gemini/GEMINI.md");
-    let skills_src = env::var("AGENT_SKILLS_SRC")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| {
+    let skills_src = ov
+        .skills_src
+        .map(Path::to_path_buf)
+        .or_else(|| env::var("AGENT_SKILLS_SRC").ok().map(PathBuf::from))
+        .unwrap_or_else(|| {
             master_real
                 .parent()
                 .and_then(Path::parent)
                 .map(|p| p.join("skills"))
                 .unwrap_or_default()
         });
-    let skills_dst = env::var("AGENT_SKILLS_DST")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| home.join(".gemini/config/plugins/syuan-core/skills"));
-    let overlay = env::var("AGENT_RULES_OVERLAY")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| home.join(".gemini/config/plugins/syuan-core/rules/VOICE.local.md"));
+    let skills_dst = ov
+        .skills_dst
+        .map(Path::to_path_buf)
+        .or_else(|| env::var("AGENT_SKILLS_DST").ok().map(PathBuf::from))
+        .unwrap_or_else(|| home.join(".gemini/config/plugins/syuan-core/skills"));
+    let overlay = ov
+        .overlay
+        .map(Path::to_path_buf)
+        .or_else(|| env::var("AGENT_RULES_OVERLAY").ok().map(PathBuf::from))
+        .unwrap_or_else(|| home.join(".gemini/config/plugins/syuan-core/rules/VOICE.local.md"));
 
     if mode == "export" {
         let dest = PathBuf::from(&arg_path);
@@ -534,7 +585,7 @@ pub fn run_sync_rules(args: &[String]) -> i32 {
             return 1;
         }
         println!("[IMPORT] {} -> {}", src.display(), master_real.display());
-        return run_sync_rules(&["--check".to_string()]);
+        return run_sync_rules_with_env(&["--check".to_string()], ov);
     }
 
     if mode == "check" {
@@ -796,8 +847,58 @@ pub fn run_sync_rules_selftest() -> i32 {
     if !check_blocked_opt("ControlMaster=no") || check_blocked_opt("ControlMaster=auto") {
         return 1;
     }
-    // Check live rules with --check without mutating anything.
-    run_sync_rules(&["--check".to_string()])
+    // 1. Fail closed if resolved master rules file (honoring PURE_REPO / AGENT_RULES_MASTER) is missing.
+    let master = resolve_master_rules_path(&home_dir());
+    if !master.is_file() {
+        eprintln!("[FAIL] master rules file missing: {}", master.display());
+        return 1;
+    }
+    // 2. Isolated temp-HOME positive + negative check (works on clean CI runners without touching real $HOME).
+    let tmp = env::temp_dir().join(format!("pure-guards-st-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    let tmp_home = tmp.join("home");
+    let tmp_master = tmp.join("repo/coo/gemini/plugins/syuan-core/rules/AGENTS.md");
+    let tmp_skills_src = tmp.join("repo/coo/gemini/plugins/syuan-core/skills");
+    let tmp_skills_dst = tmp_home.join(".gemini/config/plugins/syuan-core/skills");
+    let tmp_overlay = tmp_home.join(".gemini/config/plugins/syuan-core/rules/VOICE.local.md");
+    if fs::create_dir_all(tmp_master.parent().unwrap()).is_err()
+        || fs::create_dir_all(&tmp_skills_src).is_err()
+        || fs::write(&tmp_master, "# rules\n").is_err()
+        || fs::write(tmp_skills_src.join("demo.md"), "# demo\n").is_err()
+    {
+        let _ = fs::remove_dir_all(&tmp);
+        return 1;
+    }
+    let ov_ok = SyncRulesOverrides {
+        home: &tmp_home,
+        master: Some(&tmp_master),
+        skills_src: Some(&tmp_skills_src),
+        skills_dst: Some(&tmp_skills_dst),
+        overlay: Some(&tmp_overlay),
+    };
+    let link_rc = run_sync_rules_with_env(&[], &ov_ok);
+    let ok_rc = run_sync_rules_with_env(&["--check".to_string()], &ov_ok);
+    // Negative: removing one symlink must fail closed.
+    let _ = fs::remove_file(tmp_home.join("CLAUDE.md"));
+    let bad_link_rc = run_sync_rules_with_env(&["--check".to_string()], &ov_ok);
+    // Negative: missing master file must fail closed.
+    let missing_master = tmp.join("does-not-exist/AGENTS.md");
+    let ov_bad = SyncRulesOverrides {
+        home: &tmp_home,
+        master: Some(&missing_master),
+        skills_src: Some(&tmp_skills_src),
+        skills_dst: Some(&tmp_skills_dst),
+        overlay: Some(&tmp_overlay),
+    };
+    let missing_master_rc = run_sync_rules_with_env(&["--check".to_string()], &ov_bad);
+    let _ = fs::remove_dir_all(&tmp);
+    if link_rc != 0 || ok_rc != 0 || bad_link_rc == 0 || missing_master_rc == 0 {
+        eprintln!(
+            "[FAIL] sync_rules selftest: link={link_rc} ok={ok_rc} bad_link={bad_link_rc} missing_master={missing_master_rc}"
+        );
+        return 1;
+    }
+    0
 }
 
 pub fn run_selftest() -> i32 {

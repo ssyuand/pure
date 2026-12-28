@@ -167,7 +167,12 @@ pub fn run_chief_portal(args: &[String]) -> i32 {
 }
 
 pub fn run_pure_sync() -> i32 {
-    let dir = env::var("PURE_DIR").map(PathBuf::from).unwrap_or_else(|_| home_dir().join("pure"));
+    let dir = env::var("PURE_DIR")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| env::var("PURE_REPO").ok().filter(|s| !s.trim().is_empty()))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home_dir().join("pure"));
     let ds = dir.to_string_lossy().into_owned();
     let log = |m: &str| println!("{} [pure-sync] {m}", utc_iso());
     let is_git = Command::new("git").args(["-C", &ds, "rev-parse", "--is-inside-work-tree"])

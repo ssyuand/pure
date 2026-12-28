@@ -6,7 +6,7 @@ use crate::{
 };
 use std::fs;
 use std::io::{IsTerminal, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -99,6 +99,23 @@ fn should_scan_for_orange(path: &Path) -> bool {
         || low.contains("selftest")
         || low.contains("_test.")
         || low.starts_with("test_"))
+}
+
+fn resolve_pure_repo(home: &Path) -> PathBuf {
+    if let Ok(ov) = std::env::var("PURE_REPO")
+        && !ov.trim().is_empty()
+    {
+        return PathBuf::from(ov.trim());
+    }
+    let home_pure = home.join("pure");
+    if home_pure.is_dir() {
+        return home_pure;
+    }
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .map(Path::to_path_buf)
+        .unwrap_or(home_pure)
 }
 
 fn scan_dir_for_orange(dir: &Path, orange_hex: &str, prefix: &str) -> Vec<String> {
@@ -528,9 +545,10 @@ pub fn doctor_run(is_check: bool) -> i32 {
         );
 
         let orange_hex = ["#fab", "387"].concat();
+        let pure_repo = resolve_pure_repo(&home);
         let mut orange_hits = scan_dir_for_orange(&home.join(".config/debian"), &orange_hex, "");
         orange_hits.extend(scan_dir_for_orange(
-            &home.join("pure/coo/debian"),
+            &pure_repo.join("coo/debian"),
             &orange_hex,
             "pure/coo/debian/",
         ));
@@ -633,7 +651,8 @@ pub fn doctor_run(is_check: bool) -> i32 {
     }
 
     // 5. ~/pure sync check (compare only entries tracked in ~/pure/coo/debian so local overlays stay clean)
-    let pure_deb = home.join("pure/coo/debian");
+    let pure_repo = resolve_pure_repo(&home);
+    let pure_deb = pure_repo.join("coo/debian");
     if pure_deb.is_dir() {
         let local_deb = home.join(".config/debian");
         let mut drifted = Vec::new();
@@ -679,7 +698,7 @@ pub fn doctor_run(is_check: bool) -> i32 {
     }
 
     // 6. Global agent rules SSOT check
-    let rules_master = fs::canonicalize(home.join("pure/coo/gemini/plugins/syuan-core/rules/AGENTS.md")).ok();
+    let rules_master = fs::canonicalize(pure_repo.join("coo/gemini/plugins/syuan-core/rules/AGENTS.md")).ok();
     let rule_targets = [
         ("gemini", home.join(".gemini/config/plugins/syuan-core/rules/AGENTS.md")),
         ("claude", home.join(".claude/CLAUDE.md")),

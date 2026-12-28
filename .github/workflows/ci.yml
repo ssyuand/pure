@@ -55,7 +55,7 @@ jobs:
           ./coo/rust/target/release/pure-portal --selftest
           ./coo/rust/target/release/pure-hub --selftest
           ./coo/rust/target/release/pure-patrol --selftest
-          ./coo/rust/target/release/pure-reply-lint --selftest
+          ./coo/rust/target/release/reply-lint --selftest
 
       - name: Run regression eval suite, ratchet/isolation/skill-eval selftests, tasks check & hook syntax
         env:
