@@ -10,6 +10,7 @@ iff zero checks FAIL.
 from __future__ import annotations
 
 import argparse
+import datetime
 import json
 import os
 import pathlib
@@ -92,6 +93,61 @@ def eval_local_target(spec: dict) -> tuple[str, str]:
         return "PASS", f"scopes ok, 0 private IPs ({len(txt.splitlines())} lines)"
 
     return "FAIL", f"unknown eval target type: {kind!r}"
+
+
+def parse_iso_expiry(raw: str) -> datetime.datetime | None:
+    """Parse ISO date (YYYY-MM-DD -> end of UTC day) or RFC3339/ISO datetime to UTC."""
+    if not isinstance(raw, str):
+        return None
+    s = raw.strip()
+    if not s:
+        return None
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", s):
+        try:
+            d = datetime.date.fromisoformat(s)
+        except ValueError:
+            return None
+        return datetime.datetime(d.year, d.month, d.day, 23, 59, 59, 999999, tzinfo=datetime.timezone.utc)
+    if s.endswith(("Z", "z")):
+        s = s[:-1] + "+00:00"
+    elif re.search(r"[+-]\d{4}$", s):
+        s = s[:-2] + ":" + s[-2:]
+    try:
+        dt = datetime.datetime.fromisoformat(s)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=datetime.timezone.utc)
+    return dt.astimezone(datetime.timezone.utc)
+
+
+def eval_watchdog_disabled_expiry(
+    data: dict,
+    now_utc: datetime.datetime | None = None,
+) -> tuple[str, str]:
+    """Ensure every watchdog target with enabled=false has disabled_reason + unexpired expires_at."""
+    now = now_utc if now_utc is not None else datetime.datetime.now(datetime.timezone.utc)
+    violations: list[str] = []
+    disabled_count = 0
+    for target in data.get("targets", []):
+        if not isinstance(target, dict):
+            continue
+        if target.get("enabled", True) is not False:
+            continue
+        disabled_count += 1
+        name = str(target.get("name", "<unnamed>"))
+        reason = target.get("disabled_reason")
+        if not isinstance(reason, str) or not reason.strip():
+            violations.append(f"{name}:missing_disabled_reason")
+        exp_raw = target.get("expires_at")
+        exp_dt = parse_iso_expiry(exp_raw) if isinstance(exp_raw, str) else None
+        if exp_dt is None:
+            violations.append(f"{name}:invalid_expires_at")
+        elif exp_dt < now:
+            violations.append(f"{name}:expired({exp_raw})")
+    if violations:
+        return "FAIL", "; ".join(violations)
+    return "PASS", f"disabled={disabled_count} valid"
 
 
 def main() -> int:
@@ -530,6 +586,52 @@ def main() -> int:
             return "FAIL", "; ".join(diffs)
         return "PASS", "KillMode, ExecStart, CHIEF_CORE_AUTO_ARM match live"
 
+    # 19. Watchdog disabled-target expiry guard (selftest + live ~/.config/pure/watchdog.json)
+    def c_watchdog_disabled_expiry():
+        now = datetime.datetime(2026, 12, 28, 17, 0, 0, tzinfo=datetime.timezone.utc)
+        pos_cfg = {
+            "targets": [
+                {"name": "active", "enabled": True},
+                {"name": "paused-date", "enabled": False, "disabled_reason": "maintenance", "expires_at": "2027-01-15"},
+                {"name": "paused-ts", "enabled": False, "disabled_reason": "degraded upstream", "expires_at": "2027-01-01T00:00:00+08:00"},
+            ]
+        }
+        st_pos, det_pos = eval_watchdog_disabled_expiry(pos_cfg, now)
+        if st_pos != "PASS":
+            return "FAIL", f"positive case rejected: {det_pos}"
+
+        neg_cases = [
+            ("missing_reason", {"name": "a", "enabled": False, "expires_at": "2027-01-15"}, "a:missing_disabled_reason"),
+            ("blank_reason", {"name": "b", "enabled": False, "disabled_reason": "   ", "expires_at": "2027-01-15"}, "b:missing_disabled_reason"),
+            ("missing_expiry", {"name": "c", "enabled": False, "disabled_reason": "temp"}, "c:invalid_expires_at"),
+            ("bad_expiry", {"name": "d", "enabled": False, "disabled_reason": "temp", "expires_at": "soon"}, "d:invalid_expires_at"),
+            ("expired_date", {"name": "e", "enabled": False, "disabled_reason": "temp", "expires_at": "2026-12-27"}, "e:expired(2026-12-27)"),
+            ("expired_ts", {"name": "f", "enabled": False, "disabled_reason": "temp", "expires_at": "2026-12-28T16:59:59Z"}, "f:expired(2026-12-28T16:59:59Z)"),
+        ]
+        for label, tgt, expected in neg_cases:
+            st_neg, det_neg = eval_watchdog_disabled_expiry({"targets": [tgt]}, now)
+            if st_neg != "FAIL" or expected not in det_neg:
+                return "FAIL", f"negative case {label} missed: st={st_neg} det={det_neg}"
+
+        with tempfile.TemporaryDirectory(prefix="ops-eval-wd-exp-") as td:
+            wd_tmp = pathlib.Path(td) / "watchdog.json"
+            wd_tmp.write_text(json.dumps(pos_cfg), encoding="utf-8")
+            if eval_watchdog_disabled_expiry(json.loads(wd_tmp.read_text(encoding="utf-8")), now)[0] != "PASS":
+                return "FAIL", "temp positive file failed"
+            mutated = {"targets": [{"name": "m", "enabled": False}]}
+            wd_tmp.write_text(json.dumps(mutated), encoding="utf-8")
+            st_mut, det_mut = eval_watchdog_disabled_expiry(json.loads(wd_tmp.read_text(encoding="utf-8")), now)
+            if st_mut != "FAIL" or "m:missing_disabled_reason" not in det_mut or "m:invalid_expires_at" not in det_mut:
+                return "FAIL", f"mutation test missed: st={st_mut} det={det_mut}"
+
+        wd = HOME / ".config/pure/watchdog.json"
+        if ci_mode or not wd.is_file():
+            return "PASS", "selftest ok (pos+6 neg+mut); live watchdog.json skipped"
+        live_st, live_det = eval_watchdog_disabled_expiry(json.loads(wd.read_text(encoding="utf-8")))
+        if live_st != "PASS":
+            return "FAIL", f"live watchdog.json: {live_det}"
+        return "PASS", f"selftest ok (pos+6 neg+mut) + live {live_det}"
+
     for name, fn in [
         ("reply-lint-selftest", c_reply_lint_selftest),
         ("reply-lint-sc-leak", c_reply_lint_sc),
@@ -549,6 +651,7 @@ def main() -> int:
         ("skill-behavioral-evals", c_skill_evals),
         ("agy-pre-tool-guard", c_agy_hook_guard),
         ("chief-core-template-parity", c_chief_core_template_parity),
+        ("watchdog-disabled-expiry", c_watchdog_disabled_expiry),
     ]:
         check(name, fn)
 
