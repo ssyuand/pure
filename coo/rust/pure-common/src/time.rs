@@ -51,13 +51,33 @@ pub fn format_taipei_iso(ts: f64) -> (String, u32) {
     (format!("{y:04}-{m:02}-{d:02}T{hh:02}:{:02}:{:02}+08:00", (sod % 3600) / 60, sod % 60), hh)
 }
 
+fn is_leap_year(y: i64) -> bool {
+    (y % 4 == 0 && y % 100 != 0) || (y % 400 == 0)
+}
+
+fn days_in_month(y: i64, m: u32) -> u32 {
+    match m {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if is_leap_year(y) {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 0,
+    }
+}
+
 pub fn parse_iso_date_days(s: &str) -> Option<i64> {
+    if !s.is_ascii() { return None; }
     let b = s.as_bytes();
     if b.len() != 10 || b[4] != b'-' || b[7] != b'-' { return None; }
     let y: i64 = s[..4].parse().ok()?;
     let m: u32 = s[5..7].parse().ok()?;
     let d: u32 = s[8..10].parse().ok()?;
-    if !(1..=12).contains(&m) || !(1..=31).contains(&d) { return None; }
+    if !(1..=12).contains(&m) || d < 1 || d > days_in_month(y, m) { return None; }
     let days = days_from_civil(y, m, d);
     if civil_from_days(days) != (y, m, d) { return None; }
     Some(days)
@@ -67,13 +87,17 @@ pub fn parse_iso_epoch(ts: &str) -> Option<f64> {
     let s = ts.trim();
     if s.len() < 19 { return None; }
     let b = s.as_bytes();
-    if b[4] != b'-' || b[7] != b'-' || !matches!(b[10], b'T' | b' ') || b[13] != b':' || b[16] != b':' { return None; }
+    if !b[..19].is_ascii() { return None; }
+    if b[4] != b'-' || b[7] != b'-' || !matches!(b[10], b'T' | b't' | b' ') || b[13] != b':' || b[16] != b':' { return None; }
     let y: i64 = s[0..4].parse().ok()?;
     let mo: u32 = s[5..7].parse().ok()?;
     let d: u32 = s[8..10].parse().ok()?;
     let hh: i64 = s[11..13].parse().ok()?;
     let mm: i64 = s[14..16].parse().ok()?;
     let ss: i64 = s[17..19].parse().ok()?;
+    if !(1..=12).contains(&mo) || d < 1 || d > days_in_month(y, mo) || !(0..=23).contains(&hh) || !(0..=59).contains(&mm) || !(0..=59).contains(&ss) {
+        return None;
+    }
     let mut idx = 19usize;
     let mut frac = 0.0f64;
     if idx < b.len() && b[idx] == b'.' {
@@ -84,12 +108,54 @@ pub fn parse_iso_epoch(ts: &str) -> Option<f64> {
     let mut tz_off = 0i64;
     if idx < b.len() {
         let rest = &s[idx..];
-        if rest != "Z" && rest != "z" && (rest.starts_with('+') || rest.starts_with('-')) && rest.len() >= 6 && rest.as_bytes()[3] == b':' {
-            let sign = if rest.starts_with('-') { -1 } else { 1 };
-            let th: i64 = rest[1..3].parse().ok()?;
-            let tm: i64 = rest[4..6].parse().ok()?;
+        if !rest.is_ascii() { return None; }
+        if rest == "Z" || rest == "z" {
+            tz_off = 0;
+        } else if rest.starts_with('+') || rest.starts_with('-') {
+            let sign = if rest.starts_with('-') { -1i64 } else { 1i64 };
+            let (th, tm): (i64, i64) = if rest.len() == 6 && rest.as_bytes()[3] == b':' {
+                (rest[1..3].parse().ok()?, rest[4..6].parse().ok()?)
+            } else if rest.len() == 5 {
+                (rest[1..3].parse().ok()?, rest[3..5].parse().ok()?)
+            } else {
+                return None;
+            };
+            if !(0..=23).contains(&th) || !(0..=59).contains(&tm) {
+                return None;
+            }
             tz_off = sign * (th * 3600 + tm * 60);
+        } else {
+            return None;
         }
     }
     Some((days_from_civil(y, mo, d) * 86_400 + hh * 3600 + mm * 60 + ss - tz_off) as f64 + frac)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_iso_epoch_offsets_bounds_and_utf8_safety() {
+        let utc = parse_iso_epoch("2026-12-28T11:00:00Z").unwrap();
+        assert_eq!(parse_iso_epoch("2026-12-28T19:00:00+08:00"), Some(utc));
+        assert_eq!(parse_iso_epoch("2026-12-28T19:00:00+0800"), Some(utc));
+        assert_eq!(parse_iso_epoch("2026-12-28T05:30:00-0530"), Some(utc));
+        assert_eq!(parse_iso_epoch("2026-12-28t11:00:00.5z"), Some(utc + 0.5));
+        assert_eq!(parse_iso_epoch("2026-12-28 11:00:00"), Some(utc));
+
+        // Invalid dates, times, and timezone offsets must return None.
+        assert_eq!(parse_iso_epoch("2026-99-99T99:99:99+99:99"), None);
+        assert_eq!(parse_iso_epoch("2026-02-29T00:00:00Z"), None);
+        assert!(parse_iso_epoch("2024-02-29T00:00:00Z").is_some());
+        assert_eq!(parse_iso_epoch("2026-12-28T19:00:00+2500"), None);
+        assert_eq!(parse_iso_epoch("2026-12-28T19:00:00+0860"), None);
+        assert_eq!(parse_iso_epoch("2026-12-28T19:00:00BOGUS"), None);
+        assert_eq!(parse_iso_epoch("2026-12-28T19:00:00+08:00:00"), None);
+
+        // Multi-byte UTF-8 input must not panic.
+        assert_eq!(parse_iso_epoch("中a-12-31T00:00:00Z"), None);
+        assert_eq!(parse_iso_epoch("2026-12-28T11:00:00+中文"), None);
+        assert_eq!(parse_iso_date_days("中a-12-31"), None);
+    }
 }

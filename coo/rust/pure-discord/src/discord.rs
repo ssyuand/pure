@@ -25,7 +25,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering, compiler_fence};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -935,6 +935,9 @@ pub trait HttpTransport {
         json_body: Option<&str>,
         timeout_secs: u64,
     ) -> Result<HttpResponse, DiscordError>;
+
+    /// Optional hook to reap idle/exited persistent transport children.
+    fn reap_if_stale(&self) {}
 }
 
 impl<T: HttpTransport> HttpTransport for Arc<T> {
@@ -947,6 +950,10 @@ impl<T: HttpTransport> HttpTransport for Arc<T> {
         timeout_secs: u64,
     ) -> Result<HttpResponse, DiscordError> {
         (**self).request(method, url, token, json_body, timeout_secs)
+    }
+
+    fn reap_if_stale(&self) {
+        (**self).reap_if_stale();
     }
 }
 
@@ -1562,6 +1569,8 @@ fn read_more_http(
     Ok(())
 }
 
+pub const KEEP_ALIVE_IDLE_TTL: Duration = Duration::from_secs(60);
+
 struct KeepAliveConn {
     host: String,
     port: u16,
@@ -1569,6 +1578,7 @@ struct KeepAliveConn {
     stream: GatewayStream,
     read_buf: Vec<u8>,
     requests_sent: u64,
+    last_used: Instant,
 }
 
 impl KeepAliveConn {
@@ -1592,11 +1602,16 @@ impl KeepAliveConn {
             stream,
             read_buf: Vec::with_capacity(4096),
             requests_sent: 0,
+            last_used: Instant::now(),
         })
     }
 
     fn matches(&self, parsed: &ParsedHttpUrl) -> bool {
         self.is_https == parsed.is_https && self.host == parsed.host && self.port == parsed.port
+    }
+
+    fn is_stale(&mut self, now: Instant, idle_ttl: Duration) -> bool {
+        now.duration_since(self.last_used) >= idle_ttl || !self.stream.is_child_alive()
     }
 
     fn send_and_read(
@@ -1789,6 +1804,22 @@ impl KeepAliveTransport {
     pub fn reuse_count(&self) -> u64 {
         self.reuses.load(Ordering::Relaxed)
     }
+
+    /// Drops and reaps any cached keep-alive connection that is idle past `KEEP_ALIVE_IDLE_TTL`
+    /// or whose underlying TLS `openssl` child has already exited.
+    pub fn reap_if_stale(&self) -> bool {
+        let Ok(mut guard) = self.conn.lock() else {
+            return false;
+        };
+        let now = Instant::now();
+        if let Some(c) = guard.as_mut()
+            && c.is_stale(now, KEEP_ALIVE_IDLE_TTL)
+        {
+            *guard = None;
+            return true;
+        }
+        false
+    }
 }
 
 impl HttpTransport for KeepAliveTransport {
@@ -1815,7 +1846,18 @@ impl HttpTransport for KeepAliveTransport {
                 .conn
                 .lock()
                 .map_err(|_| DiscordError::Transport("keep-alive mutex poisoned".into()))?;
-            let need_connect = !matches!(guard.as_ref(), Some(c) if c.matches(&parsed));
+            let now = Instant::now();
+            let need_connect = match guard.as_mut() {
+                Some(c) => {
+                    if c.matches(&parsed) && !c.is_stale(now, KEEP_ALIVE_IDLE_TTL) {
+                        false
+                    } else {
+                        *guard = None;
+                        true
+                    }
+                }
+                None => true,
+            };
             if need_connect {
                 match KeepAliveConn::connect(&parsed, timeout) {
                     Ok(c) => {
@@ -1838,6 +1880,8 @@ impl HttpTransport for KeepAliveTransport {
                 Ok((resp, should_close)) => {
                     if should_close {
                         *guard = None;
+                    } else {
+                        conn.last_used = Instant::now();
                     }
                     drop(guard);
                     self.ratelimit.record_response(
@@ -1874,6 +1918,10 @@ impl HttpTransport for KeepAliveTransport {
             now_unix_f64(),
         );
         Ok(resp)
+    }
+
+    fn reap_if_stale(&self) {
+        let _ = KeepAliveTransport::reap_if_stale(self);
     }
 }
 
@@ -4033,5 +4081,69 @@ mod tests {
             only_fb.to_string(),
             "transport error: curl exited with exit status: 6"
         );
+    }
+
+    #[test]
+    fn keep_alive_conn_reaps_stale_idle_and_exited_child() {
+        // Positive: fresh connection within TTL is usable.
+        let mut child_sleep = std::process::Command::new("sleep")
+            .arg("30")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let stdin = child_sleep.stdin.take();
+        let stdout = child_sleep.stdout.take().unwrap();
+        let stderr = child_sleep.stderr.take();
+        let mut conn = KeepAliveConn {
+            host: "discord.com".to_string(),
+            port: 443,
+            is_https: true,
+            stream: GatewayStream::Tls {
+                child: child_sleep,
+                stdin,
+                stdout,
+                stderr,
+            },
+            read_buf: Vec::new(),
+            requests_sent: 1,
+            last_used: Instant::now(),
+        };
+        assert!(!conn.is_stale(Instant::now(), Duration::from_secs(60)));
+        // Past idle TTL -> marked stale.
+        assert!(conn.is_stale(
+            Instant::now() + Duration::from_secs(61),
+            Duration::from_secs(60)
+        ));
+        // Dead child within idle TTL -> reaped immediately & marked stale.
+        let mut child_exit = std::process::Command::new("true")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        // Wait briefly via polling or direct exit check (no zombie).
+        std::thread::sleep(Duration::from_millis(50));
+        let stdin2 = child_exit.stdin.take();
+        let stdout2 = child_exit.stdout.take().unwrap();
+        let stderr2 = child_exit.stderr.take();
+        let mut dead_conn = KeepAliveConn {
+            host: "discord.com".to_string(),
+            port: 443,
+            is_https: true,
+            stream: GatewayStream::Tls {
+                child: child_exit,
+                stdin: stdin2,
+                stdout: stdout2,
+                stderr: stderr2,
+            },
+            read_buf: Vec::new(),
+            requests_sent: 1,
+            last_used: Instant::now(),
+        };
+        assert!(dead_conn.is_stale(Instant::now(), Duration::from_secs(60)));
+        conn.stream.close();
+        dead_conn.stream.close();
     }
 }

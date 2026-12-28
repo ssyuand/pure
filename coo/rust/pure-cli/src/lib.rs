@@ -388,10 +388,11 @@ pub fn collect_chief() -> ChiefStatus {
     let svc = out_c.trim();
     let wd = out_w.trim();
     let conv_id_short = conv_id.map(|s| {
-        if s.len() <= 8 {
+        if s.chars().count() <= 8 {
             s
         } else {
-            format!("{}...", &s[..8])
+            let short: String = s.chars().take(8).collect();
+            format!("{short}...")
         }
     });
     ChiefStatus {

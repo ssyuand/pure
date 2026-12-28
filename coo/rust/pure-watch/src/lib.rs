@@ -311,18 +311,41 @@ fn canonical_json_key(val: &JsonValue) -> String {
     }
 }
 
-/// Loads `seen_ids` from `project-mail.cursor` (`0600`).
-fn load_mail_seen(path: &Path) -> HashSet<String> {
-    JsonlCursor::load(path).seen_ids.into_iter().collect()
+/// Loads `seen_ids` from `project-mail.cursor` (`0600`) preserving insertion/recency order.
+fn load_mail_seen(path: &Path) -> Vec<String> {
+    JsonlCursor::load(path).seen_ids
 }
 
-fn save_mail_seen(path: &Path, ids: &HashSet<String>) {
-    let mut sorted: Vec<String> = ids.iter().cloned().collect();
-    sorted.sort();
+/// Merges `prev` seen IDs with `current` scanned IDs, preserving recency order
+/// (dropping vanished IDs, keeping surviving IDs in order, appending newly seen IDs at the end)
+/// and capping to the newest `MAX_SEEN_IDS` entries.
+pub fn merge_mail_seen(prev: &[String], current: &[String]) -> Vec<String> {
+    let cur_set: HashSet<&str> = current.iter().map(String::as_str).collect();
+    let mut out: Vec<String> = Vec::with_capacity(current.len().min(MAX_SEEN_IDS));
+    let mut included: HashSet<String> = HashSet::with_capacity(current.len());
+    for id in prev {
+        if cur_set.contains(id.as_str()) && included.insert(id.clone()) {
+            out.push(id.clone());
+        }
+    }
+    for id in current {
+        if included.insert(id.clone()) {
+            out.push(id.clone());
+        }
+    }
+    if out.len() > MAX_SEEN_IDS {
+        let drop_n = out.len() - MAX_SEEN_IDS;
+        out.drain(0..drop_n);
+    }
+    out
+}
+
+fn save_mail_seen(path: &Path, ids: &[String]) {
+    let start = ids.len().saturating_sub(MAX_SEEN_IDS);
     let cur = JsonlCursor {
         inode: None,
         offset: 0,
-        seen_ids: sorted,
+        seen_ids: ids[start..].to_vec(),
         last_patrol_fp: String::new(),
     };
     let _ = cur.save(path);
@@ -348,10 +371,11 @@ fn stat_project_mail(mail_dir: &Path) -> Vec<(String, u64, i128)> {
 }
 
 /// Scans `<mail_dir>/*/inbox.jsonl` read-only for unread (`status != "read"`) messages.
-pub fn scan_project_mail_unread(mail_dir: &Path) -> (BTreeMap<String, usize>, usize, HashSet<String>) {
+pub fn scan_project_mail_unread(mail_dir: &Path) -> (BTreeMap<String, usize>, usize, Vec<String>) {
     let mut by_project: BTreeMap<String, usize> = BTreeMap::new();
     let mut total = 0usize;
-    let mut ids = HashSet::new();
+    let mut ids = Vec::new();
+    let mut seen = HashSet::new();
     let Ok(entries) = fs::read_dir(mail_dir) else {
         return (by_project, total, ids);
     };
@@ -386,7 +410,10 @@ pub fn scan_project_mail_unread(mail_dir: &Path) -> (BTreeMap<String, usize>, us
                 .unwrap_or("")
                 .to_string();
             if !id.is_empty() {
-                ids.insert(format!("{slug}:{id}"));
+                let key = format!("{slug}:{id}");
+                if seen.insert(key.clone()) {
+                    ids.push(key);
+                }
             }
             proj_unread += 1;
             total += 1;
@@ -548,7 +575,7 @@ pub fn wait_for_event(cfg: &WatchConfig) -> Option<String> {
     };
 
     let mut seen_mail_ids = if cfg.no_mail {
-        HashSet::new()
+        Vec::new()
     } else {
         load_mail_seen(&cfg.mail_cursor)
     };
@@ -648,14 +675,16 @@ pub fn wait_for_event(cfg: &WatchConfig) -> Option<String> {
             if first_pass || last_m_sig.as_ref() != Some(&m_sig) {
                 last_m_sig = Some(m_sig);
                 let (by_proj, total, ids) = scan_project_mail_unread(&cfg.mail_dir);
-                let has_new = ids.iter().any(|id| !seen_mail_ids.contains(id));
+                let prev_set: HashSet<&str> = seen_mail_ids.iter().map(String::as_str).collect();
+                let has_new = ids.iter().any(|id| !prev_set.contains(id.as_str()));
+                let merged = merge_mail_seen(&seen_mail_ids, &ids);
                 if has_new {
-                    seen_mail_ids = ids;
+                    seen_mail_ids = merged;
                     save_mail_seen(&cfg.mail_cursor, &seen_mail_ids);
                     return Some(format_project_mail_event(&by_proj, total));
                 }
-                if ids != seen_mail_ids {
-                    seen_mail_ids = ids;
+                if merged != seen_mail_ids {
+                    seen_mail_ids = merged;
                     save_mail_seen(&cfg.mail_cursor, &seen_mail_ids);
                 }
             }
@@ -1018,5 +1047,27 @@ mod tests {
         assert_eq!(mmsg.get("images").and_then(JsonValue::as_array).unwrap().len(), 1);
         assert_eq!(mmsg.get("audio").and_then(JsonValue::as_array).unwrap().len(), 1);
         assert_eq!(mmsg.get("files").and_then(JsonValue::as_array).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn merge_mail_seen_evicts_oldest_not_alphabetically_earliest() {
+        // Seed 200 items where "a_old_000".."a_old_004" arrive first and "z_new_200".."z_new_204" arrive last.
+        let mut prev: Vec<String> = (0..5).map(|i| format!("a_old_{i:03}")).collect();
+        prev.extend((5..200).map(|i| format!("m_mid_{i:03}")));
+        let mut current = prev.clone();
+        // Add 5 newest items whose names sort AFTER everything, plus keep "0_early_keep" added at end.
+        for i in 200..204 {
+            current.push(format!("z_new_{i:03}"));
+        }
+        current.push("0_newest_keep".to_string());
+        let merged = merge_mail_seen(&prev, &current);
+        assert_eq!(merged.len(), MAX_SEEN_IDS);
+        // Oldest 5 ("a_old_000".."a_old_004") must be evicted.
+        assert!(!merged.iter().any(|s| s.starts_with("a_old_")));
+        // Alphabetically earliest yet NEWEST item MUST survive!
+        assert!(merged.iter().any(|s| s == "0_newest_keep"));
+        assert!(merged.iter().any(|s| s == "z_new_203"));
+        assert_eq!(merged.first().map(String::as_str), Some("m_mid_005"));
+        assert_eq!(merged.last().map(String::as_str), Some("0_newest_keep"));
     }
 }

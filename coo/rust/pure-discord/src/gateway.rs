@@ -518,6 +518,13 @@ impl GatewayStream {
         String::new()
     }
 
+    pub fn is_child_alive(&mut self) -> bool {
+        match self {
+            GatewayStream::Tls { child, .. } => matches!(child.try_wait(), Ok(None)),
+            GatewayStream::LoopbackTcp(_) => true,
+        }
+    }
+
     pub fn close(&mut self) {
         match self {
             GatewayStream::Tls { child, stdin, .. } => {

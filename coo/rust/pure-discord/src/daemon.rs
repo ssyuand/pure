@@ -46,6 +46,7 @@ pub const DEAF_UNREAD_ALERT_SECS: f64 = 25.0;
 pub const DEAF_IDLE_PRESENCE_SECS: f64 = 60.0;
 pub const STALLED_UNREAD_ALERT_SECS: f64 = 120.0;
 pub const DEAF_ALERT_COOLDOWN_S: f64 = 300.0;
+pub const DEAF_ALERT_RETRY_BACKOFF_S: f64 = 30.0;
 const WAIT_EVENT_PATTERNS: [&str; 2] = ["pure-watch wait-event", "tmux-ai-engine.py wait-event"];
 const DEFAULT_IO_TIMEOUT_SECS: u64 = 20;
 const DEFAULT_POLL_SLICE_MS: u64 = 250;
@@ -1088,52 +1089,92 @@ pub fn is_no_settle_active(data_dir: &Path, now_ts: f64) -> bool {
         .is_some_and(|until| until >= safe_ts(now_ts))
 }
 
-/// Returns the most recent valid Discord snowflake ID from `inbox.jsonl`, or `None`.
-pub fn latest_inbox_message_id(inbox_file: &Path) -> Option<String> {
-    let raw = fs::read_to_string(inbox_file).ok()?;
-    for line in raw.lines().rev() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let Ok(val) = crate::json::parse(trimmed) else {
-            continue;
-        };
-        let Some(id) = val
-            .as_object()
-            .and_then(|o| o.get("id"))
-            .and_then(JsonValue::as_str)
-            .map(str::trim)
-        else {
-            continue;
-        };
-        if let Ok(valid) = validate_snowflake_id(id) {
-            return Some(valid);
-        }
+/// Reads up to the last `max_bytes` of `path`, returning `(bytes, start_offset)`.
+fn read_tail_bytes(path: &Path, max_bytes: u64) -> Option<(Vec<u8>, u64)> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = fs::File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    let start = len.saturating_sub(max_bytes);
+    if start > 0 {
+        file.seek(SeekFrom::Start(start)).ok()?;
     }
-    None
+    let mut buf = Vec::with_capacity((len - start) as usize);
+    file.read_to_end(&mut buf).ok()?;
+    Some((buf, start))
+}
+
+/// Returns the most recent valid Discord snowflake ID from `inbox.jsonl`, or `None`.
+/// Reads tail windows starting at 64 KiB (avoiding full-file reads on steady state).
+pub fn latest_inbox_message_id(inbox_file: &Path) -> Option<String> {
+    let mut window: u64 = 64 * 1024;
+    loop {
+        let (bytes, start) = read_tail_bytes(inbox_file, window)?;
+        let raw = String::from_utf8_lossy(&bytes);
+        let mut lines = raw.lines();
+        if start > 0 {
+            // Skip potentially truncated first line when starting mid-file.
+            let _ = lines.next();
+        }
+        for line in lines.rev() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let Ok(val) = crate::json::parse(trimmed) else {
+                continue;
+            };
+            let Some(id) = val
+                .as_object()
+                .and_then(|o| o.get("id"))
+                .and_then(JsonValue::as_str)
+                .map(str::trim)
+            else {
+                continue;
+            };
+            if let Ok(valid) = validate_snowflake_id(id) {
+                return Some(valid);
+            }
+        }
+        if start == 0 {
+            return None;
+        }
+        window = window.saturating_mul(4);
+    }
 }
 
 /// Reads the last `limit` valid JSON records from `history.jsonl` (clamped to `1..=500`).
+/// Reads tail windows starting at 256 KiB and widens only if fewer than `limit` records exist.
 pub fn read_history_tail(history_file: &Path, limit: usize) -> Vec<JsonValue> {
     let cap = limit.clamp(1, 500);
-    let Ok(raw) = fs::read_to_string(history_file) else {
-        return Vec::new();
-    };
-    let mut records = Vec::new();
-    for line in raw.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
+    let mut window: u64 = 256 * 1024;
+    loop {
+        let Some((bytes, start)) = read_tail_bytes(history_file, window) else {
+            return Vec::new();
+        };
+        let raw = String::from_utf8_lossy(&bytes);
+        let mut lines = raw.lines();
+        if start > 0 {
+            // Skip potentially truncated first line when starting mid-file.
+            let _ = lines.next();
         }
-        if let Ok(val) = crate::json::parse(trimmed)
-            && val.as_object().is_some()
-        {
-            records.push(val);
+        let mut records = Vec::new();
+        for line in lines {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Ok(val) = crate::json::parse(trimmed)
+                && val.as_object().is_some()
+            {
+                records.push(val);
+            }
         }
+        if records.len() >= cap || start == 0 {
+            let skip = records.len().saturating_sub(cap);
+            return records.into_iter().skip(skip).collect();
+        }
+        window = window.saturating_mul(4);
     }
-    let start = records.len().saturating_sub(cap);
-    records.into_iter().skip(start).collect()
 }
 
 /// Formats `history.jsonl` tail as compact JSON array.
@@ -2567,6 +2608,7 @@ pub struct LivenessState {
     pub last_alert_ts: Option<f64>,
     pub alert_kind: Option<LivenessAlertKind>,
     pub alert_started_ts: Option<f64>,
+    pub retry_after_ts: Option<f64>,
     pub listener_alive: bool,
     pub listener_missing_s: f64,
     pub deaf: bool,
@@ -2579,6 +2621,7 @@ impl Default for LivenessState {
             last_alert_ts: None,
             alert_kind: None,
             alert_started_ts: None,
+            retry_after_ts: None,
             listener_alive: true,
             listener_missing_s: 0.0,
             deaf: false,
@@ -2593,7 +2636,32 @@ pub struct LivenessDecision {
     pub is_recovery: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct AlertRestoreSnapshot {
+    alert_kind: Option<LivenessAlertKind>,
+    alert_started_ts: Option<f64>,
+}
+
 impl LivenessState {
+    fn alert_snapshot(&self) -> AlertRestoreSnapshot {
+        AlertRestoreSnapshot {
+            alert_kind: self.alert_kind,
+            alert_started_ts: self.alert_started_ts,
+        }
+    }
+
+    /// Reverts alert commitment after a failed HTTP send so retries fire in
+    /// `DEAF_ALERT_RETRY_BACKOFF_S` (30s) instead of being silenced for 300s,
+    /// and recovery notices are not permanently dropped.
+    fn revert_failed_alert(&mut self, prev: AlertRestoreSnapshot, now_ts: f64) {
+        let now = safe_ts(now_ts);
+        self.alert_kind = prev.alert_kind;
+        self.alert_started_ts = prev.alert_started_ts;
+        let retry_at = now + DEAF_ALERT_RETRY_BACKOFF_S;
+        self.retry_after_ts = Some(retry_at);
+        self.last_alert_ts = Some(now - DEAF_ALERT_COOLDOWN_S + DEAF_ALERT_RETRY_BACKOFF_S);
+    }
+
     /// Evaluates one liveness tick purely from `(base_presence, listener_alive, unread_count, oldest_unread_age_s, now_ts)`.
     /// Prevents false-positive spam during normal brief turns (0–25s) and enforces cooldown/recovery dedup.
     pub fn evaluate(
@@ -2655,7 +2723,8 @@ impl LivenessState {
 
         let recovered_deaf = self.alert_kind == Some(LivenessAlertKind::Deaf) && listener_alive;
         let recovered_stalled = self.alert_kind == Some(LivenessAlertKind::Stalled) && unread_count == 0;
-        if recovered_deaf || recovered_stalled {
+        let retry_ready = self.retry_after_ts.is_none_or(|at| now >= at);
+        if (recovered_deaf || recovered_stalled) && retry_ready {
             let msg = if recovered_deaf {
                 let dur = self
                     .alert_started_ts
@@ -2668,13 +2737,15 @@ impl LivenessState {
             self.alert_kind = None;
             self.alert_started_ts = None;
             self.last_alert_ts = None;
+            self.retry_after_ts = None;
             alert_message = Some(msg);
             is_recovery = true;
         } else if is_deaf || is_stalled {
             let cooldown_ok = self
                 .last_alert_ts
                 .is_none_or(|prev| (now - prev) >= DEAF_ALERT_COOLDOWN_S);
-            if cooldown_ok {
+            if cooldown_ok && retry_ready {
+                self.retry_after_ts = None;
                 let msg = if is_deaf {
                     format!(
                         "大總管現在沒在聽（pure-watch 未啟動，未讀 {unread_count} 則，最舊 {}s）。已切紅燈提醒；自動重掛未完成前請在終端看一下。",
@@ -2707,21 +2778,42 @@ impl LivenessState {
     }
 }
 
+type AlertSendResultSlot = Arc<std::sync::Mutex<Option<(AlertRestoreSnapshot, Result<(), String>)>>>;
+
 fn spawn_deaf_alert(
     cfg: &Config,
     token: &SecretToken,
     transport: &Arc<KeepAliveTransport>,
     message: String,
     now_ts: f64,
+    prev_snapshot: AlertRestoreSnapshot,
+    result_slot: AlertSendResultSlot,
 ) {
     let cfg_c = cfg.clone();
     let tok_c = token.clone();
     let tr_c = Arc::clone(transport);
-    let _ = std::thread::Builder::new()
+    let slot_bg = Arc::clone(&result_slot);
+    match std::thread::Builder::new()
         .name("pure-deaf-alert".to_string())
         .spawn(move || {
-            let _ = send_message_chunks_opts(&cfg_c, &tok_c, &tr_c, &message, None, now_ts, false);
-        });
+            let outcome = send_message_chunks_opts(&cfg_c, &tok_c, &tr_c, &message, None, now_ts, false)
+                .map(|_| ())
+                .map_err(|e| e.to_string());
+            if let Err(ref err) = outcome {
+                eprintln!("[pure-discord] deaf-alert send failed (will retry in {}s): {err}", DEAF_ALERT_RETRY_BACKOFF_S as u64);
+            }
+            if let Ok(mut slot) = slot_bg.lock() {
+                *slot = Some((prev_snapshot, outcome));
+            }
+        }) {
+        Ok(_) => {}
+        Err(err) => {
+            eprintln!("[pure-discord] failed spawning deaf-alert thread: {err}");
+            if let Ok(mut slot) = result_slot.lock() {
+                *slot = Some((prev_snapshot, Err(err.to_string())));
+            }
+        }
+    }
 }
 
 pub const HEALTH_ACK_MAX_AGE_S: f64 = 90.0;
@@ -3060,17 +3152,6 @@ impl HealthReport {
     }
 }
 
-/// Converts a Gregorian calendar date to days since Unix epoch (Howard Hinnant's algorithm).
-fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
-    let yr = if m <= 2 { y - 1 } else { y };
-    let era = if yr >= 0 { yr } else { yr - 399 } / 400;
-    let yoe = (yr - era * 400) as u64;
-    let mp = if m > 2 { m - 3 } else { m + 9 } as u64;
-    let doy = (153 * mp + 2) / 5 + (d as u64) - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + (doe as i64) - 719_468
-}
-
 /// Parses an ISO-8601 / RFC-3339 timestamp (or numeric epoch string) into Unix seconds.
 pub fn parse_iso8601_to_epoch(raw: &str) -> Option<f64> {
     let s = raw.trim();
@@ -3082,50 +3163,7 @@ pub fn parse_iso8601_to_epoch(raw: &str) -> Option<f64> {
     {
         return Some(v);
     }
-    let sep = s.find(['T', 't', ' '])?;
-    let (date_part, rest) = s.split_at(sep);
-    let mut d_it = date_part.split('-');
-    let year: i64 = d_it.next()?.parse().ok()?;
-    let month: u32 = d_it.next()?.parse().ok()?;
-    let day: u32 = d_it.next()?.parse().ok()?;
-    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || d_it.next().is_some() {
-        return None;
-    }
-    let time_tz = &rest[1..];
-    let (time_part, tz_offset_s) = if let Some(t) = time_tz.strip_suffix(['Z', 'z']) {
-        (t, 0i64)
-    } else if let Some(pos) = time_tz.rfind(['+', '-']) {
-        let sign = if &time_tz[pos..pos + 1] == "-" { -1i64 } else { 1i64 };
-        let tz = &time_tz[pos + 1..];
-        let mut t_it = tz.split(':');
-        let th: i64 = t_it.next()?.parse().ok()?;
-        let tm: i64 = t_it.next().unwrap_or("0").parse().ok()?;
-        (&time_tz[..pos], sign * (th * 3600 + tm * 60))
-    } else {
-        (time_tz, 0i64)
-    };
-    let (hms, frac_s) = match time_part.split_once('.') {
-        Some((main, frac)) => {
-            let digits: String = frac.chars().take_while(|c| c.is_ascii_digit()).collect();
-            let f = if digits.is_empty() {
-                0.0
-            } else {
-                format!("0.{digits}").parse::<f64>().unwrap_or(0.0)
-            };
-            (main, f)
-        }
-        None => (time_part, 0.0),
-    };
-    let mut h_it = hms.split(':');
-    let hour: i64 = h_it.next()?.parse().ok()?;
-    let min: i64 = h_it.next()?.parse().ok()?;
-    let sec: i64 = h_it.next().unwrap_or("0").parse().ok()?;
-    if !(0..=23).contains(&hour) || !(0..=59).contains(&min) || !(0..=60).contains(&sec) {
-        return None;
-    }
-    let days = days_from_civil(year, month, day);
-    let secs = days * 86_400 + hour * 3600 + min * 60 + sec - tz_offset_s;
-    Some((secs as f64) + frac_s)
+    pure_common::time::parse_iso_epoch(s)
 }
 
 #[cfg(unix)]
@@ -3165,7 +3203,56 @@ pub fn query_service_active() -> String {
     }
 }
 
+static INBOX_PREFIX_LINE_CACHE: std::sync::Mutex<Option<(u64, u64, u64)>> =
+    std::sync::Mutex::new(None);
+
+fn count_non_empty_lines_prefix(inbox_file: &Path, inode: Option<u64>, end_offset: u64) -> u64 {
+    use std::io::{BufRead, BufReader};
+    if end_offset == 0 {
+        return 0;
+    }
+    if let Some(ino) = inode
+        && let Ok(guard) = INBOX_PREFIX_LINE_CACHE.lock()
+        && let Some((c_ino, c_off, c_lines)) = *guard
+        && c_ino == ino
+        && c_off == end_offset
+    {
+        return c_lines;
+    }
+    let Ok(file) = fs::File::open(inbox_file) else {
+        return 0;
+    };
+    let mut reader = BufReader::with_capacity(16 * 1024, file);
+    let mut line_buf = Vec::new();
+    let mut pos: u64 = 0;
+    let mut lines: u64 = 0;
+    while pos < end_offset {
+        line_buf.clear();
+        let Ok(n) = reader.read_until(b'\n', &mut line_buf) else {
+            break;
+        };
+        if n == 0 {
+            break;
+        }
+        let line_end = pos.saturating_add(n as u64);
+        if line_end > end_offset {
+            break;
+        }
+        if line_buf.iter().any(|b| !b.is_ascii_whitespace()) {
+            lines = lines.saturating_add(1);
+        }
+        pos = line_end;
+    }
+    if let Some(ino) = inode
+        && let Ok(mut guard) = INBOX_PREFIX_LINE_CACHE.lock()
+    {
+        *guard = Some((ino, pos, lines));
+    }
+    lines
+}
+
 pub fn get_inbox_stats(inbox_file: &Path, cursor_file: &Path, now_ts: f64) -> InboxStats {
+    use std::io::{Read, Seek, SeekFrom};
     let mut stats = InboxStats {
         exists: false,
         size_bytes: 0,
@@ -3211,10 +3298,23 @@ pub fn get_inbox_stats(inbox_file: &Path, cursor_file: &Path, now_ts: f64) -> In
         0
     };
     stats.cursor_offset = start_offset;
+    let prefix_lines = count_non_empty_lines_prefix(inbox_file, file_inode, start_offset);
+    stats.total_lines = prefix_lines;
 
-    let Ok(bytes) = fs::read(inbox_file) else {
+    if start_offset == meta.len() {
+        return stats;
+    }
+
+    let Ok(mut file) = fs::File::open(inbox_file) else {
         return stats;
     };
+    if start_offset > 0 && file.seek(SeekFrom::Start(start_offset)).is_err() {
+        return stats;
+    }
+    let mut bytes = Vec::with_capacity((meta.len() - start_offset) as usize);
+    if file.read_to_end(&mut bytes).is_err() {
+        return stats;
+    }
     let mtime_s = meta
         .modified()
         .ok()
@@ -3222,30 +3322,25 @@ pub fn get_inbox_stats(inbox_file: &Path, cursor_file: &Path, now_ts: f64) -> In
         .map_or(now_ts, |d| d.as_secs_f64());
 
     let mut oldest_ts: Option<f64> = None;
-    let mut pos: u64 = 0;
     for raw_ln in bytes.split_inclusive(|b| *b == b'\n') {
-        let line_pos = pos;
-        pos = pos.saturating_add(raw_ln.len() as u64);
         let s = String::from_utf8_lossy(raw_ln);
         let trimmed = s.trim();
         if trimmed.is_empty() {
             continue;
         }
         stats.total_lines = stats.total_lines.saturating_add(1);
-        if line_pos >= start_offset {
-            stats.unread_count = stats.unread_count.saturating_add(1);
-            if oldest_ts.is_none() {
-                let ts = crate::json::parse(trimmed)
-                    .ok()
-                    .and_then(|v| {
-                        v.as_object()
-                            .and_then(|o| o.get("ts"))
-                            .and_then(JsonValue::as_str)
-                            .and_then(parse_iso8601_to_epoch)
-                    })
-                    .unwrap_or(mtime_s);
-                oldest_ts = Some(ts);
-            }
+        stats.unread_count = stats.unread_count.saturating_add(1);
+        if oldest_ts.is_none() {
+            let ts = crate::json::parse(trimmed)
+                .ok()
+                .and_then(|v| {
+                    v.as_object()
+                        .and_then(|o| o.get("ts"))
+                        .and_then(JsonValue::as_str)
+                        .and_then(parse_iso8601_to_epoch)
+                })
+                .unwrap_or(mtime_s);
+            oldest_ts = Some(ts);
         }
     }
     if let Some(ots) = oldest_ts {
@@ -3815,6 +3910,7 @@ pub fn run_daemon_loop<T: HttpTransport>(
     let io_timeout = Duration::from_secs(opts.io_timeout_secs.max(1));
     let poll_slice = Duration::from_millis(opts.poll_slice_ms.max(10));
     let hot_transport = Arc::new(KeepAliveTransport::new());
+    let alert_result_slot: AlertSendResultSlot = Arc::new(std::sync::Mutex::new(None));
 
     health.sync_from_runtime(&session, &hb, now_unix_secs());
     let _ = write_health_telemetry(&cfg.health_file, &health);
@@ -3889,10 +3985,17 @@ pub fn run_daemon_loop<T: HttpTransport>(
             {
                 next_liveness_mono = Some(now_m + LIVENESS_CHECK_INTERVAL_S);
                 let now_ts = now_unix_secs();
+                if let Ok(mut slot) = alert_result_slot.lock()
+                    && let Some((prev_snap, outcome)) = slot.take()
+                    && outcome.is_err()
+                {
+                    liveness_state.revert_failed_alert(prev_snap, now_ts);
+                }
                 let cursor_path = resolve_inbox_cursor_path(cfg);
                 let inbox = get_inbox_stats(&cfg.inbox_file, &cursor_path, now_ts);
                 let listener_alive = is_wait_event_running(Path::new("/proc"));
                 let base_pres = read_presence_or_default(&cfg.presence_file);
+                let prev_alert_snap = liveness_state.alert_snapshot();
                 let decision = liveness_state.evaluate(
                     &base_pres,
                     listener_alive,
@@ -3920,7 +4023,15 @@ pub fn run_daemon_loop<T: HttpTransport>(
                 }
                 last_eff_presence = Some(decision.effective_presence);
                 if let Some(alert_msg) = decision.alert_message {
-                    spawn_deaf_alert(cfg, token, &hot_transport, alert_msg, now_ts);
+                    spawn_deaf_alert(
+                        cfg,
+                        token,
+                        &hot_transport,
+                        alert_msg,
+                        now_ts,
+                        prev_alert_snap,
+                        Arc::clone(&alert_result_slot),
+                    );
                 }
                 if health_changed {
                     health.sync_from_runtime(&session, &hb, now_ts);
@@ -3934,6 +4045,8 @@ pub fn run_daemon_loop<T: HttpTransport>(
                 && now_m >= due_m
             {
                 next_tick_mono = Some(now_m + opts.tick_interval_s.max(0.05));
+                transport.reap_if_stale();
+                hot_transport.reap_if_stale();
                 health.sync_from_runtime(&session, &hb, now_unix_secs());
                 if let Err(err) = run_periodic_tick_with_presence_override(
                     cfg,
@@ -5369,6 +5482,12 @@ mod tests {
         assert!((ep - 1_798_383_600.5).abs() < 0.01);
         let ep_tz = parse_iso8601_to_epoch("2026-12-27T23:00:00+08:00").unwrap();
         assert!((ep_tz - 1_798_383_600.0).abs() < 0.01);
+        let ep_nocolon = parse_iso8601_to_epoch("2026-12-27T23:00:00+0800").unwrap();
+        assert!((ep_nocolon - 1_798_383_600.0).abs() < 0.01, "must not treat +0800 as 800h");
+        let ep_neg = parse_iso8601_to_epoch("2026-12-27T09:30:00-0530").unwrap();
+        assert!((ep_neg - 1_798_383_600.0).abs() < 0.01);
+        assert!(parse_iso8601_to_epoch("2026-99-99T99:99:99+99:99").is_none());
+        assert!(parse_iso8601_to_epoch("中a-12-31T00:00:00Z").is_none());
         assert!(parse_iso8601_to_epoch("not-a-timestamp").is_none());
 
         let cfg = temp_cfg("health-eval", "555666", "111222");
@@ -6081,7 +6200,7 @@ mod tests {
         fs::create_dir_all(proc_root.join("1002")).unwrap();
         fs::write(
             proc_root.join("1002/cmdline"),
-            b"/home/syuan/.local/bin/pure-watch\0wait-event\0--timeout\021600\0",
+            b"/home/syuan/.local/bin/pure-watch\0wait-event\0--timeout\x0021600\0",
         )
         .unwrap();
         assert!(is_wait_event_running(&proc_root), "real pure-watch must match");
@@ -6091,6 +6210,75 @@ mod tests {
         assert!(!parse_deaf_alert_enabled(true, None));
         assert!(!parse_deaf_alert_enabled(false, Some("0")));
         assert!(parse_deaf_alert_enabled(true, Some("1")));
+
+        // 13. Failed deaf-alert send reverts commitment -> retries in 30s (not 300s) & preserves recovery.
+        let mut ls_retry = LivenessState::default();
+        let _ = ls_retry.evaluate(&base, false, 3, 20.0, 5000.0);
+        let snap_before_alert = ls_retry.alert_snapshot();
+        let d_first = ls_retry.evaluate(&base, false, 3, 45.0, 5025.0);
+        assert!(d_first.alert_message.is_some());
+        ls_retry.revert_failed_alert(snap_before_alert, 5025.0);
+        assert!(ls_retry.alert_kind.is_none());
+        // 15s later -> still inside 30s retry backoff.
+        assert!(ls_retry.evaluate(&base, false, 3, 60.0, 5040.0).alert_message.is_none());
+        // 30s later -> retries!
+        let d_retry = ls_retry.evaluate(&base, false, 3, 75.0, 5055.0);
+        assert!(d_retry.alert_message.is_some(), "must retry after 30s backoff");
+        // Failed recovery send -> preserves alert_kind so recovery re-emits after 30s.
+        let snap_before_rec = ls_retry.alert_snapshot();
+        let d_rec_try = ls_retry.evaluate(&base, true, 0, 0.0, 5060.0);
+        assert!(d_rec_try.is_recovery);
+        ls_retry.revert_failed_alert(snap_before_rec, 5060.0);
+        assert_eq!(ls_retry.alert_kind, Some(LivenessAlertKind::Deaf));
+        // Inside 30s backoff -> recovery waits instead of hammering every 5s.
+        assert!(!ls_retry.evaluate(&base, true, 0, 0.0, 5070.0).is_recovery);
+        let d_rec_retry = ls_retry.evaluate(&base, true, 0, 0.0, 5091.0);
+        assert!(d_rec_retry.is_recovery, "recovery must retry if previous send failed");
+
+        // 14. Tail-read & seek inbox stats regression (large file >64 KiB + truncated reset).
+        let big_cfg = temp_cfg("inbox-seek", "555666", "111222");
+        let mut big_lines = String::new();
+        let mut offset_after_200 = 0u64;
+        for i in 0..205 {
+            let pad = "x".repeat(400);
+            let rec = InboxRecord {
+                id: format!("{}", 1_500_000_000_000_000_000u64 + i),
+                ts: format!("2026-12-28T10:00:{:02}+00:00", i % 60),
+                author: "syuan".to_string(),
+                content: pad,
+                images: vec![],
+                audio: vec![],
+                files: vec![],
+            };
+            big_lines.push_str(&rec.to_json());
+            big_lines.push('\n');
+            if i == 199 {
+                offset_after_200 = big_lines.len() as u64;
+            }
+        }
+        fs::write(&big_cfg.inbox_file, big_lines.as_bytes()).unwrap();
+        let cursor_p = big_cfg.data_dir.join("inbox.cursor");
+        #[cfg(unix)]
+        let big_ino = {
+            use std::os::unix::fs::MetadataExt;
+            fs::metadata(&big_cfg.inbox_file).unwrap().ino()
+        };
+        #[cfg(not(unix))]
+        let big_ino = 0u64;
+        fs::write(&cursor_p, format!("{{\"inode\":{big_ino},\"offset\":{offset_after_200}}}\n")).unwrap();
+        let st = get_inbox_stats(&big_cfg.inbox_file, &cursor_p, 1_798_452_060.0);
+        assert_eq!(st.total_lines, 205);
+        assert_eq!(st.unread_count, 5);
+        assert_eq!(
+            latest_inbox_message_id(&big_cfg.inbox_file).as_deref(),
+            Some("1500000000000000204")
+        );
+        // Truncated file (smaller than cursor offset) resets cleanly to 0.
+        fs::write(&big_cfg.inbox_file, "").unwrap();
+        let st_trunc = get_inbox_stats(&big_cfg.inbox_file, &cursor_p, 1_798_452_060.0);
+        assert_eq!(st_trunc.cursor_offset, 0);
+        assert_eq!(st_trunc.unread_count, 0);
+        let _ = fs::remove_dir_all(&big_cfg.data_dir);
 
         let _ = fs::remove_dir_all(&cfg.data_dir);
     }
