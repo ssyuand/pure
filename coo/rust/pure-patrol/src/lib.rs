@@ -21,6 +21,8 @@ pub const PATROL_ERROR_MAX_AGE_SEC: f64 = 1800.0;
 pub const UNRESOLVED_REPORT_MAX_AGE_SEC: f64 = 3600.0;
 pub const PULSE_MAX_SOURCE_AGE_SEC: f64 = 86400.0;
 pub const PULSE_HISTORY_STALE_GAP_SEC: f64 = 3600.0;
+pub const UNLOGGED_MIN_AGE_MIN_DEFAULT: f64 = 15.0;
+pub const UNLOGGED_MAX_AGE_HOURS_DEFAULT: f64 = 24.0;
 pub const PROACTIVE_PULSE_HINT: &str = "Autonomous Dot-style check-in pulse: review recent #chief history, docs/STATE.md, content/published.md, and current Taipei time; if genuinely helpful or following up on an open commitment/KPI/pre-stream check, send 1 natural human message in #chief Discord; otherwise stay silent.";
 
 const AI_CMDS: &[&str] = &["agy", "agy-safe", "claude", "codex", "gemini", "opencode", "aider"];
@@ -110,6 +112,11 @@ pub fn default_discord_typing_stop() -> PathBuf {
         .map(|s| expand_tilde(&s))
         .unwrap_or_else(|_| home_dir().join(".local/share/chief-discord/typing-stop.ts"))
 }
+pub fn default_tasks_ledger() -> PathBuf {
+    env::var("PURE_TASKS_LEDGER")
+        .map(|s| expand_tilde(&s))
+        .unwrap_or_else(|_| home_dir().join(".local/share/chief/tasks.jsonl"))
+}
 pub fn default_error_log() -> PathBuf {
     env::var("CHIEF_ERROR_LOG")
         .map(|s| expand_tilde(&s))
@@ -128,7 +135,7 @@ pub fn default_discord_history() -> PathBuf {
 // Time helpers (Asia/Taipei UTC+8)
 // ---------------------------------------------------------------------------
 
-fn now_ts() -> f64 {
+pub fn now_ts() -> f64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0.0, |d| d.as_secs_f64())
@@ -566,6 +573,14 @@ pub fn compute_patrol_fingerprint(issues: &[JsonValue]) -> String {
                 m.insert("service".to_string(), JsonValue::String(o.get("service").and_then(JsonValue::as_str).unwrap_or("").to_string()));
                 m.insert("state".to_string(), JsonValue::String(o.get("state").and_then(JsonValue::as_str).unwrap_or("").to_string()));
             }
+            "unlogged_owner_task" => {
+                let mut ids: Vec<String> = o.get("msg_ids").and_then(JsonValue::as_array)
+                    .map(|a| a.iter().filter_map(JsonValue::as_str).map(str::to_string).collect())
+                    .unwrap_or_default();
+                ids.sort();
+                m.insert("kind".to_string(), JsonValue::String("unlogged_owner_task".to_string()));
+                m.insert("msg_ids".to_string(), JsonValue::Array(ids.into_iter().map(JsonValue::String).collect()));
+            }
             _ => {
                 for (k, v) in o { m.insert(k.clone(), v.clone()); }
             }
@@ -574,6 +589,219 @@ pub fn compute_patrol_fingerprint(issues: &[JsonValue]) -> String {
     }
     norm.sort();
     sha1_hex(format!("[{}]", norm.join(",")).as_bytes())
+}
+
+// ---------------------------------------------------------------------------
+// unlogged owner task detection (heuristic filter)
+// ---------------------------------------------------------------------------
+
+const TRIVIAL_ACKS: &[&str] = &[
+    "好", "好的", "好喔", "好哦", "好啊", "ok", "okay", "k", "kk",
+    "對", "對啊", "對呀", "嗯", "嗯嗯", "是", "是的", "收到", "了解",
+    "知道了", "謝謝", "感謝", "補", "做", "yes", "no", "y", "n",
+    "lol", "haha", "哈", "哈哈", "哈哈哈", "早", "早安", "午安",
+    "晚安", "掰掰", "拜拜", "讚", "讚啦", "棒", "不錯", "可以",
+    "行", "沒事", "算了",
+];
+
+const ZH_ACTION_KEYWORDS: &[&str] = &[
+    "去做", "去修", "去查", "去改", "去刪", "去清", "去建", "幫我",
+    "記得", "做完", "進度", "檢查", "確認", "處理", "修復", "修好",
+    "重寫", "重做", "整理", "清理", "清掉", "刪掉", "移除", "關掉",
+    "關閉", "開啟", "打開", "啟用", "停用", "升級", "更新", "同步",
+    "部署", "發布", "發佈", "補上", "補齊", "加上", "加進", "改成",
+    "改掉", "調整", "優化", "重啟", "備份", "恢復", "還原", "測試",
+    "驗證", "追蹤", "評估", "盤點", "查一下", "看一下", "改一下",
+    "修一下", "做一下", "弄一下", "搞一下", "怎麼辦", "要怎麼",
+    "有沒有", "要不要", "為什麼", "哪邊", "哪裡", "幾點", "多少",
+];
+
+const ZH_BA_VERBS: &[&str] = &[
+    "關", "開", "刪", "清", "改", "修", "移", "拿掉", "加", "放",
+    "停", "起", "推", "拉", "換", "切", "接", "寫", "補",
+];
+
+const EN_ACTION_WORDS: &[&str] = &[
+    "fix", "build", "check", "clean", "cleanup", "remove", "delete",
+    "disable", "enable", "add", "update", "sync", "deploy", "restart",
+    "backup", "restore", "audit", "verify", "test", "refactor", "migrate",
+    "investigate", "debug", "track", "remember", "todo", "please",
+];
+
+fn has_ascii_word(lower: &str, word: &str) -> bool {
+    let bytes = lower.as_bytes();
+    let wb = word.as_bytes();
+    if wb.is_empty() || wb.len() > bytes.len() {
+        return false;
+    }
+    let mut start = 0;
+    while let Some(rel) = lower[start..].find(word) {
+        let pos = start + rel;
+        let end = pos + wb.len();
+        let left_ok = pos == 0 || !(bytes[pos - 1].is_ascii_alphanumeric() || bytes[pos - 1] == b'_');
+        let right_ok = end == bytes.len() || !(bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_');
+        if left_ok && right_ok {
+            return true;
+        }
+        start = pos + 1;
+    }
+    false
+}
+
+/// Heuristic filter classifying whether an owner Discord message looks like an
+/// actionable request/task rather than a short ack or casual chatter.
+/// Explicitly heuristic: may miss terse imperatives or flag non-task questions.
+pub fn is_likely_actionable_owner_msg(content: &str) -> bool {
+    let trimmed = content.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    // Skip UI button/select/modal interaction echoes.
+    if trimmed.starts_with("[Button:") || trimmed.starts_with("[Select:") || trimmed.starts_with("[Modal:") {
+        return false;
+    }
+    let core = trimmed
+        .trim_matches(|c: char| matches!(c, '!' | '！' | '?' | '？' | '。' | '.' | ',' | '，' | '~' | '～' | ' ' | '\t'))
+        .trim();
+    if core.is_empty() {
+        return false;
+    }
+    let low = core.to_ascii_lowercase();
+    if TRIVIAL_ACKS.contains(&low.as_str()) {
+        return false;
+    }
+    if trimmed.contains("http://") || trimmed.contains("https://") {
+        return true;
+    }
+    if ZH_ACTION_KEYWORDS.iter().any(|kw| trimmed.contains(kw)) {
+        return true;
+    }
+    if let Some(pos) = trimmed.find('把') {
+        let after = &trimmed[pos + '把'.len_utf8()..];
+        if ZH_BA_VERBS.iter().any(|v| after.contains(v)) {
+            return true;
+        }
+    }
+    if EN_ACTION_WORDS.iter().any(|w| has_ascii_word(&low, w)) {
+        return true;
+    }
+    // Longer question sentences (>= 6 chars ending with ? / ？).
+    (trimmed.ends_with('?') || trimmed.ends_with('？')) && core.chars().count() >= 6
+}
+
+/// Reads all `src_msg` IDs referenced in any event of `tasks.jsonl` (`open`,
+/// `blocked_owner`, `done`, `dropped`).
+pub fn load_logged_src_msgs(tasks_path: &Path) -> BTreeSet<String> {
+    let mut set = BTreeSet::new();
+    let Ok(raw) = fs::read_to_string(tasks_path) else {
+        return set;
+    };
+    for ln in raw.lines() {
+        let s = ln.trim();
+        if s.is_empty() {
+            continue;
+        }
+        let Ok(JsonValue::Object(rec)) = json::parse(s) else {
+            continue;
+        };
+        if let Some(src) = rec.get("src_msg").and_then(JsonValue::as_str) {
+            let clean = src.trim();
+            if !clean.is_empty() {
+                set.insert(clean.to_string());
+            }
+        }
+    }
+    set
+}
+
+#[derive(Debug, Clone)]
+pub struct UnloggedTaskFinding {
+    pub msg_id: String,
+    pub ts: String,
+    pub age_min: f64,
+    pub preview: String,
+}
+
+/// Checks recent owner messages in `inbox_path` (`min_age_min <= age <= max_age_hours`)
+/// that pass `is_likely_actionable_owner_msg` and have no matching `src_msg` in `tasks_path`.
+pub fn check_unlogged_owner_tasks(
+    inbox_path: &Path,
+    tasks_path: &Path,
+    now: f64,
+    min_age_min: f64,
+    max_age_hours: f64,
+) -> Vec<UnloggedTaskFinding> {
+    let Ok(raw) = fs::read_to_string(inbox_path) else {
+        return Vec::new();
+    };
+    let logged = load_logged_src_msgs(tasks_path);
+    let min_age_s = min_age_min.max(0.0) * 60.0;
+    let max_age_s = max_age_hours.max(0.0) * 3600.0;
+    let mut findings = Vec::new();
+    let mut seen_ids = BTreeSet::new();
+
+    for ln in raw.lines() {
+        let s = ln.trim();
+        if s.is_empty() {
+            continue;
+        }
+        let Ok(JsonValue::Object(rec)) = json::parse(s) else {
+            continue;
+        };
+        let Some(msg_id) = rec.get("id").and_then(JsonValue::as_str).map(str::trim).filter(|id| !id.is_empty()) else {
+            continue;
+        };
+        if !seen_ids.insert(msg_id.to_string()) || logged.contains(msg_id) {
+            continue;
+        }
+        let ts_str = rec.get("ts").and_then(JsonValue::as_str).unwrap_or("");
+        let ep = rec.get("ts").and_then(|v| match v {
+            JsonValue::String(st) => parse_iso_epoch(st).or_else(|| st.trim().parse::<f64>().ok()),
+            JsonValue::Number(n) => Some(*n),
+            _ => None,
+        });
+        let Some(msg_ep) = ep.filter(|t| t.is_finite() && *t > 0.0) else {
+            continue;
+        };
+        let age_s = now - msg_ep;
+        if age_s < min_age_s || (max_age_s > 0.0 && age_s > max_age_s) {
+            continue;
+        }
+        let content = rec.get("content").and_then(JsonValue::as_str).unwrap_or("");
+        if !is_likely_actionable_owner_msg(content) {
+            continue;
+        }
+        let preview: String = content.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(80).collect();
+        findings.push(UnloggedTaskFinding {
+            msg_id: msg_id.to_string(),
+            ts: ts_str.to_string(),
+            age_min: round1((age_s / 60.0).max(0.0)),
+            preview,
+        });
+    }
+    findings
+}
+
+pub fn format_unlogged_tasks_json(findings: &[UnloggedTaskFinding], min_age_min: f64, max_age_hours: f64) -> JsonValue {
+    let items: Vec<JsonValue> = findings
+        .iter()
+        .map(|f| {
+            let mut m = BTreeMap::new();
+            m.insert("id".to_string(), JsonValue::String(f.msg_id.clone()));
+            m.insert("ts".to_string(), JsonValue::String(f.ts.clone()));
+            m.insert("age_min".to_string(), JsonValue::Number(f.age_min));
+            m.insert("preview".to_string(), JsonValue::String(f.preview.clone()));
+            JsonValue::Object(m)
+        })
+        .collect();
+    let mut out = BTreeMap::new();
+    out.insert("ok".to_string(), JsonValue::Bool(findings.is_empty()));
+    out.insert("heuristic".to_string(), JsonValue::Bool(true));
+    out.insert("min_age_min".to_string(), JsonValue::Number(min_age_min));
+    out.insert("max_age_hours".to_string(), JsonValue::Number(max_age_hours));
+    out.insert("count".to_string(), JsonValue::Number(findings.len() as f64));
+    out.insert("unlogged".to_string(), JsonValue::Array(items));
+    JsonValue::Object(out)
 }
 
 // ---------------------------------------------------------------------------
@@ -586,6 +814,8 @@ pub struct PatrolOptions {
     pub state_file: PathBuf,
     pub error_log: PathBuf,
     pub repos_file: Option<PathBuf>,
+    pub inbox_file: Option<PathBuf>,
+    pub tasks_file: Option<PathBuf>,
     pub cooldown_s: Option<f64>,
     pub no_write: bool,
 }
@@ -734,6 +964,38 @@ pub fn run_patrol_check(opts: &PatrolOptions) -> (i32, JsonValue) {
             m.insert("unpushed".to_string(), JsonValue::Number(rs.unpushed as f64));
             issues.push(JsonValue::Object(m));
         }
+    }
+
+    // Unlogged actionable owner asks (heuristic filter against tasks.jsonl src_msg)
+    let inbox_p = opts.inbox_file.clone().unwrap_or_else(default_discord_inbox);
+    let tasks_p = opts.tasks_file.clone().unwrap_or_else(default_tasks_ledger);
+    let unlogged = check_unlogged_owner_tasks(
+        &inbox_p,
+        &tasks_p,
+        now,
+        UNLOGGED_MIN_AGE_MIN_DEFAULT,
+        UNLOGGED_MAX_AGE_HOURS_DEFAULT,
+    );
+    if !unlogged.is_empty() {
+        let mut m = BTreeMap::new();
+        m.insert("kind".to_string(), JsonValue::String("unlogged_owner_task".to_string()));
+        m.insert("heuristic".to_string(), JsonValue::Bool(true));
+        m.insert("count".to_string(), JsonValue::Number(unlogged.len() as f64));
+        m.insert(
+            "msg_ids".to_string(),
+            JsonValue::Array(unlogged.iter().take(10).map(|u| JsonValue::String(u.msg_id.clone())).collect()),
+        );
+        m.insert(
+            "samples".to_string(),
+            JsonValue::Array(
+                unlogged
+                    .iter()
+                    .take(5)
+                    .map(|u| JsonValue::String(format!("{} ({}m): {}", u.msg_id, u.age_min, u.preview)))
+                    .collect(),
+            ),
+        );
+        issues.push(JsonValue::Object(m));
     }
 
     if issues.is_empty() {
@@ -1191,6 +1453,60 @@ mod tests {
             now_epoch: Some(now),
         });
         assert_eq!(r_elig.as_object().unwrap().get("reason").and_then(JsonValue::as_str), Some("eligible"));
+
+        let _ = fs::remove_dir_all(&td);
+    }
+
+    #[test]
+    fn unlogged_owner_tasks_heuristic_grace_and_src_msg_dedup() {
+        // 1. Trivial acks / fillers MUST NOT trigger.
+        for ack in ["好", "好的", "對", "對啊", "ok", "?", "？", "補", "嗯", "謝謝", "[Button: x]"] {
+            assert!(!is_likely_actionable_owner_msg(ack), "false positive on ack: {ack:?}");
+        }
+        // 2. Actionable ZH & EN asks MUST trigger.
+        for ask in [
+            "幫我把舊的定時器關掉",
+            "記得去做備份檢查",
+            "Please fix the retry bug",
+            "看這個 https://example.com/issue 要不要修",
+            "這個進度到哪裡了？",
+        ] {
+            assert!(is_likely_actionable_owner_msg(ask), "missed actionable ask: {ask:?}");
+        }
+
+        // 3. End-to-end check with isolated temp inbox.jsonl + tasks.jsonl.
+        let now = parse_iso_epoch("2026-12-28T18:00:00+08:00").unwrap();
+        let td = env::temp_dir().join(format!("pure-patrol-unlogged-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&td);
+        fs::create_dir_all(&td).unwrap();
+        let inbox = td.join("inbox.jsonl");
+        let tasks = td.join("tasks.jsonl");
+        fs::write(
+            &inbox,
+            concat!(
+                "{\"id\":\"m1\",\"ts\":\"2026-12-28T17:00:00+08:00\",\"author\":\"owner\",\"content\":\"幫我把舊的定時器關掉\"}\n",
+                "{\"id\":\"m2\",\"ts\":\"2026-12-28T17:59:00+08:00\",\"author\":\"owner\",\"content\":\"幫我修這個 bug\"}\n",
+                "{\"id\":\"m3\",\"ts\":\"2026-12-28T17:00:00+08:00\",\"author\":\"owner\",\"content\":\"好\"}\n",
+                "{\"id\":\"m4\",\"ts\":\"2026-12-28T17:00:00+08:00\",\"author\":\"owner\",\"content\":\"補\"}\n",
+                "{\"id\":\"m5\",\"ts\":\"2026-12-28T17:00:00+08:00\",\"author\":\"owner\",\"content\":\"?\"}\n",
+                "{\"id\":\"m6\",\"ts\":\"2026-12-26T10:00:00+08:00\",\"author\":\"owner\",\"content\":\"幫我檢查舊任務\"}\n",
+            ),
+        )
+        .unwrap();
+
+        // Only m1 (60m old, actionable, unlogged) should be flagged.
+        let f1 = check_unlogged_owner_tasks(&inbox, &tasks, now, 15.0, 24.0);
+        assert_eq!(f1.len(), 1, "expected only m1, got {f1:?}");
+        assert_eq!(f1[0].msg_id, "m1");
+
+        // After logging m1 via src_msg in tasks.jsonl -> cleared!
+        fs::write(
+            &tasks,
+            "{\"op\":\"add\",\"id\":\"t1\",\"title\":\"disable timer\",\"status\":\"open\",\"src_msg\":\"m1\"}\n",
+        )
+        .unwrap();
+        let f2 = check_unlogged_owner_tasks(&inbox, &tasks, now, 15.0, 24.0);
+        assert!(f2.is_empty(), "expected m1 cleared after logging, got {f2:?}");
 
         let _ = fs::remove_dir_all(&td);
     }

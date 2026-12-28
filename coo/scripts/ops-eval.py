@@ -308,6 +308,47 @@ def main() -> int:
                 return "FAIL", f"check failed unexpectedly: {rc[1]} {rc[2]}".strip()[:160]
         return "PASS", "add/list ok + done/dropped without evidence rejected + evidence close cleared --open"
 
+    # 14. pure-patrol unlogged actionable owner task detector (isolated temp files)
+    def c_unlogged_tasks():
+        bin_p = LOCAL_BIN / "pure-patrol"
+        if not bin_p.is_file():
+            return "FAIL", f"missing {bin_p}"
+        with tempfile.TemporaryDirectory(prefix="ops-eval-unlogged-") as td:
+            td_p = pathlib.Path(td)
+            inbox = td_p / "inbox.jsonl"
+            tasks = td_p / "tasks.jsonl"
+            now_ep = "1798452000"  # 2026-12-28T18:00:00+08:00
+            inbox.write_text(
+                '{"id":"m1","ts":"2026-12-28T17:00:00+08:00","author":"owner","content":"幫我把舊的定時器關掉"}\n'
+                '{"id":"m2","ts":"2026-12-28T17:59:00+08:00","author":"owner","content":"幫我修這個 bug"}\n'
+                '{"id":"m3","ts":"2026-12-28T17:00:00+08:00","author":"owner","content":"好"}\n'
+                '{"id":"m4","ts":"2026-12-28T17:00:00+08:00","author":"owner","content":"對"}\n'
+                '{"id":"m5","ts":"2026-12-28T17:00:00+08:00","author":"owner","content":"?"}\n'
+                '{"id":"m6","ts":"2026-12-28T17:00:00+08:00","author":"owner","content":"補"}\n',
+                encoding="utf-8",
+            )
+            r_flag = run([
+                str(bin_p), "unlogged-tasks",
+                "--inbox-file", str(inbox), "--tasks-file", str(tasks),
+                "--min-age-min", "15", "--max-age-hours", "24",
+                "--now-epoch", now_ep,
+            ])
+            j_flag = json.loads(r_flag.stdout)
+            ids_flag = [u.get("id") for u in j_flag.get("unlogged", [])]
+            if r_flag.returncode != 1 or ids_flag != ["m1"]:
+                return "FAIL", f"expected only ['m1'] flagged (rc=1), got rc={r_flag.returncode} {j_flag}"
+            tasks.write_text('{"op":"add","id":"t1","title":"disable timer","status":"open","src_msg":"m1"}\n', encoding="utf-8")
+            r_clr = run([
+                str(bin_p), "unlogged-tasks",
+                "--inbox-file", str(inbox), "--tasks-file", str(tasks),
+                "--min-age-min", "15", "--max-age-hours", "24",
+                "--now-epoch", now_ep,
+            ])
+            j_clr = json.loads(r_clr.stdout)
+            if r_clr.returncode != 0 or j_clr.get("count") != 0:
+                return "FAIL", f"expected cleared (rc=0, count=0), got rc={r_clr.returncode} {j_clr}"
+        return "PASS", "unlogged m1 flagged, acks/recent ignored, cleared on src_msg match"
+
     for name, fn in [
         ("reply-lint-selftest", c_reply_lint_selftest),
         ("reply-lint-sc-leak", c_reply_lint_sc),
@@ -322,6 +363,7 @@ def main() -> int:
         ("test-ratchet-selftest", c_test_ratchet),
         ("enforcement-matrix-exists", c_enforcement_matrix),
         ("pure-tasks-evidence-gate", c_pure_tasks_gate),
+        ("pure-patrol-unlogged-tasks", c_unlogged_tasks),
     ]:
         check(name, fn)
 
