@@ -462,6 +462,14 @@ def main() -> int:
         r = run([sys.executable, str(script), "--selftest"], timeout=15)
         return ("PASS", r.stdout.strip()) if r.returncode == 0 else ("FAIL", (r.stdout + r.stderr).strip()[:160])
 
+    # 17. agy PreToolUse hook guard (secret redaction + reply-lint on pure-discord send + fail-open)
+    def c_agy_hook_guard():
+        script = PURE_REPO / "coo/gemini/plugins/syuan-core/scripts/pre-tool-guard.py"
+        if not script.is_file():
+            return "FAIL", f"missing {script}"
+        r = run([sys.executable, str(script), "--selftest"], timeout=10)
+        return ("PASS", r.stdout.strip()) if r.returncode == 0 else ("FAIL", (r.stdout + r.stderr).strip()[:160])
+
     for name, fn in [
         ("reply-lint-selftest", c_reply_lint_selftest),
         ("reply-lint-sc-leak", c_reply_lint_sc),
@@ -479,6 +487,7 @@ def main() -> int:
         ("pure-patrol-unlogged-tasks", c_unlogged_tasks),
         ("worktree-isolation-guard", c_worktree_isolation),
         ("skill-behavioral-evals", c_skill_evals),
+        ("agy-pre-tool-guard", c_agy_hook_guard),
     ]:
         check(name, fn)
 
