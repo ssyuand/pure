@@ -399,12 +399,15 @@ def main() -> int:
                 '{"id":"m3","ts":"2026-12-28T17:00:00+08:00","author":"owner","content":"好"}\n'
                 '{"id":"m4","ts":"2026-12-28T17:00:00+08:00","author":"owner","content":"對"}\n'
                 '{"id":"m5","ts":"2026-12-28T17:00:00+08:00","author":"owner","content":"?"}\n'
-                '{"id":"m6","ts":"2026-12-28T17:00:00+08:00","author":"owner","content":"補"}\n',
+                '{"id":"m6","ts":"2026-12-28T17:00:00+08:00","author":"owner","content":"補"}\n'
+                '{"id":"m7","ts":"2026-12-28T17:00:00+08:00","author":"owner","content":"https://x.com/example_user"}\n'
+                '{"id":"m8","ts":"2026-12-28T17:00:00+08:00","author":"owner","content":"好你去做"}\n',
                 encoding="utf-8",
             )
             r_flag = run([
                 str(bin_p), "unlogged-tasks",
                 "--inbox-file", str(inbox), "--tasks-file", str(tasks),
+                "--config-file", str(td_p / "no-patrol.json"),
                 "--min-age-min", "15", "--max-age-hours", "24",
                 "--now-epoch", now_ep,
             ])
@@ -416,6 +419,7 @@ def main() -> int:
             r_clr = run([
                 str(bin_p), "unlogged-tasks",
                 "--inbox-file", str(inbox), "--tasks-file", str(tasks),
+                "--config-file", str(td_p / "no-patrol.json"),
                 "--min-age-min", "15", "--max-age-hours", "24",
                 "--now-epoch", now_ep,
             ])
@@ -433,13 +437,34 @@ def main() -> int:
             r_ord = run([
                 str(bin_p), "unlogged-tasks",
                 "--inbox-file", str(inbox2), "--tasks-file", str(tasks_empty),
+                "--config-file", str(td_p / "no-patrol.json"),
                 "--min-age-min", "15", "--max-age-hours", "24",
                 "--now-epoch", now_ep,
             ])
             j_ord = json.loads(r_ord.stdout)
             if [u.get("id") for u in j_ord.get("unlogged", [])] != ["new1", "old1"]:
                 return "FAIL", f"expected newest-first with +0800 parsing, got {j_ord}"
-            return "PASS", "unlogged flagged, acks/recent ignored, cleared on src_msg, newest-first +0800 ok"
+            # Watermark + bare URL suppression + URL-with-verb positive
+            pcfg = td_p / "patrol.json"
+            pcfg.write_text('{"unlogged_ignore_before":"2026-12-28T16:30:00+08:00"}\n', encoding="utf-8")
+            inbox3 = td_p / "inbox3.jsonl"
+            inbox3.write_text(
+                '{"id":"wm_old","ts":"2026-12-28T16:00:00+08:00","author":"owner","content":"幫我檢查舊項目"}\n'
+                '{"id":"wm_url","ts":"2026-12-28T17:00:00+08:00","author":"owner","content":"https://example.com/bare"}\n'
+                '{"id":"wm_act","ts":"2026-12-28T17:00:00+08:00","author":"owner","content":"我想比照她的github 去做https://github.com/example/repo"}\n',
+                encoding="utf-8",
+            )
+            r_wm = run([
+                str(bin_p), "unlogged-tasks",
+                "--inbox-file", str(inbox3), "--tasks-file", str(tasks_empty),
+                "--config-file", str(pcfg),
+                "--min-age-min", "15", "--max-age-hours", "24",
+                "--now-epoch", now_ep,
+            ])
+            j_wm = json.loads(r_wm.stdout)
+            if [u.get("id") for u in j_wm.get("unlogged", [])] != ["wm_act"]:
+                return "FAIL", f"watermark/url filter failed: {j_wm}"
+            return "PASS", "acks/bare-url ignored, src_msg + watermark ok, URL+verb caught, +0800 ok"
 
     # 15. Worktree isolation guard selftest + scan repo test files
     def c_worktree_isolation():
@@ -470,6 +495,41 @@ def main() -> int:
         r = run([sys.executable, str(script), "--selftest"], timeout=10)
         return ("PASS", r.stdout.strip()) if r.returncode == 0 else ("FAIL", (r.stdout + r.stderr).strip()[:160])
 
+    # 18. chief-core.system.service template parity with live /etc/systemd/system/chief-core.service
+    def c_chief_core_template_parity():
+        if ci_mode:
+            return "SKIP", "ci mode"
+        live = pathlib.Path("/etc/systemd/system/chief-core.service")
+        tmpl = PURE_REPO / "coo/debian/chief-core.system.service"
+        if not live.is_file():
+            return "SKIP", "live chief-core.service absent"
+        if not tmpl.is_file():
+            return "FAIL", f"missing template {tmpl}"
+        def parse_keys(txt: str) -> dict[str, list[str]]:
+            out: dict[str, list[str]] = {}
+            for raw in txt.splitlines():
+                ln = raw.strip()
+                if not ln or ln.startswith("#") or ln.startswith("[") or "=" not in ln:
+                    continue
+                k, v = ln.split("=", 1)
+                out.setdefault(k.strip(), []).append(v.strip())
+            return out
+        lk = parse_keys(live.read_text(encoding="utf-8"))
+        tk = parse_keys(tmpl.read_text(encoding="utf-8"))
+        diffs = []
+        if lk.get("KillMode") != tk.get("KillMode"):
+            diffs.append(f"KillMode live={lk.get('KillMode')} tmpl={tk.get('KillMode')}")
+        live_exec = [v.replace(str(HOME), "__HOME__") for v in lk.get("ExecStart", [])]
+        if live_exec != tk.get("ExecStart", []):
+            diffs.append(f"ExecStart live={live_exec} tmpl={tk.get('ExecStart')}")
+        live_auto = [v for v in lk.get("Environment", []) if v.startswith("CHIEF_CORE_AUTO_ARM=")]
+        tmpl_auto = [v for v in tk.get("Environment", []) if v.startswith("CHIEF_CORE_AUTO_ARM=")]
+        if live_auto != tmpl_auto:
+            diffs.append(f"CHIEF_CORE_AUTO_ARM live={live_auto} tmpl={tmpl_auto}")
+        if diffs:
+            return "FAIL", "; ".join(diffs)
+        return "PASS", "KillMode, ExecStart, CHIEF_CORE_AUTO_ARM match live"
+
     for name, fn in [
         ("reply-lint-selftest", c_reply_lint_selftest),
         ("reply-lint-sc-leak", c_reply_lint_sc),
@@ -488,6 +548,7 @@ def main() -> int:
         ("worktree-isolation-guard", c_worktree_isolation),
         ("skill-behavioral-evals", c_skill_evals),
         ("agy-pre-tool-guard", c_agy_hook_guard),
+        ("chief-core-template-parity", c_chief_core_template_parity),
     ]:
         check(name, fn)
 

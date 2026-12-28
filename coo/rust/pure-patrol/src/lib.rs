@@ -631,6 +631,9 @@ const TRIVIAL_ACKS: &[&str] = &[
     "lol", "haha", "哈", "哈哈", "哈哈哈", "早", "早安", "午安",
     "晚安", "掰掰", "拜拜", "讚", "讚啦", "棒", "不錯", "可以",
     "行", "沒事", "算了",
+    // Short object-less follow-up approvals (actual task lives in prior msg)
+    "好你去做", "你去做", "去做吧", "去做", "你去做好所有事情", "好去",
+    "行你去做", "好啊你去做", "好啊去做", "對你去做",
 ];
 
 const ZH_ACTION_KEYWORDS: &[&str] = &[
@@ -677,8 +680,28 @@ fn has_ascii_word(lower: &str, word: &str) -> bool {
     false
 }
 
+fn strip_urls(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(pos) = rest.find("http://").into_iter().chain(rest.find("https://")).min() {
+        out.push_str(&rest[..pos]);
+        out.push(' ');
+        let after = &rest[pos..];
+        let mut end = after.len();
+        for (idx, ch) in after.char_indices() {
+            if ch.is_whitespace() || !ch.is_ascii() || matches!(ch, ')' | ']' | '>' | '"' | '\'') {
+                end = idx;
+                break;
+            }
+        }
+        rest = &after[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
 /// Heuristic filter classifying whether an owner Discord message looks like an
-/// actionable request/task rather than a short ack or casual chatter.
+/// actionable request/task rather than a short ack, bare URL, or casual chatter.
 /// Explicitly heuristic: may miss terse imperatives or flag non-task questions.
 pub fn is_likely_actionable_owner_msg(content: &str) -> bool {
     let trimmed = content.trim();
@@ -689,7 +712,10 @@ pub fn is_likely_actionable_owner_msg(content: &str) -> bool {
     if trimmed.starts_with("[Button:") || trimmed.starts_with("[Select:") || trimmed.starts_with("[Modal:") {
         return false;
     }
-    let core = trimmed
+    // Strip URL tokens first so bare URLs (without surrounding action text) do NOT trigger.
+    let without_urls = strip_urls(trimmed);
+    let stripped = without_urls.split_whitespace().collect::<Vec<_>>().join(" ");
+    let core = stripped
         .trim_matches(|c: char| matches!(c, '!' | '！' | '?' | '？' | '。' | '.' | ',' | '，' | '~' | '～' | ' ' | '\t'))
         .trim();
     if core.is_empty() {
@@ -699,14 +725,11 @@ pub fn is_likely_actionable_owner_msg(content: &str) -> bool {
     if TRIVIAL_ACKS.contains(&low.as_str()) {
         return false;
     }
-    if trimmed.contains("http://") || trimmed.contains("https://") {
+    if ZH_ACTION_KEYWORDS.iter().any(|kw| core.contains(kw)) {
         return true;
     }
-    if ZH_ACTION_KEYWORDS.iter().any(|kw| trimmed.contains(kw)) {
-        return true;
-    }
-    if let Some(pos) = trimmed.find('把') {
-        let after = &trimmed[pos + '把'.len_utf8()..];
+    if let Some(pos) = core.find('把') {
+        let after = &core[pos + '把'.len_utf8()..];
         if ZH_BA_VERBS.iter().any(|v| after.contains(v)) {
             return true;
         }
@@ -715,7 +738,44 @@ pub fn is_likely_actionable_owner_msg(content: &str) -> bool {
         return true;
     }
     // Longer question sentences (>= 6 chars ending with ? / ？).
-    (trimmed.ends_with('?') || trimmed.ends_with('？')) && core.chars().count() >= 6
+    (stripped.ends_with('?') || stripped.ends_with('？')) && core.chars().count() >= 6
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct UnloggedFilterConfig {
+    pub ignore_before: Option<f64>,
+    pub ignored_msg_ids: BTreeSet<String>,
+}
+
+/// Loads optional `unlogged_ignore_before` (ISO-8601 or epoch) and `ignored_msg_ids`
+/// from `patrol.json` so resolved history does not loop indefinitely.
+pub fn load_unlogged_filter_config(cfg_path: Option<&Path>) -> UnloggedFilterConfig {
+    let mut cfg = UnloggedFilterConfig::default();
+    let path = cfg_path
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home_dir().join(".config/pure/patrol.json"));
+    let Ok(raw) = fs::read_to_string(&path) else {
+        return cfg;
+    };
+    let Ok(JsonValue::Object(obj)) = json::parse(&raw) else {
+        return cfg;
+    };
+    if let Some(v) = obj.get("unlogged_ignore_before") {
+        cfg.ignore_before = match v {
+            JsonValue::String(st) => parse_iso_epoch(st).or_else(|| st.trim().parse::<f64>().ok()),
+            JsonValue::Number(n) => Some(*n),
+            _ => None,
+        }
+        .filter(|t| t.is_finite() && *t > 0.0);
+    }
+    if let Some(arr) = obj.get("ignored_msg_ids").and_then(JsonValue::as_array) {
+        for item in arr {
+            if let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                cfg.ignored_msg_ids.insert(s.to_string());
+            }
+        }
+    }
+    cfg
 }
 
 /// Reads all `src_msg` IDs referenced in any event of `tasks.jsonl` (`open`,
@@ -760,6 +820,26 @@ pub fn check_unlogged_owner_tasks(
     min_age_min: f64,
     max_age_hours: f64,
 ) -> Vec<UnloggedTaskFinding> {
+    check_unlogged_owner_tasks_with_config(
+        inbox_path,
+        tasks_path,
+        now,
+        min_age_min,
+        max_age_hours,
+        &UnloggedFilterConfig::default(),
+    )
+}
+
+/// Same as `check_unlogged_owner_tasks` but also honors `unlogged_ignore_before`
+/// watermark and explicit `ignored_msg_ids` from `patrol.json`.
+pub fn check_unlogged_owner_tasks_with_config(
+    inbox_path: &Path,
+    tasks_path: &Path,
+    now: f64,
+    min_age_min: f64,
+    max_age_hours: f64,
+    filter: &UnloggedFilterConfig,
+) -> Vec<UnloggedTaskFinding> {
     let Ok(raw) = fs::read_to_string(inbox_path) else {
         return Vec::new();
     };
@@ -780,7 +860,10 @@ pub fn check_unlogged_owner_tasks(
         let Some(msg_id) = rec.get("id").and_then(JsonValue::as_str).map(str::trim).filter(|id| !id.is_empty()) else {
             continue;
         };
-        if !seen_ids.insert(msg_id.to_string()) || logged.contains(msg_id) {
+        if !seen_ids.insert(msg_id.to_string())
+            || logged.contains(msg_id)
+            || filter.ignored_msg_ids.contains(msg_id)
+        {
             continue;
         }
         let ts_str = rec.get("ts").and_then(JsonValue::as_str).unwrap_or("");
@@ -792,6 +875,9 @@ pub fn check_unlogged_owner_tasks(
         let Some(msg_ep) = ep.filter(|t| t.is_finite() && *t > 0.0) else {
             continue;
         };
+        if filter.ignore_before.is_some_and(|wm| msg_ep <= wm) {
+            continue;
+        }
         let age_s = now - msg_ep;
         if age_s < min_age_s || (max_age_s > 0.0 && age_s > max_age_s) {
             continue;
@@ -1001,15 +1087,17 @@ pub fn run_patrol_check(opts: &PatrolOptions) -> (i32, JsonValue) {
         }
     }
 
-    // Unlogged actionable owner asks (heuristic filter against tasks.jsonl src_msg)
+    // Unlogged actionable owner asks (heuristic filter against tasks.jsonl src_msg + patrol.json watermark/ignores)
     let inbox_p = opts.inbox_file.clone().unwrap_or_else(default_discord_inbox);
     let tasks_p = opts.tasks_file.clone().unwrap_or_else(default_tasks_ledger);
-    let unlogged = check_unlogged_owner_tasks(
+    let unlogged_cfg = load_unlogged_filter_config(opts.repos_file.as_deref());
+    let unlogged = check_unlogged_owner_tasks_with_config(
         &inbox_p,
         &tasks_p,
         now,
         UNLOGGED_MIN_AGE_MIN_DEFAULT,
         UNLOGGED_MAX_AGE_HOURS_DEFAULT,
+        &unlogged_cfg,
     );
     if !unlogged.is_empty() {
         let mut m = BTreeMap::new();
@@ -1067,11 +1155,14 @@ pub fn run_patrol_check(opts: &PatrolOptions) -> (i32, JsonValue) {
     }
 
     let (ts_iso, _) = format_taipei_iso(now);
+    let epoch_i64 = now as i64;
+    let event_id = format_patrol_event_id(&sig, epoch_i64);
     if !opts.no_write {
         let mut ev = BTreeMap::new();
         ev.insert("event".to_string(), JsonValue::String("PATROL_ALERT".to_string()));
+        ev.insert("event_id".to_string(), JsonValue::String(event_id.clone()));
         ev.insert("ts".to_string(), JsonValue::String(ts_iso));
-        ev.insert("epoch".to_string(), JsonValue::Number((now as i64) as f64));
+        ev.insert("epoch".to_string(), JsonValue::Number(epoch_i64 as f64));
         ev.insert("fingerprint".to_string(), JsonValue::String(sig.clone()));
         ev.insert("issues".to_string(), JsonValue::Array(issues.clone()));
         let _ = append_jsonl_0600(&opts.events_file, &JsonValue::Object(ev));
@@ -1084,6 +1175,7 @@ pub fn run_patrol_check(opts: &PatrolOptions) -> (i32, JsonValue) {
     let mut out = BTreeMap::new();
     out.insert("ok".to_string(), JsonValue::Bool(false));
     out.insert("emitted".to_string(), JsonValue::Bool(!opts.no_write));
+    out.insert("event_id".to_string(), JsonValue::String(event_id));
     out.insert("issues".to_string(), JsonValue::Array(issues));
     (0, JsonValue::Object(out))
 }
@@ -1308,6 +1400,10 @@ pub fn run_proactive_pulse(opts: &PulseOptions) -> JsonValue {
     JsonValue::Object(out)
 }
 
+pub fn format_patrol_event_id(fingerprint: &str, epoch_s: i64) -> String {
+    format!("patrol:{fingerprint}:{epoch_s}")
+}
+
 pub fn format_out(v: &JsonValue, pretty: bool) -> String {
     if pretty { to_json_pretty(v) } else { to_json_compact(v) }
 }
@@ -1494,20 +1590,36 @@ mod tests {
 
     #[test]
     fn unlogged_owner_tasks_heuristic_grace_and_src_msg_dedup() {
-        // 1. Trivial acks / fillers MUST NOT trigger.
-        for ack in ["好", "好的", "對", "對啊", "ok", "?", "？", "補", "嗯", "謝謝", "[Button: x]"] {
-            assert!(!is_likely_actionable_owner_msg(ack), "false positive on ack: {ack:?}");
+        // 1. Trivial acks, short approvals & bare URLs MUST NOT trigger.
+        // Mutation guard: reverting `strip_urls()` breaks the bare-URL assertions below.
+        for ack in [
+            "好", "好的", "對", "對啊", "ok", "?", "？", "補", "嗯", "謝謝", "[Button: x]",
+            "好你去做", "你去做", "去做吧", "你去做好所有事情",
+            "https://x.com/example_user",
+            "https://example.com/status/123456?a=1&b=2",
+            "  https://example.com/  ",
+        ] {
+            assert!(!is_likely_actionable_owner_msg(ack), "false positive on ack/bare-url: {ack:?}");
         }
-        // 2. Actionable ZH & EN asks MUST trigger.
+        // 2. Actionable ZH & EN asks (including URL + action verb) MUST trigger.
         for ask in [
             "幫我把舊的定時器關掉",
             "記得去做備份檢查",
             "Please fix the retry bug",
             "看這個 https://example.com/issue 要不要修",
+            "我想比照她的github 去做https://github.com/example/repo",
             "這個進度到哪裡了？",
         ] {
             assert!(is_likely_actionable_owner_msg(ask), "missed actionable ask: {ask:?}");
         }
+
+        // 2b. Deterministic PATROL_ALERT event_id format.
+        let eid1 = format_patrol_event_id("abc123", 1798471324);
+        let eid2 = format_patrol_event_id("abc123", 1798471324);
+        let eid3 = format_patrol_event_id("abc123", 1798471924);
+        assert_eq!(eid1, "patrol:abc123:1798471324");
+        assert_eq!(eid1, eid2);
+        assert_ne!(eid1, eid3);
 
         // 3. End-to-end check with isolated temp inbox.jsonl + tasks.jsonl.
         let now = parse_iso_epoch("2026-12-28T18:00:00+08:00").unwrap();
@@ -1581,13 +1693,31 @@ mod tests {
         assert_eq!(parse_iso_epoch("2026-12-28T19:00:00+0860"), None);
         assert_eq!(parse_iso_epoch("2026-12-28T19:00:00BOGUS"), None);
 
-        // 6. Configurable ignored_sessions (no hardcoded private session names).
+        // 6. Configurable ignored_sessions + unlogged_ignore_before watermark + ignored_msg_ids.
         let pcfg = td.join("patrol.json");
-        fs::write(&pcfg, "{\"ignored_sessions\":[\"custom-ignore\"]}\n").unwrap();
+        fs::write(
+            &pcfg,
+            "{\"ignored_sessions\":[\"custom-ignore\"],\"unlogged_ignore_before\":\"2026-12-28T17:15:00+08:00\",\"ignored_msg_ids\":[\"m-ign\"]}\n",
+        )
+        .unwrap();
         let ign = load_ignored_sessions(Some(&pcfg));
         assert!(is_ignored_session("chief-popup", "0", &ign));
         assert!(is_ignored_session("custom-ignore", "0", &ign));
         assert!(!is_ignored_session("other-proj", "0", &ign));
+
+        let uf = load_unlogged_filter_config(Some(&pcfg));
+        fs::write(
+            &inbox,
+            concat!(
+                "{\"id\":\"m-old\",\"ts\":\"2026-12-28T17:00:00+08:00\",\"author\":\"owner\",\"content\":\"幫我檢查舊任務\"}\n",
+                "{\"id\":\"m-ign\",\"ts\":\"2026-12-28T17:30:00+08:00\",\"author\":\"owner\",\"content\":\"幫我檢查已忽略\"}\n",
+                "{\"id\":\"m-new\",\"ts\":\"2026-12-28T17:35:00+08:00\",\"author\":\"owner\",\"content\":\"幫我檢查新任務\"}\n",
+            ),
+        )
+        .unwrap();
+        let f_wm = check_unlogged_owner_tasks_with_config(&inbox, &tasks_empty, now, 15.0, 24.0, &uf);
+        assert_eq!(f_wm.len(), 1, "expected only m-new past watermark, got {f_wm:?}");
+        assert_eq!(f_wm[0].msg_id, "m-new");
 
         let _ = fs::remove_dir_all(&td);
     }

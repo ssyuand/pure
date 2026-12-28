@@ -1,9 +1,10 @@
 use pure_patrol::{
     PatrolOptions, PulseOptions, UNLOGGED_MAX_AGE_HOURS_DEFAULT, UNLOGGED_MIN_AGE_MIN_DEFAULT,
-    check_unlogged_owner_tasks, default_discord_history, default_discord_inbox,
+    check_unlogged_owner_tasks_with_config, default_discord_history, default_discord_inbox,
     default_discord_typing_stop, default_error_log, default_events_cursor, default_events_file,
     default_patrol_state, default_proactive_state, default_tasks_ledger, expand_tilde, format_out,
-    format_unlogged_tasks_json, run_patrol_check, run_proactive_pulse, run_selftest,
+    format_unlogged_tasks_json, load_unlogged_filter_config, run_patrol_check, run_proactive_pulse,
+    run_selftest,
 };
 use std::env;
 
@@ -123,6 +124,7 @@ fn main() {
         "unlogged-tasks" => {
             let mut inbox_file = default_discord_inbox();
             let mut tasks_file = default_tasks_ledger();
+            let mut config_file: Option<std::path::PathBuf> = None;
             let mut min_age_min = UNLOGGED_MIN_AGE_MIN_DEFAULT;
             let mut max_age_hours = UNLOGGED_MAX_AGE_HOURS_DEFAULT;
             let mut now_epoch: Option<f64> = None;
@@ -135,6 +137,8 @@ fn main() {
                 else if let Some(v) = t.strip_prefix("--inbox-file=") { inbox_file = expand_tilde(v); i += 1; }
                 else if t == "--tasks-file" && i + 1 < rest.len() { tasks_file = expand_tilde(&rest[i + 1]); i += 2; }
                 else if let Some(v) = t.strip_prefix("--tasks-file=") { tasks_file = expand_tilde(v); i += 1; }
+                else if (t == "--config-file" || t == "--repos-file") && i + 1 < rest.len() { config_file = Some(expand_tilde(&rest[i + 1])); i += 2; }
+                else if let Some(v) = t.strip_prefix("--config-file=").or_else(|| t.strip_prefix("--repos-file=")) { config_file = Some(expand_tilde(v)); i += 1; }
                 else if t == "--min-age-min" && i + 1 < rest.len() {
                     if let Ok(v) = rest[i + 1].parse::<f64>() { min_age_min = v.max(0.0); }
                     i += 2;
@@ -158,7 +162,8 @@ fn main() {
                 }
             }
             let now = now_epoch.unwrap_or_else(pure_patrol::now_ts);
-            let findings = check_unlogged_owner_tasks(&inbox_file, &tasks_file, now, min_age_min, max_age_hours);
+            let filter_cfg = load_unlogged_filter_config(config_file.as_deref());
+            let findings = check_unlogged_owner_tasks_with_config(&inbox_file, &tasks_file, now, min_age_min, max_age_hours, &filter_cfg);
             let out = format_unlogged_tasks_json(&findings, min_age_min, max_age_hours);
             println!("{}", format_out(&out, pretty));
             std::process::exit(if findings.is_empty() { 0 } else { 1 });
