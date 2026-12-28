@@ -16,6 +16,7 @@ Copy this file into your private ops repo (e.g. `docs/SYMPTOM-MAP.md`) and point
 | `pure-daily-digest` logs `WARN: missing source` | Local docs moved without updating `~/.config/pure/learn-sources.json` | `~/.local/bin/pure-learn --sync` | Update `learn-sources.json` paths | `ops-eval.py` `learn-sources-valid` |
 | Simplified Chinese leak in TC reply (e.g. `其实`, `这个`, `运营`) | Model slipped into SC characters without pre-send check | `printf '其实測試\n' \| ~/.local/bin/reply-lint` | Follow `fix=` hint and rewrite in Traditional Chinese | `pure-reply-lint` `simplified_chinese` guard + `ops-eval.py` |
 | Broken symlinks in `~/.local/bin` or stale backup binaries | Uninstalled toolchains or old update leftovers | `find ~/.local/bin ~/.config/debian ~/.config/systemd/user ~/.config/pure -xtype l` | Remove broken symlink / verified `.old` binary after zero-ref grep | `ops-eval.py` `broken-symlinks-zero` |
+| Earlier owner requests / pending decisions forgotten after compaction or interruptions | Open commitments lived only in ephemeral chat context instead of a persistent append-only ledger | `python3 coo/scripts/pure-tasks.py list --open` | Record every request/blocker via `pure-tasks.py add`; close only with `--evidence` | `pure-tasks.py` evidence hard gate + `ops-eval.py` `pure-tasks-evidence-gate` |
 
 ## `<your-service>` (Private Overlay Template)
 

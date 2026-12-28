@@ -262,6 +262,52 @@ def main() -> int:
             return "FAIL", "ENFORCEMENT.md missing HARD-CHECKED / POLICY-ONLY classifications"
         return "PASS", f"ENFORCEMENT.md present ({len(txt.splitlines())} lines)"
 
+    # 13. Task commitment ledger evidence hard gate (isolated tempdir, never touches live ledger)
+    def c_pure_tasks_gate():
+        import contextlib, importlib.util, io
+        script = PURE_REPO / "coo/scripts/pure-tasks.py"
+        if not script.is_file():
+            return "FAIL", f"missing {script}"
+        spec = importlib.util.spec_from_file_location("pure_tasks", script)
+        if spec is None or spec.loader is None:
+            return "FAIL", f"cannot load {script}"
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        parser = mod.build_parser()
+        with tempfile.TemporaryDirectory(prefix="ops-eval-tasks-") as td:
+            ledger = str(pathlib.Path(td) / "tasks.jsonl")
+
+            def invoke(argv: list[str]) -> tuple[int, str, str]:
+                buf_out, buf_err = io.StringIO(), io.StringIO()
+                with contextlib.redirect_stdout(buf_out), contextlib.redirect_stderr(buf_err):
+                    ns = parser.parse_args(argv)
+                    rc = ns.func(ns)
+                return rc, buf_out.getvalue(), buf_err.getvalue()
+
+            r1 = invoke(["add", "--ledger", ledger, "--id", "t-open", "--title", "Open item", "--status", "open"])
+            r2 = invoke(["add", "--ledger", ledger, "--id", "t-blk", "--title", "Blocked item", "--status", "blocked_owner"])
+            if r1[0] != 0 or r2[0] != 0:
+                return "FAIL", f"add failed: {r1[2]} {r2[2]}".strip()[:160]
+            rl = invoke(["list", "--ledger", ledger, "--open", "--json"])
+            ids = {it.get("id") for it in (json.loads(rl[1]) if rl[0] == 0 else [])}
+            if ids != {"t-open", "t-blk"}:
+                return "FAIL", f"list --open mismatch: {ids}"
+            rn_done = invoke(["set", "--ledger", ledger, "--id", "t-open", "--status", "done"])
+            rn_drop = invoke(["set", "--ledger", ledger, "--id", "t-open", "--status", "dropped", "--evidence", "   "])
+            if rn_done[0] == 0 or rn_drop[0] == 0:
+                return "FAIL", f"missing evidence allowed: done_rc={rn_done[0]} drop_rc={rn_drop[0]}"
+            rok = invoke(["set", "--ledger", ledger, "--id", "t-open", "--status", "done", "--evidence", "sha:abc1234"])
+            if rok[0] != 0:
+                return "FAIL", f"done with evidence failed: {rok[2].strip()}"
+            rl2 = invoke(["list", "--ledger", ledger, "--open", "--json"])
+            ids2 = {it.get("id") for it in json.loads(rl2[1])}
+            if ids2 != {"t-blk"}:
+                return "FAIL", f"done item stayed in --open: {ids2}"
+            rc = invoke(["check", "--ledger", ledger, "--stale-hours", "2"])
+            if rc[0] != 0:
+                return "FAIL", f"check failed unexpectedly: {rc[1]} {rc[2]}".strip()[:160]
+        return "PASS", "add/list ok + done/dropped without evidence rejected + evidence close cleared --open"
+
     for name, fn in [
         ("reply-lint-selftest", c_reply_lint_selftest),
         ("reply-lint-sc-leak", c_reply_lint_sc),
@@ -275,6 +321,7 @@ def main() -> int:
         ("chief-proactive-timer", c_proactive_timer),
         ("test-ratchet-selftest", c_test_ratchet),
         ("enforcement-matrix-exists", c_enforcement_matrix),
+        ("pure-tasks-evidence-gate", c_pure_tasks_gate),
     ]:
         check(name, fn)
 
