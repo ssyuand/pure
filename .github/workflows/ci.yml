@@ -57,12 +57,15 @@ jobs:
           ./coo/rust/target/release/pure-patrol --selftest
           ./coo/rust/target/release/pure-reply-lint --selftest
 
-      - name: Run regression eval suite, ratchet selftest, tasks check & hook syntax
+      - name: Run regression eval suite, ratchet/isolation/skill-eval selftests, tasks check & hook syntax
         env:
           PURE_BIN_DIR: ${{ github.workspace }}/coo/rust/target/release
         run: |
           python3 coo/scripts/ops-eval.py --ci
           python3 coo/scripts/check-test-ratchet.py --selftest
+          python3 coo/scripts/check-worktree-isolation.py --selftest
+          python3 coo/scripts/check-worktree-isolation.py scan
+          python3 coo/evals/skills/run-skill-evals.py --selftest
           python3 coo/scripts/pure-tasks.py check --ledger /tmp/ci-empty-tasks.jsonl
           bash -n coo/scripts/pre-push
 

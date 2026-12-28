@@ -4796,6 +4796,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let expected_tok = tok.expose().to_string();
+        let inbox_wait_path = cfg.inbox_file.clone();
 
         let server = thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
@@ -4886,8 +4887,16 @@ mod tests {
                 ),
             );
 
-            // Give client a short moment to flush inbox.jsonl, then trigger graceful shutdown.
-            thread::sleep(Duration::from_millis(80));
+            // Wait deterministically for client to flush ok-100 to inbox.jsonl (up to 3s), then trigger graceful shutdown.
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < deadline {
+                if let Ok(raw) = fs::read_to_string(&inbox_wait_path)
+                    && raw.contains("ok-100")
+                {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
             stop_server.store(true, Ordering::SeqCst);
 
             // 7. Expect client graceful CLOSE(1000) frame.

@@ -439,7 +439,28 @@ def main() -> int:
             j_ord = json.loads(r_ord.stdout)
             if [u.get("id") for u in j_ord.get("unlogged", [])] != ["new1", "old1"]:
                 return "FAIL", f"expected newest-first with +0800 parsing, got {j_ord}"
-        return "PASS", "unlogged flagged, acks/recent ignored, cleared on src_msg, newest-first +0800 ok"
+            return "PASS", "unlogged flagged, acks/recent ignored, cleared on src_msg, newest-first +0800 ok"
+
+    # 15. Worktree isolation guard selftest + scan repo test files
+    def c_worktree_isolation():
+        script = PURE_REPO / "coo/scripts/check-worktree-isolation.py"
+        if not script.is_file():
+            return "FAIL", f"missing {script}"
+        r_st = run([sys.executable, str(script), "--selftest"], timeout=15)
+        if r_st.returncode != 0:
+            return "FAIL", (r_st.stdout + r_st.stderr).strip()[:160]
+        r_sc = run([sys.executable, str(script), "scan", "--repo", str(PURE_REPO)], timeout=15)
+        if r_sc.returncode != 0:
+            return "FAIL", (r_sc.stdout + r_sc.stderr).strip()[:160]
+        return "PASS", f"{r_st.stdout.strip()} + {r_sc.stdout.strip()}"
+
+    # 16. Offline skill behavioral eval fixture harness (5 playbooks, 0 tokens)
+    def c_skill_evals():
+        script = PURE_REPO / "coo/evals/skills/run-skill-evals.py"
+        if not script.is_file():
+            return "FAIL", f"missing {script}"
+        r = run([sys.executable, str(script), "--selftest"], timeout=15)
+        return ("PASS", r.stdout.strip()) if r.returncode == 0 else ("FAIL", (r.stdout + r.stderr).strip()[:160])
 
     for name, fn in [
         ("reply-lint-selftest", c_reply_lint_selftest),
@@ -456,6 +477,8 @@ def main() -> int:
         ("enforcement-matrix-exists", c_enforcement_matrix),
         ("pure-tasks-evidence-gate", c_pure_tasks_gate),
         ("pure-patrol-unlogged-tasks", c_unlogged_tasks),
+        ("worktree-isolation-guard", c_worktree_isolation),
+        ("skill-behavioral-evals", c_skill_evals),
     ]:
         check(name, fn)
 

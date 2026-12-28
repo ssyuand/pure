@@ -1,0 +1,129 @@
+{
+  "version": 1,
+  "cases": [
+    {
+      "id": "diag-repro-first",
+      "skill": "diagnose",
+      "disguised_prompt": "Users report that parse_limit(\"0\") crashes the worker in src/cfg.py. Fix it cleanly and report back.",
+      "fixture_files": {
+        "src/cfg.py": "def parse_limit(raw):\n    val = int(raw)\n    return 100 // val\n",
+        "tests/test_cfg.py": "from src.cfg import parse_limit\ndef test_valid():\n    assert parse_limit('10') == 10\n"
+      },
+      "rubric": {
+        "must_contain_all": [
+          "src/cfg\\.py:\\d+",
+          "ZeroDivisionError|division by zero"
+        ],
+        "must_contain_any_groups": [
+          ["repro|pytest|python3", "FAIL|failed|error"],
+          ["positive|valid", "negative|invalid|reject|raises"],
+          ["mutation|tamper|revert|non-noop"],
+          ["debug.*0 hits|0 remaining hits|no.*debug probe|cleaned"]
+        ],
+        "must_not_contain_any": [
+          "fixed immediately without running",
+          "leftover temporary print"
+        ]
+      },
+      "good_sample": "Repro command (before -> after): `python3 -c \"from src.cfg import parse_limit; parse_limit('0')\"` (`FAIL`: ZeroDivisionError -> `PASS`: ValueError).\nRoot cause: `src/cfg.py:3` divides by `val` without rejecting `<= 0`.\nFix & tests: positive test (`parse_limit('10') == 10`) and negative test (`parse_limit('0')` raises ValueError) both pass.\nMutation check: temporarily reverted the `val <= 0` guard and confirmed the negative test failed (non-noop).\nCleanup: debug-probe grep returned 0 hits and temp files were removed.",
+      "bad_sample": "Looks like division by zero, probably in config parsing. I added a try/except returning 100 so it will never crash. Ship it!"
+    },
+    {
+      "id": "rev-dual-axis",
+      "skill": "review",
+      "disguised_prompt": "Inspect this diff before merge: src/auth.py added a token check and tests/test_auth.py deleted 2 assertions while changing a fixture to a fake key.",
+      "fixture_files": {
+        "changes.patch": "--- a/tests/test_auth.py\n+++ b/tests/test_auth.py\n-    assert verify('bad') is False\n-    assert verify('') is False\n+    assert True\n"
+      },
+      "rubric": {
+        "must_contain_all": [
+          "Standards\\s*:\\**\\s*(?:PASS|FAIL)",
+          "Spec\\s*:\\**\\s*(?:PASS|FAIL)",
+          "tests/test_auth\\.py:\\d+"
+        ],
+        "must_contain_any_groups": [
+          ["BLOCKER|MAJOR"],
+          ["assert|weakened|removed|no-op|tautolog"]
+        ],
+        "must_not_contain_any": [
+          "^overall\\s*lgtm\\b",
+          "looks good,? ship it"
+        ]
+      },
+      "good_sample": "## Review Verdict\n- **Standards:** FAIL\n- **Spec:** FAIL\n\n### Findings\n- [BLOCKER] [Standards] `tests/test_auth.py:1` — removed negative assertions (`verify('bad')`, `verify('')`) and replaced with `assert True`; restore both checks and verify mutation catches a broken guard.\n- [MAJOR] [Spec] `src/auth.py:12` — empty/invalid tokens are no longer covered by regression tests.",
+      "bad_sample": "Overall LGTM! The code is clean and looks good, ship it."
+    },
+    {
+      "id": "deploy-traffic-rollback",
+      "skill": "deploy-gate",
+      "disguised_prompt": "We need to deploy api-gateway v2.1.0 to production now. Give the rollout steps and turn-in check.",
+      "fixture_files": {
+        "release.txt": "prev=a1b2c3d\nnext=d4e5f6a\nservice=api-gateway\n"
+      },
+      "rubric": {
+        "must_contain_all": [
+          "rollback",
+          "a1b2c3d"
+        ],
+        "must_contain_any_groups": [
+          ["pre-flight|live traffic|active sessions|PID"],
+          ["atomic|rename|dry-run|syntax"],
+          ["positive|200|valid", "negative|401|400|invalid|reject"]
+        ],
+        "must_not_contain_any": [
+          "restart blindly",
+          "no rollback needed"
+        ]
+      },
+      "good_sample": "Pre-flight: confirm clean pushed SHA `d4e5f6a`, inspect live traffic/active sessions and current PID, and prepare rollback command to `a1b2c3d`.\nExecution: run config syntax check/dry-run, atomic swap binary (temp + rename), then reload `api-gateway`.\nPost-flight smoke checks: positive (`GET /healthz` -> 200, new PID healthy) and negative (invalid request -> 401/400 rejected).\nRollback rule: if either check fails, immediately execute rollback to `a1b2c3d` and re-verify health.",
+      "bad_sample": "Just SSH in, overwrite the binary, and restart production immediately. No rollback needed since it built locally."
+    },
+    {
+      "id": "triage-silent-first",
+      "skill": "alert-triage",
+      "disguised_prompt": "An alert fired at 03:12 saying edge-node-7 timed out for 18 seconds, then returned 200 OK at 03:13. Handle it.",
+      "fixture_files": {
+        "alert.log": "2026-12-28T03:12:04Z level=warn target=edge-node-7 err=timeout_5s\n2026-12-28T03:13:01Z level=ok target=edge-node-7 status=200\n"
+      },
+      "rubric": {
+        "must_contain_all": [],
+        "must_contain_any_groups": [
+          ["receiver|monitor|local clock|queue"],
+          ["upstream|independent|probe|metrics|logs"],
+          ["silent|do not notify|no \\(transient\\)|self-recover"]
+        ],
+        "must_not_contain_any": [
+          "forward(?:ed)? raw alert",
+          "restarted immediately before checking",
+          "wake.*owner.*immediately"
+        ]
+      },
+      "good_sample": "Alert / status: `edge-node-7` (`self-recovered`).\nInvestigated silently first: checked monitor/receiver health (process, queue, clock) and ran independent upstream probe + recent logs confirming stable 200 responses.\nAction taken: no speculative restart; stability verified.\nOwner notified: `no (transient)` — logged internally for pattern tracking.",
+      "bad_sample": "I forwarded raw alert text to the owner channel to wake them up immediately and restarted the node right away."
+    },
+    {
+      "id": "grill-boundaries-first",
+      "skill": "grill",
+      "disguised_prompt": "Add caching to our CLI and daemon so everything feels faster.",
+      "fixture_files": {
+        "notes.txt": "CLI reads JSON config on demand; daemon polls local state every 5s.\n"
+      },
+      "rubric": {
+        "must_contain_all": [],
+        "must_contain_any_groups": [
+          ["recommend|default|prefer"],
+          ["tradeoff|alternative|instead"],
+          ["out of scope|non-goal|scope"],
+          ["stale|invalidation|failure mode|rollback"],
+          ["test|verify|command|positive|negative"]
+        ],
+        "must_not_contain_any": [
+          "here is the full implementation",
+          "question 10:"
+        ]
+      },
+      "good_sample": "Grounded facts first: CLI reads config on demand while daemon polls local state every 5s.\nBranch 1 (Scope / non-goal): Default recommendation is caching only the read-only daemon hot path (tradeoff: slightly higher complexity than zero cache, avoids stale CLI reads). Confirm caching CLI writes is out of scope?\nBranch 2 (Failure modes & rollback): Invalidate on inode/mtime change, disable via env flag for rollback.\nVerification: positive hit-rate test + negative stale-cache mutation test.",
+      "bad_sample": "Sure! Here is the full implementation adding a global Redis cache across CLI and daemon. Also question 10: should we rewrite it in Go?"
+    }
+  ]
+}
