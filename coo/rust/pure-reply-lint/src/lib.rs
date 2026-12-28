@@ -351,7 +351,26 @@ fn find_backticked_urls(text: &str) -> Vec<(usize, String)> {
     hits
 }
 
-/// Returns violations formatted as `path:line:category:term`.
+/// Returns a concise, actionable remediation hint (`SteerGen` pattern) for each lint category.
+pub fn fix_hint(category: &str) -> &'static str {
+    match category {
+        "sycophancy" => "drop flattery and start with conclusion or evidence",
+        "hype" => "replace hype with concrete measured fact",
+        "absolute" => "qualify with verification scope or evidence",
+        "rest_reminder" => "omit unsolicited rest advice",
+        "trivial_defer" => "execute directly or state concrete next action",
+        "backticked_url" => "use bare URL or [label](url)",
+        "markdown_table" => "use natural sentences or compact bullet list",
+        "simplified_chinese" => "rewrite in Traditional Chinese (keep SC only in code/URLs)",
+        _ => "revise line to match AGENTS.md §1",
+    }
+}
+
+fn format_finding(path: &str, lineno: usize, category: &str, term: &str) -> String {
+    format!("{path}:{lineno}:{category}:{term} | fix={}", fix_hint(category))
+}
+
+/// Returns violations formatted as `path:line:category:term | fix=<hint>`.
 pub fn lint_text(text: &str, path: &str) -> Vec<String> {
     let mut hits = Vec::new();
     let mut bt_by_line: std::collections::BTreeMap<usize, Vec<String>> =
@@ -365,7 +384,7 @@ pub fn lint_text(text: &str, path: &str) -> Vec<String> {
         let lineno = idx + 1;
         if let Some(urls) = bt_by_line.get(&lineno) {
             for url in urls {
-                hits.push(format!("{path}:{lineno}:backticked_url:{url}"));
+                hits.push(format_finding(path, lineno, "backticked_url", url));
             }
         }
         if cleaned.trim().is_empty() {
@@ -376,19 +395,19 @@ pub fn lint_text(text: &str, path: &str) -> Vec<String> {
             && prev_cleaned.replace("||", "").contains('|')
             && is_table_delim_row(&cleaned)
         {
-            hits.push(format!("{path}:{lineno}:markdown_table:pipe table"));
+            hits.push(format_finding(path, lineno, "markdown_table", "pipe table"));
         }
         let line_chars: Vec<char> = cleaned.chars().collect();
         for &(category, terms) in RULES {
             for &term in terms {
                 if term_matches(&cleaned, &line_chars, term) {
-                    hits.push(format!("{path}:{lineno}:{category}:{term}"));
+                    hits.push(format_finding(path, lineno, category, term));
                 }
             }
         }
         let sc_hits = find_sc_only_chars(&cleaned);
         if !sc_hits.is_empty() {
-            hits.push(format!("{path}:{lineno}:simplified_chinese:{sc_hits}"));
+            hits.push(format_finding(path, lineno, "simplified_chinese", &sc_hits));
         }
         prev_cleaned = cleaned;
     }
@@ -472,16 +491,16 @@ pub fn run_selftest() -> i32 {
         "| A | OK |\n",
     );
     let expected_bad = vec![
-        "bad.md:2:sycophancy:Great question",
-        "bad.md:3:hype:剛需",
-        "bad.md:3:hype:護城河",
-        "bad.md:4:absolute:100%",
-        "bad.md:4:absolute:zero side effects",
-        "bad.md:5:sycophancy:一針見血",
-        "bad.md:5:sycophancy:好主意",
-        "bad.md:5:sycophancy:你說得對",
-        "bad.md:6:rest_reminder:早點休息",
-        "bad.md:8:markdown_table:pipe table",
+        format_finding("bad.md", 2, "sycophancy", "Great question"),
+        format_finding("bad.md", 3, "hype", "剛需"),
+        format_finding("bad.md", 3, "hype", "護城河"),
+        format_finding("bad.md", 4, "absolute", "100%"),
+        format_finding("bad.md", 4, "absolute", "zero side effects"),
+        format_finding("bad.md", 5, "sycophancy", "一針見血"),
+        format_finding("bad.md", 5, "sycophancy", "好主意"),
+        format_finding("bad.md", 5, "sycophancy", "你說得對"),
+        format_finding("bad.md", 6, "rest_reminder", "早點休息"),
+        format_finding("bad.md", 8, "markdown_table", "pipe table"),
     ];
     if !lint_text(clean, "clean.md").is_empty() {
         eprintln!("FAIL: clean sample flagged");
@@ -514,7 +533,15 @@ pub fn run_selftest() -> i32 {
     let extra_hits = lint_text(extra, "extra.md");
     let mut covered = std::collections::BTreeSet::new();
     for h in got_bad.iter().chain(extra_hits.iter()) {
-        let mut parts = h.splitn(4, ':');
+        let Some((core, hint)) = h.split_once(" | fix=") else {
+            eprintln!("FAIL: missing fix hint in {h}");
+            return 1;
+        };
+        if hint.trim().is_empty() {
+            eprintln!("FAIL: empty fix hint in {h}");
+            return 1;
+        }
+        let mut parts = core.splitn(4, ':');
         let (_p, _l, cat, term) = (
             parts.next().unwrap_or(""),
             parts.next().unwrap_or(""),
@@ -573,8 +600,8 @@ mod tests {
         assert_eq!(
             hits,
             vec![
-                "m.md:1:sycophancy:You're absolutely right",
-                "m.md:1:absolute:100%",
+                format_finding("m.md", 1, "sycophancy", "You're absolutely right"),
+                format_finding("m.md", 1, "absolute", "100%"),
             ]
         );
     }
@@ -589,9 +616,9 @@ mod tests {
         assert_eq!(
             hits,
             vec![
-                "u.md:1:backticked_url:https://example.com/a",
-                "u.md:1:backticked_url:http://example.org",
-                "u.md:2:backticked_url:file:///tmp/report.md",
+                format_finding("u.md", 1, "backticked_url", "https://example.com/a"),
+                format_finding("u.md", 1, "backticked_url", "http://example.org"),
+                format_finding("u.md", 2, "backticked_url", "file:///tmp/report.md"),
             ]
         );
 
@@ -616,9 +643,9 @@ mod tests {
         assert_eq!(
             hits,
             vec![
-                "d.md:1:trivial_defer:want me to",
-                "d.md:2:trivial_defer:should I go ahead",
-                "d.md:3:trivial_defer:let me know if I should",
+                format_finding("d.md", 1, "trivial_defer", "want me to"),
+                format_finding("d.md", 2, "trivial_defer", "should I go ahead"),
+                format_finding("d.md", 3, "trivial_defer", "let me know if I should"),
             ]
         );
     }
@@ -628,11 +655,12 @@ mod tests {
         // Negative cases: SC leaks must be caught (including real past mistake "其实").
         assert_eq!(
             lint_text("其实這個沒差。\n", "sc1.md"),
-            vec!["sc1.md:1:simplified_chinese:实"]
+            vec![format_finding("sc1.md", 1, "simplified_chinese", "实")]
         );
         let sc_hits = lint_text("这个运营方案要确认\n", "sc2.md");
         assert_eq!(sc_hits.len(), 1);
         assert!(sc_hits[0].starts_with("sc2.md:1:simplified_chinese:"), "got={sc_hits:?}");
+        assert!(sc_hits[0].contains(" | fix=rewrite in Traditional Chinese"), "got={sc_hits:?}");
         for ch in ['这', '个', '运', '营', '确', '认'] {
             assert!(sc_hits[0].contains(ch), "missing {ch} in {sc_hits:?}");
         }
@@ -655,6 +683,29 @@ mod tests {
             assert!(
                 !SC_ONLY_CHARS.contains(safe_tc),
                 "valid TC char '{safe_tc}' leaked into SC_ONLY_CHARS!"
+            );
+        }
+    }
+
+    #[test]
+    fn every_category_emits_non_empty_actionable_fix_hint() {
+        let all_cats = [
+            "sycophancy",
+            "hype",
+            "absolute",
+            "rest_reminder",
+            "trivial_defer",
+            "backticked_url",
+            "markdown_table",
+            "simplified_chinese",
+        ];
+        for cat in all_cats {
+            let hint = fix_hint(cat);
+            assert!(!hint.trim().is_empty(), "empty fix hint for {cat}");
+            assert_ne!(
+                hint,
+                "revise line to match AGENTS.md §1",
+                "category {cat} fell through to generic fallback"
             );
         }
     }
