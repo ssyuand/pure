@@ -29,9 +29,20 @@ Prove every negative test actually tests what it claims:
 - Remove any temporary repro files and run the full relevant test suite.
 - Confirm `git status` contains only intended changes.
 
+## Benchmark Gate (7 Questions — Perf / Latency / Bandwidth Claims)
+Before reporting any speed, latency, throughput, or bandwidth win/loss, answer all 7 with evidence:
+1. **Limiter:** what caps the path (CPU, I/O, lock, network, queue)?
+2. **Tuning parity:** identical flags, build mode, and prod-like config on both sides?
+3. **Physical limits:** plausible against hardware, RTT, or link ceilings?
+4. **Error count:** printed alongside timing (`errors=0` or explicit rate)?
+5. **Alternating runs:** `>=5` alternating `A,B,A,B` pairs, reporting median + min–max range?
+6. **E2E share:** fraction of real end-to-end latency covered by this region?
+7. **Timed work:** real work actually ran inside the timed region (no cache hit, lazy skip, or DCE)?
+
 ## Turn-In Format
 - **Repro command (before → after):** `<cmd>` (`FAIL` → `PASS`)
 - **Root cause:** one-to-two factual sentences with `file:line`
 - **Fix & tests:** exact files changed + positive/negative results
 - **Mutation check:** how the fault mutation was confirmed non-noop
 - **Cleanup:** `[DEBUG-` grep hit count = `0`, temp files removed
+- **Benchmark gate (if perf):** 7/7 answered with median (range) and `errors=N`

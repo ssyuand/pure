@@ -5,7 +5,9 @@ Zero-dependency playbook for shipping production changes with a proven rollback 
 ## 1. Pre-Flight
 - Verify clean working tree and that the target commit SHA is committed and pushed to remote.
 - Check live traffic, active sessions, and current service health/PIDs before touching production.
+- Check blast radius where grep stops: JSON wire formats, DB columns, cross-language readers, and 3 hops downstream.
 - Prepare and verify the exact rollback command (previous commit SHA or backup config path) before proceeding.
+- Proof Bar minimum: **Rung 4** (ran real code/check) pre-deploy, **Rung 5** (reproduced live) post-flight; drop unverified claims and record them under `Dropped`.
 
 ## 2. Execution
 - Run a dry-run, syntax check, or config validation rehearsal wherever supported.
@@ -25,4 +27,5 @@ Run real commands proving both directions:
 - **Deploy ref:** `<prev-sha>` → `<new-sha>` (clean, pushed)
 - **Validation:** dry-run / syntax check output
 - **Smoke checks:** positive (`PASS`/`FAIL`) + negative (`PASS`/`FAIL`)
+- **Proof rung / Dropped:** Rung 4|5; dropped unverified items (or `none`)
 - **State / rollback:** live PID & status (or rollback executed + verified)
