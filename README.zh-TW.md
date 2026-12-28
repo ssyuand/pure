@@ -10,6 +10,20 @@
 
 ---
 
+## 除錯與回歸關卡
+
+排查異常或驗證修改時，從這幾個入口開始：
+
+| 入口 | 用途 | 執行／查閱 |
+|---|---|---|
+| [**`SYMPTOM-MAP.md`**](coo/gemini/plugins/syuan-core/docs/SYMPTOM-MAP.md) | 通用「症狀 → 根因 → 一行檢查 → 修復 → 守關」範本（私有主機對照表放私有倉庫／`*.local.md`） | 發生異常先查 |
+| [**`ops-eval.py`**](coo/scripts/ops-eval.py) | 歷史踩坑回歸評估套件（**<300 ms** 跑完；可選載入本機 `~/.config/pure/eval-targets.json` 私有不變量） | `python3 coo/scripts/ops-eval.py` |
+| [**`check-test-ratchet.py`**](coo/scripts/check-test-ratchet.py) | 測試先行提交棘輪：檢查測試檔是否先於實作提交、鎖定斷言是否被弱化 | `python3 coo/scripts/check-test-ratchet.py --base <ref> --head HEAD` |
+| [**`pure-reply-lint`**](coo/rust/pure-reply-lint/) | 輸出守關（附可執行 ` \| fix=` 修正提示，含風格、反引號 URL、表格與簡體漏字檢查） | `reply-lint --selftest` |
+| [**`ENFORCEMENT.md`**](coo/gemini/plugins/syuan-core/docs/ENFORCEMENT.md) | 誠實執行狀態表，明確區分 `HARD-CHECKED`（程式硬擋）與 `POLICY-ONLY`（紀律規範） | 宣稱守關前核對 |
+
+---
+
 ## 實測驗證數據
 
 每次 push 與 Pull Request 都會透過 [GitHub Actions](.github/workflows/ci.yml) 自動執行語法檢查、完整 `pure test --ci` 自測套件，以及公開倉庫衛生掃描（零私有 IP、零憑證格式字串）。
