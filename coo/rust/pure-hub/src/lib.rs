@@ -601,7 +601,19 @@ pub fn run_selftest() -> i32 {
     if !views::get_status("/tmp", 80).is_empty() {
         return fail("--status width < 105 should be empty");
     }
-    let st_out = views::get_status(&home_dir().join("pure").to_string_lossy(), 120);
+    let repo_dir = std::env::var("PURE_REPO")
+        .ok()
+        .map(std::path::PathBuf::from)
+        .filter(|p| p.is_dir())
+        .or_else(|| {
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .parent()
+                .and_then(std::path::Path::parent)
+                .map(std::path::Path::to_path_buf)
+                .filter(|p| p.is_dir())
+        })
+        .unwrap_or_else(|| home_dir().join("pure"));
+    let st_out = views::get_status(&repo_dir.to_string_lossy(), 120);
     if st_out.is_empty() || st_out.contains(&orange_hex) || st_out.contains(&orange_ansi) {
         return fail(&format!("--status invalid output: {st_out:?}"));
     }

@@ -1,4 +1,4 @@
-//! Zero-crate dynamic loader for `libsqlite3.so.0` via glibc `dlopen`/`dlsym`.
+//! Zero-crate dynamic loader for `libsqlite3` (`.so.0` on Linux, `.dylib` on macOS) via `dlopen`/`dlsym`.
 //! Provides online WAL-safe backup (`sqlite3_backup_*`) and `PRAGMA integrity_check`.
 
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
@@ -74,6 +74,14 @@ unsafe fn load_sym<T: Copy>(handle: *mut c_void, name: &str) -> Result<T, String
 
 impl SqliteApi {
     pub fn load() -> Result<Self, String> {
+        #[cfg(target_os = "macos")]
+        let candidates = [
+            "libsqlite3.dylib",
+            "/usr/lib/libsqlite3.dylib",
+            "/opt/homebrew/opt/sqlite/lib/libsqlite3.dylib",
+            "/usr/local/opt/sqlite/lib/libsqlite3.dylib",
+        ];
+        #[cfg(not(target_os = "macos"))]
         let candidates = [
             "libsqlite3.so.0",
             "libsqlite3.so",

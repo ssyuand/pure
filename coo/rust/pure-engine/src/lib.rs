@@ -1096,7 +1096,19 @@ pub fn run_selftest() -> i32 {
     let orange = ["#fab", "387"].concat();
     if format_status_line(&[], "").contains(&orange) { return 1; }
     if !format_hub_status("/tmp", 80).is_empty() { return 1; }
-    let hs = format_hub_status(&home_dir().join("pure").to_string_lossy(), 120);
+    let repo_dir = env::var("PURE_REPO")
+        .ok()
+        .map(PathBuf::from)
+        .filter(|p| p.is_dir())
+        .or_else(|| {
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .parent()
+                .and_then(Path::parent)
+                .map(Path::to_path_buf)
+                .filter(|p| p.is_dir())
+        })
+        .unwrap_or_else(|| home_dir().join("pure"));
+    let hs = format_hub_status(&repo_dir.to_string_lossy(), 120);
     if hs.is_empty() || hs.contains(&orange) { return 1; }
     println!("PURE_ENGINE_SELFTEST_OK checks=11");
     0
