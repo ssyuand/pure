@@ -76,6 +76,35 @@ fn check_rules_byte_budget(rules_dir: &Path, budget_bytes: u64) -> (Level, Strin
     )
 }
 
+fn select_tmux_clients<'a>(default_out: &'a str, chief_out: &'a str) -> (&'a str, &'static str) {
+    if !default_out.trim().is_empty() {
+        (default_out, "")
+    } else if !chief_out.trim().is_empty() {
+        (chief_out, " (-L chief)")
+    } else {
+        ("", "")
+    }
+}
+
+fn resolve_pure_sync_dest(name: &str, local_deb: &Path, user_systemd: &Path) -> Option<PathBuf> {
+    if name == ".backups"
+        || name == "gitconfig"
+        || name == "__pycache__"
+        || name.starts_with("backup-")
+        || name.ends_with(".system.service")
+        || name.ends_with(".system.timer")
+        || name.ends_with("_selftest.py")
+        || name == "chief-watchdog"
+    {
+        return None;
+    }
+    if name.ends_with(".service") || name.ends_with(".timer") || name.ends_with(".path") {
+        Some(user_systemd.join(name))
+    } else {
+        Some(local_deb.join(name))
+    }
+}
+
 fn push(results: &mut Vec<Check>, group: &'static str, level: Level, label: impl Into<String>, detail: impl Into<String>) {
     results.push(Check {
         group,
@@ -481,7 +510,14 @@ pub fn doctor_run(is_check: bool) -> i32 {
             format!("{tf_cnt} rules (guard={})", if tf_init.is_empty() { "0" } else { &tf_init }),
         );
 
-        let clients = run_cmd("tmux", &["list-clients", "-F", "#{client_name}|#{client_termname}|#{client_termfeatures}|#{client_flags}"]).1;
+        let client_fmt = "#{client_name}|#{client_termname}|#{client_termfeatures}|#{client_flags}";
+        let default_clients = run_cmd("tmux", &["list-clients", "-F", client_fmt]).1;
+        let chief_clients = if default_clients.trim().is_empty() {
+            run_cmd("tmux", &["-L", "chief", "list-clients", "-F", client_fmt]).1
+        } else {
+            String::new()
+        };
+        let (clients, client_src) = select_tmux_clients(&default_clients, &chief_clients);
         if !clients.trim().is_empty() {
             for ln in clients.lines() {
                 let parts: Vec<&str> = ln.split('|').collect();
@@ -491,7 +527,7 @@ pub fn doctor_run(is_check: bool) -> i32 {
                         &mut results,
                         "Mouse",
                         if has_m { Level::Pass } else { Level::Fail },
-                        format!("client {}", parts[0]),
+                        format!("client {}{client_src}", parts[0]),
                         format!("{} ({})", parts[1], if has_m { "mouse" } else { "no-mouse" }),
                     );
                 }
@@ -655,17 +691,19 @@ pub fn doctor_run(is_check: bool) -> i32 {
     let pure_deb = pure_repo.join("coo/debian");
     if pure_deb.is_dir() {
         let local_deb = home.join(".config/debian");
+        let user_systemd = home.join(".config/systemd/user");
         let mut drifted = Vec::new();
         if let Ok(entries) = fs::read_dir(&pure_deb) {
             let mut names: Vec<String> = entries
                 .filter_map(|e| e.ok())
                 .map(|e| e.file_name().to_string_lossy().into_owned())
-                .filter(|n| n != ".backups" && n != "gitconfig" && n != "__pycache__" && !n.starts_with("backup-"))
                 .collect();
             names.sort();
             for name in names {
+                let Some(dst) = resolve_pure_sync_dest(&name, &local_deb, &user_systemd) else {
+                    continue;
+                };
                 let src = pure_deb.join(&name);
-                let dst = local_deb.join(&name);
                 if !dst.exists() {
                     drifted.push(name);
                     continue;
@@ -1039,5 +1077,34 @@ mod tests {
         assert!(!det_warn.contains("TINY.local.md"), "det={det_warn}");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn select_tmux_clients_falls_back_to_chief_socket() {
+        let (out1, src1) = select_tmux_clients("/dev/pts/1|xterm|mouse|attached\n", "/dev/pts/2|xterm|mouse|attached\n");
+        assert!(out1.contains("/dev/pts/1"));
+        assert_eq!(src1, "");
+
+        let (out2, src2) = select_tmux_clients("\n", "/dev/pts/2|tmux-256color|mouse|attached\n");
+        assert!(out2.contains("/dev/pts/2"));
+        assert_eq!(src2, " (-L chief)");
+
+        let (out3, src3) = select_tmux_clients("   ", "");
+        assert_eq!(out3, "");
+        assert_eq!(src3, "");
+    }
+
+    #[test]
+    fn resolve_pure_sync_dest_routes_units_and_skips_templates() {
+        let deb = Path::new("/h/.config/debian");
+        let usr = Path::new("/h/.config/systemd/user");
+        assert_eq!(resolve_pure_sync_dest("foo.service", deb, usr), Some(usr.join("foo.service")));
+        assert_eq!(resolve_pure_sync_dest("foo.timer", deb, usr), Some(usr.join("foo.timer")));
+        assert_eq!(resolve_pure_sync_dest("foo.path", deb, usr), Some(usr.join("foo.path")));
+        assert_eq!(resolve_pure_sync_dest("tmux.conf", deb, usr), Some(deb.join("tmux.conf")));
+        assert_eq!(resolve_pure_sync_dest("chief-core.system.service", deb, usr), None);
+        assert_eq!(resolve_pure_sync_dest("chief-watchdog.system.timer", deb, usr), None);
+        assert_eq!(resolve_pure_sync_dest("chief-watchdog", deb, usr), None);
+        assert_eq!(resolve_pure_sync_dest("chief_discord_selftest.py", deb, usr), None);
     }
 }

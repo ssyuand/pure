@@ -959,6 +959,21 @@ pub fn run_check(config_path: &Path, state_path: &Path, dry_run: bool) -> Result
             }
             summary.checked += 1;
 
+            let interval_s = t_obj
+                .get("interval_s")
+                .and_then(JsonValue::as_f64)
+                .map(|v| v.max(0.0))
+                .unwrap_or(0.0);
+            if interval_s > 0.0
+                && let Some(prev) = t_states.get(name)
+                && prev.state == "HEALTHY"
+                && prev.last_check_ts > 0.0
+                && (now_ts - prev.last_check_ts) < interval_s
+            {
+                summary.healthy += 1;
+                continue;
+            }
+
             let debounce = t_obj
                 .get("debounce")
                 .and_then(JsonValue::as_f64)
@@ -1468,6 +1483,59 @@ mod tests {
         assert!(!events_txt.contains("\"key\":\"sys:old\""), "historical alert replayed: {events_txt}");
         let alert_txt2 = fs::read_to_string(&alert_log).unwrap();
         assert!(!alert_txt2.contains("disk warn"), "notify_alert_cmd=false should not invoke alert_cmd: {alert_txt2}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn interval_s_throttles_healthy_targets_and_bypasses_on_expiry_or_failure() {
+        let dir = std::env::temp_dir().join(format!("pure-wd-interval-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let counter = dir.join("hits.log");
+        let cfg_p = dir.join("wd.json");
+        let st_p = dir.join("st.json");
+        let ok_flag = dir.join("ok");
+        fs::write(&ok_flag, "1").unwrap();
+
+        fs::write(
+            &cfg_p,
+            format!(
+                r#"{{"defaults":{{"debounce":2}},"targets":[
+                    {{"name":"gated","enabled":true,"interval_s":300,"checks":[
+                        {{"type":"probe","cmd":"echo x >> '{}'; test -f '{}' && echo IN_SYNC","expect_equals":"IN_SYNC"}}
+                    ]}}
+                ]}}"#,
+                counter.display(),
+                ok_flag.display(),
+            ),
+        )
+        .unwrap();
+
+        // Run #1 executes probe and marks HEALTHY.
+        let s1 = run_check(&cfg_p, &st_p, false).unwrap();
+        assert_eq!((s1.checked, s1.healthy), (1, 1));
+        assert_eq!(fs::read_to_string(&counter).unwrap().lines().count(), 1);
+
+        // Run #2 within interval_s skips re-running probe while keeping healthy count.
+        let s2 = run_check(&cfg_p, &st_p, false).unwrap();
+        assert_eq!((s2.checked, s2.healthy), (1, 1));
+        assert_eq!(fs::read_to_string(&counter).unwrap().lines().count(), 1);
+
+        // Mutation: rewind last_check_ts past interval_s -> probe runs again.
+        let old_ts = now_unix_secs() - 301.0;
+        let (mut ts_map, bs_map) = load_state(&st_p);
+        ts_map.get_mut("gated").unwrap().last_check_ts = old_ts;
+        save_state(&st_p, &ts_map, &bs_map, now_unix_secs()).unwrap();
+        let _ = fs::remove_file(&ok_flag);
+        let s3 = run_check(&cfg_p, &st_p, false).unwrap();
+        assert_eq!((s3.checked, s3.unhealthy), (1, 1));
+        assert_eq!(fs::read_to_string(&counter).unwrap().lines().count(), 2);
+
+        // Failure state (SUSPECT) bypasses interval_s immediately so debounce stays fast.
+        let s4 = run_check(&cfg_p, &st_p, false).unwrap();
+        assert_eq!((s4.checked, s4.unhealthy), (1, 1));
+        assert_eq!(fs::read_to_string(&counter).unwrap().lines().count(), 3);
 
         let _ = fs::remove_dir_all(&dir);
     }
