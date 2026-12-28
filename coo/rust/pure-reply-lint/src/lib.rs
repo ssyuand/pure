@@ -40,6 +40,70 @@ pub const RULES: &[(&str, &[&str])] = &[
     ),
 ];
 
+/// High-precision Simplified-Chinese-only characters (explicitly excludes valid
+/// Traditional Chinese chars such as 系台里面干于后准升布注云才只范划回制表斗谷松冲托克借理格增品御栖摔霉痒挂).
+pub const SC_ONLY_CHARS: &str = concat!(
+    "这发说为个们没对让给还点经过运营账联检设备录频网络测试错误请确认实",
+    "现时间会来进关开长电话视听写读学习国华东车马门问题处动务机构统计数",
+    "据证书记级线总转换导无专业产价钱买卖费该样种标签优简复杂仅从众体",
+    "两严临义乐乱争亏亚亿仓仪伤伦伟侧侨俩倾储儿党兰兴养兽册军农况决净凉",
+    "减凤凭击刘则刚创删剂劝办劳势区医协卢卫厂厅历压厌厕厢县参双变叙叠号",
+    "叹启吴员响哑哗唤图团园围圆圣场坏块坚坛坝垫垒垦墙声复头夸夹夺奋奖",
+    "妆妇妈宠审宽宾寿将尔尘尝尽层屉届属屡岁岗岛峡币帅师帐带帮广庄庆庐库",
+    "应庙废异弃张弥弯弹归当彻径忆忧怀态恋恳恶恼悬惊惨惩惯愤愿懒戏战执",
+    "扩扫扬扰抚抢护报担拟拥择挟挠挡挤挥损掷揽摇摆携摊敌敛斋断旧旷显",
+    "晋晓暂术杀杂权条杨极枢枣枪枫柜栈栋栏树桥桩梦椭楼榄横樱欢欧残殴毁",
+    "毕毡气氢汇汉汤沟沪沥沦浅济浏浑浓涛涝涤润涨渐渔渗湾湿溃溅滚满滤滥滨",
+    "滩潜灭灯灵灾灿炉炼烂烃烦烧烫热焕爱爷牵牺状犹独狭狮狰猎猫献环玛玮画",
+    "畅疗疟疯瘫皱盘监盖盗睁瞒矫矿码砖礼离积称稳穷竞笔筑筛筹签节获药蓝",
+    "虚虽补装观规览觉订讨训议讯讲许论访评识诉词译诗详语诸课谁调谅谈谊谋",
+    "谐谢谨财责贤败货质贩贪贫购贮贯贴贵贷贸贺资赋赌赏赔赖赛赞赢赶趋跃践",
+    "轮软轻载较辑输辞边达迁迈远违连迟选适遗逻邓邮邻郑鉴针钉钙钝钞钟钠钢",
+    "钥钩钮钻铁铃铅铜铭银链销锁锅锦锡键锯镇镜闪闭闯闲闷闹闻阁阅队阳阴阵",
+    "阶际陆陈险随隐难雾领颇颗颜额风飞饭饮饰馆驱驻验骑骗骚鱼鲁鲜鸟鸡鸣",
+    "鸭麦齐齿龄龙",
+);
+
+fn is_sc_only_char(ch: char) -> bool {
+    !ch.is_ascii() && SC_ONLY_CHARS.contains(ch)
+}
+
+fn strip_urls(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut rest = line;
+    while let Some(pos) = rest.find("http://").or_else(|| rest.find("https://")) {
+        // Choose earliest scheme match.
+        let p_http = rest.find("http://");
+        let p_https = rest.find("https://");
+        let start = match (p_http, p_https) {
+            (Some(a), Some(b)) => a.min(b),
+            (Some(a), None) => a,
+            (None, Some(b)) => b,
+            (None, None) => pos,
+        };
+        out.push_str(&rest[..start]);
+        let after = &rest[start..];
+        let end = after
+            .find(|c: char| c.is_whitespace() || matches!(c, ')' | ']' | '>' | '"' | '\''))
+            .unwrap_or(after.len());
+        out.push(' ');
+        rest = &after[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+fn find_sc_only_chars(cleaned_line: &str) -> String {
+    let no_url = strip_urls(cleaned_line);
+    let mut found = String::new();
+    for ch in no_url.chars() {
+        if is_sc_only_char(ch) && !found.contains(ch) {
+            found.push(ch);
+        }
+    }
+    found
+}
+
 fn is_ascii_word_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
 }
@@ -322,6 +386,10 @@ pub fn lint_text(text: &str, path: &str) -> Vec<String> {
                 }
             }
         }
+        let sc_hits = find_sc_only_chars(&cleaned);
+        if !sc_hits.is_empty() {
+            hits.push(format!("{path}:{lineno}:simplified_chinese:{sc_hits}"));
+        }
         prev_cleaned = cleaned;
     }
     hits
@@ -553,5 +621,41 @@ mod tests {
                 "d.md:3:trivial_defer:let me know if I should",
             ]
         );
+    }
+
+    #[test]
+    fn simplified_chinese_guard_catches_leaks_and_preserves_valid_tc() {
+        // Negative cases: SC leaks must be caught (including real past mistake "其实").
+        assert_eq!(
+            lint_text("其实這個沒差。\n", "sc1.md"),
+            vec!["sc1.md:1:simplified_chinese:实"]
+        );
+        let sc_hits = lint_text("这个运营方案要确认\n", "sc2.md");
+        assert_eq!(sc_hits.len(), 1);
+        assert!(sc_hits[0].starts_with("sc2.md:1:simplified_chinese:"), "got={sc_hits:?}");
+        for ch in ['这', '个', '运', '营', '确', '认'] {
+            assert!(sc_hits[0].contains(ch), "missing {ch} in {sc_hits:?}");
+        }
+
+        // Positive cases: clean Traditional Chinese including chars excluded from SC list.
+        let tc_clean = concat!(
+            "關係、平台、裡面、畫面、乾淨、於是、後來、準備、升級、發布、注意、雲端。\n",
+            "剛才、只要、範圍、規劃、回覆、控制、表格、奮鬥、山谷、寬鬆、衝突、委託、克服、借鏡。\n",
+            "整理表格與增加產品價值，發送前確認無誤，謝謝。\n",
+            "```\n",
+            "其实这个运营测试在 code fence 里允许。\n",
+            "```\n",
+            "行內反引號 `其实这个` 與 URL https://example.com/其实 應略過。\n",
+        );
+        let tc_hits = lint_text(tc_clean, "tc.md");
+        assert!(tc_hits.is_empty(), "false positive on valid TC: {tc_hits:?}");
+
+        // Sanity check: none of the explicit TC-safe chars appear in SC_ONLY_CHARS.
+        for safe_tc in "系台里面干于后准升布注云才只范划回制表斗谷松冲托克借理格增品御栖摔霉痒挂".chars() {
+            assert!(
+                !SC_ONLY_CHARS.contains(safe_tc),
+                "valid TC char '{safe_tc}' leaked into SC_ONLY_CHARS!"
+            );
+        }
     }
 }

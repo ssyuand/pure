@@ -1,7 +1,8 @@
 use pure_patrol::{
-    PatrolOptions, PulseOptions, default_discord_history, default_error_log, default_events_cursor,
-    default_events_file, default_patrol_state, default_proactive_state, expand_tilde, format_out,
-    run_patrol_check, run_proactive_pulse, run_selftest,
+    PatrolOptions, PulseOptions, default_discord_history, default_discord_inbox,
+    default_discord_typing_stop, default_error_log, default_events_cursor, default_events_file,
+    default_patrol_state, default_proactive_state, expand_tilde, format_out, run_patrol_check,
+    run_proactive_pulse, run_selftest,
 };
 use std::env;
 
@@ -63,6 +64,8 @@ fn main() {
             let mut opts = PulseOptions {
                 events_file: default_events_file(),
                 history_file: default_discord_history(),
+                inbox_file: Some(default_discord_inbox()),
+                typing_stop_file: Some(default_discord_typing_stop()),
                 state_file: default_proactive_state(),
                 min_idle_min: 30.0,
                 min_gap_min: 45.0,
@@ -91,6 +94,10 @@ fn main() {
                 else if let Some(v) = t.strip_prefix("--events-file=") { opts.events_file = expand_tilde(v); i += 1; }
                 else if t == "--history-file" && i + 1 < rest.len() { opts.history_file = expand_tilde(&rest[i + 1]); i += 2; }
                 else if let Some(v) = t.strip_prefix("--history-file=") { opts.history_file = expand_tilde(v); i += 1; }
+                else if t == "--inbox-file" && i + 1 < rest.len() { opts.inbox_file = Some(expand_tilde(&rest[i + 1])); i += 2; }
+                else if let Some(v) = t.strip_prefix("--inbox-file=") { opts.inbox_file = Some(expand_tilde(v)); i += 1; }
+                else if t == "--typing-stop-file" && i + 1 < rest.len() { opts.typing_stop_file = Some(expand_tilde(&rest[i + 1])); i += 2; }
+                else if let Some(v) = t.strip_prefix("--typing-stop-file=") { opts.typing_stop_file = Some(expand_tilde(v)); i += 1; }
                 else if t == "--state-file" && i + 1 < rest.len() { opts.state_file = expand_tilde(&rest[i + 1]); i += 2; }
                 else if let Some(v) = t.strip_prefix("--state-file=") { opts.state_file = expand_tilde(v); i += 1; }
                 else if t == "--now-epoch" && i + 1 < rest.len() {

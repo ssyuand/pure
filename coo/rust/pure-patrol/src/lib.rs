@@ -19,6 +19,8 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
 pub const PATROL_ERROR_MAX_AGE_SEC: f64 = 1800.0;
 pub const UNRESOLVED_REPORT_MAX_AGE_SEC: f64 = 3600.0;
+pub const PULSE_MAX_SOURCE_AGE_SEC: f64 = 86400.0;
+pub const PULSE_HISTORY_STALE_GAP_SEC: f64 = 3600.0;
 pub const PROACTIVE_PULSE_HINT: &str = "Autonomous Dot-style check-in pulse: review recent #chief history, docs/STATE.md, content/published.md, and current Taipei time; if genuinely helpful or following up on an open commitment/KPI/pre-stream check, send 1 natural human message in #chief Discord; otherwise stay silent.";
 
 const AI_CMDS: &[&str] = &["agy", "agy-safe", "claude", "codex", "gemini", "opencode", "aider"];
@@ -97,6 +99,16 @@ pub fn default_proactive_state() -> PathBuf {
     env::var("CHIEF_PROACTIVE_STATE")
         .map(|s| expand_tilde(&s))
         .unwrap_or_else(|_| default_log_dir().join("proactive-state.json"))
+}
+pub fn default_discord_inbox() -> PathBuf {
+    env::var("CHIEF_DISCORD_INBOX")
+        .map(|s| expand_tilde(&s))
+        .unwrap_or_else(|_| home_dir().join(".local/share/chief-discord/inbox.jsonl"))
+}
+pub fn default_discord_typing_stop() -> PathBuf {
+    env::var("CHIEF_DISCORD_TYPING_STOP")
+        .map(|s| expand_tilde(&s))
+        .unwrap_or_else(|_| home_dir().join(".local/share/chief-discord/typing-stop.ts"))
 }
 pub fn default_error_log() -> PathBuf {
     env::var("CHIEF_ERROR_LOG")
@@ -803,6 +815,75 @@ fn read_discord_last_timestamps(history_path: &Path) -> (Option<f64>, Option<f64
     (last_human, last_bot)
 }
 
+fn read_inbox_last_human_ts(inbox_path: &Path) -> Option<f64> {
+    let Ok(raw) = fs::read_to_string(inbox_path) else { return None; };
+    let mut latest: Option<f64> = None;
+    for ln in raw.lines() {
+        let s = ln.trim();
+        if s.is_empty() { continue; }
+        let Ok(JsonValue::Object(rec)) = json::parse(s) else { continue };
+        let ep = rec.get("ts").and_then(|v| match v {
+            JsonValue::String(st) => parse_iso_epoch(st).or_else(|| st.trim().parse::<f64>().ok()),
+            JsonValue::Number(n) => Some(*n),
+            _ => None,
+        });
+        if let Some(t) = ep
+            && t.is_finite()
+            && t > 0.0
+            && latest.is_none_or(|cur| t > cur)
+        {
+            latest = Some(t);
+        }
+    }
+    latest
+}
+
+fn read_typing_stop_bot_ts(path: &Path) -> Option<f64> {
+    let raw = fs::read_to_string(path).ok()?;
+    let val = raw.trim().parse::<f64>().ok()?;
+    if val.is_finite() && val > 0.0 {
+        Some(val)
+    } else {
+        None
+    }
+}
+
+/// Checks whether Discord activity timestamps are fresh enough to emit a proactive pulse.
+/// Returns `Err("stale_history_source")` when `history.jsonl` is stale (>24h) and no live
+/// `inbox.jsonl` / `typing-stop.ts` activity is available, or when `history.jsonl` lags live
+/// `inbox.jsonl` by >1h with no live bot-send timestamp (`typing-stop.ts`).
+pub fn check_pulse_source_freshness(
+    now: f64,
+    hist_human: Option<f64>,
+    hist_bot: Option<f64>,
+    live_inbox_human: Option<f64>,
+    live_bot_ts: Option<f64>,
+) -> Result<(), &'static str> {
+    let latest_hist = match (hist_human, hist_bot) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (a, b) => a.or(b),
+    };
+    let latest_live = match (live_inbox_human, live_bot_ts) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (a, b) => a.or(b),
+    };
+    // Case 1: No live source at all and history.jsonl is missing or older than 24h.
+    if latest_live.is_none() {
+        match latest_hist {
+            Some(ht) if (now - ht) <= PULSE_MAX_SOURCE_AGE_SEC => return Ok(()),
+            _ => return Err("stale_history_source"),
+        }
+    }
+    // Case 2: Live inbox is >1h newer than history.jsonl and we have no live bot send timestamp.
+    if let Some(ih) = live_inbox_human
+        && live_bot_ts.is_none()
+        && latest_hist.is_none_or(|ht| (ih - ht) > PULSE_HISTORY_STALE_GAP_SEC)
+    {
+        return Err("stale_history_source");
+    }
+    Ok(())
+}
+
 pub fn evaluate_proactive_pulse(
     now: f64,
     last_human_ts: Option<f64>,
@@ -861,6 +942,8 @@ pub fn evaluate_proactive_pulse(
 pub struct PulseOptions {
     pub events_file: PathBuf,
     pub history_file: PathBuf,
+    pub inbox_file: Option<PathBuf>,
+    pub typing_stop_file: Option<PathBuf>,
     pub state_file: PathBuf,
     pub min_idle_min: f64,
     pub min_gap_min: f64,
@@ -871,11 +954,38 @@ pub struct PulseOptions {
 
 pub fn run_proactive_pulse(opts: &PulseOptions) -> JsonValue {
     let now = opts.now_epoch.unwrap_or_else(now_ts);
-    let (lh, lb) = read_discord_last_timestamps(&opts.history_file);
+    let (hist_h, hist_b) = read_discord_last_timestamps(&opts.history_file);
+    let live_h = opts.inbox_file.as_deref().and_then(read_inbox_last_human_ts);
+    let live_b = opts.typing_stop_file.as_deref().and_then(read_typing_stop_bot_ts);
+    let lh = match (hist_h, live_h) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (a, b) => a.or(b),
+    };
+    let lb = match (hist_b, live_b) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (a, b) => a.or(b),
+    };
     let lp = fs::read_to_string(&opts.state_file)
         .ok()
         .and_then(|r| json::parse(&r).ok())
         .and_then(|v| v.as_object()?.get("last_pulse_ts")?.as_f64());
+
+    if !opts.force
+        && let Err(stale_reason) = check_pulse_source_freshness(now, hist_h, hist_b, live_h, live_b)
+    {
+        let (ts_iso, hour_tpe) = format_taipei_iso(now);
+        let mins_h = lh.map(|h| round1(((now - h) / 60.0).max(0.0)));
+        let mins_b = lb.map(|b| round1(((now - b) / 60.0).max(0.0)));
+        let mut m = BTreeMap::new();
+        m.insert("ok".to_string(), JsonValue::Bool(true));
+        m.insert("emitted".to_string(), JsonValue::Bool(false));
+        m.insert("reason".to_string(), JsonValue::String(stale_reason.to_string()));
+        m.insert("ts".to_string(), JsonValue::String(ts_iso));
+        m.insert("hour_tpe".to_string(), JsonValue::Number(hour_tpe as f64));
+        m.insert("mins_since_human".to_string(), mins_h.map(JsonValue::Number).unwrap_or(JsonValue::Null));
+        m.insert("mins_since_bot".to_string(), mins_b.map(JsonValue::Number).unwrap_or(JsonValue::Null));
+        return JsonValue::Object(m);
+    }
 
     let (emitted, reason, ev_or_meta) = evaluate_proactive_pulse(now, lh, lb, lp, opts.min_idle_min, opts.min_gap_min, opts.force);
     if !emitted {
@@ -994,5 +1104,94 @@ mod tests {
     #[test]
     fn selftest_ok() {
         assert_eq!(run_selftest(), 0);
+    }
+
+    #[test]
+    fn proactive_pulse_staleness_and_live_source_guard() {
+        let now = parse_iso_epoch("2026-12-28T15:00:00+08:00").unwrap();
+        let stale_dec16 = parse_iso_epoch("2026-12-16T16:55:10+08:00").unwrap();
+
+        // 1. Negative: stale history.jsonl (>24h) with no live inbox/typing-stop -> suppressed.
+        assert_eq!(
+            check_pulse_source_freshness(now, Some(stale_dec16), Some(stale_dec16), None, None),
+            Err("stale_history_source")
+        );
+        // 2. Negative: live inbox newer than history.jsonl by >1h and no live bot send ts -> suppressed.
+        assert_eq!(
+            check_pulse_source_freshness(now, Some(stale_dec16), Some(stale_dec16), Some(now - 3600.0), None),
+            Err("stale_history_source")
+        );
+        // 3. Positive: live inbox + live typing-stop present -> allowed to evaluate normally.
+        assert_eq!(
+            check_pulse_source_freshness(now, Some(stale_dec16), Some(stale_dec16), Some(now - 3600.0), Some(now - 3600.0)),
+            Ok(())
+        );
+        // 4. End-to-end run_proactive_pulse with temp files:
+        let td = env::temp_dir().join(format!("pure-patrol-pulse-guard-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&td);
+        fs::create_dir_all(&td).unwrap();
+        let hist = td.join("history.jsonl");
+        let inbox = td.join("inbox.jsonl");
+        let typing = td.join("typing-stop.ts");
+        let events = td.join("events.jsonl");
+        let state = td.join("state.json");
+        fs::write(
+            &hist,
+            "{\"ts\":\"2026-12-16T16:55:10+08:00\",\"is_bot\":false}\n",
+        )
+        .unwrap();
+
+        // Case A: stale history only -> stale_history_source, zero events written.
+        let r_stale = run_proactive_pulse(&PulseOptions {
+            events_file: events.clone(),
+            history_file: hist.clone(),
+            inbox_file: Some(inbox.clone()),
+            typing_stop_file: Some(typing.clone()),
+            state_file: state.clone(),
+            min_idle_min: 30.0,
+            min_gap_min: 45.0,
+            force: false,
+            no_write: false,
+            now_epoch: Some(now),
+        });
+        assert_eq!(r_stale.as_object().unwrap().get("reason").and_then(JsonValue::as_str), Some("stale_history_source"));
+        assert!(!events.exists());
+
+        // Case B: live inbox shows human chatted 5m ago + live bot ts -> recent_human_activity.
+        fs::write(&inbox, "{\"ts\":\"2026-12-28T14:55:00+08:00\",\"author\":\"syuan\"}\n").unwrap();
+        fs::write(&typing, format!("{}\n", now - 280.0)).unwrap();
+        let r_live_recent = run_proactive_pulse(&PulseOptions {
+            events_file: events.clone(),
+            history_file: hist.clone(),
+            inbox_file: Some(inbox.clone()),
+            typing_stop_file: Some(typing.clone()),
+            state_file: state.clone(),
+            min_idle_min: 30.0,
+            min_gap_min: 45.0,
+            force: false,
+            no_write: false,
+            now_epoch: Some(now),
+        });
+        assert_eq!(r_live_recent.as_object().unwrap().get("reason").and_then(JsonValue::as_str), Some("recent_human_activity"));
+        assert!(!events.exists());
+
+        // Case C: live inbox shows real 60m quiet window & live bot ts 60m ago -> eligible!
+        fs::write(&inbox, "{\"ts\":\"2026-12-28T14:00:00+08:00\",\"author\":\"syuan\"}\n").unwrap();
+        fs::write(&typing, format!("{}\n", now - 3600.0)).unwrap();
+        let r_elig = run_proactive_pulse(&PulseOptions {
+            events_file: events.clone(),
+            history_file: hist,
+            inbox_file: Some(inbox),
+            typing_stop_file: Some(typing),
+            state_file: state,
+            min_idle_min: 30.0,
+            min_gap_min: 45.0,
+            force: false,
+            no_write: true,
+            now_epoch: Some(now),
+        });
+        assert_eq!(r_elig.as_object().unwrap().get("reason").and_then(JsonValue::as_str), Some("eligible"));
+
+        let _ = fs::remove_dir_all(&td);
     }
 }

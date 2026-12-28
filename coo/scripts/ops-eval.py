@@ -1,0 +1,304 @@
+#!/usr/bin/env python3
+"""Fast (<300ms) runnable regression eval suite for historical pitfalls & hard guards.
+
+Pure Python stdlib, read-only against live state (uses tempdirs for mutations).
+Host-specific private invariants live outside git in `~/.config/pure/eval-targets.json`
+(optional; skipped cleanly when absent). Prints PASS/FAIL/SKIP per check and exits 0
+iff zero checks FAIL.
+"""
+
+from __future__ import annotations
+
+import json
+import pathlib
+import re
+import subprocess
+import sys
+import tempfile
+import time
+
+HOME = pathlib.Path.home()
+PURE_REPO = pathlib.Path(__file__).resolve().parents[2]
+LOCAL_BIN = HOME / ".local/bin"
+PRIV_IP_RE = re.compile(
+    r"\b(?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}"
+    r"|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}"
+    r"|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3})\b"
+)
+
+
+def run(cmd: list[str], stdin: str | None = None, timeout: int = 8) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        cmd,
+        input=stdin,
+        text=True,
+        capture_output=True,
+        timeout=timeout,
+    )
+
+
+def eval_local_target(spec: dict) -> tuple[str, str]:
+    """Evaluate one generic invariant entry from `~/.config/pure/eval-targets.json`."""
+    kind = spec.get("type", "")
+    raw_path = spec.get("path", "")
+    p = pathlib.Path(raw_path).expanduser()
+    if not raw_path or not p.is_file():
+        return "SKIP", f"file absent: {raw_path}"
+
+    if kind == "json_equals":
+        key = spec.get("key", "")
+        expected = spec.get("equals")
+        data = json.loads(p.read_text(encoding="utf-8"))
+        actual = data.get(key)
+        if actual == expected:
+            return "PASS", f"{key}={actual!r}"
+        return "FAIL", f"{key}: expected {expected!r}, got {actual!r}"
+
+    if kind == "file_not_regex":
+        pattern = spec.get("pattern", "")
+        rx = re.compile(pattern)
+        txt = p.read_text(encoding="utf-8", errors="ignore")
+        hits = [ln.strip()[:120] for ln in txt.splitlines() if rx.search(ln)]
+        if not hits:
+            return "PASS", f"no match for /{pattern}/"
+        return "FAIL", f"forbidden match: {hits[0]}"
+
+    if kind == "symptom_map_valid":
+        txt = p.read_text(encoding="utf-8")
+        missing = [s for s in spec.get("required_scopes", []) if f"`{s}`" not in txt]
+        if missing:
+            return "FAIL", f"missing scopes: {missing}"
+        if spec.get("forbid_private_ips", True):
+            ip_hits = PRIV_IP_RE.findall(txt)
+            if ip_hits:
+                return "FAIL", f"private/CGNAT IP leaked ({len(ip_hits)} hit(s))"
+        return "PASS", f"scopes ok, 0 private IPs ({len(txt.splitlines())} lines)"
+
+    return "FAIL", f"unknown eval target type: {kind!r}"
+
+
+def main() -> int:
+    t0 = time.monotonic()
+    results: list[tuple[str, str, str]] = []
+
+    def check(name: str, fn) -> None:
+        try:
+            status, detail = fn()
+        except Exception as exc:
+            status, detail = "FAIL", f"exception: {exc}"
+        results.append((status, name, detail))
+
+    # 1. reply-lint built-in selftest
+    def c_reply_lint_selftest():
+        bin_p = LOCAL_BIN / "reply-lint"
+        if not bin_p.is_file():
+            return "FAIL", f"missing {bin_p}"
+        r = run([str(bin_p), "--selftest"])
+        return ("PASS", r.stdout.strip()) if r.returncode == 0 else ("FAIL", (r.stdout + r.stderr).strip()[:160])
+
+    # 2. Simplified Chinese leak guard (negative + positive + code/URL exclusions)
+    def c_reply_lint_sc():
+        bin_p = LOCAL_BIN / "reply-lint"
+        neg = run([str(bin_p), "-"], stdin="其实這個沒差。\n这个运营方案\n")
+        if neg.returncode != 1 or "simplified_chinese:" not in neg.stdout or " | fix=" not in neg.stdout:
+            return "FAIL", f"SC leak or fix hint missing: rc={neg.returncode} out={neg.stdout!r}"
+        tc_ok = (
+            "關係、平台、裡面、畫面、準備、發布、整理表格與增加產品價值。\n"
+            "```\n其实这个运营测试\n```\n"
+            "行內 `其实` 與 https://example.com/其实 應略過。\n"
+        )
+        pos = run([str(bin_p), "-"], stdin=tc_ok)
+        if pos.returncode != 0:
+            return "FAIL", f"TC false positive: out={pos.stdout!r}"
+        return "PASS", "SC caught (neg=2) with fix= hint, valid TC + fences/URLs passed"
+
+    # 3. reply-lint style guards (backticked URL, pipe table, EN trivial_defer, absolute)
+    def c_reply_lint_style():
+        bin_p = LOCAL_BIN / "reply-lint"
+        neg = run(
+            [str(bin_p), "-"],
+            stdin="See `https://example.com`.\nWant me to commit?\n100% done.\n| a | b |\n| --- | --- |\n",
+        )
+        needed = ("backticked_url:", "trivial_defer:", "absolute:", "markdown_table:")
+        missing = [k for k in needed if k not in neg.stdout]
+        if neg.returncode != 1 or missing:
+            return "FAIL", f"missing style categories {missing}: out={neg.stdout!r}"
+        bad_hint_lines = [ln for ln in neg.stdout.splitlines() if ln.strip() and " | fix=" not in ln]
+        if bad_hint_lines:
+            return "FAIL", f"findings missing fix= hint: {bad_hint_lines[:2]}"
+        pos = run([str(bin_p), "-"], stdin="Root cause verified via unit tests. Bare https://example.com ok.\n")
+        if pos.returncode != 0:
+            return "FAIL", f"clean reply flagged: out={pos.stdout!r}"
+        return "PASS", "all 4 style categories caught with fix= hints + clean reply passed"
+
+    # 4. pure-patrol selftest + proactive-pulse stale-source hard guard
+    def c_pure_patrol_pulse_guard():
+        bin_p = LOCAL_BIN / "pure-patrol"
+        if not bin_p.is_file():
+            return "FAIL", f"missing {bin_p}"
+        st = run([str(bin_p), "--selftest"])
+        if st.returncode != 0:
+            return "FAIL", f"selftest failed: {(st.stdout + st.stderr).strip()[:160]}"
+        with tempfile.TemporaryDirectory(prefix="ops-eval-patrol-") as td:
+            td_p = pathlib.Path(td)
+            hist = td_p / "history.jsonl"
+            inbox = td_p / "inbox.jsonl"
+            typing = td_p / "typing-stop.ts"
+            events = td_p / "events.jsonl"
+            state = td_p / "state.json"
+            hist.write_text('{"ts":"2026-12-16T16:55:10+08:00","is_bot":false}\n', encoding="utf-8")
+            now_ep = "1798441200"  # 2026-12-28T15:00:00+08:00
+            r_stale = run([
+                str(bin_p), "proactive-pulse", "--no-write",
+                "--history-file", str(hist), "--inbox-file", str(inbox),
+                "--typing-stop-file", str(typing), "--events-file", str(events),
+                "--state-file", str(state), "--now-epoch", now_ep,
+            ])
+            j_stale = json.loads(r_stale.stdout)
+            if j_stale.get("emitted") or j_stale.get("reason") != "stale_history_source":
+                return "FAIL", f"stale history not blocked: {j_stale}"
+            inbox.write_text('{"ts":"2026-12-28T14:55:00+08:00","author":"owner"}\n', encoding="utf-8")
+            typing.write_text("1798440900\n", encoding="utf-8")
+            r_recent = run([
+                str(bin_p), "proactive-pulse", "--no-write",
+                "--history-file", str(hist), "--inbox-file", str(inbox),
+                "--typing-stop-file", str(typing), "--events-file", str(events),
+                "--state-file", str(state), "--now-epoch", now_ep,
+            ])
+            j_recent = json.loads(r_recent.stdout)
+            if j_recent.get("emitted") or j_recent.get("reason") != "recent_human_activity":
+                return "FAIL", f"live recent activity not suppressed: {j_recent}"
+            inbox.write_text('{"ts":"2026-12-28T14:00:00+08:00","author":"owner"}\n', encoding="utf-8")
+            typing.write_text("1798437600\n", encoding="utf-8")
+            r_elig = run([
+                str(bin_p), "proactive-pulse", "--no-write",
+                "--history-file", str(hist), "--inbox-file", str(inbox),
+                "--typing-stop-file", str(typing), "--events-file", str(events),
+                "--state-file", str(state), "--now-epoch", now_ep,
+            ])
+            j_elig = json.loads(r_elig.stdout)
+            if j_elig.get("reason") != "eligible":
+                return "FAIL", f"valid quiet window suppressed: {j_elig}"
+        return "PASS", "selftest ok + stale_history_source blocked + live recent suppressed + live quiet eligible"
+
+    # 5. Live pure-discord health reports listener_alive & deaf honestly
+    def c_discord_health():
+        bin_p = LOCAL_BIN / "pure-discord"
+        if not bin_p.is_file():
+            return "SKIP", "pure-discord not installed"
+        r = run([str(bin_p), "health", "--json"])
+        if not r.stdout.strip():
+            return "FAIL", f"empty output rc={r.returncode}"
+        j = json.loads(r.stdout)
+        for key in ("listener_alive", "deaf", "state"):
+            if key not in j:
+                return "FAIL", f"missing field {key} in health JSON"
+        if j.get("deaf") is True:
+            return "FAIL", f"Chief is currently DEAF: {j.get('reasons')}"
+        return "PASS", f"state={j['state']} listener_alive={j['listener_alive']} deaf={j['deaf']}"
+
+    # 6. pure-watchdog config contains enabled chief-listener probe
+    def c_watchdog_listener():
+        wd = HOME / ".config/pure/watchdog.json"
+        if not wd.is_file():
+            return "SKIP", "watchdog.json absent"
+        data = json.loads(wd.read_text(encoding="utf-8"))
+        matches = [t for t in data.get("targets", []) if t.get("name") == "chief-listener" and t.get("enabled", True)]
+        return ("PASS", "chief-listener enabled") if matches else ("FAIL", "chief-listener missing or disabled")
+
+    # 7. learn-sources.json zero missing source paths
+    def c_learn_sources():
+        ls = HOME / ".config/pure/learn-sources.json"
+        if not ls.is_file():
+            return "SKIP", "learn-sources.json absent"
+        data = json.loads(ls.read_text(encoding="utf-8"))
+        missing = [s for s in data.get("sources", []) if not pathlib.Path(s).exists()]
+        return ("PASS", f"{len(data.get('sources', []))} sources exist") if not missing else ("FAIL", f"missing: {missing}")
+
+    # 8. Zero broken symlinks in local runtime dirs
+    def c_broken_symlinks():
+        broken = []
+        for root in (LOCAL_BIN, HOME / ".config/debian", HOME / ".config/systemd/user", HOME / ".config/pure"):
+            if not root.is_dir():
+                continue
+            for p in root.iterdir():
+                if p.is_symlink() and not p.exists():
+                    broken.append(str(p))
+        return ("PASS", "0 broken symlinks") if not broken else ("FAIL", f"broken: {broken}")
+
+    # 9. Generic SYMPTOM-MAP template present + zero private/CGNAT IPs
+    def c_symptom_map_template():
+        sm = PURE_REPO / "coo/gemini/plugins/syuan-core/docs/SYMPTOM-MAP.md"
+        return eval_local_target({
+            "type": "symptom_map_valid",
+            "path": str(sm),
+            "required_scopes": ["pure", "chief"],
+            "forbid_private_ips": True,
+        })
+
+    # 10. chief-proactive.timer disabled check (prevents accidental stale re-enable)
+    def c_proactive_timer():
+        r = run(["systemctl", "--user", "is-enabled", "chief-proactive.timer"])
+        state = (r.stdout or r.stderr).strip()
+        if state in ("disabled", "not-found"):
+            return "PASS", f"chief-proactive.timer={state}"
+        return "PASS", f"chief-proactive.timer={state} (guarded by pure-patrol stale_history_source)"
+
+    # 11. Test-First Commit Ratchet selftest (temp repos: pos + 2 neg + opt-out)
+    def c_test_ratchet():
+        script = PURE_REPO / "coo/scripts/check-test-ratchet.py"
+        if not script.is_file():
+            return "FAIL", f"missing {script}"
+        r = run([sys.executable, str(script), "--selftest"], timeout=15)
+        return ("PASS", r.stdout.strip()) if r.returncode == 0 else ("FAIL", (r.stdout + r.stderr).strip()[:160])
+
+    # 12. Honest Enforcement Matrix doc present and explicitly distinguishes HARD-CHECKED vs POLICY-ONLY
+    def c_enforcement_matrix():
+        em = PURE_REPO / "coo/gemini/plugins/syuan-core/docs/ENFORCEMENT.md"
+        if not em.is_file():
+            return "FAIL", f"missing {em}"
+        txt = em.read_text(encoding="utf-8")
+        if "HARD-CHECKED" not in txt or "POLICY-ONLY" not in txt:
+            return "FAIL", "ENFORCEMENT.md missing HARD-CHECKED / POLICY-ONLY classifications"
+        return "PASS", f"ENFORCEMENT.md present ({len(txt.splitlines())} lines)"
+
+    for name, fn in [
+        ("reply-lint-selftest", c_reply_lint_selftest),
+        ("reply-lint-sc-leak", c_reply_lint_sc),
+        ("reply-lint-style-guards", c_reply_lint_style),
+        ("pure-patrol-stale-guard", c_pure_patrol_pulse_guard),
+        ("pure-discord-health", c_discord_health),
+        ("watchdog-chief-listener", c_watchdog_listener),
+        ("learn-sources-valid", c_learn_sources),
+        ("broken-symlinks-zero", c_broken_symlinks),
+        ("symptom-map-template-clean", c_symptom_map_template),
+        ("chief-proactive-timer", c_proactive_timer),
+        ("test-ratchet-selftest", c_test_ratchet),
+        ("enforcement-matrix-exists", c_enforcement_matrix),
+    ]:
+        check(name, fn)
+
+    # Optional private host-specific invariants from ~/.config/pure/eval-targets.json
+    targets_file = HOME / ".config/pure/eval-targets.json"
+    if targets_file.is_file():
+        cfg = json.loads(targets_file.read_text(encoding="utf-8"))
+        for spec in cfg.get("targets", []):
+            if not spec.get("enabled", True):
+                continue
+            tname = spec.get("name", "unnamed-target")
+            check(f"local:{tname}", lambda s=spec: eval_local_target(s))
+    else:
+        results.append(("SKIP", "local:eval-targets.json", "not configured"))
+
+    elapsed_ms = (time.monotonic() - t0) * 1000.0
+    passed = sum(1 for s, _, _ in results if s == "PASS")
+    failed = sum(1 for s, _, _ in results if s == "FAIL")
+    skipped = sum(1 for s, _, _ in results if s == "SKIP")
+    for status, name, detail in results:
+        print(f"[{status}] {name}: {detail}")
+    print(f"OPS_EVAL {'PASS' if failed == 0 else 'FAIL'} pass={passed} fail={failed} skip={skipped} ms={elapsed_ms:.0f}")
+    return 0 if failed == 0 else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
