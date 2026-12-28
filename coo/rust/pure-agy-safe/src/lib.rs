@@ -330,10 +330,7 @@ pub fn matches_quota_or_auth_error(text: &str) -> bool {
             }
         }
     }
-    if contains_phrase_ci(&lower, "connection", "reset") || contains_phrase_ci(&lower, "connection", "refused") {
-        return true;
-    }
-    false
+    contains_phrase_ci(&lower, "connection", "reset") || contains_phrase_ci(&lower, "connection", "refused")
 }
 
 // ---------------------------------------------------------------------------

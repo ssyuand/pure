@@ -251,7 +251,7 @@ fn match_discord_token(line: &[u8]) -> bool {
         return false;
     }
     for i in 0..=line.len() - min_len {
-        if !matches!(line[i], b'M' | b'N' | b'O') {
+        if !matches!(line[i], b'M'..=b'O') {
             continue;
         }
         let seg1_len = count_while(line, i + 1, is_url_token_char);

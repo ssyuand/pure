@@ -94,15 +94,11 @@ fn should_scan_for_orange(path: &Path) -> bool {
         return false;
     };
     let low = name.to_ascii_lowercase();
-    if low.ends_with(".md")
+    !(low.ends_with(".md")
         || low.ends_with(".pyc")
         || low.contains("selftest")
         || low.contains("_test.")
-        || low.starts_with("test_")
-    {
-        return false;
-    }
-    true
+        || low.starts_with("test_"))
 }
 
 fn scan_dir_for_orange(dir: &Path, orange_hex: &str, prefix: &str) -> Vec<String> {
