@@ -54,9 +54,8 @@ impl Sha256 {
             data = &data[take..];
             if self.buf_len == 64 { compress(&mut self.state, &self.buf); self.buf_len = 0; }
         }
-        let mut chunks = data.chunks_exact(64);
-        for chunk in &mut chunks { compress(&mut self.state, chunk.try_into().expect("64")); }
-        let rem = chunks.remainder();
+        let (chunks, rem) = data.as_chunks::<64>();
+        for chunk in chunks { compress(&mut self.state, chunk); }
         if !rem.is_empty() { self.buf[..rem.len()].copy_from_slice(rem); self.buf_len = rem.len(); }
     }
     pub fn finalize(mut self) -> String {

@@ -170,15 +170,14 @@ pub fn base64_encode(input: &[u8]) -> String {
         return String::new();
     }
     let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
-    let mut chunks = input.chunks_exact(3);
-    for chunk in chunks.by_ref() {
+    let (chunks, rem) = input.as_chunks::<3>();
+    for chunk in chunks {
         let n = ((chunk[0] as u32) << 16) | ((chunk[1] as u32) << 8) | (chunk[2] as u32);
         out.push(BASE64_TABLE[((n >> 18) & 0x3F) as usize] as char);
         out.push(BASE64_TABLE[((n >> 12) & 0x3F) as usize] as char);
         out.push(BASE64_TABLE[((n >> 6) & 0x3F) as usize] as char);
         out.push(BASE64_TABLE[(n & 0x3F) as usize] as char);
     }
-    let rem = chunks.remainder();
     match rem.len() {
         1 => {
             let n = (rem[0] as u32) << 16;

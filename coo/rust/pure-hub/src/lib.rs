@@ -460,7 +460,7 @@ pub fn read_key_safe() -> Option<String> {
         fn tcgetattr(fd: c_int, termios_p: *mut Termios) -> c_int;
         fn tcsetattr(fd: c_int, optional_actions: c_int, termios_p: *const Termios) -> c_int;
         fn poll(fds: *mut PollFd, nfds: usize, timeout: c_int) -> c_int;
-        fn read(fd: c_int, buf: *mut u8, count: usize) -> isize;
+        fn read(fd: c_int, buf: *mut std::ffi::c_void, count: usize) -> isize;
     }
 
     let mut orig = unsafe { std::mem::zeroed::<Termios>() };
@@ -488,7 +488,7 @@ pub fn read_key_safe() -> Option<String> {
     let _guard = Restore(&orig, is_tty);
 
     let mut buf = [0u8; 1];
-    let n = unsafe { read(0, buf.as_mut_ptr(), 1) };
+    let n = unsafe { read(0, buf.as_mut_ptr().cast(), 1) };
     if n <= 0 {
         return None;
     }
@@ -498,7 +498,7 @@ pub fn read_key_safe() -> Option<String> {
             let mut drain = [0u8; 64];
             loop {
                 if unsafe { poll(&mut pfd, 1, 10) } > 0 {
-                    if unsafe { read(0, drain.as_mut_ptr(), drain.len()) } <= 0 {
+                    if unsafe { read(0, drain.as_mut_ptr().cast(), drain.len()) } <= 0 {
                         break;
                     }
                 } else {

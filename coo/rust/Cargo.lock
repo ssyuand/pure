@@ -129,9 +129,6 @@ version = "0.1.0"
 [[package]]
 name = "pure-slim"
 version = "0.1.0"
-dependencies = [
- "pure-common",
-]
 
 [[package]]
 name = "pure-supervisor"

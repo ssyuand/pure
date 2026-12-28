@@ -179,8 +179,8 @@ fn pty_wheel_probe(probe_name: &str) -> Result<String, String> {
         fn setsid() -> c_int;
         fn ioctl(fd: c_int, req: u64, ...) -> c_int;
         fn poll(fds: *mut PollFd, nfds: usize, timeout: c_int) -> c_int;
-        fn read(fd: c_int, buf: *mut u8, count: usize) -> isize;
-        fn write(fd: c_int, buf: *const u8, count: usize) -> isize;
+        fn read(fd: c_int, buf: *mut std::ffi::c_void, count: usize) -> isize;
+        fn write(fd: c_int, buf: *const std::ffi::c_void, count: usize) -> isize;
     }
 
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -248,7 +248,7 @@ fn pty_wheel_probe(probe_name: &str) -> Result<String, String> {
                 let mut pfd = PollFd { fd: master, events: POLLIN, revents: 0 };
                 if unsafe { poll(&mut pfd, 1, 50) } > 0 {
                     if (pfd.revents & POLLIN) != 0 {
-                        let n = unsafe { read(master, buf.as_mut_ptr(), buf.len()) };
+                        let n = unsafe { read(master, buf.as_mut_ptr().cast(), buf.len()) };
                         if n <= 0 {
                             break;
                         }
@@ -264,7 +264,7 @@ fn pty_wheel_probe(probe_name: &str) -> Result<String, String> {
         // Send SGR wheel-up event and keep draining so tmux never blocks writing to PTY.
         let wheel = b"\x1b[<64;20;10M";
         unsafe {
-            let _ = write(master, wheel.as_ptr(), wheel.len());
+            let _ = write(master, wheel.as_ptr().cast(), wheel.len());
         }
         drain_for(300);
         let (_, pm, _) = run_cmd(
@@ -274,7 +274,7 @@ fn pty_wheel_probe(probe_name: &str) -> Result<String, String> {
         // Clean exit copy-mode + detach, with hard timeout so doctor can never hang.
         let quit = b"q\x02d";
         unsafe {
-            let _ = write(master, quit.as_ptr(), quit.len());
+            let _ = write(master, quit.as_ptr().cast(), quit.len());
         }
         drain_for(80);
         let _ = run_cmd("tmux", &["detach-client", "-s", probe_name]);
