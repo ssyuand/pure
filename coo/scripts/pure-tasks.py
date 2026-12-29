@@ -128,7 +128,7 @@ def replay_ledger(ledger: pathlib.Path) -> dict[str, dict]:
 
 def normalize_repo(repo: str | None) -> str:
     clean = (repo or "").strip()
-    return clean if clean else DEFAULT_REPO
+    return clean.lower() if clean else DEFAULT_REPO
 
 
 def find_open_conflict(tasks: dict[str, dict], repo: str, exclude_id: str) -> str | None:
@@ -150,9 +150,11 @@ def _ledger_lock(ledger: pathlib.Path):
     except OSError:
         pass
     lock_path = ledger.with_suffix(ledger.suffix + ".lock")
-    fd_lock = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    fd_lock = os.open(str(lock_path), os.O_CREAT | os.O_RDWR | nofollow, 0o600)
     try:
         fcntl.flock(fd_lock, fcntl.LOCK_EX)
+        os.fchmod(fd_lock, 0o600)
         yield
     finally:
         fcntl.flock(fd_lock, fcntl.LOCK_UN)
@@ -161,7 +163,8 @@ def _ledger_lock(ledger: pathlib.Path):
 
 def _append_event_unlocked(ledger: pathlib.Path, event: dict) -> None:
     line = json.dumps(event, ensure_ascii=False, separators=(",", ":")) + "\n"
-    fd = os.open(str(ledger), os.O_CREAT | os.O_APPEND | os.O_WRONLY, 0o600)
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(ledger), os.O_CREAT | os.O_APPEND | os.O_WRONLY | nofollow, 0o600)
     try:
         os.fchmod(fd, 0o600)
         os.write(fd, line.encode("utf-8"))
