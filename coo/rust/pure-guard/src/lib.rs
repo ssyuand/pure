@@ -38,7 +38,7 @@ extern "C" fn handle_sigint(_sig: i32) {
     STAY_IN_SHELL.store(true, Ordering::SeqCst);
 }
 
-pub const DEFAULT_BOOT_PROMPT: &str = "Read ~/.config/debian/assistant-brief.md, ~/.local/state/assistant/MEMORY.md, ~/.local/state/assistant/TASKS.md, ~/.local/state/assistant/HANDOFF.md, and ~/hermes/AGENTS.md, then run ~/.config/debian/tmux-ai-engine.py json. Greet me concisely in Traditional Chinese with 1-line status of each active worker/agent and top pending items from TASKS.md. Stay ready to orchestrate.";
+pub const DEFAULT_BOOT_PROMPT: &str = "Read ~/.local/share/chief/handoff-snapshot.md, non-done items in ~/.local/share/chief/tasks.jsonl, and the active repo AGENTS.md, then check fleet status if needed. Greet me concisely in Traditional Chinese with 1-line status and top pending items from tasks.jsonl. Stay ready to orchestrate.";
 
 fn home_dir() -> PathBuf {
     env::var("HOME")
@@ -462,5 +462,17 @@ mod tests {
     #[test]
     fn selftest_passes_all_checks() {
         assert_eq!(run_selftest(), 0);
+    }
+
+    #[test]
+    fn default_boot_prompt_uses_handoff_snapshot_and_tasks_jsonl() {
+        assert!(DEFAULT_BOOT_PROMPT.contains("handoff-snapshot.md"));
+        assert!(DEFAULT_BOOT_PROMPT.contains("tasks.jsonl"));
+        for stale in ["MEMORY.md", "TASKS.md", "HANDOFF.md", "tmux-ai-engine.py"] {
+            assert!(
+                !DEFAULT_BOOT_PROMPT.contains(stale),
+                "stale boot reference left in DEFAULT_BOOT_PROMPT: {stale}"
+            );
+        }
     }
 }

@@ -487,6 +487,8 @@ pub struct CompactStatus {
     pub disk_compact_ok: Option<bool>,
     pub disk_compact_rc: Option<i32>,
     pub disk_compact_note: Option<String>,
+    pub snapshot_refreshed: Option<bool>,
+    pub snapshot_note: Option<String>,
     pub compact_sent: bool,
     pub last_compact_ts: Option<f64>,
     pub error: Option<String>,
@@ -550,6 +552,13 @@ impl CompactStatus {
             out.push_str(",\"disk_compact_note\":");
             push_json_str(&mut out, note);
         }
+        if let Some(ok) = self.snapshot_refreshed {
+            out.push_str(&format!(",\"snapshot_refreshed\":{ok}"));
+        }
+        if let Some(note) = &self.snapshot_note {
+            out.push_str(",\"snapshot_note\":");
+            push_json_str(&mut out, note);
+        }
         if let Some(err) = &self.error {
             out.push_str(",\"error\":");
             push_json_str(&mut out, err);
@@ -581,6 +590,7 @@ pub struct CompactOptions {
     pub inbox_path: PathBuf,
     pub flag_path: PathBuf,
     pub status_path: PathBuf,
+    pub snapshot_path: PathBuf,
     pub backup_bin: String,
     pub agy_bin: Option<String>,
     pub tmux_bin: String,
@@ -614,6 +624,11 @@ impl CompactOptions {
         let status_path = env::var("CHIEF_AUTO_COMPACT_STATUS")
             .map(|s| expand_tilde(&s))
             .unwrap_or_else(|_| home.join(".local/state/pure/auto-compact-status.json"));
+        let snapshot_path = env::var("CHIEF_AUTO_COMPACT_SNAPSHOT")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| expand_tilde(&s))
+            .unwrap_or_else(|| home.join(rotate::DEFAULT_SNAPSHOT_REL));
         let backup_bin = env::var("CHIEF_AUTO_COMPACT_BACKUP_BIN")
             .unwrap_or_else(|_| home.join(".local/bin/chief-context-backup").to_string_lossy().into_owned());
         let agy_bin = resolve_agy_bin().map(|p| p.to_string_lossy().into_owned());
@@ -635,6 +650,7 @@ impl CompactOptions {
             inbox_path,
             flag_path,
             status_path,
+            snapshot_path,
             backup_bin,
             agy_bin,
             tmux_bin,
@@ -671,6 +687,8 @@ pub fn execute_auto_compact(opts: &CompactOptions) -> (i32, CompactStatus) {
         disk_compact_ok: None,
         disk_compact_rc: None,
         disk_compact_note: None,
+        snapshot_refreshed: None,
+        snapshot_note: None,
         compact_sent: false,
         last_compact_ts: prev_last_compact_ts,
         error: None,
@@ -805,6 +823,23 @@ pub fn execute_auto_compact(opts: &CompactOptions) -> (i32, CompactStatus) {
         );
     }
 
+    // Action 2b: best-effort refresh of handoff-snapshot.md right before /compact
+    {
+        let mut rot_opts = rotate::RotateOptions::from_env(false, Some(opts.snapshot_path.clone()));
+        rot_opts.inbox_path = opts.inbox_path.clone();
+        rot_opts.run_systemctl = !opts.skip_systemd_check;
+        rot_opts.now_s = opts.now_s;
+        match rotate::write_snapshot_only(&rot_opts) {
+            Ok(_) => {
+                status.snapshot_refreshed = Some(true);
+            }
+            Err(err) => {
+                status.snapshot_refreshed = Some(false);
+                status.snapshot_note = Some(err.chars().take(240).collect());
+            }
+        }
+    }
+
     // Action 3: send /compact + Enter
     let (rc_txt, _, err_txt) = run_cmd_timeout(
         &opts.tmux_bin,
@@ -922,6 +957,7 @@ pub fn run_selftest() -> i32 {
         inbox_path: inbox.clone(),
         flag_path: flag_file.clone(),
         status_path: status_path.clone(),
+        snapshot_path: root.join("handoff-snapshot.md"),
         backup_bin: fake_backup.to_string_lossy().into_owned(),
         agy_bin,
         tmux_bin: fake_tmux.to_string_lossy().into_owned(),
@@ -1189,6 +1225,7 @@ mod tests {
             inbox_path: inbox,
             flag_path,
             status_path,
+            snapshot_path: root.join("handoff-snapshot.md"),
             backup_bin: fake_backup.to_string_lossy().into_owned(),
             agy_bin: Some(fake_agy.to_string_lossy().into_owned()),
             tmux_bin: fake_tmux.to_string_lossy().into_owned(),
@@ -1221,6 +1258,7 @@ mod tests {
         )
         .unwrap();
 
+        let snapshot_path = root.join("handoff-snapshot.md");
         let opts = CompactOptions {
             socket: "test-sock".to_string(),
             session: "test-sess".to_string(),
@@ -1229,6 +1267,7 @@ mod tests {
             inbox_path: inbox,
             flag_path: flag_path.clone(),
             status_path,
+            snapshot_path: snapshot_path.clone(),
             backup_bin: fake_backup.to_string_lossy().into_owned(),
             agy_bin: Some(fake_agy.to_string_lossy().into_owned()),
             tmux_bin: fake_tmux.to_string_lossy().into_owned(),
@@ -1246,6 +1285,8 @@ mod tests {
         assert!(st.compact_sent);
         assert_eq!(st.backup_ok, Some(true));
         assert_eq!(st.disk_compact_ok, Some(true));
+        assert_eq!(st.snapshot_refreshed, Some(true));
+        assert!(snapshot_path.is_file(), "handoff snapshot must be refreshed before /compact");
         assert!(!flag_path.exists(), "flag must be removed after successful compact");
         let j = st.to_json();
         assert!(j.contains("\"compact_flag_active\":true"), "json={j}");
@@ -1270,6 +1311,7 @@ mod tests {
             inbox_path: inbox.clone(),
             flag_path: flag_path.clone(),
             status_path: status_path.clone(),
+            snapshot_path: root.join("handoff-snapshot.md"),
             backup_bin: fake_backup.to_string_lossy().into_owned(),
             agy_bin,
             tmux_bin: fake_tmux.to_string_lossy().into_owned(),
@@ -1356,6 +1398,7 @@ mod tests {
             inbox_path: inbox.clone(),
             flag_path: flag_path.clone(),
             status_path: status_path.clone(),
+            snapshot_path: root.join("handoff-snapshot.md"),
             backup_bin: fake_backup.to_string_lossy().into_owned(),
             agy_bin: Some(fake_agy.to_string_lossy().into_owned()),
             tmux_bin: fake_tmux.to_string_lossy().into_owned(),

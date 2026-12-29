@@ -1,8 +1,247 @@
 //! Zero-dependency output linter for AGENTS.md §1 style rules (`reply-lint.py` parity).
 
+use std::env;
 use std::fs;
 use std::io::{self, Read};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+/// Optional out-of-git banned term loaded from `~/.config/pure/banned-terms.json`
+/// (or `PURE_BANNED_TERMS_FILE`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BannedTerm {
+    pub term: String,
+    pub replacement: String,
+    pub rule: String,
+}
+
+pub fn resolve_banned_terms_path() -> Option<PathBuf> {
+    if let Ok(raw) = env::var("PURE_BANNED_TERMS_FILE") {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        return Some(PathBuf::from(trimmed));
+    }
+    let home = env::var("HOME").ok()?;
+    Some(PathBuf::from(home).join(".config/pure/banned-terms.json"))
+}
+
+struct JsonCursor<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> JsonCursor<'a> {
+    fn new(src: &'a str) -> Self {
+        Self {
+            bytes: src.as_bytes(),
+            pos: 0,
+        }
+    }
+
+    fn skip_ws(&mut self) {
+        while self.pos < self.bytes.len() {
+            match self.bytes[self.pos] {
+                b' ' | b'\t' | b'\r' | b'\n' => self.pos += 1,
+                _ => break,
+            }
+        }
+    }
+
+    fn peek(&mut self) -> Option<u8> {
+        self.skip_ws();
+        self.bytes.get(self.pos).copied()
+    }
+
+    fn parse_hex4(&mut self) -> Result<u16, String> {
+        if self.pos + 4 > self.bytes.len() {
+            return Err("truncated \\u escape".to_string());
+        }
+        let s = std::str::from_utf8(&self.bytes[self.pos..self.pos + 4])
+            .map_err(|_| "invalid \\u escape".to_string())?;
+        self.pos += 4;
+        u16::from_str_radix(s, 16).map_err(|_| format!("invalid hex escape '\\u{s}'"))
+    }
+
+    fn parse_string(&mut self) -> Result<String, String> {
+        self.skip_ws();
+        if self.bytes.get(self.pos) != Some(&b'"') {
+            return Err(format!("expected '\"' at byte {}", self.pos));
+        }
+        self.pos += 1;
+        let mut out = String::new();
+        while self.pos < self.bytes.len() {
+            let b = self.bytes[self.pos];
+            if b == b'"' {
+                self.pos += 1;
+                return Ok(out);
+            }
+            if b == b'\\' {
+                self.pos += 1;
+                let esc = *self
+                    .bytes
+                    .get(self.pos)
+                    .ok_or_else(|| "truncated escape sequence".to_string())?;
+                self.pos += 1;
+                match esc {
+                    b'"' => out.push('"'),
+                    b'\\' => out.push('\\'),
+                    b'/' => out.push('/'),
+                    b'b' => out.push('\u{0008}'),
+                    b'f' => out.push('\u{000C}'),
+                    b'n' => out.push('\n'),
+                    b'r' => out.push('\r'),
+                    b't' => out.push('\t'),
+                    b'u' => {
+                        let code = self.parse_hex4()?;
+                        if (0xD800..=0xDBFF).contains(&code) {
+                            if self.bytes.get(self.pos..self.pos + 2) != Some(b"\\u") {
+                                return Err("unpaired high surrogate in \\u escape".to_string());
+                            }
+                            self.pos += 2;
+                            let low = self.parse_hex4()?;
+                            if !(0xDC00..=0xDFFF).contains(&low) {
+                                return Err("invalid low surrogate in \\u escape".to_string());
+                            }
+                            let cp = 0x10000
+                                + (((code - 0xD800) as u32) << 10)
+                                + ((low - 0xDC00) as u32);
+                            let ch = char::from_u32(cp)
+                                .ok_or_else(|| "invalid unicode scalar value".to_string())?;
+                            out.push(ch);
+                        } else {
+                            let ch = char::from_u32(code as u32)
+                                .ok_or_else(|| "invalid unicode code point".to_string())?;
+                            out.push(ch);
+                        }
+                    }
+                    other => return Err(format!("unsupported escape '\\{}'", other as char)),
+                }
+            } else if b < 0x20 {
+                return Err(format!("unescaped control byte 0x{b:02x} in string"));
+            } else {
+                let rest = std::str::from_utf8(&self.bytes[self.pos..])
+                    .map_err(|_| "invalid utf-8 in json string".to_string())?;
+                let ch = rest
+                    .chars()
+                    .next()
+                    .ok_or_else(|| "unexpected eof in string".to_string())?;
+                out.push(ch);
+                self.pos += ch.len_utf8();
+            }
+        }
+        Err("unterminated json string".to_string())
+    }
+
+    fn parse_entry(&mut self) -> Result<BannedTerm, String> {
+        if self.peek() != Some(b'{') {
+            return Err(format!("expected '{{' at byte {}", self.pos));
+        }
+        self.pos += 1;
+        let mut term: Option<String> = None;
+        let mut replacement = String::new();
+        let mut rule = "banned_term".to_string();
+
+        if self.peek() == Some(b'}') {
+            self.pos += 1;
+            return Err("banned term entry missing required 'term'".to_string());
+        }
+        loop {
+            let key = self.parse_string()?;
+            if self.peek() != Some(b':') {
+                return Err(format!("expected ':' after key '{key}' at byte {}", self.pos));
+            }
+            self.pos += 1;
+            let val = self.parse_string()?;
+            match key.as_str() {
+                "term" => term = Some(val),
+                "replacement" => replacement = val,
+                "rule" => {
+                    let r = val.trim();
+                    if !r.is_empty() {
+                        rule = r.to_string();
+                    }
+                }
+                other => return Err(format!("unknown banned term field '{other}'")),
+            }
+            match self.peek() {
+                Some(b',') => self.pos += 1,
+                Some(b'}') => {
+                    self.pos += 1;
+                    break;
+                }
+                _ => return Err(format!("expected ',' or '}}' at byte {}", self.pos)),
+            }
+        }
+        let Some(t) = term.filter(|s| !s.trim().is_empty()) else {
+            return Err("banned term entry requires non-empty string 'term'".to_string());
+        };
+        Ok(BannedTerm {
+            term: t,
+            replacement,
+            rule,
+        })
+    }
+}
+
+/// Parses JSON array of `{"term": "...", "replacement": "...", "rule": "..."}` entries.
+pub fn parse_banned_terms_json(raw: &str) -> Result<Vec<BannedTerm>, String> {
+    let mut cur = JsonCursor::new(raw);
+    if cur.peek() != Some(b'[') {
+        return Err("expected top-level JSON array".to_string());
+    }
+    cur.pos += 1;
+    let mut out = Vec::new();
+    if cur.peek() == Some(b']') {
+        cur.pos += 1;
+        if cur.peek().is_some() {
+            return Err("trailing tokens after JSON array".to_string());
+        }
+        return Ok(out);
+    }
+    loop {
+        out.push(cur.parse_entry()?);
+        match cur.peek() {
+            Some(b',') => cur.pos += 1,
+            Some(b']') => {
+                cur.pos += 1;
+                break;
+            }
+            _ => return Err(format!("expected ',' or ']' at byte {}", cur.pos)),
+        }
+    }
+    if cur.peek().is_some() {
+        return Err("trailing tokens after JSON array".to_string());
+    }
+    Ok(out)
+}
+
+/// Loads optional banned terms from `path`, skipping cleanly when the file is absent.
+pub fn load_banned_terms_from(path: &Path) -> Vec<BannedTerm> {
+    let raw = match fs::read_to_string(path) {
+        Ok(s) => s,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Vec::new(),
+        Err(err) => {
+            eprintln!("reply-lint: warning: cannot read banned-terms {}: {err}", path.display());
+            return Vec::new();
+        }
+    };
+    match parse_banned_terms_json(&raw) {
+        Ok(v) => v,
+        Err(err) => {
+            eprintln!("reply-lint: warning: invalid banned-terms {}: {err}", path.display());
+            Vec::new()
+        }
+    }
+}
+
+/// Loads optional banned terms from `PURE_BANNED_TERMS_FILE` or `~/.config/pure/banned-terms.json`.
+pub fn load_banned_terms() -> Vec<BannedTerm> {
+    let Some(path) = resolve_banned_terms_path() else {
+        return Vec::new();
+    };
+    load_banned_terms_from(&path)
+}
 
 pub const RULES: &[(&str, &[&str])] = &[
     (
@@ -370,8 +609,22 @@ fn format_finding(path: &str, lineno: usize, category: &str, term: &str) -> Stri
     format!("{path}:{lineno}:{category}:{term} | fix={}", fix_hint(category))
 }
 
-/// Returns violations formatted as `path:line:category:term | fix=<hint>`.
-pub fn lint_text(text: &str, path: &str) -> Vec<String> {
+fn format_banned_finding(path: &str, lineno: usize, entry: &BannedTerm) -> String {
+    if entry.replacement.is_empty() {
+        format!(
+            "{path}:{lineno}:{}:{} | fix=remove banned term",
+            entry.rule, entry.term
+        )
+    } else {
+        format!(
+            "{path}:{lineno}:{}:{} | fix=replace with '{}'",
+            entry.rule, entry.term, entry.replacement
+        )
+    }
+}
+
+/// Returns violations formatted as `path:line:category:term | fix=<hint>`, using explicit `banned` entries.
+pub fn lint_text_with_banned(text: &str, path: &str, banned: &[BannedTerm]) -> Vec<String> {
     let mut hits = Vec::new();
     let mut bt_by_line: std::collections::BTreeMap<usize, Vec<String>> =
         std::collections::BTreeMap::new();
@@ -405,6 +658,11 @@ pub fn lint_text(text: &str, path: &str) -> Vec<String> {
                 }
             }
         }
+        for entry in banned {
+            if term_matches(&cleaned, &line_chars, &entry.term) {
+                hits.push(format_banned_finding(path, lineno, entry));
+            }
+        }
         let sc_hits = find_sc_only_chars(&cleaned);
         if !sc_hits.is_empty() {
             hits.push(format_finding(path, lineno, "simplified_chinese", &sc_hits));
@@ -412,6 +670,12 @@ pub fn lint_text(text: &str, path: &str) -> Vec<String> {
         prev_cleaned = cleaned;
     }
     hits
+}
+
+/// Returns violations formatted as `path:line:category:term | fix=<hint>`.
+pub fn lint_text(text: &str, path: &str) -> Vec<String> {
+    let banned = load_banned_terms();
+    lint_text_with_banned(text, path, &banned)
 }
 
 /// Runs linter on `paths` (`"-"` or empty = stdin). Returns 0 clean, 1 hits, 2 I/O error.
@@ -422,6 +686,7 @@ pub fn run_files(paths: &[String], quiet: bool) -> i32 {
         paths.iter().map(String::as_str).collect()
     };
     let mut hits = Vec::new();
+    let banned = load_banned_terms();
     for path in targets {
         let text = if path == "-" {
             let mut buf = String::new();
@@ -439,7 +704,7 @@ pub fn run_files(paths: &[String], quiet: bool) -> i32 {
                 }
             }
         };
-        hits.extend(lint_text(&text, path));
+        hits.extend(lint_text_with_banned(&text, path, &banned));
     }
     if !quiet {
         for hit in &hits {
@@ -502,23 +767,23 @@ pub fn run_selftest() -> i32 {
         format_finding("bad.md", 6, "rest_reminder", "早點休息"),
         format_finding("bad.md", 8, "markdown_table", "pipe table"),
     ];
-    if !lint_text(clean, "clean.md").is_empty() {
+    if !lint_text_with_banned(clean, "clean.md", &[]).is_empty() {
         eprintln!("FAIL: clean sample flagged");
         return 1;
     }
-    if !lint_text(quoted, "quoted.md").is_empty() {
+    if !lint_text_with_banned(quoted, "quoted.md", &[]).is_empty() {
         eprintln!("FAIL: quoted sample flagged");
         return 1;
     }
-    if !lint_text("a || b\n--- | ---\n", "or.md").is_empty() {
+    if !lint_text_with_banned("a || b\n--- | ---\n", "or.md", &[]).is_empty() {
         eprintln!("FAIL: logical OR false positive");
         return 1;
     }
-    if !lint_text("`| a | b |`\n| --- | --- |\n", "inline_tbl.md").is_empty() {
+    if !lint_text_with_banned("`| a | b |`\n| --- | --- |\n", "inline_tbl.md", &[]).is_empty() {
         eprintln!("FAIL: inline code table false positive");
         return 1;
     }
-    let got_bad = lint_text(bad, "bad.md");
+    let got_bad = lint_text_with_banned(bad, "bad.md", &[]);
     if got_bad != expected_bad {
         eprintln!("FAIL: mismatch got={got_bad:?} exp={expected_bad:?}");
         return 1;
@@ -530,7 +795,7 @@ pub fn run_selftest() -> i32 {
         "要順手打成 哪邊怪怪的 要不要我幫你 跟我說一聲我就 ",
         "Want me to push? Should I go ahead? Let me know if I should.\n",
     );
-    let extra_hits = lint_text(extra, "extra.md");
+    let extra_hits = lint_text_with_banned(extra, "extra.md", &[]);
     let mut covered = std::collections::BTreeSet::new();
     for h in got_bad.iter().chain(extra_hits.iter()) {
         let Some((core, hint)) = h.split_once(" | fix=") else {
@@ -708,5 +973,74 @@ mod tests {
                 "category {cat} fell through to generic fallback"
             );
         }
+    }
+
+    #[test]
+    fn banned_terms_config_pos_neg_missing_mutation_and_validation() {
+        let dir = std::env::temp_dir().join(format!("reply-lint-banned-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let cfg = dir.join("banned-terms.json");
+
+        // 1. Missing file skips cleanly.
+        let missing = load_banned_terms_from(&dir.join("absent.json"));
+        assert!(missing.is_empty());
+        assert!(lint_text_with_banned("avoid old_label here\n", "t.md", &missing).is_empty());
+
+        // 2. Valid config flags banned term with replacement hint, allows clean/quoted text.
+        fs::write(
+            &cfg,
+            r#"[
+  {"term": "old_label", "replacement": "new_label", "rule": "owner_term"},
+  {"term": "\u820a\u8a5e", "replacement": "\u65b0\u8a5e"}
+]"#,
+        )
+        .unwrap();
+        let loaded = load_banned_terms_from(&cfg);
+        assert_eq!(loaded.len(), 2);
+        assert_eq!(loaded[0].rule, "owner_term");
+        assert_eq!(loaded[1].term, "舊詞");
+        assert_eq!(loaded[1].replacement, "新詞");
+        assert_eq!(loaded[1].rule, "banned_term");
+
+        let hits = lint_text_with_banned("Use old_label and 舊詞.\n", "b.md", &loaded);
+        assert_eq!(
+            hits,
+            vec![
+                "b.md:1:owner_term:old_label | fix=replace with 'new_label'".to_string(),
+                "b.md:1:banned_term:舊詞 | fix=replace with '新詞'".to_string(),
+            ]
+        );
+        // Allowed text and code-quoted occurrences pass cleanly.
+        assert!(
+            lint_text_with_banned(
+                "Use new_label and 新詞; ignore `old_label`.\n```\n舊詞\n```\n",
+                "ok.md",
+                &loaded
+            )
+            .is_empty()
+        );
+
+        // 3. Mutation: removing entry flips deny -> allow.
+        fs::write(&cfg, "[]").unwrap();
+        let empty = load_banned_terms_from(&cfg);
+        assert!(empty.is_empty());
+        assert!(lint_text_with_banned("Use old_label and 舊詞.\n", "m.md", &empty).is_empty());
+
+        // 4. Strict validation rejects malformed configs.
+        for bad in [
+            "{}",
+            "[{\"replacement\":\"x\"}]",
+            "[{\"term\":\"\"}]",
+            "[{\"term\":\"x\",\"unknown\":1}]",
+            "[{\"term\":\"x\"}] trailing",
+        ] {
+            assert!(
+                parse_banned_terms_json(bad).is_err(),
+                "expected error for malformed config: {bad}"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

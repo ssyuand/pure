@@ -1,9 +1,15 @@
 #!/usr/bin/env python3
-"""agy PreToolUse hook: fast, fail-open secret guard + reply-lint for pure-discord send.
+"""PreToolUse hook (agy + Claude Code): fast, fail-open secret/path guard + reply-lint.
 
-Official contract (agy-customizations/docs/hooks.md):
-  - Reads camelCase protojson on stdin.
-  - Exits 0 with {"decision": "allow"} or {"decision": "deny", "reason": "..."}.
+Supported contracts:
+  - agy (`agy-customizations/docs/hooks.md`):
+    Reads camelCase `toolCall: {name, args}` on stdin; exits 0 with
+    `{"decision": "allow"}` or `{"decision": "deny", "reason": "..."}`.
+  - Claude Code (`PreToolUse`):
+    Reads snake_case `tool_name` (`Bash|Write|Edit|MultiEdit`) + `tool_input` on stdin;
+    on deny exits 0 with `{"hookSpecificOutput": {"hookEventName": "PreToolUse",
+    "permissionDecision": "deny", "permissionDecisionReason": "..."}}`;
+    on allow exits 0 with empty stdout (preserves normal permission prompts).
   - Fails open on malformed input, unexpected errors, or missing optional tools so
     a hook issue never bricks an active session.
 """
@@ -89,7 +95,62 @@ VALUE_FLAGS = {
 }
 
 
-def emit(decision: str, reason: str = "") -> int:
+def detect_schema(payload: dict) -> str:
+    if isinstance(payload.get("toolCall"), dict):
+        return "agy"
+    if isinstance(payload.get("tool_name"), str) and isinstance(payload.get("tool_input"), dict):
+        return "claude"
+    return "agy"
+
+
+def normalize_tool_call(payload: dict) -> tuple[str, dict] | None:
+    tc = payload.get("toolCall")
+    if isinstance(tc, dict):
+        name = str(tc.get("name") or "")
+        args = tc.get("args")
+        return (name, args) if isinstance(args, dict) else None
+
+    tool_name = payload.get("tool_name")
+    tool_input = payload.get("tool_input")
+    if isinstance(tool_name, str) and isinstance(tool_input, dict):
+        if tool_name == "Bash":
+            return "run_command", {"CommandLine": str(tool_input.get("command") or "")}
+        if tool_name == "Write":
+            return "write_file", {
+                "Path": str(tool_input.get("file_path") or ""),
+                "Content": str(tool_input.get("content") or ""),
+            }
+        if tool_name == "Edit":
+            return "edit_file", {
+                "Path": str(tool_input.get("file_path") or ""),
+                "Replacement": str(tool_input.get("new_string") or ""),
+            }
+        if tool_name == "MultiEdit":
+            raw_edits = tool_input.get("edits")
+            edits = (
+                [{"Replacement": str(ed.get("new_string") or "")} for ed in raw_edits if isinstance(ed, dict)]
+                if isinstance(raw_edits, list)
+                else []
+            )
+            return "edit_file", {
+                "Path": str(tool_input.get("file_path") or ""),
+                "Edits": edits,
+            }
+    return None
+
+
+def emit(decision: str, reason: str = "", schema: str = "agy") -> int:
+    if schema == "claude":
+        if decision == "deny":
+            out = {
+                "hookSpecificOutput": {
+                    "hookEventName": "PreToolUse",
+                    "permissionDecision": "deny",
+                    "permissionDecisionReason": reason,
+                }
+            }
+            sys.stdout.write(json.dumps(out, ensure_ascii=False) + "\n")
+        return 0
     payload: dict[str, str] = {"decision": decision}
     if reason:
         payload["reason"] = reason
@@ -727,13 +788,10 @@ def evaluate_payload(
     reply_lint_bin: pathlib.Path | None = None,
     protected_paths_file: pathlib.Path | None = None,
 ) -> tuple[str, str]:
-    tc = payload.get("toolCall")
-    if not isinstance(tc, dict):
+    normalized = normalize_tool_call(payload)
+    if normalized is None:
         return "allow", ""
-    name = str(tc.get("name") or "")
-    args = tc.get("args")
-    if not isinstance(args, dict):
-        return "allow", ""
+    name, args = normalized
 
     rules = load_protected_rules(protected_paths_file)
 
@@ -973,10 +1031,43 @@ def run_selftest() -> int:
             print("SELFTEST_FAIL protected mutation (restored rules) did not deny", file=sys.stderr)
             return 1
 
+        # 7. Claude Code PreToolUse schema parity (Bash/Write/Edit/MultiEdit)
+        cc_allow_cases = [
+            {"hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": {"command": "ls -la"}},
+            {"hook_event_name": "PreToolUse", "tool_name": "Write", "tool_input": {"file_path": "/tmp/ok.txt", "content": "clean\n"}},
+            {"hook_event_name": "PreToolUse", "tool_name": "Edit", "tool_input": {"file_path": "/tmp/ok.txt", "new_string": "clean"}},
+        ]
+        for p in cc_allow_cases:
+            if detect_schema(p) != "claude":
+                print(f"SELFTEST_FAIL claude schema not detected for {p}", file=sys.stderr)
+                return 1
+            dec, rsn = evaluate_payload(p, protected_paths_file=cfg_file)
+            if dec != "allow":
+                print(f"SELFTEST_FAIL claude expected allow for {p}: {dec} {rsn}", file=sys.stderr)
+                return 1
+        cc_deny_cases = [
+            ("secret_write", {"tool_name": "Write", "tool_input": {"file_path": "/tmp/s.env", "content": fake_gh}}, no_prot),
+            ("secret_multiedit", {"tool_name": "MultiEdit", "tool_input": {"file_path": "/tmp/s.py", "edits": [{"new_string": fake_gapi}]}}, no_prot),
+            ("prot_bash", {"tool_name": "Bash", "tool_input": {"command": "sudo systemctl disable demo-guard.timer"}}, cfg_file),
+            ("prot_write", {"tool_name": "Write", "tool_input": {"file_path": "/usr/local/sbin/demo-guard", "content": "noop"}}, cfg_file),
+            ("prot_edit", {"tool_name": "Edit", "tool_input": {"file_path": "/etc/systemd/system/demo-guard.service.d/override.conf", "new_string": "x"}}, cfg_file),
+        ]
+        if rl_found:
+            cc_deny_cases.append(
+                ("reply_lint_bash", {"tool_name": "Bash", "tool_input": {"command": "pure-discord send '100% done'"}}, no_prot)
+            )
+        cc_deny_count = 0
+        for label, p, pf in cc_deny_cases:
+            dec, rsn = evaluate_payload(p, protected_paths_file=pf)
+            if dec != "deny" or not rsn:
+                print(f"SELFTEST_FAIL claude expected deny ({label}): {dec} {rsn}", file=sys.stderr)
+                return 1
+            cc_deny_count += 1
+
     print(
         f"PRE_TOOL_GUARD_SELFTEST_OK allow=7 secret_deny=3 reply_lint_allow={rl_allow_count} "
         f"reply_lint_deny={rl_deny_count} malformed_failopen=4 protected_allow={prot_allow_count} "
-        f"protected_deny={prot_deny_count} protected_mut=1"
+        f"protected_deny={prot_deny_count} protected_mut=1 claude_allow=3 claude_deny={cc_deny_count}"
     )
     return 0
 
@@ -991,8 +1082,9 @@ def main() -> int:
         payload = json.loads(raw)
         if not isinstance(payload, dict):
             return emit("allow")
+        schema = detect_schema(payload)
         dec, reason = evaluate_payload(payload)
-        return emit(dec, reason)
+        return emit(dec, reason, schema=schema)
     except Exception:
         # Fail open on unexpected runner/deserialization issues to never brick live sessions.
         return emit("allow")

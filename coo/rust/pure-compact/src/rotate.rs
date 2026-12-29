@@ -19,6 +19,7 @@ pub struct RotateOptions {
     pub pure_repo: PathBuf,
     pub inbox_path: PathBuf,
     pub health_path: PathBuf,
+    pub tasks_path: PathBuf,
     pub conv_id_file: PathBuf,
     pub backup_bin: PathBuf,
     pub out_path: PathBuf,
@@ -48,6 +49,11 @@ impl RotateOptions {
             .filter(|s| !s.trim().is_empty())
             .map(PathBuf::from)
             .unwrap_or_else(|| home_dir.join(".local/share/chief-discord/health.json"));
+        let tasks_path = env::var("PURE_TASKS_LEDGER")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home_dir.join(".local/share/chief/tasks.jsonl"));
         let conv_id_file = home_dir.join(".local/state/assistant/chief-conversation-id");
         let backup_bin = env::var("CHIEF_AUTO_COMPACT_BACKUP_BIN")
             .ok()
@@ -62,6 +68,7 @@ impl RotateOptions {
             pure_repo,
             inbox_path,
             health_path,
+            tasks_path,
             conv_id_file,
             backup_bin,
             out_path,
@@ -323,6 +330,91 @@ fn read_last_owner_messages(path: &Path, limit: usize) -> Vec<(String, String, S
     parsed
 }
 
+struct OpenTask {
+    id: String,
+    status: String,
+    repo: String,
+    title: String,
+}
+
+fn read_open_tasks(path: &Path) -> (usize, usize, Vec<OpenTask>) {
+    let Ok(raw) = fs::read_to_string(path) else {
+        return (0, 0, Vec::new());
+    };
+    let mut map: std::collections::BTreeMap<String, (String, String, String)> =
+        std::collections::BTreeMap::new();
+    for line in raw.lines() {
+        let s = line.trim();
+        if s.is_empty() {
+            continue;
+        }
+        let Ok(JsonValue::Object(obj)) = json::parse(s) else {
+            continue;
+        };
+        let Some(id) = obj.get("id").and_then(JsonValue::as_str).map(str::trim).filter(|v| !v.is_empty()) else {
+            continue;
+        };
+        match obj.get("op").and_then(JsonValue::as_str) {
+            Some("add") => {
+                let status = obj
+                    .get("status")
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or("open")
+                    .to_string();
+                let repo = obj
+                    .get("repo")
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let title = collapse_ws(&redact_secrets(
+                    obj.get("title").and_then(JsonValue::as_str).unwrap_or(""),
+                ));
+                map.insert(id.to_string(), (status, repo, title));
+            }
+            Some("set") => {
+                if let Some(rec) = map.get_mut(id) {
+                    if let Some(st) = obj.get("status").and_then(JsonValue::as_str)
+                        && !st.trim().is_empty()
+                    {
+                        rec.0 = st.to_string();
+                    }
+                    if let Some(title) = obj.get("title").and_then(JsonValue::as_str)
+                        && !title.trim().is_empty()
+                    {
+                        rec.2 = collapse_ws(&redact_secrets(title));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut open_count = 0usize;
+    let mut blocked_count = 0usize;
+    let mut items = Vec::new();
+    for (id, (status, repo, title)) in map {
+        if status == "done" || status == "dropped" {
+            continue;
+        }
+        if status == "blocked_owner" {
+            blocked_count += 1;
+        } else {
+            open_count += 1;
+        }
+        items.push(OpenTask {
+            id,
+            status,
+            repo,
+            title,
+        });
+    }
+    items.sort_by(|a, b| {
+        let ra = if a.status == "blocked_owner" { 0 } else { 1 };
+        let rb = if b.status == "blocked_owner" { 0 } else { 1 };
+        ra.cmp(&rb).then_with(|| a.id.cmp(&b.id))
+    });
+    (open_count, blocked_count, items)
+}
+
 fn collect_systemd_summary(run_systemctl: bool) -> (String, Vec<String>) {
     if !run_systemctl {
         return ("skipped (test)".to_string(), Vec::new());
@@ -402,12 +494,15 @@ fn render_snapshot(
     git_dirty: usize,
     health: &str,
     messages: &[(String, String, String)],
+    open_tasks_count: usize,
+    blocked_tasks_count: usize,
+    open_tasks: &[OpenTask],
     systemd_summary: &str,
     key_units: &[String],
     docs_dir: &Path,
     docs_files: &[String],
 ) -> String {
-    let build = |msg_chars: usize, unit_cap: usize| -> String {
+    let build = |msg_chars: usize, task_cap: usize, task_chars: usize, unit_cap: usize| -> String {
         let mut s = String::new();
         s.push_str("# Chief Handoff Snapshot\n");
         s.push_str(&format!("- generated_utc: {ts_utc}\n"));
@@ -421,6 +516,26 @@ fn render_snapshot(
         }
         s.push_str(&format!("- pure_repo: HEAD={git_head} dirty={git_dirty}\n"));
         s.push_str(&format!("- chief_discord: {health}\n\n"));
+
+        s.push_str(&format!(
+            "## Open Tasks (open={open_tasks_count} blocked_owner={blocked_tasks_count})\n"
+        ));
+        if open_tasks.is_empty() {
+            s.push_str("- (none)\n");
+        } else if task_cap > 0 {
+            for t in open_tasks.iter().take(task_cap) {
+                let preview = truncate_utf8_chars(&t.title, task_chars);
+                let scope = if t.repo.is_empty() { "-" } else { t.repo.as_str() };
+                s.push_str(&format!("- [{}] {} ({scope}): {preview}\n", t.status, t.id));
+            }
+            let extra = open_tasks.len().saturating_sub(task_cap);
+            if extra > 0 {
+                s.push_str(&format!("- (+{extra} more non-done in tasks.jsonl)\n"));
+            }
+        } else {
+            s.push_str(&format!("- (see tasks.jsonl: {} non-done)\n", open_tasks.len()));
+        }
+        s.push('\n');
 
         s.push_str("## Last 5 Owner Messages (redacted)\n");
         if messages.is_empty() {
@@ -455,13 +570,19 @@ fn render_snapshot(
         s
     };
 
-    for (msg_chars, unit_cap) in [(260, 16), (180, 12), (120, 8), (64, 4), (32, 0)] {
-        let candidate = build(msg_chars, unit_cap);
+    for (msg_chars, task_cap, task_chars, unit_cap) in [
+        (220, 12, 96, 14),
+        (160, 10, 72, 10),
+        (110, 8, 56, 8),
+        (72, 5, 48, 4),
+        (40, 3, 32, 0),
+    ] {
+        let candidate = build(msg_chars, task_cap, task_chars, unit_cap);
         if candidate.len() <= MAX_SNAPSHOT_BYTES {
             return candidate;
         }
     }
-    truncate_to_bytes(build(24, 0), MAX_SNAPSHOT_BYTES)
+    truncate_to_bytes(build(24, 0, 0, 0), MAX_SNAPSHOT_BYTES)
 }
 
 pub fn build_rotate_snapshot(opts: &RotateOptions) -> RotateReport {
@@ -480,6 +601,7 @@ pub fn build_rotate_snapshot(opts: &RotateOptions) -> RotateReport {
     let (git_head, git_dirty) = collect_git_state(&opts.pure_repo);
     let health = collect_health_summary(&opts.health_path);
     let messages = read_last_owner_messages(&opts.inbox_path, OWNER_MSG_LIMIT);
+    let (open_tasks_count, blocked_tasks_count, open_tasks) = read_open_tasks(&opts.tasks_path);
     let (systemd_summary, key_units) = collect_systemd_summary(opts.run_systemctl);
     let docs_files = list_docs_files(&opts.docs_dir);
     let ts_utc = format_utc_iso(opts.now_s);
@@ -495,6 +617,9 @@ pub fn build_rotate_snapshot(opts: &RotateOptions) -> RotateReport {
         git_dirty,
         &health,
         &messages,
+        open_tasks_count,
+        blocked_tasks_count,
+        &open_tasks,
         &systemd_summary,
         &key_units,
         &opts.docs_dir,
@@ -511,6 +636,16 @@ pub fn build_rotate_snapshot(opts: &RotateOptions) -> RotateReport {
         written_path: None,
         backup_ran: false,
     }
+}
+
+/// Refreshes `opts.out_path` atomically (`0600`) without re-running `chief-context-backup`.
+/// Callers MUST ensure mandatory safety backup already succeeded (e.g. inside `execute_auto_compact`).
+pub fn write_snapshot_only(opts: &RotateOptions) -> Result<RotateReport, String> {
+    let mut report = build_rotate_snapshot(opts);
+    write_atomic_private(&opts.out_path, report.snapshot.as_bytes())
+        .map_err(|e| format!("atomic write {} failed: {e:?}", opts.out_path.display()))?;
+    report.written_path = Some(opts.out_path.clone());
+    Ok(report)
 }
 
 pub fn execute_rotate(opts: &RotateOptions) -> Result<RotateReport, String> {
@@ -665,6 +800,7 @@ mod tests {
             pure_repo: root.join("no-repo"),
             inbox_path: inbox,
             health_path: health,
+            tasks_path: root.join("missing-tasks.jsonl"),
             conv_id_file: conv_file,
             backup_bin: root.join("missing-backup"),
             out_path: out_path.clone(),
@@ -721,6 +857,7 @@ mod tests {
             pure_repo: root.join("no-repo"),
             inbox_path: root.join("missing-inbox.jsonl"),
             health_path: root.join("missing-health.json"),
+            tasks_path: root.join("missing-tasks.jsonl"),
             conv_id_file: conv_file.clone(),
             backup_bin,
             out_path: out_path.clone(),
@@ -743,6 +880,58 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             let mode = fs::metadata(&out_path).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o600, "snapshot file must be 0600");
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn snapshot_includes_non_done_tasks_only_and_redacts_titles() {
+        let root = temp_dir("tasks");
+        let conv_file = root.join("conv-id");
+        fs::write(&conv_file, "conv-tasks-1\n").unwrap();
+        let fake_sk = ["sk-", "ant-", "api03-", "ZYXWVU9876543210zyxwvu9876543210"].concat();
+        let tasks = root.join("tasks.jsonl");
+        let body = format!(
+            concat!(
+                "{{\"op\":\"add\",\"id\":\"t-open\",\"status\":\"open\",\"repo\":\"pure\",\"title\":\"Fix timeout {sk}\"}}\n",
+                "{{\"op\":\"add\",\"id\":\"t-block\",\"status\":\"blocked_owner\",\"repo\":\"app\",\"title\":\"Approve budget\"}}\n",
+                "{{\"op\":\"add\",\"id\":\"t-done\",\"status\":\"open\",\"repo\":\"pure\",\"title\":\"Already finished\"}}\n",
+                "{{\"op\":\"set\",\"id\":\"t-done\",\"status\":\"done\",\"evidence\":\"commit abc\"}}\n",
+                "{{\"op\":\"add\",\"id\":\"t-drop\",\"status\":\"open\",\"repo\":\"pure\",\"title\":\"Cancelled\"}}\n",
+                "{{\"op\":\"set\",\"id\":\"t-drop\",\"status\":\"dropped\",\"evidence\":\"superseded\"}}\n",
+            ),
+            sk = fake_sk
+        );
+        fs::write(&tasks, body).unwrap();
+        let out_path = root.join("handoff-snapshot.md");
+        let opts = RotateOptions {
+            home_dir: root.clone(),
+            pure_repo: root.join("no-repo"),
+            inbox_path: root.join("missing-inbox.jsonl"),
+            health_path: root.join("missing-health.json"),
+            tasks_path: tasks,
+            conv_id_file: conv_file,
+            backup_bin: root.join("missing-backup"),
+            out_path: out_path.clone(),
+            docs_dir: root.join("missing-docs"),
+            apply: false,
+            run_systemctl: false,
+            now_s: 1_798_000_000.0,
+        };
+        let rep = write_snapshot_only(&opts).expect("write_snapshot_only must succeed");
+        assert!(rep.snapshot_bytes <= MAX_SNAPSHOT_BYTES);
+        assert!(rep.snapshot.contains("open=1 blocked_owner=1"));
+        assert!(rep.snapshot.contains("[blocked_owner] t-block (app): Approve budget"));
+        assert!(rep.snapshot.contains("[open] t-open (pure): Fix timeout"));
+        assert!(!rep.snapshot.contains("t-done"));
+        assert!(!rep.snapshot.contains("t-drop"));
+        assert!(!rep.snapshot.contains(&fake_sk));
+        assert!(out_path.is_file());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&out_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
         }
         let _ = fs::remove_dir_all(&root);
     }
