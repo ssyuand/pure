@@ -20,9 +20,9 @@ Markdown 寫的是你*希望* Agent 記住的事；`pure` 把每一條可機械�
 |---|---|---|
 | [**`pure hygiene`**](coo/rust/pure-cli/src/hygiene.rs) | 攔截 17 類金鑰、webhook、API key（含 Resend）、私有／CGNAT IP、除錯標籤、PUA 字元與 symlink | Blocking `pre-push` + CI（`HYGIENE_OK files=N patterns=17`） |
 | [**`pure-reply-lint`**](coo/rust/pure-reply-lint/) | 偵測簡體漏字、反引號 URL、Markdown 表格、奉承與絕對語氣，並輸出 ` \| fix=` 修正提示 | `reply-lint --selftest` + `ops-eval.py` |
-| [**`pure-discord` strict-lint**](coo/rust/pure-discord/) | 送出前預設開啟 fail-closed `reply-lint`（`PURE_DISCORD_STRICT_LINT` 預設 ON） | Rust 單元測試（違規或缺 linter 皆擋） |
-| [**`agy-pre-tool-guard`**](coo/gemini/plugins/syuan-core/scripts/pre-tool-guard.py) | `PreToolUse` hook：寫入／編輯擋金鑰、字面 `pure-discord send` 跑 `reply-lint`，並支援選配 `~/.config/pure/protected-paths.json`（擋異動、`cp`/`mv`/`rm`/`tee`/`sed -i`/`>`/`chmod`、`systemctl disable\|stop\|mask\|edit\|revert`、`nft delete\|flush`；放行唯讀查詢） | `pre-tool-guard.py --selftest` + `ops-eval.py`（`agy-pre-tool-guard`） |
-| [**`ops-eval.py`**](coo/scripts/ops-eval.py) | 24 項內建回歸檢查（**<500 ms**），另可載入 git 外選配的 `~/.config/pure/eval-targets.json`（`json_equals`、`file_not_regex`、`symptom_map_valid`、`systemd_enabled`、`file_mode_max`） | Blocking `pre-push` + CI（`--ci`） |
+| [**`pure-discord` strict-lint**](coo/rust/pure-discord/) | 送出前強制執行內嵌 `pure-reply-lint`（fail-closed，忽略環境變數覆寫） | Rust 單元測試（擋違規、Unicode/全形繞過與損毀禁用詞設定） |
+| [**`agy-pre-tool-guard`**](coo/gemini/plugins/syuan-core/scripts/pre-tool-guard.py) | `PreToolUse` hook（`agy` + Claude Code + Codex）：寫入／編輯／`apply_patch` 擋金鑰、`pure-discord send`（含管線、herestring、stdin 檔）跑 `reply-lint`，強制 `protected-paths.json`（含 `read_file`/`Read`、`cd`/`cwd` 追蹤、wrapper 剝除、`nft -f/-i`、`find` 異動與引號拆分），僅在被動唯讀／傳訊指令跳過 `blocked_bash_regexes` | `pre-tool-guard.py --selftest` + `ops-eval.py`（`agy-pre-tool-guard`、`pre-tool-guard-hardening`） |
+| [**`ops-eval.py`**](coo/scripts/ops-eval.py) | 32 項內建回歸檢查（**~2–3 s**），另可載入 git 外選配的 `~/.config/pure/eval-targets.json`（預設 `required: true`；`json_equals`、`file_regex`、`file_not_regex`、`command_regex`、`symptom_map_valid`、`systemd_enabled`、`file_mode_max`） | Blocking `pre-push` + CI（`--ci`） |
 | [**`check-test-ratchet.py`**](coo/scripts/check-test-ratchet.py) | 測試先行提交棘輪：要求測試先於實作（或 Rust 內嵌 `#[cfg(test)]`），禁止刪弱鎖定斷言 | Blocking `pre-push`（無 `--warn`） |
 | [**`SYMPTOM-MAP.md`**](coo/gemini/plugins/syuan-core/docs/SYMPTOM-MAP.md) | 通用「症狀 → 根因 → 一行檢查 → 修復 → 守關」範本（主機專屬對照表留於私有倉庫） | `ops-eval.py`（`symptom-map-template-clean`） |
 | [**`ENFORCEMENT.md`**](coo/gemini/plugins/syuan-core/docs/ENFORCEMENT.md) | 誠實狀態表，清楚標示 `HARD-CHECKED`、`HELPER-READY` 與 `POLICY-ONLY` 邊界 | 每次修改守關同步稽核 |
@@ -40,10 +40,10 @@ Markdown 寫的是你*希望* Agent 記住的事；`pure` 把每一條可機械�
 | 統一控制平面測試套件（正反向案例，封閉式 CI） | **9 / 9 gates PASS** | `python3 coo/bin/pure test --ci` |
 | Discord 橋接層自測套件（離線、正反向案例，含 #39 `reconciler_control_loop_drift_healing` 與 #40 `macos_launchd_label_mapping_and_log_tail_fallback`） | **40 / 40 PASS** | `python3 coo/debian/chief-discord.py --selftest` |
 | Rust FSM v2 核心（`pure-fsm`，edition 2024，零外部相依） | **20 / 20 單元測試 + 1 / 1 `compile_fail` 文件測試 PASS · 797 KB release 執行檔** | `cargo test --manifest-path coo/rust/pure-fsm/Cargo.toml` |
-| Rust Discord 守護行程（`pure-discord`，edition 2024，零外部 crate） | **41 / 41 PASS（39 lib + 2 bin）· 0 clippy warnings · 1.3 MB release 執行檔** | `cargo test --manifest-path coo/rust/pure-discord/Cargo.toml` |
+| Rust Discord 守護行程（`pure-discord`，edition 2024，零外部 crate） | **73 / 73 PASS（67 lib + 6 bin）· 0 clippy warnings · 內嵌 `pure-reply-lint`** | `cargo test --manifest-path coo/rust/Cargo.toml -p pure-discord` |
 | 跨 CLI 規則 SSOT（Antigravity · Claude Code ×2 · Codex） | **4 / 4 已連結，0 飄移** | `coo/debian/sync-agent-rules.sh --check` |
 | 即時進度監看器 | **1.5 s 輪詢 / 最短 2.0 s PATCH 間隔**，零 LLM 呼叫 | `PROGRESS_WATCH_POLL_S`、`PROGRESS_WATCH_MIN_PATCH_S` |
-| 事件匯流排喚醒輪詢 | **預設 0.2 s**（`wait-event --interval 0.2`） | `tmux-ai-engine.py` |
+| 事件匯流排喚醒輪詢 | **預設 0.05 s**（`wait-event --interval 0.05 --coalesce 0.35 --coalesce-max 1.0`） | `pure-watch` |
 | Gateway 存活偵測 | 連續漏接 **2 次 heartbeat ACK** 即判定為殭屍連線 | `HeartbeatTracker` |
 | 併發安全 | 透過 **`fcntl.flock`** 實作跨行程登錄表鎖定 | `chief-discord.py` registry lock |
 | 第三方執行期相依套件 | **0**（僅使用標準庫，手刻 RFC 6455 WebSocket） | `grep -hE '^(import\|from) ' coo/debian/*.py` |
@@ -79,7 +79,7 @@ flowchart TD
         gw ~~~ watch ~~~ ui
     end
 
-    subgraph bus["tmux-ai-engine.py — zero-daemon event bus"]
+    subgraph bus["pure-engine — zero-daemon Rust event bus"]
         direction LR
         inbox["JSONL inbox + (inode, offset) cursors"]
         state["Agent state detection + toasts"]
@@ -111,8 +111,8 @@ flowchart TD
 | 元件 | 職責 |
 |---|---|
 | [`chief-discord.py`](coo/debian/chief-discord.py) | 以 `ssl`/`socket`/`urllib` 實作的 Discord Gateway + REST v10 客戶端。支援雙向文字、圖片、文件與語音訊息（Gemini / Edge TTS）、原生按鈕、下拉選單與動態 Modal、原地更新的置底即時進度卡、零 LLM 診斷，以及日誌／錯誤／除錯 Embed 的 Token 與 API Key 自動遮蔽。 |
-| [`pure-engine`](coo/rust/pure-engine/) | 零背景常駐 Rust Agent 引擎（取代已退役的 `tmux-ai-engine.py`）：逐 pane 偵測 `waiting / working / done / idle` 狀態，提供 Chief、worker 與 Discord 之間基於游標的 JSONL 事件匯流排，內建 `dispatch` / `verify` / `report` / `fleet` / `usage` 子指令（巡檢與喚醒拆分為 `pure-patrol` 與 `pure-watch`）。 |
-| [`pure-tmux-mcp`](coo/rust/pure-tmux-mcp/) | 零相依 Rust MCP stdio 伺服器（取代已退役的 `tmux-mcp.py`），對外提供 tmux 控制能力（capture、send、dispatch、verify、fleet），並具備受保護 pane 防呆機制。 |
+| [`pure-engine`](coo/rust/pure-engine/) | 零背景常駐 Rust Agent 引擎：逐 pane 偵測 `waiting / working / done / idle` 狀態，提供 Chief、worker 與 Discord 之間基於游標的 JSONL 事件匯流排，內建 `dispatch` / `verify` / `report` / `fleet` / `usage` 子指令（巡檢與喚醒拆分為 `pure-patrol` 與 `pure-watch`）。 |
+| [`pure-tmux-mcp`](coo/rust/pure-tmux-mcp/) | 零相依 Rust MCP stdio 伺服器，對外提供 tmux 控制能力（capture、send、dispatch、verify、fleet），並具備受保護 pane 防呆機制。 |
 | [`tmux-hub`](coo/debian/tmux-hub) | 即時 `fzf --listen` 專案／視窗導覽器，以及 `--doctor --check` 健康稽核（同步飄移、規則 SSOT、外掛、備份）。 |
 | [`chief-guard`](coo/debian/chief-guard) | 單實例守護行程，在異常退出後自動接續 Chief 對話。 |
 | [`sync-agent-rules.sh`](coo/debian/sync-agent-rules.sh) | 將單一權威 `AGENTS.md` symlink 至各家 CLI harness，並以 `--check` 證明零飄移。 |
@@ -141,7 +141,7 @@ Discord 限流採逐路由（per-route）且易有突發限制（尤其 reaction
 `AGENTS.md` 是唯一正本。Antigravity、Claude Code（`~/.claude/CLAUDE.md`、`~/CLAUDE.md`）與 Codex（`~/.codex/AGENTS.md`）皆透過 symlink 指向它；只要有任何飄移或存在重複的 `~/.gemini/GEMINI.md`，`--check` 就會失敗。機器本機的 `*.local.md` 疊加層（已由 git 忽略）用來承載個人或業務專屬脈絡，不會進入公開倉庫；懸空的疊加層連結也會被視為飄移回報。
 
 ### 可攜式工程 Playbook（零相依性關卡）
-四份與工具無關、零相依性的 Markdown Playbook，靈感來自 [`mattpocock/skills`](https://github.com/mattpocock/skills)，位於 `coo/gemini/plugins/syuan-core/skills/`，可接入任何能讀取純文字的 Agent Harness：
+六份與工具無關、零相依性的 Markdown Playbook，靈感來自 [`mattpocock/skills`](https://github.com/mattpocock/skills)，位於 `coo/gemini/plugins/syuan-core/skills/`，可接入任何能讀取純文字的 Agent Harness：
 
 | Playbook | 關卡 |
 |---|---|
@@ -149,6 +149,8 @@ Discord 限流採逐路由（per-route）且易有突發限制（尤其 reaction
 | [`diagnose.md`](coo/gemini/plugins/syuan-core/skills/diagnose.md) | 硬性關卡的除錯流程 — 動手修改前必須先有失敗的重現指令，探針加上 `[DEBUG-<tag>]` 標記，以正向＋負向測試與突變健全性檢查證明修復，並確認除錯標記 grep 歸零。 |
 | [`review.md`](coo/gemini/plugins/syuan-core/skills/review.md) | 雙軸不混分的程式碼審查 — 將 **Standards**（衛生、範圍、安全性、測試）與 **Spec**（需求、不變式、移除項目、真實資料）分開評分並標示嚴重度；絕不平均混為一談。 |
 | [`handoff.md`](coo/gemini/plugins/syuan-core/skills/handoff.md) | 防過期的任務交接 — 使用 ISO-8601 時間點快照時間戳記、以指標取代大段貼上內容、明確標示 `[UNKNOWN]`，並在動手前執行即時狀態重新對齊檢查清單。 |
+| [`alert-triage.md`](coo/gemini/plugins/syuan-core/skills/alert-triage.md) | 靜音警報分流關卡 — 升級前先驗證即時狀態，真實故障直接靜默修復，短暫閃斷不打擾負責人。 |
+| [`deploy-gate.md`](coo/gemini/plugins/syuan-core/skills/deploy-gate.md) | 部署前驗證關卡 — 切換前檢查 HEAD／工作樹乾淨度、線上流量、正反變異證明與回滾指令。 |
 
 ---
 
@@ -222,7 +224,7 @@ cargo build --release           # 797 KB (815,848 bytes) zero-dep binary
 
 ### Rust Discord 守護行程（`coo/rust/pure-discord/`）
 
-零外部 crate 的 Rust 守護行程（`edition = "2024"`、僅依賴本地路徑 `pure-fsm`），以零第三方相依實作 Discord Gateway、REST 傳輸、原子狀態持久化與自我修復控制迴圈。已完成至 Slice 3 並通過 `daemon --dry-run` 驗證；目前線上流量仍由 Python `chief-discord.py`（`40 / 40 PASS`）服務，待正式切換。
+零外部 crate 的 Rust 守護行程（`edition = "2024"`、僅依賴本地路徑 `pure-common`、`pure-fsm` 與內嵌 `pure-reply-lint`），以零第三方相依實作 Discord Gateway、REST 傳輸、原子狀態持久化與自我修復控制迴圈。目前已作為正式線上 `chief-discord.service` 運行；舊版 Python `chief-discord.py` 留於 `coo/debian/` 作為參考與離線自測。
 
 - `src/crypto.rs`：RFC 6455 握手所需的 SHA-1、Base64 與 `/dev/urandom` 亂數。
 - `src/lock.rs`：RAII `flock` 跨行程鎖定。
@@ -237,9 +239,9 @@ cargo build --release           # 797 KB (815,848 bytes) zero-dep binary
 ```bash
 cd coo/rust/pure-discord
 cargo clippy --all-targets -- -D warnings       # 0 warnings
-cargo test                                      # 41/41 PASS (39 lib + 2 bin)
-cargo build --release                           # 1.3 MB zero-crate binary
-./target/release/pure-discord daemon --dry-run  # exit 0, tls_ready: true, gateway_url fetched, fsm_verified: ok=true states=6 edges=24 interleavings=39
+cargo test --manifest-path coo/rust/Cargo.toml -p pure-discord  # 73/73 PASS (67 lib + 6 bin)
+cargo build --release --manifest-path coo/rust/Cargo.toml -p pure-discord
+./coo/rust/target/release/pure-discord daemon --dry-run
 ```
 
 ---
@@ -276,10 +278,9 @@ pure/
 ├── docs/ARCHITECTURE.md           # Pure v2 拓撲、控制平面、安全與故障復原規格
 ├── pkg.txt                        # CLI / 開發工具鏈套件清單
 └── coo/
+    ├── rust/                      # 零相依 Rust 工作區（pure-discord、pure-engine、pure-tmux-mcp、pure-hub、pure-reply-lint、pure-alert-poller 等）
     ├── debian/                    # Agent harness + tmux 工作台（部署至 ~/.config/debian）
-    │   ├── chief-discord.py       # Discord 指揮中心（含 --selftest）
-    │   ├── tmux-ai-engine.py      # Agent 狀態引擎 + JSONL 事件匯流排
-    │   ├── tmux-mcp.py            # tmux 控制用 MCP stdio 伺服器
+    │   ├── chief-discord.py       # 舊版 Python Discord 參考實作（含 --selftest）
     │   ├── tmux-hub               # 導覽器 + --doctor 健康稽核
     │   ├── chief-core             # 隔離的 -L chief PID 1 守護行程 + 自動武裝 hook
     │   ├── chief-guard            # Chief 自動接續守護行程
