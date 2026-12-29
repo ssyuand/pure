@@ -15,16 +15,22 @@ pub struct BannedTerm {
     pub reason: String,
 }
 
-pub fn resolve_banned_terms_path() -> Option<PathBuf> {
+pub fn resolve_banned_terms_path_checked() -> Result<Option<PathBuf>, String> {
     if let Ok(raw) = env::var("PURE_BANNED_TERMS_FILE") {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
-            return None;
+            return Err("PURE_BANNED_TERMS_FILE is set but empty".to_string());
         }
-        return Some(PathBuf::from(trimmed));
+        return Ok(Some(PathBuf::from(trimmed)));
     }
-    let home = env::var("HOME").ok()?;
-    Some(PathBuf::from(home).join(".config/pure/banned-terms.json"))
+    let Ok(home) = env::var("HOME") else {
+        return Ok(None);
+    };
+    Ok(Some(PathBuf::from(home).join(".config/pure/banned-terms.json")))
+}
+
+pub fn resolve_banned_terms_path() -> Option<PathBuf> {
+    resolve_banned_terms_path_checked().ok().flatten()
 }
 
 struct JsonCursor<'a> {
@@ -220,31 +226,49 @@ pub fn parse_banned_terms_json(raw: &str) -> Result<Vec<BannedTerm>, String> {
     Ok(out)
 }
 
-/// Loads optional banned terms from `path`, skipping cleanly when the file is absent.
-pub fn load_banned_terms_from(path: &Path) -> Vec<BannedTerm> {
+/// Loads optional banned terms from `path`. Absent file returns `Ok(vec![])`;
+/// read or parse errors return `Err` so callers can fail closed (`rc=2`).
+pub fn load_banned_terms_from_checked(path: &Path) -> Result<Vec<BannedTerm>, String> {
     let raw = match fs::read_to_string(path) {
         Ok(s) => s,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Vec::new(),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(err) => {
-            eprintln!("reply-lint: warning: cannot read banned-terms {}: {err}", path.display());
-            return Vec::new();
+            return Err(format!("cannot read banned-terms {}: {err}", path.display()));
         }
     };
-    match parse_banned_terms_json(&raw) {
+    parse_banned_terms_json(&raw)
+        .map_err(|err| format!("invalid banned-terms {}: {err}", path.display()))
+}
+
+/// Loads optional banned terms from `path`, skipping cleanly when the file is absent.
+pub fn load_banned_terms_from(path: &Path) -> Vec<BannedTerm> {
+    match load_banned_terms_from_checked(path) {
         Ok(v) => v,
         Err(err) => {
-            eprintln!("reply-lint: warning: invalid banned-terms {}: {err}", path.display());
+            eprintln!("reply-lint: warning: {err}");
             Vec::new()
         }
     }
 }
 
+/// Loads optional banned terms from `PURE_BANNED_TERMS_FILE` or `~/.config/pure/banned-terms.json`,
+/// returning `Err` on empty override or malformed/unreadable config.
+pub fn load_banned_terms_checked() -> Result<Vec<BannedTerm>, String> {
+    let Some(path) = resolve_banned_terms_path_checked()? else {
+        return Ok(Vec::new());
+    };
+    load_banned_terms_from_checked(&path)
+}
+
 /// Loads optional banned terms from `PURE_BANNED_TERMS_FILE` or `~/.config/pure/banned-terms.json`.
 pub fn load_banned_terms() -> Vec<BannedTerm> {
-    let Some(path) = resolve_banned_terms_path() else {
-        return Vec::new();
-    };
-    load_banned_terms_from(&path)
+    match load_banned_terms_checked() {
+        Ok(v) => v,
+        Err(err) => {
+            eprintln!("reply-lint: warning: {err}");
+            Vec::new()
+        }
+    }
 }
 
 pub const RULES: &[(&str, &[&str])] = &[
@@ -400,8 +424,79 @@ fn strip_inline_code(line: &str) -> String {
     out
 }
 
-/// Strips fenced ```` ``` ```` blocks and inline backtick spans, preserving 1:1 line numbers.
-pub fn strip_code(text: &str) -> Vec<String> {
+fn is_cf_format_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{00AD}'
+            | '\u{061C}'
+            | '\u{180E}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{206F}'
+            | '\u{FEFF}'
+    )
+}
+
+/// Strips Unicode `Cf` zero-width/format chars and folds fullwidth digits/percent/letters to ASCII.
+pub fn normalize_text(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        if is_cf_format_char(ch) {
+            continue;
+        }
+        let mapped = match ch {
+            '\u{FF10}'..='\u{FF19}' => char::from_u32('0' as u32 + (ch as u32 - 0xFF10)).unwrap_or(ch),
+            '\u{FF05}' => '%',
+            '\u{FF21}'..='\u{FF3A}' => char::from_u32('A' as u32 + (ch as u32 - 0xFF21)).unwrap_or(ch),
+            '\u{FF41}'..='\u{FF5A}' => char::from_u32('a' as u32 + (ch as u32 - 0xFF41)).unwrap_or(ch),
+            '\u{3000}' => ' ',
+            other => other,
+        };
+        out.push(mapped);
+    }
+    out
+}
+
+/// Collapses whitespace immediately preceding `%` after ASCII digits (`100 %` -> `100%`).
+fn fold_percent_spaces(input: &str) -> String {
+    let chars: Vec<char> = input.chars().collect();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < chars.len() {
+        let ch = chars[i];
+        out.push(ch);
+        if ch.is_ascii_digit() {
+            let mut j = i + 1;
+            while j < chars.len() && (chars[j] == ' ' || chars[j] == '\t') {
+                j += 1;
+            }
+            if j > i + 1 && j < chars.len() && chars[j] == '%' {
+                i = j;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+fn contains_cjk(s: &str) -> bool {
+    s.chars().any(|c| {
+        matches!(
+            c as u32,
+            0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF | 0x20000..=0x2A6DF
+        )
+    })
+}
+
+fn strip_whitespace_and_cf(s: &str) -> String {
+    s.chars()
+        .filter(|&c| !c.is_whitespace() && !is_cf_format_char(c))
+        .collect()
+}
+
+/// Strips fenced ```` ``` ```` blocks while preserving inline backticks (1:1 line numbers).
+pub fn strip_fenced_blocks(text: &str) -> Vec<Option<String>> {
     let mut result = Vec::new();
     let mut fence_len = 0usize;
 
@@ -416,7 +511,7 @@ pub fn strip_code(text: &str) -> Vec<String> {
                     fence_len = 0;
                 }
             }
-            result.push(String::new());
+            result.push(None);
             continue;
         }
         let lead_spaces = line.bytes().take_while(|&b| b == b' ').count();
@@ -425,13 +520,21 @@ pub fn strip_code(text: &str) -> Vec<String> {
             let run = after.bytes().take_while(|&b| b == b'`').count();
             if run >= 3 && !after[run..].contains('`') {
                 fence_len = run;
-                result.push(String::new());
+                result.push(None);
                 continue;
             }
         }
-        result.push(strip_inline_code(line));
+        result.push(Some(line.to_string()));
     }
     result
+}
+
+/// Strips fenced ```` ``` ```` blocks and inline backtick spans, preserving 1:1 line numbers.
+pub fn strip_code(text: &str) -> Vec<String> {
+    strip_fenced_blocks(text)
+        .into_iter()
+        .map(|opt| opt.map_or_else(String::new, |ln| strip_inline_code(&ln)))
+        .collect()
 }
 
 fn is_delim_cell(cell: &str) -> bool {
@@ -502,8 +605,14 @@ fn term_matches(line: &str, line_chars: &[char], term: &str) -> bool {
         }
         (0..=line_chars.len() - term_chars.len())
             .any(|idx| match_ascii_term_at(line_chars, idx, &term_chars))
+    } else if line.contains(term) {
+        true
+    } else if contains_cjk(term) {
+        let compact_line = strip_whitespace_and_cf(line);
+        let compact_term = strip_whitespace_and_cf(term);
+        !compact_term.is_empty() && compact_line.contains(&compact_term)
     } else {
-        line.contains(term)
+        false
     }
 }
 
@@ -641,14 +750,29 @@ pub fn lint_text_with_banned(text: &str, path: &str, banned: &[BannedTerm]) -> V
         bt_by_line.entry(lineno).or_default().push(url);
     }
     let mut prev_cleaned = String::new();
+    let fenced_lines = strip_fenced_blocks(text);
 
-    for (idx, cleaned) in strip_code(text).into_iter().enumerate() {
+    for (idx, fenced_opt) in fenced_lines.into_iter().enumerate() {
         let lineno = idx + 1;
         if let Some(urls) = bt_by_line.get(&lineno) {
             for url in urls {
                 hits.push(format_finding(path, lineno, "backticked_url", url));
             }
         }
+        let Some(raw_un_fenced) = fenced_opt else {
+            prev_cleaned.clear();
+            continue;
+        };
+        // Check banned-terms on normalized text WITHOUT stripping inline backticks.
+        let banned_norm = normalize_text(&raw_un_fenced);
+        let banned_chars: Vec<char> = banned_norm.chars().collect();
+        for entry in banned {
+            let norm_term = normalize_text(&entry.term);
+            if term_matches(&banned_norm, &banned_chars, &norm_term) {
+                hits.push(format_banned_finding(path, lineno, entry));
+            }
+        }
+        let cleaned = fold_percent_spaces(&normalize_text(&strip_inline_code(&raw_un_fenced)));
         if cleaned.trim().is_empty() {
             prev_cleaned.clear();
             continue;
@@ -667,11 +791,6 @@ pub fn lint_text_with_banned(text: &str, path: &str, banned: &[BannedTerm]) -> V
                 }
             }
         }
-        for entry in banned {
-            if term_matches(&cleaned, &line_chars, &entry.term) {
-                hits.push(format_banned_finding(path, lineno, entry));
-            }
-        }
         let sc_hits = find_sc_only_chars(&cleaned);
         if !sc_hits.is_empty() {
             hits.push(format_finding(path, lineno, "simplified_chinese", &sc_hits));
@@ -687,15 +806,21 @@ pub fn lint_text(text: &str, path: &str) -> Vec<String> {
     lint_text_with_banned(text, path, &banned)
 }
 
-/// Runs linter on `paths` (`"-"` or empty = stdin). Returns 0 clean, 1 hits, 2 I/O error.
+/// Runs linter on `paths` (`"-"` or empty = stdin). Returns 0 clean, 1 hits, 2 I/O or config error.
 pub fn run_files(paths: &[String], quiet: bool) -> i32 {
     let targets: Vec<&str> = if paths.is_empty() {
         vec!["-"]
     } else {
         paths.iter().map(String::as_str).collect()
     };
+    let banned = match load_banned_terms_checked() {
+        Ok(b) => b,
+        Err(err) => {
+            eprintln!("reply-lint: {err}");
+            return 2;
+        }
+    };
     let mut hits = Vec::new();
-    let banned = load_banned_terms();
     for path in targets {
         let text = if path == "-" {
             let mut buf = String::new();
@@ -1020,14 +1145,18 @@ mod tests {
                 "b.md:1:banned_term:舊詞 | fix=replace with '新詞'".to_string(),
             ]
         );
-        // Allowed text and code-quoted occurrences pass cleanly.
+        // Allowed text and fenced code-block occurrences pass cleanly (inline backticks do NOT bypass banned-terms).
         assert!(
             lint_text_with_banned(
-                "Use new_label and 新詞; ignore `old_label`.\n```\n舊詞\n```\n",
+                "Use new_label and 新詞.\n```\n舊詞\n```\n",
                 "ok.md",
                 &loaded
             )
             .is_empty()
+        );
+        assert_eq!(
+            lint_text_with_banned("Do not wrap `old_label`.\n", "bt.md", &loaded),
+            vec!["bt.md:1:owner_term:old_label | fix=replace with 'new_label'".to_string()]
         );
 
         // 3. Mutation: removing entry flips deny -> allow.
@@ -1094,5 +1223,49 @@ mod tests {
             parse_banned_terms_json(r#"[{"term":"x","extra_field":"y"}]"#).is_err(),
             "unknown field should still be rejected"
         );
+    }
+
+    #[test]
+    fn normalizes_unicode_cf_fullwidth_and_cjk_spaces() {
+        let banned = parse_banned_terms_json(
+            r#"[{"term":"禁止詞組","replacement":"允許詞","rule":"owner_term"}]"#,
+        )
+        .unwrap();
+        assert_eq!(
+            lint_text_with_banned("進度１００％完成。\n", "fw.md", &banned),
+            vec![format_finding("fw.md", 1, "absolute", "100%")]
+        );
+        assert_eq!(
+            lint_text_with_banned("進度 100 % 完成。\n", "sp.md", &banned),
+            vec![format_finding("sp.md", 1, "absolute", "100%")]
+        );
+        assert_eq!(
+            lint_text_with_banned("10\u{200b}0% done.\n", "zw.md", &banned),
+            vec![format_finding("zw.md", 1, "absolute", "100%")]
+        );
+        assert_eq!(
+            lint_text_with_banned("這是禁止 詞組。\n", "cjk.md", &banned),
+            vec!["cjk.md:1:owner_term:禁止詞組 | fix=replace with '允許詞'".to_string()]
+        );
+        assert_eq!(
+            lint_text_with_banned("這是禁止\u{200b}詞組。\n", "cjk_zw.md", &banned),
+            vec!["cjk_zw.md:1:owner_term:禁止詞組 | fix=replace with '允許詞'".to_string()]
+        );
+        assert_eq!(
+            lint_text_with_banned("不要寫 `禁止詞組`。\n", "cjk_bt.md", &banned),
+            vec!["cjk_bt.md:1:owner_term:禁止詞組 | fix=replace with '允許詞'".to_string()]
+        );
+        // Clean spaced CJK / numbers still pass.
+        assert!(lint_text_with_banned("進度 95 % 驗證中。\n", "ok.md", &banned).is_empty());
+
+        // Malformed banned-terms file returns Err in checked loader.
+        let dir = std::env::temp_dir().join(format!("reply-lint-checked-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let bad = dir.join("bad.json");
+        fs::write(&bad, "{broken").unwrap();
+        assert!(load_banned_terms_from_checked(&bad).is_err());
+        assert!(load_banned_terms_from_checked(&dir.join("absent.json")).unwrap().is_empty());
+        let _ = fs::remove_dir_all(&dir);
     }
 }
