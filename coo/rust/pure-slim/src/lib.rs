@@ -19,9 +19,9 @@ use std::os::unix::process::ExitStatusExt;
 
 #[cfg(all(unix, any(target_os = "macos", target_os = "ios", target_os = "freebsd", target_os = "netbsd", target_os = "openbsd")))]
 const O_NOFOLLOW: i32 = 0x0100;
-#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "freebsd", target_os = "netbsd", target_os = "openbsd")), any(target_arch = "aarch64", target_arch = "arm")))]
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "freebsd", target_os = "netbsd", target_os = "openbsd")), any(target_arch = "aarch64", target_arch = "arm", target_arch = "powerpc", target_arch = "powerpc64", target_arch = "m68k")))]
 const O_NOFOLLOW: i32 = 0o100000;
-#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "freebsd", target_os = "netbsd", target_os = "openbsd")), not(any(target_arch = "aarch64", target_arch = "arm"))))]
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "freebsd", target_os = "netbsd", target_os = "openbsd")), not(any(target_arch = "aarch64", target_arch = "arm", target_arch = "powerpc", target_arch = "powerpc64", target_arch = "m68k"))))]
 const O_NOFOLLOW: i32 = 0o400000;
 
 pub const DEFAULT_MAX_LINES: usize = 60;
@@ -796,13 +796,19 @@ pub fn write_spill_file(dir: &Path, raw: &str, now_epoch_s: u64) -> Result<PathB
             Err(e) => return Err(format!("open spill {} failed: {e}", path.display())),
         }
     };
-    #[cfg(unix)]
-    {
+    let res: Result<(), String> = (|| {
+        #[cfg(unix)]
         file.set_permissions(fs::Permissions::from_mode(0o600))
             .map_err(|e| format!("chmod spill {} failed: {e}", path.display()))?;
+        file.write_all(raw.as_bytes())
+            .map_err(|e| format!("write spill {} failed: {e}", path.display()))?;
+        Ok(())
+    })();
+    if let Err(e) = res {
+        drop(file);
+        let _ = fs::remove_file(&path);
+        return Err(e);
     }
-    file.write_all(raw.as_bytes())
-        .map_err(|e| format!("write spill {} failed: {e}", path.display()))?;
     Ok(path)
 }
 

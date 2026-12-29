@@ -1122,6 +1122,7 @@ pub fn execute_rotate(opts: &RotateOptions) -> Result<RotateReport, String> {
     }
     report.backup_ran = true;
 
+    ensure_not_symlink(&opts.out_path)?;
     write_atomic_private(&opts.out_path, report.snapshot.as_bytes())
         .map_err(|e| format!("atomic write {} failed: {e:?}", opts.out_path.display()))?;
     report.written_path = Some(opts.out_path.clone());

@@ -24,9 +24,9 @@ const LOCK_UN: c_int = 8;
 
 #[cfg(all(unix, any(target_os = "macos", target_os = "ios", target_os = "freebsd", target_os = "netbsd", target_os = "openbsd")))]
 pub const O_NOFOLLOW: c_int = 0x0100;
-#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "freebsd", target_os = "netbsd", target_os = "openbsd")), any(target_arch = "aarch64", target_arch = "arm")))]
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "freebsd", target_os = "netbsd", target_os = "openbsd")), any(target_arch = "aarch64", target_arch = "arm", target_arch = "powerpc", target_arch = "powerpc64", target_arch = "m68k")))]
 pub const O_NOFOLLOW: c_int = 0o100000;
-#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "freebsd", target_os = "netbsd", target_os = "openbsd")), not(any(target_arch = "aarch64", target_arch = "arm"))))]
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "freebsd", target_os = "netbsd", target_os = "openbsd")), not(any(target_arch = "aarch64", target_arch = "arm", target_arch = "powerpc", target_arch = "powerpc64", target_arch = "m68k"))))]
 pub const O_NOFOLLOW: c_int = 0o400000;
 
 #[cfg(unix)]
@@ -80,12 +80,21 @@ pub fn sync_parent_dir(path: &Path) {
 }
 
 pub fn ensure_private_dir_owned(dir: &Path, owner: Option<(u32, u32)>) -> Result<(), String> {
-    if dir.as_os_str().is_empty() || dir.is_dir() {
+    if dir.as_os_str().is_empty() {
+        return Ok(());
+    }
+    if let Ok(meta) = fs::symlink_metadata(dir) {
+        if meta.file_type().is_symlink() {
+            return Err(format!("refusing symlink directory: {}", dir.display()));
+        }
+        if !meta.is_dir() {
+            return Err(format!("path is not a directory: {}", dir.display()));
+        }
         return Ok(());
     }
     let mut missing = Vec::new();
     let mut cur = dir;
-    while !cur.as_os_str().is_empty() && !cur.exists() {
+    while !cur.as_os_str().is_empty() && fs::symlink_metadata(cur).is_err() {
         missing.push(cur.to_path_buf());
         match cur.parent() {
             Some(p) => cur = p,
@@ -96,21 +105,42 @@ pub fn ensure_private_dir_owned(dir: &Path, owner: Option<(u32, u32)>) -> Result
     for d in missing {
         #[cfg(unix)]
         {
-            fs::DirBuilder::new()
-                .mode(0o700)
-                .create(&d)
-                .map_err(|e| format!("mkdir {} failed: {e}", d.display()))?;
-            if let Some((uid, gid)) = owner && current_euid() == 0 {
-                let mut opts = OpenOptions::new();
-                opts.read(true).custom_flags(O_NOFOLLOW);
-                let df = opts.open(&d).map_err(|e| format!("open dir {} failed: {e}", d.display()))?;
-                fchown_file(&df, uid, gid)?;
+            match fs::DirBuilder::new().mode(0o700).create(&d) {
+                Ok(()) => {
+                    if let Some((uid, gid)) = owner && current_euid() == 0 {
+                        let meta = fs::symlink_metadata(&d)
+                            .map_err(|e| format!("lstat dir {} failed: {e}", d.display()))?;
+                        if !meta.file_type().is_dir() {
+                            return Err(format!("created path is not a directory: {}", d.display()));
+                        }
+                        let mut opts = OpenOptions::new();
+                        opts.read(true).custom_flags(O_NOFOLLOW);
+                        let df = opts.open(&d).map_err(|e| format!("open dir {} failed: {e}", d.display()))?;
+                        let fmeta = df.metadata().map_err(|e| format!("fstat dir {} failed: {e}", d.display()))?;
+                        if !fmeta.is_dir() {
+                            return Err(format!("opened path is not a directory: {}", d.display()));
+                        }
+                        fchown_file(&df, uid, gid)?;
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let meta = fs::symlink_metadata(&d)
+                        .map_err(|le| format!("lstat dir {} failed: {le}", d.display()))?;
+                    if meta.file_type().is_symlink() || !meta.is_dir() {
+                        return Err(format!("existing path is not a non-symlink directory: {}", d.display()));
+                    }
+                }
+                Err(e) => return Err(format!("mkdir {} failed: {e}", d.display())),
             }
         }
         #[cfg(not(unix))]
         {
             let _ = owner;
-            fs::create_dir(&d).map_err(|e| format!("mkdir {} failed: {e}", d.display()))?;
+            match fs::create_dir(&d) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && d.is_dir() => {}
+                Err(e) => return Err(format!("mkdir {} failed: {e}", d.display())),
+            }
         }
     }
     Ok(())
@@ -139,8 +169,11 @@ pub fn create_unique_temp_0600(target_or_dir: &Path, is_dir: bool, prefix: &str)
         match opts.open(&cand) {
             Ok(file) => {
                 #[cfg(unix)]
-                file.set_permissions(fs::Permissions::from_mode(0o600))
-                    .map_err(|e| format!("chmod temp failed: {e}"))?;
+                if let Err(e) = file.set_permissions(fs::Permissions::from_mode(0o600)) {
+                    drop(file);
+                    let _ = fs::remove_file(&cand);
+                    return Err(format!("chmod temp failed: {e}"));
+                }
                 return Ok((cand, file));
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,

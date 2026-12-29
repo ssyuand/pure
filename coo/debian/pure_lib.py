@@ -238,7 +238,13 @@ def rotate_jsonl(
 ) -> bool:
     """Trim an append-only JSONL file to keep_lines when size exceeds max_bytes."""
     p = Path(path)
-    if not p.is_file():
+    try:
+        st = os.lstat(p)
+    except FileNotFoundError:
+        return False
+    if stat.S_ISLNK(st.st_mode):
+        raise OSError(errno.ELOOP, f"refusing symlink log file: {p}")
+    if not stat.S_ISREG(st.st_mode):
         return False
     lock_path = p.with_name(f"{p.name}.lock")
     with flock_guard(lock_path, blocking=True):

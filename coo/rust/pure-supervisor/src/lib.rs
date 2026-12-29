@@ -337,12 +337,24 @@ pub fn should_chown_cooldown(euid: u32, target_uid: u32) -> bool {
     euid == 0 && target_uid != 0
 }
 
+fn resolve_cooldown_target(path: &Path, owner: Option<(u32, u32)>) -> Result<std::path::PathBuf, String> {
+    if owner.is_some() && pure_common::fs::current_euid() == 0 {
+        if let Ok(meta) = fs::symlink_metadata(path)
+            && meta.file_type().is_symlink()
+        {
+            return Err(format!("refusing symlink cooldown path as root: {}", path.display()));
+        }
+        return Ok(path.to_path_buf());
+    }
+    Ok(resolve_real_path(path))
+}
+
 pub fn try_write_cooldown_ts_atomic_0600(
     path: &Path,
     ts: i64,
     owner: Option<(u32, u32)>,
 ) -> Result<(), String> {
-    let real = resolve_real_path(path);
+    let real = resolve_cooldown_target(path, owner)?;
     if let Some(parent) = real.parent() && !parent.as_os_str().is_empty() {
         ensure_private_dir_owned(parent, owner)?;
     }
@@ -359,7 +371,7 @@ pub fn try_claim_auto_arm_cooldown(
     cd_sec: i64,
     owner: Option<(u32, u32)>,
 ) -> Result<bool, String> {
-    let real = resolve_real_path(path);
+    let real = resolve_cooldown_target(path, owner)?;
     if let Some(parent) = real.parent() && !parent.as_os_str().is_empty() {
         ensure_private_dir_owned(parent, owner)?;
     }
@@ -368,7 +380,7 @@ pub fn try_claim_auto_arm_cooldown(
         guard.fchown(uid, gid)?;
     }
     let last = read_cooldown_ts(&real);
-    if now - last < cd_sec {
+    if last <= now && now.saturating_sub(last) < cd_sec {
         return Ok(false);
     }
     write_atomic_0600_owned(&real, format!("{now}\n").as_bytes(), owner)?;

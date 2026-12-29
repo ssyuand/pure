@@ -107,7 +107,8 @@ fn inject_arm_prompt(sock: &str, sess: &str, ready_rx: &str, cd_file: &Path, cd_
         return None;
     }
     let now = now_unix_i64();
-    if now - read_cooldown_ts(cd_file) < cd_sec {
+    let last = read_cooldown_ts(cd_file);
+    if last <= now && now.saturating_sub(last) < cd_sec {
         return Some("cooldown");
     }
     let target_eq = format!("={sess}");

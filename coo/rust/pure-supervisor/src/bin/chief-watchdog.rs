@@ -220,8 +220,8 @@ fn main() -> ExitCode {
                 let cd_file = PathBuf::from(&user_home).join(".local/state/tmux-ai/last-auto-arm.ts");
                 let now = now_unix_i64();
                 let last = read_cooldown_ts(&cd_file);
-                if now - last < cd_sec {
-                    log(&format!("SKIPPED_HEAL: cooldown elapsed={}s<{cd_sec}s", now - last));
+                if last <= now && now.saturating_sub(last) < cd_sec {
+                    log(&format!("SKIPPED_HEAL: cooldown elapsed={}s<{cd_sec}s", now.saturating_sub(last)));
                 } else {
                     let (_, pid_out, _) = run_as_user(&user_name, &user_home, user_uid, &["tmux", "-L", &sock, "list-panes", "-t", &target_eq, "-F", "#{pane_id}"], 5.0);
                     let pane_id = pid_out.lines().next().unwrap_or("").trim();
