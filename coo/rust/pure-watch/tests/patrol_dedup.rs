@@ -124,3 +124,46 @@ fn patrol_alert_falls_back_to_fnv1a_when_producer_fingerprint_is_missing() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn patrol_alert_cursor_transitions_cleanly_from_legacy_fnv1a_to_sha1_fingerprint() {
+    let dir = temp_dir("legacy-to-sha1");
+    let cfg = base_cfg(&dir);
+    let sha1_fp = "abcdef0123456789abcdef0123456789abcdef01";
+
+    // 1. Legacy row without fingerprint populates cursor.last_patrol_fp with 16-char FNV-1a.
+    append_line(
+        &cfg.events_file,
+        r#"{"event":"PATROL_ALERT","event_id":"leg:1","issues":[{"kind":"unlogged_owner_task","msg_ids":["m1"],"samples":["m1 (15.0m): task"]}]}"#,
+    );
+    let ev1 = wait_for_event(&cfg).expect("legacy alert must fire");
+    assert!(ev1.contains("leg:1"));
+    let cur1 = pure_watch::JsonlCursor::load(&cfg.events_cursor);
+    assert_eq!(cur1.last_patrol_fp.len(), 16);
+
+    // 2. Next row upgrades to 40-char SHA-1 producer fingerprint -> passes once and updates cursor.
+    append_line(
+        &cfg.events_file,
+        &format!(
+            r#"{{"event":"PATROL_ALERT","event_id":"sha1:1","fingerprint":"{sha1_fp}","issues":[{{"kind":"unlogged_owner_task","msg_ids":["m1"],"samples":["m1 (25.0m): task"]}}]}}"#
+        ),
+    );
+    let ev2 = wait_for_event(&cfg).expect("transition from 16-char FNV-1a to 40-char SHA-1 must pass once");
+    assert!(ev2.contains("sha1:1"));
+    let cur2 = pure_watch::JsonlCursor::load(&cfg.events_cursor);
+    assert_eq!(cur2.last_patrol_fp, sha1_fp);
+
+    // 3. Subsequent repeat with the same 40-char SHA-1 fingerprint (even with drifted age_min) dedups cleanly.
+    append_line(
+        &cfg.events_file,
+        &format!(
+            r#"{{"event":"PATROL_ALERT","event_id":"sha1:2","fingerprint":"{sha1_fp}","issues":[{{"kind":"unlogged_owner_task","msg_ids":["m1"],"samples":["m1 (35.0m): task"]}}]}}"#
+        ),
+    );
+    assert!(
+        wait_for_event(&cfg).is_none(),
+        "subsequent alert with matching 40-char SHA-1 fingerprint must be deduped"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}

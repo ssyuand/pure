@@ -215,3 +215,16 @@ fn resolve_patrol_fingerprint_prefers_producer_field_and_falls_back_to_fnv1a() {
     assert_eq!(fp1, fp2);
     assert_eq!(fp1, patrol_issues_fnv1a(legacy.as_object().unwrap().get("issues")));
 }
+
+#[test]
+fn resolve_patrol_fingerprint_whitespace_only_falls_back_to_fnv1a() {
+    let ws_fp = json::parse(
+        r#"{"event":"PATROL_ALERT","fingerprint":"   \t\n ","issues":[{"kind":"lag","n":1}]}"#,
+    )
+    .unwrap();
+    let obj = ws_fp.as_object().unwrap();
+    let resolved = resolve_patrol_fingerprint(obj);
+    let expected = patrol_issues_fnv1a(obj.get("issues"));
+    assert_eq!(resolved.len(), 16);
+    assert_eq!(resolved, expected);
+}

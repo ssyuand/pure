@@ -97,3 +97,91 @@ fn proactive_pulse_emits_event_id_and_epoch_via_symlink_locked_append() {
         let _ = fs::remove_dir_all(&dir);
     }
 }
+
+#[test]
+fn proactive_pulse_append_error_does_not_write_state_and_returns_error() {
+    let now = parse_iso_epoch("2026-12-28T15:00:00+08:00").unwrap();
+    let dir = temp_dir("pulse-append-err");
+    let events_dir = dir.join("events-is-a-dir");
+    fs::create_dir_all(&events_dir).unwrap();
+
+    let hist = dir.join("history.jsonl");
+    let inbox = dir.join("inbox.jsonl");
+    let typing = dir.join("typing-stop.ts");
+    let state = dir.join("proactive-state.json");
+    fs::write(&hist, "{\"ts\":\"2026-12-28T13:00:00+08:00\",\"is_bot\":false}\n").unwrap();
+    fs::write(&inbox, "{\"ts\":\"2026-12-28T14:00:00+08:00\",\"author\":\"owner\"}\n").unwrap();
+    fs::write(&typing, format!("{}\n", now - 3600.0)).unwrap();
+
+    let res = run_proactive_pulse(&PulseOptions {
+        events_file: events_dir,
+        history_file: hist,
+        inbox_file: Some(inbox),
+        typing_stop_file: Some(typing),
+        state_file: state.clone(),
+        min_idle_min: 30.0,
+        min_gap_min: 45.0,
+        force: false,
+        no_write: false,
+        now_epoch: Some(now),
+    });
+    let obj = res.as_object().unwrap();
+    assert_eq!(obj.get("ok").and_then(JsonValue::as_bool), Some(false));
+    assert_eq!(obj.get("emitted").and_then(JsonValue::as_bool), Some(false));
+    assert!(
+        obj.get("error")
+            .and_then(JsonValue::as_str)
+            .is_some_and(|s| !s.is_empty()),
+        "expected non-empty error field on append failure, got {res:?}"
+    );
+    assert!(
+        !state.exists(),
+        "state_file must not be written when PROACTIVE_PULSE append fails"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn patrol_check_append_error_does_not_write_state_and_returns_error() {
+    let dir = temp_dir("patrol-append-err");
+    let events_dir = dir.join("events-is-a-dir");
+    fs::create_dir_all(&events_dir).unwrap();
+
+    let state = dir.join("patrol-state.json");
+    let error_log = dir.join("errors.log");
+    let (now_iso, _) = pure_patrol::format_taipei_iso(pure_patrol::now_ts());
+    // Strip timezone and replace 'T' with space to match `[YYYY-MM-DD HH:MM:SS]` format.
+    let ts_bracket = now_iso[..19].replace('T', " ");
+    fs::write(&error_log, format!("[{ts_bracket}] synthetic patrol append failure test\n")).unwrap();
+
+    let repos_cfg = dir.join("patrol.json");
+    fs::write(&repos_cfg, "{\"repos\":[]}\n").unwrap();
+
+    let (_rc, res) = pure_patrol::run_patrol_check(&pure_patrol::PatrolOptions {
+        events_file: events_dir,
+        events_cursor: dir.join("chief-events.cursor"),
+        state_file: state.clone(),
+        error_log,
+        repos_file: Some(repos_cfg),
+        inbox_file: Some(dir.join("missing-inbox.jsonl")),
+        tasks_file: Some(dir.join("missing-tasks.jsonl")),
+        cooldown_s: None,
+        no_write: false,
+    });
+    let obj = res.as_object().unwrap();
+    assert_eq!(obj.get("ok").and_then(JsonValue::as_bool), Some(false));
+    assert_eq!(obj.get("emitted").and_then(JsonValue::as_bool), Some(false));
+    assert!(
+        obj.get("error")
+            .and_then(JsonValue::as_str)
+            .is_some_and(|s| !s.is_empty()),
+        "expected non-empty error field on PATROL_ALERT append failure, got {res:?}"
+    );
+    assert!(
+        !state.exists(),
+        "state_file must not be written when PATROL_ALERT append fails"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}

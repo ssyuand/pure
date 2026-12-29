@@ -65,3 +65,108 @@ fn emit_chief_alert_uses_symlink_resolved_flock_and_0600() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn emit_chief_alert_returns_bool_and_does_not_count_failed_append() {
+    let dir = temp_dir("append-err");
+    let events_dir = dir.join("events-is-a-dir");
+    fs::create_dir_all(&events_dir).unwrap();
+
+    // Direct negative checks: None path and directory path must return false.
+    assert!(!emit_chief_alert(
+        None,
+        "pure-watchdog",
+        "svc:none",
+        "bad",
+        "none",
+        "none",
+        1_700_000_000.0,
+        None,
+    ));
+    assert!(!emit_chief_alert(
+        Some(&events_dir),
+        "pure-watchdog",
+        "svc:dir",
+        "bad",
+        "dir failure",
+        "rc=1",
+        1_700_000_000.0,
+        None,
+    ));
+
+    // Positive check: regular file path returns true.
+    let good_events = dir.join("good-events.jsonl");
+    assert!(emit_chief_alert(
+        Some(&good_events),
+        "pure-watchdog",
+        "svc:ok",
+        "warn",
+        "ok",
+        "detail",
+        1_700_000_000.0,
+        None,
+    ));
+
+    // End-to-end run_check with failing chief_events_path (directory) must NOT increment alerted or bridge_emitted.
+    let bridge_script = dir.join("bridge.sh");
+    fs::write(
+        &bridge_script,
+        "#!/bin/sh\nprintf '{\"cursor\":\"1\",\"alerts\":[{\"id\":\"1\",\"key\":\"sys:b1\",\"level\":\"warn\",\"title\":\"init\"}]}'\n",
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&bridge_script, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let cfg_p = dir.join("wd.json");
+    let st_p = dir.join("st.json");
+    fs::write(
+        &cfg_p,
+        format!(
+            r#"{{
+                "defaults": {{
+                    "debounce": 1,
+                    "alert_cmd": "",
+                    "chief_events_path": "{}"
+                }},
+                "targets": [
+                    {{
+                        "name": "fail-target",
+                        "enabled": true,
+                        "checks": [{{"type": "probe", "cmd": "exit 1"}}]
+                    }}
+                ],
+                "alert_bridges": [
+                    {{
+                        "name": "fail-bridge",
+                        "enabled": true,
+                        "cmd": "{}",
+                        "allowed_levels": ["warn"]
+                    }}
+                ]
+            }}"#,
+            events_dir.display(),
+            bridge_script.display(),
+        ),
+    )
+    .unwrap();
+
+    // Run #1: target fails alerting write -> alerted must stay 0; bridge bootstraps cursor=1.
+    let sum1 = pure_watchdog::run_check(&cfg_p, &st_p, false).unwrap();
+    assert_eq!(sum1.unhealthy, 1);
+    assert_eq!(sum1.alerted, 0);
+    assert_eq!(sum1.bridge_emitted, 0);
+
+    // Run #2: bridge emits id=2 against directory events path -> bridge_emitted must stay 0.
+    fs::write(
+        &bridge_script,
+        "#!/bin/sh\nprintf '{\"cursor\":\"2\",\"alerts\":[{\"id\":\"2\",\"key\":\"sys:b2\",\"level\":\"warn\",\"title\":\"boom\"}]}'\n",
+    )
+    .unwrap();
+    let sum2 = pure_watchdog::run_check(&cfg_p, &st_p, false).unwrap();
+    assert_eq!(sum2.bridge_emitted, 0);
+
+    let _ = fs::remove_dir_all(&dir);
+}
