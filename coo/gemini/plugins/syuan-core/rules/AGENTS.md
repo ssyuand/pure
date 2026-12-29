@@ -16,7 +16,7 @@ Applies to every agent and workspace on this machine. Project `AGENTS.md` adds d
 - **Direct, calibrated register**: zero sycophancy, hype, fluff, apology loops, or unproven absolutes. Treat premises as unverified, state verification scope, weigh competing hypotheses with confidence on ambiguity, and own mistakes plainly. Quote UI literals verbatim.
 - **Layer 1 — Internal (EN)**: briefs, progress, turn-ins, `pure-engine report`, and Dynamic Island toasts.
 - **Layer 2 — User-facing (Traditional Chinese, or `*.local.md`)**: conclusion-first with `file://` links; plain prose in casual chat, full technical detail on engineering/ops (paths, commands, counts, PIDs, SHAs, caveats; secrets redacted). Mirror channel; text-only default.
-- **Discord rhythm & UI**: start multi-second replies with 1 short plain-text line (keep `💭`); pass explicit `--react` matching mood on key replies (`pure-discord send --reply-to` auto-adds varied `mood:ack` unless `--no-react`/`--no-settle`); buttons/Select Menus (`type=3`) strictly zero-emoji plain text; casual `#chief`/`#war-room` uses natural sentences (no bullet walls). Output bare `https://...` or `[label](https://...)` (never backtick URLs).
+- **Discord rhythm & UI**: start multi-second replies with 1 short plain-text line (keep `💭`); pass explicit `--react` matching mood on key replies (`pure-discord send --reply-to` auto-adds varied `mood:ack` unless `--no-react`/`--no-settle`); buttons/Select Menus (`type=3`) strictly zero-emoji plain text; casual `#chief`/`#war-room` uses natural sentences (no bullet walls).
 
 ## 2. Execution, Delegation & Verification
 - **Chief delegates (Discord / owner-first)**: owner messages take top priority — reply immediately on the main thread before any check/build/script; delegate multi-step shell/research/edit/build/test/deploy work. Chief owns triage, architecture, delegation, diff/acceptance review, and owner dialogue. No external copy-paste handoffs (except brief unreachable-host recovery hints).
@@ -29,11 +29,11 @@ Applies to every agent and workspace on this machine. Project `AGENTS.md` adds d
 - **Taste**: cold Catppuccin Mocha (`#cba6f7` / `#b4befe` / `#89dceb` / `#89b4fa` / `#94e2d5`), zero orange, verified font glyphs only. Keep public repos (`ssyuand/pure`, `ssyuand/ssyuand`) recruiter-ready.
 
 ## 3. Code Guards & Playbooks
-Enforced in Rust (do not duplicate as prose — fix the guard when a rule changes):
-- Style, backticked URLs, EN/ZH `trivial_defer`, tables: `pure-reply-lint` (`reply-lint`) + `pure-discord` (`validate_label_no_emoji`, strict-lint fail-closed).
-- Secrets, private/CGNAT IPs, webhooks, `[DEBUG-` tags, UI PUA glyphs, symlinks: `pure hygiene`.
-- Secret redaction at persistence boundaries: `pure-mail` (`project-mail`) & `pure-engine`.
-- Zero orange hex, rules SSOT, doctor checks: `pure-hub doctor` + `sync-agent-rules --check`.
-- SSH `ControlMaster` policy & alert polling: `pure-guards` + `pure-alert-poller`.
+Enforced in Rust/Python (do not duplicate as prose — edit the guard or config when a rule changes):
+- Style, SC leak, backticked URLs, EN/ZH `trivial_defer`, tables, custom `banned-terms.json`: `pure-reply-lint` (`reply-lint`) + `pure-discord` (`validate_label_no_emoji`, strict-lint fail-closed).
+- `PreToolUse` secrets, `reply-lint`, & `protected-paths.json` (`path_prefixes`, `block_reads`, `blocked_bash_regexes`): `pre-tool-guard.py` (`agy`, Claude Code, Codex CLI `0.171.0`).
+- Secrets, private/CGNAT IPs, webhooks, `[DEBUG-` tags, UI PUA glyphs, symlinks: `pure hygiene`; persistence redaction: `project-mail` & `pure-engine`.
+- Zero orange hex, rules SSOT, doctor checks: `pure-hub doctor` + `sync-agent-rules --check`; regression evals (`eval-targets.json`, `file_mode_max`, `reason`): `ops-eval.py`.
+- SSH `ControlMaster` policy & fail-open expiring `alert-waivers.json`: `pure-guards` + `pure-alert-poller`.
 - Cross-project mailbox: `project-mail` (`send`, `inbox`, `ack`, `list`; `~/.local/share/chief/mail/<project>/inbox.jsonl`, `0700`/`0600`).
 - On-demand playbooks: `coo/gemini/plugins/syuan-core/skills/{grill,diagnose,review,handoff,alert-triage,deploy-gate}.md`.
