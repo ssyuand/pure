@@ -1,0 +1,9 @@
+[Unit]
+Description=Watch chief tasks.jsonl for open==0 repos with pending backlog
+
+[Path]
+PathChanged=%h/.local/share/chief/tasks.jsonl
+Unit=pure-task-dispatcher.service
+
+[Install]
+WantedBy=default.target
