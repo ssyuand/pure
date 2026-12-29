@@ -108,8 +108,14 @@ fn main() -> ExitCode {
                 return ExitCode::SUCCESS;
             }
             other => {
-                eprintln!("ERROR: unknown flag '{other}'");
-                return ExitCode::from(2);
+                if let Some(v) = other.strip_prefix("--retain-recent=") {
+                    retain_recent = Some(v.to_string());
+                } else if let Some(v) = other.strip_prefix("--retain-days=") {
+                    retain_days = Some(v.to_string());
+                } else {
+                    eprintln!("ERROR: unknown flag '{other}'");
+                    return ExitCode::from(2);
+                }
             }
         }
         i += 1;

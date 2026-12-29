@@ -261,13 +261,21 @@ def next_snapshot_name(snapshots_dir: Path, now: dt.datetime | None = None) -> s
     return f"{base}-{seq}"
 
 
+MAX_RETAIN_VALUE = (1 << 63) - 1  # Match Rust i64::MAX bound.
+
+
 def _parse_retain_value(raw: str, source: str, *, min_value: int) -> int:
     s = raw.strip()
     if not s or not s.isascii() or not s.isdigit():
         raise BackupError(f"Invalid {source} value {raw!r}: expected integer >= {min_value}")
-    val = int(s)
-    if val < min_value:
-        raise BackupError(f"Invalid {source} value {raw!r}: expected integer >= {min_value}")
+    try:
+        val = int(s)
+    except ValueError as exc:
+        raise BackupError(f"Invalid {source} value {raw!r}: out of range") from exc
+    if val < min_value or val > MAX_RETAIN_VALUE:
+        raise BackupError(
+            f"Invalid {source} value {raw!r}: expected integer in [{min_value}, {MAX_RETAIN_VALUE}]"
+        )
     return val
 
 
@@ -318,12 +326,17 @@ def apply_retention(
     if protected_name:
         keep.add(protected_name)
 
-    for _, name in entries[:retain_recent]:
-        keep.add(name)
+    if retain_recent > 0:
+        for _, name in entries[:retain_recent]:
+            keep.add(name)
 
     if retain_days > 0:
         newest_date = entries[0][0].date()
-        cutoff_date = newest_date - dt.timedelta(days=retain_days - 1)
+        max_span = (newest_date - dt.date.min).days
+        if retain_days - 1 >= max_span:
+            cutoff_date = dt.date.min
+        else:
+            cutoff_date = newest_date - dt.timedelta(days=retain_days - 1)
         seen_days: set[dt.date] = set()
         for snap_dt, name in entries:
             day = snap_dt.date()
