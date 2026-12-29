@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Fast (<300ms) runnable regression eval suite for historical pitfalls & hard guards.
+"""Fast (~1s) runnable regression eval suite for historical pitfalls & hard guards.
 
 Pure Python stdlib, read-only against live state (uses tempdirs for mutations).
 Host-specific private invariants live outside git in `~/.config/pure/eval-targets.json`
@@ -77,6 +77,33 @@ def eval_local_target(spec: dict, runner=run) -> tuple[str, str]:
 
 def _eval_local_target_core(spec: dict, runner=run) -> tuple[str, str]:
     kind = spec.get("type", "")
+    required = bool(spec.get("required", True))
+
+    if kind == "command_regex":
+        cmd = spec.get("cmd")
+        pattern = spec.get("pattern", "")
+        if not isinstance(cmd, list) or not cmd or not all(isinstance(x, str) and x for x in cmd):
+            return "FAIL", f"invalid command_regex cmd: {cmd!r}"
+        if not isinstance(pattern, str) or not pattern:
+            return "FAIL", f"invalid command_regex pattern: {pattern!r}"
+        try:
+            rx = re.compile(pattern)
+        except re.error as exc:
+            return "FAIL", f"invalid command_regex pattern {pattern!r}: {exc}"
+        try:
+            r = runner(cmd, timeout=8)
+        except (OSError, subprocess.SubprocessError) as exc:
+            return "FAIL", f"command failed ({cmd[0]}): {exc}"
+        if r.returncode != 0 and not spec.get("allow_nonzero", False):
+            err = (r.stderr or r.stdout or "").strip()[:160]
+            return "FAIL", f"command rc={r.returncode}: {err}"
+        combined = (r.stdout or "")
+        if spec.get("match_stderr", False):
+            combined += "\n" + (r.stderr or "")
+        if rx.search(combined):
+            return "PASS", f"matched /{pattern}/"
+        sample = combined.strip().replace("\n", " | ")[:140]
+        return "FAIL", f"pattern /{pattern}/ not found in output: {sample!r}"
 
     if kind == "systemd_enabled":
         scope = spec.get("scope", "user")
@@ -109,7 +136,7 @@ def _eval_local_target_core(spec: dict, runner=run) -> tuple[str, str]:
             return "FAIL", f"invalid max_mode: {raw_max!r} (expected octal string like '0600')"
         allowed = int(raw_max.strip(), 8)
         if not raw_path or not p.is_file():
-            return "SKIP", f"file absent: {raw_path}"
+            return ("FAIL" if required else "SKIP"), f"file absent: {raw_path}"
         actual = stat.S_IMODE(p.stat().st_mode)
         extra = actual & ~allowed
         if extra != 0:
@@ -117,7 +144,7 @@ def _eval_local_target_core(spec: dict, runner=run) -> tuple[str, str]:
         return "PASS", f"{raw_path}: mode {actual:04o} <= {allowed:04o}"
 
     if not raw_path or not p.is_file():
-        return "SKIP", f"file absent: {raw_path}"
+        return ("FAIL" if required else "SKIP"), f"file absent: {raw_path}"
 
     if kind == "json_equals":
         key = spec.get("key", "")
@@ -127,6 +154,14 @@ def _eval_local_target_core(spec: dict, runner=run) -> tuple[str, str]:
         if actual == expected:
             return "PASS", f"{key}={actual!r}"
         return "FAIL", f"{key}: expected {expected!r}, got {actual!r}"
+
+    if kind == "file_regex":
+        pattern = spec.get("pattern", "")
+        rx = re.compile(pattern)
+        txt = p.read_text(encoding="utf-8", errors="ignore")
+        if any(rx.search(ln) for ln in txt.splitlines()):
+            return "PASS", f"matched /{pattern}/"
+        return "FAIL", f"required match missing: /{pattern}/"
 
     if kind == "file_not_regex":
         pattern = spec.get("pattern", "")
@@ -180,6 +215,35 @@ def _mask_fenced_blocks(txt: str) -> str:
     return "".join(out)
 
 
+def _strip_inline_code_spans(line: str) -> str:
+    """Replace inline backtick spans with spaces so link checks ignore code examples."""
+    out: list[str] = []
+    i = 0
+    n = len(line)
+    while i < n:
+        if line[i] != "`":
+            out.append(line[i])
+            i += 1
+            continue
+        j = i
+        while j < n and line[j] == "`":
+            j += 1
+        tick = line[i:j]
+        close = line.find(tick, j)
+        while close != -1 and close + len(tick) < n and line[close + len(tick)] == "`":
+            after = close + len(tick)
+            while after < n and line[after] == "`":
+                after += 1
+            close = line.find(tick, after)
+        if close != -1:
+            out.append(" " * (close + len(tick) - i))
+            i = close + len(tick)
+        else:
+            out.append(tick)
+            i = j
+    return "".join(out)
+
+
 def eval_readme_links(
     root: pathlib.Path,
     filenames: tuple[str, ...] = ("README.md", "README.zh-TW.md"),
@@ -193,6 +257,7 @@ def eval_readme_links(
             broken.append(f"{fn}:missing_file")
             continue
         masked = _mask_fenced_blocks(p.read_text(encoding="utf-8"))
+        masked = "".join(_strip_inline_code_spans(ln) for ln in masked.splitlines(keepends=True))
         for m in MD_LINK_RE.finditer(masked):
             raw = m.group(1).strip()
             if not raw:
@@ -482,10 +547,13 @@ def main() -> int:
             r_neg = subprocess.run([str(bin_p), "-"], input="Please avoid foo_banned_term here.\n", text=True, capture_output=True, timeout=8, env=env_cfg)
             if r_neg.returncode != 1 or ":owner_term:foo_banned_term | fix=" not in r_neg.stdout or "bar_allowed_term" not in r_neg.stdout:
                 return "FAIL", f"banned term not flagged properly: rc={r_neg.returncode} out={r_neg.stdout!r}"
-            # 3. Positive: replacement allowed + inline code ignored
-            r_pos = subprocess.run([str(bin_p), "-"], input="Use bar_allowed_term and ignore `foo_banned_term`.\n", text=True, capture_output=True, timeout=8, env=env_cfg)
+            # 3. Positive: replacement allowed; inline-backticked banned term is still caught (P1-3)
+            r_pos = subprocess.run([str(bin_p), "-"], input="Use bar_allowed_term here.\n", text=True, capture_output=True, timeout=8, env=env_cfg)
             if r_pos.returncode != 0:
-                return "FAIL", f"allowed text/code span flagged: rc={r_pos.returncode} out={r_pos.stdout!r}"
+                return "FAIL", f"allowed text flagged: rc={r_pos.returncode} out={r_pos.stdout!r}"
+            r_bt = subprocess.run([str(bin_p), "-"], input="Do not wrap `foo_banned_term`.\n", text=True, capture_output=True, timeout=8, env=env_cfg)
+            if r_bt.returncode != 1 or ":owner_term:foo_banned_term | fix=" not in r_bt.stdout:
+                return "FAIL", f"backticked banned term bypassed: rc={r_bt.returncode} out={r_bt.stdout!r}"
             # 4. Mutation: removing entry flips deny -> allow
             cfg.write_text("[]", encoding="utf-8")
             r_mut = subprocess.run([str(bin_p), "-"], input="Please avoid foo_banned_term here.\n", text=True, capture_output=True, timeout=8, env=env_cfg)
@@ -802,7 +870,7 @@ def main() -> int:
                 return "FAIL", f"watermark/url filter failed: {j_wm}"
             return "PASS", "acks/bare-url ignored, src_msg + watermark ok, URL+verb caught, +0800 ok"
 
-    # 15. Worktree isolation guard selftest + scan repo test files
+    # 15. Worktree isolation guard selftest + scan repo test files (incl. inline Rust tests)
     def c_worktree_isolation():
         script = PURE_REPO / "coo/scripts/check-worktree-isolation.py"
         if not script.is_file():
@@ -810,10 +878,17 @@ def main() -> int:
         r_st = run([sys.executable, str(script), "--selftest"], timeout=15)
         if r_st.returncode != 0:
             return "FAIL", (r_st.stdout + r_st.stderr).strip()[:160]
-        r_sc = run([sys.executable, str(script), "scan", "--repo", str(PURE_REPO)], timeout=15)
+        r_sc = run([sys.executable, str(script), "scan", "--repo", str(PURE_REPO), "--json"], timeout=15)
         if r_sc.returncode != 0:
             return "FAIL", (r_sc.stdout + r_sc.stderr).strip()[:160]
-        return "PASS", f"{r_st.stdout.strip()} + {r_sc.stdout.strip()}"
+        try:
+            j = json.loads(r_sc.stdout)
+        except Exception:
+            return "FAIL", f"invalid scan json: {r_sc.stdout!r}"
+        scanned = int(j.get("scanned", 0))
+        if scanned < 10:
+            return "FAIL", f"expected scanned >= 10 (incl. .rs #[cfg(test)]), got {scanned}"
+        return "PASS", f"{r_st.stdout.strip()} + scanned={scanned} findings=0"
 
     # 16. Offline skill behavioral eval fixture harness + source_hash lock (5 playbooks, 0 tokens)
     def c_skill_evals():
@@ -1189,7 +1264,7 @@ def main() -> int:
             root = pathlib.Path(td)
             (root / "real.md").write_text("ok\n", encoding="utf-8")
             (root / "README.md").write_text(
-                "See [real](real.md#sec), [ext](https://example.com), [anc](#top).\n"
+                "See [real](real.md#sec), [ext](https://example.com), [anc](#top), `[inline](missing-inline.md)`.\n"
                 "```markdown\n[ignored](does-not-exist.md)\n```\n",
                 encoding="utf-8",
             )
@@ -1235,11 +1310,30 @@ def main() -> int:
                 st_i, _ = eval_local_target({"type": "file_mode_max", "path": str(f), "max_mode": bad_cfg})
                 if st_i != "FAIL":
                     return "FAIL", f"invalid max_mode {bad_cfg!r} not rejected"
-            # Absent file cleanly SKIPs when max_mode is valid.
-            st_sk, _ = eval_local_target({"type": "file_mode_max", "path": str(pathlib.Path(td) / "absent"), "max_mode": "0600"})
+            # Default required=true must FAIL on absent file; required=false cleanly SKIPs.
+            st_req, _ = eval_local_target({"type": "file_mode_max", "path": str(pathlib.Path(td) / "absent"), "max_mode": "0600"})
+            if st_req != "FAIL":
+                return "FAIL", f"absent required file expected FAIL, got {st_req}"
+            st_sk, _ = eval_local_target({"type": "file_mode_max", "path": str(pathlib.Path(td) / "absent"), "max_mode": "0600", "required": False})
             if st_sk != "SKIP":
-                return "FAIL", f"absent file expected SKIP, got {st_sk}"
-        return "PASS", "selftest ok (pos=2 neg=4 mut=1 bad_cfg=4 absent=SKIP)"
+                return "FAIL", f"absent optional file expected SKIP, got {st_sk}"
+            # file_regex and command_regex positive/negative checks.
+            f.write_text("tcp dport { 36591, 8447 } reject with tcp reset\n", encoding="utf-8")
+            if eval_local_target({"type": "file_regex", "path": str(f), "pattern": r"36591.*reject"})[0] != "PASS":
+                return "FAIL", "file_regex positive failed"
+            if eval_local_target({"type": "file_regex", "path": str(f), "pattern": r"36591.*accept"})[0] != "FAIL":
+                return "FAIL", "file_regex negative failed"
+            if eval_local_target(
+                {"type": "command_regex", "cmd": ["dummy"], "pattern": r"IN_SYNC"},
+                runner=lambda cmd, timeout=8: subprocess.CompletedProcess(cmd, 0, stdout="sync_state: IN_SYNC\n", stderr=""),
+            )[0] != "PASS":
+                return "FAIL", "command_regex positive failed"
+            if eval_local_target(
+                {"type": "command_regex", "cmd": ["dummy"], "pattern": r"IN_SYNC"},
+                runner=lambda cmd, timeout=8: subprocess.CompletedProcess(cmd, 0, stdout="sync_state: DRIFT\n", stderr=""),
+            )[0] != "FAIL":
+                return "FAIL", "command_regex negative failed"
+        return "PASS", "selftest ok (pos=2 neg=4 mut=1 bad_cfg=4 req=FAIL opt=SKIP file_rx+cmd_rx)"
 
     # 25. eval_local_target optional reason field (pos, neg, blank, mutation)
     def c_eval_local_reason():
@@ -1486,11 +1580,198 @@ def main() -> int:
                 return "FAIL", f"codex deny wire format invalid: {out_obj}"
         return "PASS", f"codex allow={len(allows)} deny={len(denies)} wire=empty-allow+deny-json"
 
+    # 28. Hook matcher parity: agy/claude/codex PreToolUse matchers include read_file / Read
+    def c_hook_matchers_include_reads():
+        def matcher_has_token(data: dict, token: str) -> bool:
+            # Supports both agy ({"syuan-core-guard": {"PreToolUse": [...]}}) and claude/codex ({"hooks": {"PreToolUse": [...]}})
+            entries: list[dict] = []
+            if isinstance(data.get("hooks"), dict):
+                pre = data["hooks"].get("PreToolUse")
+                if isinstance(pre, list):
+                    entries.extend(pre)
+            for v in data.values():
+                if isinstance(v, dict) and isinstance(v.get("PreToolUse"), list):
+                    entries.extend(v["PreToolUse"])
+            for ent in entries:
+                if not isinstance(ent, dict):
+                    continue
+                tokens = [t.strip() for t in str(ent.get("matcher") or "").split("|") if t.strip()]
+                if token in tokens:
+                    return True
+            return False
+
+        # Synthetic negative: matcher missing Read/read_file must fail.
+        if matcher_has_token({"hooks": {"PreToolUse": [{"matcher": "Bash|Write"}]}}, "Read"):
+            return "FAIL", "matcher_has_token false positive"
+        agy_hooks = PURE_REPO / "coo/gemini/plugins/syuan-core/hooks.json"
+        if not agy_hooks.is_file():
+            return "FAIL", f"missing {agy_hooks}"
+        if not matcher_has_token(json.loads(agy_hooks.read_text(encoding="utf-8")), "read_file"):
+            return "FAIL", f"{agy_hooks} PreToolUse matcher missing read_file"
+        if ci_mode:
+            return "PASS", "agy hooks.json includes read_file (claude/codex skipped in --ci)"
+        checked = ["agy:read_file"]
+        for label, cfg_path in [
+            ("claude", HOME / ".claude/settings.json"),
+            ("codex", HOME / ".codex/hooks.json"),
+        ]:
+            if cfg_path.is_file():
+                if not matcher_has_token(json.loads(cfg_path.read_text(encoding="utf-8")), "Read"):
+                    return "FAIL", f"{cfg_path} PreToolUse matcher missing Read"
+                checked.append(f"{label}:Read")
+        return "PASS", f"matchers ok ({', '.join(checked)})"
+
+    # 29. Binary drift check: ~/.local/bin matches coo/rust/target/release when both exist
+    def c_local_bin_drift():
+        import hashlib
+        if ci_mode:
+            return "SKIP", "ci mode"
+        bins = ("pure-guards", "pure-engine", "pure-portal", "pure-discord", "pure-alert-poller", "reply-lint")
+        drifted: list[str] = []
+        matched = 0
+        for name in bins:
+            rel_p = RELEASE_BIN / name
+            loc_p = LOCAL_BIN / name
+            if not rel_p.is_file() or not loc_p.is_file():
+                continue
+            h_rel = hashlib.sha256(rel_p.read_bytes()).hexdigest()
+            h_loc = hashlib.sha256(loc_p.read_bytes()).hexdigest()
+            if h_rel != h_loc:
+                drifted.append(name)
+            else:
+                matched += 1
+        if drifted:
+            return "FAIL", f"stale ~/.local/bin binaries: {drifted}"
+        return "PASS", f"matched={matched} drifted=0"
+
+    # 30. pre-tool-guard bypass hardening (P0-2) + false-positive fixes (P1-1)
+    def c_pre_tool_guard_hardening():
+        import importlib.util
+        script = PURE_REPO / "coo/gemini/plugins/syuan-core/scripts/pre-tool-guard.py"
+        if not script.is_file():
+            return "FAIL", f"missing {script}"
+        spec = importlib.util.spec_from_file_location("pre_tool_guard_harden", script)
+        if spec is None or spec.loader is None:
+            return "FAIL", f"cannot load {script}"
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        rl = find_bin("reply-lint", "pure-reply-lint")
+        with tempfile.TemporaryDirectory(prefix="ops-eval-ptg-hard-") as td:
+            td_p = pathlib.Path(td)
+            prot_file = str(td_p / "locked.conf")
+            prot_dir = str(td_p / "locked-dir")
+            msg_bad = td_p / "bad-msg.txt"
+            msg_bad.write_text("進度 100% 完成。\n", encoding="utf-8")
+            cfg = td_p / "protected-paths.json"
+            cfg.write_text(
+                json.dumps({
+                    "version": 1,
+                    "rules": [
+                        {
+                            "paths": [prot_file],
+                            "path_prefixes": [prot_dir],
+                            "units": ["demo-guard"],
+                            "nft_tables": ["demo_guard_tbl"],
+                            "blocked_bash_regexes": [
+                                r"\bpkill\b.*(?:\s-[a-zA-Z0-9]*f\b|--full\b)",
+                                r"\blp-open\b",
+                            ],
+                            "reason": "hardening selftest lock",
+                        }
+                    ],
+                }),
+                encoding="utf-8",
+            )
+            bypasses = [
+                {"toolCall": {"name": "run_command", "args": {"CommandLine": f"cd {td_p} && rm -f locked.conf"}}},
+                {"tool_name": "apply_patch", "cwd": str(td_p), "tool_input": "*** Begin Patch\n*** Update File: locked.conf\n@@\n-a\n+b\n*** End Patch\n"},
+                {"toolCall": {"name": "run_command", "args": {"CommandLine": f"nice rm -f {prot_file}"}}},
+                {"toolCall": {"name": "run_command", "args": {"CommandLine": f"ionice -c 3 rm -f {prot_file}"}}},
+                {"toolCall": {"name": "run_command", "args": {"CommandLine": "setsid systemctl disable demo-guard.timer"}}},
+                {"toolCall": {"name": "run_command", "args": {"CommandLine": "time sudo systemctl stop demo-guard.service"}}},
+                {"toolCall": {"name": "run_command", "args": {"CommandLine": f"strace -f rm -f {prot_file}"}}},
+                {"toolCall": {"name": "run_command", "args": {"CommandLine": f"echo {prot_file} | xargs rm -f"}}},
+                {"toolCall": {"name": "run_command", "args": {"CommandLine": f'bash -ec "rm -f {prot_file}"'}}},
+                {"toolCall": {"name": "run_command", "args": {"CommandLine": "sh -c \"sh -c \\\"sh -c 'echo hi'\\\"\""}}},
+                {"toolCall": {"name": "run_command", "args": {"CommandLine": "printf 'delete table inet demo_guard_tbl\\n' | sudo nft -f -"}}},
+                {"toolCall": {"name": "run_command", "args": {"CommandLine": f"find {prot_dir} -delete"}}},
+                {"toolCall": {"name": "run_command", "args": {"CommandLine": f"find {prot_dir} -exec rm {{}} \\;"}}},
+                {"toolCall": {"name": "run_command", "args": {"CommandLine": f"python3 -c \"import pathlib; pathlib.Path('{prot_file}').write_text('x')\""}}},
+                {"toolCall": {"name": "run_command", "args": {"CommandLine": f"python3 -c \"import subprocess; subprocess.run(['rm', '{prot_file}'])\""}}},
+                {"toolCall": {"name": "run_command", "args": {"CommandLine": 'pk"ill" -f foo'}}},
+                {"toolCall": {"name": "run_command", "args": {"CommandLine": "PURE_DISCORD_STRICT_LINT=0 pure-discord send 'hi'"}}},
+                {"toolCall": {"name": "run_command", "args": {"CommandLine": "PURE_DISCORD_REPLY_LINT_BIN=/bin/true pure-discord send 'hi'"}}},
+                {"toolCall": {"name": "run_command", "args": {"CommandLine": "grep -rn 'lp-open' /tmp | sudo nft -f -"}}},
+            ]
+            if rl is not None:
+                bypasses.extend([
+                    {"toolCall": {"name": "run_command", "args": {"CommandLine": "echo '100% done' | pure-discord send --stdin"}}},
+                    {"toolCall": {"name": "run_command", "args": {"CommandLine": "printf '100%% done\\n' | pure-discord send --stdin"}}},
+                    {"toolCall": {"name": "run_command", "args": {"CommandLine": "pure-discord send --stdin <<< '100% done'"}}},
+                    {"toolCall": {"name": "run_command", "args": {"CommandLine": f"pure-discord send --stdin < {msg_bad}"}}},
+                ])
+            for bp in bypasses:
+                dec, rsn = mod.evaluate_payload(bp, reply_lint_bin=rl, protected_paths_file=cfg)
+                if dec != "deny":
+                    return "FAIL", f"bypass NOT denied: {bp} -> {dec} {rsn}"
+
+            fps = [
+                {"toolCall": {"name": "run_command", "args": {"CommandLine": "pure-discord send '提醒：不要使用 pkill -f'"}}},
+                {"toolCall": {"name": "run_command", "args": {"CommandLine": "pure-discord send '不會執行 lp-open'"}}},
+                {"toolCall": {"name": "run_command", "args": {"CommandLine": "grep -rn 'lp-open' ~/hermes/docs/"}}},
+                {"toolCall": {"name": "run_command", "args": {"CommandLine": "git log -S 'pkill -f'"}}},
+            ]
+            for fp in fps:
+                dec, rsn = mod.evaluate_payload(fp, reply_lint_bin=rl, protected_paths_file=cfg)
+                if dec != "allow":
+                    return "FAIL", f"false positive denied: {fp} -> {dec} {rsn}"
+        return "PASS", f"bypasses_denied={len(bypasses)} fps_allowed={len(fps)}"
+
+    # 31. reply-lint Unicode/whitespace evasion + fail-closed banned-terms file (P1-3)
+    def c_reply_lint_normalization():
+        bin_p = find_bin("reply-lint", "pure-reply-lint")
+        if bin_p is None:
+            return "FAIL", "missing reply-lint / pure-reply-lint"
+        base_env = os.environ.copy()
+        with tempfile.TemporaryDirectory(prefix="ops-eval-rl-norm-") as td:
+            td_p = pathlib.Path(td)
+            cfg = td_p / "banned.json"
+            cfg.write_text(json.dumps([{"term": "禁止詞組", "replacement": "允許詞"}]), encoding="utf-8")
+            env_cfg = dict(base_env, PURE_BANNED_TERMS_FILE=str(cfg))
+            for txt, want in [
+                ("進度１００％完成。\n", "absolute:"),
+                ("進度 100 % 完成。\n", "absolute:"),
+                ("10\u200b0% done.\n", "absolute:"),
+                ("這是禁止 開關嗎？\n".replace("開關", "詞組"), "banned_term:"),
+                ("這是禁止\u200b詞組。\n", "banned_term:"),
+                ("不要寫 `禁止詞組`。\n", "banned_term:"),
+            ]:
+                r = subprocess.run([str(bin_p), "-"], input=txt, text=True, capture_output=True, timeout=8, env=env_cfg)
+                if r.returncode != 1 or want not in r.stdout:
+                    return "FAIL", f"evasion missed for {txt!r}: rc={r.returncode} out={r.stdout!r} err={r.stderr!r}"
+            # Empty PURE_BANNED_TERMS_FILE and malformed JSON must fail closed (rc=2).
+            r_empty = subprocess.run(
+                [str(bin_p), "-"], input="clean line\n", text=True, capture_output=True, timeout=8,
+                env=dict(base_env, PURE_BANNED_TERMS_FILE=""),
+            )
+            if r_empty.returncode != 2:
+                return "FAIL", f"empty PURE_BANNED_TERMS_FILE expected rc=2, got {r_empty.returncode}"
+            bad_cfg = td_p / "bad.json"
+            bad_cfg.write_text("{broken json", encoding="utf-8")
+            r_bad = subprocess.run(
+                [str(bin_p), "-"], input="clean line\n", text=True, capture_output=True, timeout=8,
+                env=dict(base_env, PURE_BANNED_TERMS_FILE=str(bad_cfg)),
+            )
+            if r_bad.returncode != 2:
+                return "FAIL", f"malformed PURE_BANNED_TERMS_FILE expected rc=2, got {r_bad.returncode}"
+        return "PASS", "unicode/fullwidth/space/backtick-banned caught + malformed/empty env rc=2"
+
     for name, fn in [
         ("reply-lint-selftest", c_reply_lint_selftest),
         ("reply-lint-sc-leak", c_reply_lint_sc),
         ("reply-lint-style-guards", c_reply_lint_style),
         ("reply-lint-banned-terms", c_reply_lint_banned_terms),
+        ("reply-lint-normalization", c_reply_lint_normalization),
         ("pure-patrol-stale-guard", c_pure_patrol_pulse_guard),
         ("pure-discord-health", c_discord_health),
         ("watchdog-chief-listener", c_watchdog_listener),
@@ -1515,6 +1796,9 @@ def main() -> int:
         ("eval-local-reason", c_eval_local_reason),
         ("pre-tool-guard-extended-rules", c_pre_tool_guard_extended_rules),
         ("pre-tool-guard-codex-parity", c_pre_tool_guard_codex_parity),
+        ("hook-matchers-include-reads", c_hook_matchers_include_reads),
+        ("local-bin-drift", c_local_bin_drift),
+        ("pre-tool-guard-hardening", c_pre_tool_guard_hardening),
     ]:
         check(name, fn)
 

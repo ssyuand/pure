@@ -36,10 +36,12 @@ ASSERT_RE = re.compile(
     r"|\b(?:assert_eq|assert_ne|assert)\s*!"
     r"|\bself\.assert\w*\s*\("
     r"|\bexpect\s*\("
+    r"|\breturn\s+[\"']FAIL[\"']"
+    r"|\bSELFTEST_FAIL\b"
 )
 RUST_CFG_TEST_RE = re.compile(r"^\s*#\[cfg\([^)]*\btest\b[^)]*\)\]")
 RUST_TEST_ATTR_RE = re.compile(r"^\s*#\[(?:[\w:]+::)?test\b")
-RATCHET_SKIP_RE = re.compile(r"^Ratchet-Skip:\s*(\S.{2,})$", re.MULTILINE)
+RATCHET_SKIP_RE = re.compile(r"^Ratchet-Skip:\s*(\S.{11,})$", re.MULTILINE)
 HUNK_RE = re.compile(r"^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@")
 
 
@@ -302,8 +304,10 @@ def evaluate_range(
                 diff_n = old_asserts - new_asserts
                 assertions_removed_total += diff_n
                 violations.append(f"test_assertions_removed:{sha[:7]}:{rf}:-{diff_n}")
+            elif old_asserts > 0:
+                violations.append(f"test_assertions_modified:{sha[:7]}:{rf}:{old_asserts}")
 
-            if new_test_attrs > 0 or new_asserts > 0:
+            if new_asserts > 0:
                 commit_has_inline_rust_test = True
                 inline_rust_test_files.append(rf)
 
@@ -546,14 +550,14 @@ def run_selftest() -> int:
             print(f"SELFTEST_FAIL docs: {res_docs}", file=sys.stderr)
             return 1
 
-    # Scenario 9 (Explicit Ratchet-Skip trailer): waives no_test_first_commit only when reason >= 3 chars.
+    # Scenario 9 (Explicit Ratchet-Skip trailer): waives no_test_first_commit only when reason >= 12 chars.
     with tempfile.TemporaryDirectory(prefix="ratchet-skip-") as td:
         repo = pathlib.Path(td)
         base = _init_repo(repo)
         (repo / "src").mkdir()
         (repo / "src/clippy.rs").write_text("pub fn f() -> bool { true }\n", encoding="utf-8")
         git(repo, "add", "src/clippy.rs")
-        git(repo, "commit", "-m", "chore: lint fix\n\nRatchet-Skip: x")
+        git(repo, "commit", "-m", "chore: lint fix\n\nRatchet-Skip: short skip")
         res_bad_skip = evaluate_range(repo, base, "HEAD")
         if res_bad_skip["ok"] or "no_test_first_commit" not in res_bad_skip["violations"]:
             print(f"SELFTEST_FAIL short Ratchet-Skip must fail: {res_bad_skip}", file=sys.stderr)
@@ -616,7 +620,71 @@ def run_selftest() -> int:
             print(f"SELFTEST_FAIL mixed push masked untested impl: {res_mix}", file=sys.stderr)
             return 1
 
-    print("SELFTEST_OK positive=5 negative=3 mutation=3 opt_out=2")
+    # Scenario 12 (Negative empty inline Rust test): #[test] with 0 assertions must FAIL.
+    with tempfile.TemporaryDirectory(prefix="ratchet-rs-empty-") as td:
+        repo = pathlib.Path(td)
+        base = _init_repo(repo)
+        (repo / "src").mkdir()
+        (repo / "src/empty.rs").write_text(
+            "pub fn f() -> i32 { 1 }\n#[cfg(test)]\nmod tests { #[test] fn empty() {} }\n",
+            encoding="utf-8",
+        )
+        git(repo, "add", "src/empty.rs")
+        git(repo, "commit", "-m", "feat: empty rust test")
+        res_empty = evaluate_range(repo, base, "HEAD")
+        if res_empty["ok"] or "no_test_first_commit" not in res_empty["violations"]:
+            print(f"SELFTEST_FAIL empty inline rust test must fail: {res_empty}", file=sys.stderr)
+            return 1
+
+    # Scenario 13 (Negative inline Rust assertion rewrite): same-count rewrite must FAIL.
+    with tempfile.TemporaryDirectory(prefix="ratchet-rs-rw-") as td:
+        repo = pathlib.Path(td)
+        _init_repo(repo)
+        (repo / "src").mkdir()
+        (repo / "src/rw.rs").write_text(
+            "pub fn add(a: i32, b: i32) -> i32 { a + b }\n"
+            "#[cfg(test)]\nmod tests {\n    use super::*;\n    #[test]\n    fn t() {\n        assert_eq!(add(1, 2), 3);\n    }\n}\n",
+            encoding="utf-8",
+        )
+        git(repo, "add", "src/rw.rs")
+        git(repo, "commit", "-m", "feat: init")
+        base_rw = git(repo, "rev-parse", "HEAD").stdout.strip()
+        (repo / "src/rw.rs").write_text(
+            "pub fn add(a: i32, b: i32) -> i32 { a + b }\n"
+            "#[cfg(test)]\nmod tests {\n    use super::*;\n    #[test]\n    fn t() {\n        assert!(true);\n    }\n}\n",
+            encoding="utf-8",
+        )
+        git(repo, "add", "src/rw.rs")
+        git(repo, "commit", "-m", "refactor: rewrite rust assert")
+        res_rw_rs = evaluate_range(repo, base_rw, "HEAD")
+        if res_rw_rs["ok"] or not any(v.startswith("test_assertions_modified:") for v in res_rw_rs["violations"]):
+            print(f"SELFTEST_FAIL inline rust assert rewrite must fail: {res_rw_rs}", file=sys.stderr)
+            return 1
+
+    # Scenario 14 (Negative Python eval return "FAIL" removal): removing return "FAIL" must FAIL.
+    with tempfile.TemporaryDirectory(prefix="ratchet-py-failret-") as td:
+        repo = pathlib.Path(td)
+        _init_repo(repo)
+        (repo / "tests").mkdir()
+        (repo / "tests/test_eval.py").write_text(
+            "def check(ok):\n    if not ok:\n        return \"FAIL\", \"bad\"\n    return \"PASS\", \"ok\"\n",
+            encoding="utf-8",
+        )
+        git(repo, "add", "tests/test_eval.py")
+        git(repo, "commit", "-m", "test: init eval")
+        base_ev = git(repo, "rev-parse", "HEAD").stdout.strip()
+        (repo / "tests/test_eval.py").write_text(
+            "def check(ok):\n    return \"PASS\", \"ok\"\n",
+            encoding="utf-8",
+        )
+        git(repo, "add", "tests/test_eval.py")
+        git(repo, "commit", "-m", "test: drop fail return")
+        res_ev = evaluate_range(repo, base_ev, "HEAD")
+        if res_ev["ok"] or not any(v.startswith("test_assertions_removed:") for v in res_ev["violations"]):
+            print(f"SELFTEST_FAIL removing return FAIL must fail: {res_ev}", file=sys.stderr)
+            return 1
+
+    print("SELFTEST_OK positive=5 negative=6 mutation=3 opt_out=2")
     return 0
 
 
