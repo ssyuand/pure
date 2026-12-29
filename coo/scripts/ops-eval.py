@@ -61,8 +61,21 @@ def run(cmd: list[str], stdin: str | None = None, timeout: int = 8) -> subproces
 SAFE_SYSTEMD_UNIT_RE = re.compile(r"^[A-Za-z0-9@._:][A-Za-z0-9@._:-]*$")
 
 
+def _append_reason(status: str, detail: str, spec: dict) -> tuple[str, str]:
+    if status == "FAIL":
+        raw = spec.get("reason")
+        if isinstance(raw, str) and raw.strip():
+            return status, f"{detail} | reason={raw.strip()}"
+    return status, detail
+
+
 def eval_local_target(spec: dict, runner=run) -> tuple[str, str]:
     """Evaluate one generic invariant entry from `~/.config/pure/eval-targets.json`."""
+    status, detail = _eval_local_target_core(spec, runner=runner)
+    return _append_reason(status, detail, spec)
+
+
+def _eval_local_target_core(spec: dict, runner=run) -> tuple[str, str]:
     kind = spec.get("type", "")
 
     if kind == "systemd_enabled":
@@ -1228,6 +1241,163 @@ def main() -> int:
                 return "FAIL", f"absent file expected SKIP, got {st_sk}"
         return "PASS", "selftest ok (pos=2 neg=4 mut=1 bad_cfg=4 absent=SKIP)"
 
+    # 25. eval_local_target optional reason field (pos, neg, blank, mutation)
+    def c_eval_local_reason():
+        def make_runner(out: str, rc: int):
+            def _fake(cmd: list[str], timeout: int = 5):
+                return subprocess.CompletedProcess(cmd, rc, stdout=out, stderr="")
+            return _fake
+
+        why = "Keep timer enabled to enforce weekly lock"
+        sp_ok = {
+            "type": "systemd_enabled", "scope": "system", "unit": "demo.timer",
+            "expected": "enabled", "reason": why,
+        }
+        st_p, d_p = eval_local_target(sp_ok, runner=make_runner("enabled\n", 0))
+        if st_p != "PASS" or " | reason=" in d_p:
+            return "FAIL", f"PASS should not include reason: ({st_p}, {d_p!r})"
+        st_n, d_n = eval_local_target(sp_ok, runner=make_runner("disabled\n", 1))
+        if st_n != "FAIL" or f" | reason={why}" not in d_n:
+            return "FAIL", f"FAIL missing reason suffix: ({st_n}, {d_n!r})"
+        with tempfile.TemporaryDirectory(prefix="ops-eval-reason-") as td:
+            f = pathlib.Path(td) / "cfg.json"
+            f.write_text('{"k": 1}\n', encoding="utf-8")
+            f.chmod(0o644)
+            st_m, d_m = eval_local_target(
+                {"type": "file_mode_max", "path": str(f), "max_mode": "0600", "reason": "Secrets file"},
+            )
+            if st_m != "FAIL" or " | reason=Secrets file" not in d_m:
+                return "FAIL", f"file_mode_max missing reason: ({st_m}, {d_m!r})"
+            st_j, d_j = eval_local_target(
+                {"type": "json_equals", "path": str(f), "key": "k", "equals": 2, "reason": "Expected 2"},
+            )
+            if st_j != "FAIL" or " | reason=Expected 2" not in d_j:
+                return "FAIL", f"json_equals missing reason: ({st_j}, {d_j!r})"
+            # Blank/missing reason emits clean detail without suffix (mutation).
+            st_b, d_b = eval_local_target(
+                {"type": "json_equals", "path": str(f), "key": "k", "equals": 2, "reason": "   "},
+            )
+            if st_b != "FAIL" or " | reason=" in d_b:
+                return "FAIL", f"blank reason should be omitted: ({st_b}, {d_b!r})"
+            st_r, d_r = eval_local_target(
+                {"type": "file_not_regex", "path": str(f), "pattern": "k", "reason": "No k"},
+            )
+            if st_r != "FAIL" or " | reason=No k" not in d_r:
+                return "FAIL", f"file_not_regex missing reason: ({st_r}, {d_r!r})"
+        return "PASS", "reason emitted on FAIL only (4 target types + blank/PASS clean)"
+
+    # 26. pre-tool-guard extended rules: path_prefixes, block_reads, blocked_bash_regexes
+    def c_pre_tool_guard_extended_rules():
+        import importlib.util
+        script = PURE_REPO / "coo/gemini/plugins/syuan-core/scripts/pre-tool-guard.py"
+        if not script.is_file():
+            return "FAIL", f"missing {script}"
+        spec = importlib.util.spec_from_file_location("pre_tool_guard_ext", script)
+        if spec is None or spec.loader is None:
+            return "FAIL", f"cannot load {script}"
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        with tempfile.TemporaryDirectory(prefix="ops-eval-ptg-ext-") as td:
+            td_p = pathlib.Path(td)
+            pfx_rw = str(td_p / "prod-data")
+            pfx_ro = str(td_p / "private-media")
+            cfg = td_p / "protected-paths.json"
+            demo = {
+                "version": 1,
+                "rules": [
+                    {
+                        "path_prefixes": [pfx_rw],
+                        "reason": "rw subtree lock",
+                    },
+                    {
+                        "path_prefixes": [pfx_ro],
+                        "block_reads": True,
+                        "reason": "ro subtree lock",
+                    },
+                    {
+                        "blocked_bash_regexes": [
+                            r"\bforbidden-cmd\b",
+                            r"\bdocker\s+stop\b.*\bdemo-ctr\b",
+                            "[invalid-regex",
+                        ],
+                        "reason": "bash footgun lock",
+                    },
+                ],
+            }
+            cfg.write_text(json.dumps(demo), encoding="utf-8")
+
+            # path_prefixes: writes/deletes/transfers-in denied, reads allowed when block_reads=false
+            for bad in [
+                {"toolCall": {"name": "write_file", "args": {"Path": f"{pfx_rw}/a.yml", "Content": "x"}}},
+                {"toolCall": {"name": "edit_file", "args": {"Path": f"{pfx_rw}/sub/b.yml", "Replacement": "x"}}},
+                {"toolCall": {"name": "run_command", "args": {"CommandLine": f"rm -rf {pfx_rw}/sub"}}},
+                {"toolCall": {"name": "run_command", "args": {"CommandLine": f"mv {pfx_rw}/a.yml /tmp/"}}},
+                {"toolCall": {"name": "run_command", "args": {"CommandLine": f"cp /tmp/x {pfx_rw}/a.yml"}}},
+                {"toolCall": {"name": "run_command", "args": {"CommandLine": f"echo x | tee {pfx_rw}/a.yml"}}},
+                {"toolCall": {"name": "run_command", "args": {"CommandLine": f"sed -i 's/a/b/' {pfx_rw}/a.yml"}}},
+                {"toolCall": {"name": "run_command", "args": {"CommandLine": f"echo x > {pfx_rw}/a.yml"}}},
+                {"toolCall": {"name": "run_command", "args": {"CommandLine": f"scp /tmp/x {pfx_rw}/a.yml"}}},
+                {"toolCall": {"name": "run_command", "args": {"CommandLine": f"rsync -a /tmp/x/ {pfx_rw}/"}}},
+                {"tool_name": "Write", "tool_input": {"file_path": f"{pfx_rw}/c.yml", "content": "x"}},
+                {"tool_name": "Bash", "tool_input": {"command": f"rm -f {pfx_rw}/c.yml"}},
+            ]:
+                dec, rsn = mod.evaluate_payload(bad, protected_paths_file=cfg)
+                if dec != "deny" or "rw subtree lock" not in rsn:
+                    return "FAIL", f"rw prefix not denied for {bad}: {dec} {rsn}"
+
+            for ok in [
+                {"toolCall": {"name": "run_command", "args": {"CommandLine": f"ls -la {pfx_rw}"}}},
+                {"toolCall": {"name": "run_command", "args": {"CommandLine": f"cat {pfx_rw}/a.yml"}}},
+                {"toolCall": {"name": "run_command", "args": {"CommandLine": f"cp {pfx_rw}/a.yml /tmp/bak"}}},
+                {"toolCall": {"name": "read_file", "args": {"Path": f"{pfx_rw}/a.yml"}}},
+                {"tool_name": "Bash", "tool_input": {"command": f"cat {pfx_rw}-sibling/a.yml"}},
+            ]:
+                dec, rsn = mod.evaluate_payload(ok, protected_paths_file=cfg)
+                if dec != "allow":
+                    return "FAIL", f"rw prefix false deny for {ok}: {dec} {rsn}"
+
+            # block_reads: true blocks reads + transfers + Read/read_file
+            for bad_ro in [
+                {"toolCall": {"name": "run_command", "args": {"CommandLine": f"cat {pfx_ro}/clip.mp4"}}},
+                {"toolCall": {"name": "run_command", "args": {"CommandLine": f"ls {pfx_ro}"}}},
+                {"toolCall": {"name": "run_command", "args": {"CommandLine": f"scp {pfx_ro}/clip.mp4 /tmp/"}}},
+                {"toolCall": {"name": "run_command", "args": {"CommandLine": f"rsync {pfx_ro}/clip.mp4 /tmp/"}}},
+                {"toolCall": {"name": "read_file", "args": {"Path": f"{pfx_ro}/clip.mp4"}}},
+                {"tool_name": "Read", "tool_input": {"file_path": f"{pfx_ro}/clip.mp4"}},
+            ]:
+                dec, rsn = mod.evaluate_payload(bad_ro, protected_paths_file=cfg)
+                if dec != "deny" or "ro subtree lock" not in rsn:
+                    return "FAIL", f"block_reads not denied for {bad_ro}: {dec} {rsn}"
+
+            # blocked_bash_regexes for agy + Claude Code (invalid regex skipped cleanly)
+            for bad_rx in [
+                {"toolCall": {"name": "run_command", "args": {"CommandLine": "forbidden-cmd --now"}}},
+                {"toolCall": {"name": "run_command", "args": {"CommandLine": "echo hi && docker stop demo-ctr"}}},
+                {"tool_name": "Bash", "tool_input": {"command": "forbidden-cmd"}},
+                {"tool_name": "Bash", "tool_input": {"command": "docker stop -t 5 demo-ctr"}},
+            ]:
+                dec, rsn = mod.evaluate_payload(bad_rx, protected_paths_file=cfg)
+                if dec != "deny" or "bash footgun lock" not in rsn:
+                    return "FAIL", f"blocked_bash_regexes not denied for {bad_rx}: {dec} {rsn}"
+
+            for ok_rx in [
+                {"toolCall": {"name": "run_command", "args": {"CommandLine": "docker ps"}}},
+                {"tool_name": "Bash", "tool_input": {"command": "echo safe"}},
+            ]:
+                dec, rsn = mod.evaluate_payload(ok_rx, protected_paths_file=cfg)
+                if dec != "allow":
+                    return "FAIL", f"blocked_bash_regexes false deny for {ok_rx}: {dec} {rsn}"
+
+            # Mutation: emptying rules flips deny -> allow.
+            cfg.write_text('{"version": 1, "rules": []}', encoding="utf-8")
+            dec_mut, _ = mod.evaluate_payload(
+                {"toolCall": {"name": "run_command", "args": {"CommandLine": "forbidden-cmd"}}},
+                protected_paths_file=cfg,
+            )
+            if dec_mut != "allow":
+                return "FAIL", "mutation (empty rules) still denied"
+        return "PASS", "path_prefixes + block_reads + blocked_bash_regexes ok (agy + claude + mut)"
+
     for name, fn in [
         ("reply-lint-selftest", c_reply_lint_selftest),
         ("reply-lint-sc-leak", c_reply_lint_sc),
@@ -1254,6 +1424,8 @@ def main() -> int:
         ("systemd-enabled-eval", c_systemd_enabled_eval),
         ("readme-links-valid", c_readme_links_valid),
         ("file-mode-max-eval", c_file_mode_max_eval),
+        ("eval-local-reason", c_eval_local_reason),
+        ("pre-tool-guard-extended-rules", c_pre_tool_guard_extended_rules),
     ]:
         check(name, fn)
 
