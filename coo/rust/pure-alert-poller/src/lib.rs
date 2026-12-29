@@ -4,10 +4,230 @@
 pub use pure_common::json;
 
 use json::{JsonValue, push_json_str};
+use pure_common::time::{now_ts, parse_iso_date_days};
 use std::collections::BTreeMap;
-use std::io::Read;
+use std::env;
+use std::fs;
+use std::io::{self, Read};
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
+
+/// Optional out-of-git alert waiver entry loaded from `~/.config/pure/alert-waivers.json`
+/// (or `PURE_ALERT_WAIVERS_FILE`). Missing `reason` or malformed JSON fails open so real
+/// alerts are never silently swallowed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AlertWaiver {
+    pub key: String,
+    pub source: Option<String>,
+    pub reason: String,
+    pub expires_at: Option<String>,
+    expires_days: Option<i64>,
+}
+
+pub fn resolve_alert_waivers_path() -> Option<PathBuf> {
+    if let Ok(raw) = env::var("PURE_ALERT_WAIVERS_FILE") {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        return Some(PathBuf::from(trimmed));
+    }
+    let home = env::var("HOME").ok()?;
+    Some(PathBuf::from(home).join(".config/pure/alert-waivers.json"))
+}
+
+pub fn today_utc_days() -> i64 {
+    (now_ts().floor() as i64).div_euclid(86_400)
+}
+
+/// Parses a JSON array of `{"key","source"?,"reason","expires_at"?}` waivers.
+/// Invalid top-level JSON returns `Err` (fail-open). Individual entries missing `key`
+/// or non-empty `reason`, or having an invalid `expires_at`, are skipped with warnings.
+pub fn parse_alert_waivers_json(raw: &str, warnings: &mut Vec<String>) -> Result<Vec<AlertWaiver>, String> {
+    let val = json::parse(raw).map_err(|e| format!("invalid JSON: {}", e.message))?;
+    let Some(arr) = val.as_array() else {
+        return Err("expected top-level JSON array".to_string());
+    };
+    let mut out = Vec::new();
+    for (idx, item) in arr.iter().enumerate() {
+        let Some(obj) = item.as_object() else {
+            warnings.push(format!("waiver[{idx}] skipped: expected JSON object"));
+            continue;
+        };
+        let key = obj
+            .get("key")
+            .and_then(JsonValue::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let Some(key) = key else {
+            warnings.push(format!("waiver[{idx}] skipped: missing non-empty 'key'"));
+            continue;
+        };
+        let reason = obj
+            .get("reason")
+            .and_then(JsonValue::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let Some(reason) = reason else {
+            warnings.push(format!(
+                "waiver[{idx}] for key='{key}' skipped: missing required non-empty 'reason'"
+            ));
+            continue;
+        };
+        let source = match obj.get("source") {
+            None | Some(JsonValue::Null) => None,
+            Some(JsonValue::String(s)) => {
+                let t = s.trim();
+                if t.is_empty() { None } else { Some(t.to_string()) }
+            }
+            Some(_) => {
+                warnings.push(format!(
+                    "waiver[{idx}] for key='{key}' skipped: 'source' must be a string"
+                ));
+                continue;
+            }
+        };
+        let (expires_at, expires_days) = match obj.get("expires_at") {
+            None | Some(JsonValue::Null) => (None, None),
+            Some(JsonValue::String(s)) => {
+                let t = s.trim();
+                if t.is_empty() {
+                    (None, None)
+                } else if let Some(days) = parse_iso_date_days(t) {
+                    (Some(t.to_string()), Some(days))
+                } else {
+                    warnings.push(format!(
+                        "waiver[{idx}] for key='{key}' skipped: invalid expires_at '{t}' (expected YYYY-MM-DD)"
+                    ));
+                    continue;
+                }
+            }
+            Some(_) => {
+                warnings.push(format!(
+                    "waiver[{idx}] for key='{key}' skipped: 'expires_at' must be YYYY-MM-DD string"
+                ));
+                continue;
+            }
+        };
+        out.push(AlertWaiver {
+            key: key.to_string(),
+            source,
+            reason: reason.to_string(),
+            expires_at,
+            expires_days,
+        });
+    }
+    Ok(out)
+}
+
+/// Loads waivers from `path`. Absent file returns empty with no warnings; read/parse
+/// errors emit warnings and return empty (fail-open so real alerts are never swallowed).
+pub fn load_alert_waivers_from(path: &Path) -> (Vec<AlertWaiver>, Vec<String>) {
+    let raw = match fs::read_to_string(path) {
+        Ok(s) => s,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return (Vec::new(), Vec::new()),
+        Err(err) => {
+            return (
+                Vec::new(),
+                vec![format!("cannot read alert-waivers {}: {err} (fail-open)", path.display())],
+            );
+        }
+    };
+    let mut warnings = Vec::new();
+    match parse_alert_waivers_json(&raw, &mut warnings) {
+        Ok(waivers) => (waivers, warnings),
+        Err(err) => {
+            warnings.push(format!(
+                "invalid alert-waivers {}: {err} (fail-open)",
+                path.display()
+            ));
+            (Vec::new(), warnings)
+        }
+    }
+}
+
+pub fn load_alert_waivers() -> (Vec<AlertWaiver>, Vec<String>) {
+    let Some(path) = resolve_alert_waivers_path() else {
+        return (Vec::new(), Vec::new());
+    };
+    load_alert_waivers_from(&path)
+}
+
+/// Suppresses alerts matching active (unexpired) waivers. Expired waivers emit a
+/// `"waiver expired"` warning and do NOT waive matching alerts.
+pub fn apply_alert_waivers(
+    alerts: Vec<AlertRow>,
+    waivers: &[AlertWaiver],
+    today_days: i64,
+) -> (Vec<AlertRow>, Vec<(AlertRow, String)>, Vec<String>) {
+    let mut warnings = Vec::new();
+    let mut active = Vec::with_capacity(waivers.len());
+    for w in waivers {
+        if w.expires_days.is_some_and(|d| d < today_days) {
+            warnings.push(format!(
+                "waiver expired for key='{}' (expires_at={}, reason={}) - alert NOT waived",
+                w.key,
+                w.expires_at.as_deref().unwrap_or(""),
+                w.reason
+            ));
+            continue;
+        }
+        active.push(w);
+    }
+
+    let mut kept = Vec::with_capacity(alerts.len());
+    let mut waived = Vec::new();
+    for a in alerts {
+        if let Some(w) = active.iter().find(|w| {
+            w.key == a.key && w.source.as_deref().is_none_or(|src| src == a.source)
+        }) {
+            waived.push((a, w.reason.clone()));
+        } else {
+            kept.push(a);
+        }
+    }
+    (kept, waived, warnings)
+}
+
+/// Parses a polled JSON payload (`{"cursor","alerts","online_max_id"?}`) and applies
+/// superseded-offline suppression.
+pub fn parse_poll_payload(
+    raw: &str,
+    default_source: &str,
+) -> Result<(String, Vec<AlertRow>, usize), (i32, String)> {
+    let val = json::parse(raw).map_err(|e| (1, format!("invalid JSON: {}", e.message)))?;
+    let Some(obj) = val.as_object() else {
+        return Err((1, "unexpected JSON shape from remote poller".to_string()));
+    };
+    let Some(cur_val) = obj.get("cursor") else {
+        return Err((1, "missing cursor in remote JSON".to_string()));
+    };
+    let out_cursor = match cur_val {
+        JsonValue::String(s) => s.clone(),
+        JsonValue::Number(n) => format!("{}", *n as i64),
+        _ => return Err((1, "invalid cursor type".to_string())),
+    };
+    let raw_alerts: Vec<AlertRow> = obj
+        .get("alerts")
+        .and_then(JsonValue::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| AlertRow::from_json(v, default_source))
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut online_map = BTreeMap::new();
+    if let Some(om) = obj.get("online_max_id").and_then(JsonValue::as_object) {
+        for (k, v) in om {
+            if let Some(n) = v.as_f64() {
+                online_map.insert(k.clone(), n as i64);
+            }
+        }
+    }
+    let (filtered, suppressed) = suppress_superseded_offline(raw_alerts, Some(&online_map));
+    Ok((out_cursor, filtered, suppressed))
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AlertRow {
@@ -254,37 +474,7 @@ pub fn run_ssh_poll(
         return Err((rc, msg.chars().take(200).collect()));
     }
 
-    let val = json::parse(&out_s).map_err(|e| (1, format!("invalid JSON: {}", e.message)))?;
-    let Some(obj) = val.as_object() else {
-        return Err((1, "unexpected JSON shape from remote poller".to_string()));
-    };
-    let Some(cur_val) = obj.get("cursor") else {
-        return Err((1, "missing cursor in remote JSON".to_string()));
-    };
-    let out_cursor = match cur_val {
-        JsonValue::String(s) => s.clone(),
-        JsonValue::Number(n) => format!("{}", *n as i64),
-        _ => return Err((1, "invalid cursor type".to_string())),
-    };
-    let raw_alerts: Vec<AlertRow> = obj
-        .get("alerts")
-        .and_then(JsonValue::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|v| AlertRow::from_json(v, source))
-                .collect()
-        })
-        .unwrap_or_default();
-    let mut online_map = BTreeMap::new();
-    if let Some(om) = obj.get("online_max_id").and_then(JsonValue::as_object) {
-        for (k, v) in om {
-            if let Some(n) = v.as_f64() {
-                online_map.insert(k.clone(), n as i64);
-            }
-        }
-    }
-    let (filtered, suppressed) = suppress_superseded_offline(raw_alerts, Some(&online_map));
-    Ok((out_cursor, filtered, suppressed))
+    parse_poll_payload(&out_s, source)
 }
 
 pub fn run_selftest() -> i32 {
@@ -405,5 +595,120 @@ mod tests {
         assert!(!joined.contains(&forbidden), "must not pass {forbidden}: {joined}");
         assert!(joined.contains("BatchMode=yes"));
         assert!(joined.contains("ConnectTimeout=5"));
+    }
+
+    #[test]
+    fn alert_waivers_pos_neg_expired_missing_reason_malformed_and_mutation() {
+        let mk = |id, key: &str, source: &str| AlertRow {
+            id,
+            key: key.to_string(),
+            level: "warn".to_string(),
+            title: key.to_string(),
+            detail: String::new(),
+            ts: 1000,
+            source: source.to_string(),
+        };
+        let today = parse_iso_date_days("2026-12-29").unwrap();
+
+        // 1. Positive: matching key+source waived, non-matching key or source NOT waived.
+        let mut warns = Vec::new();
+        let waivers = parse_alert_waivers_json(
+            r#"[
+  {"key":"temp:cpu","source":"node-a","reason":"Known cooling limit","expires_at":"2027-03-29"},
+  {"key":"global:noisy","reason":"Noisy upstream heartbeat"}
+]"#,
+            &mut warns,
+        )
+        .unwrap();
+        assert!(warns.is_empty(), "unexpected warnings: {warns:?}");
+        let alerts = vec![
+            mk(1, "temp:cpu", "node-a"),
+            mk(2, "temp:cpu", "node-b"),
+            mk(3, "disk:full", "node-a"),
+            mk(4, "global:noisy", "any-src"),
+        ];
+        let (kept, waived, w2) = apply_alert_waivers(alerts.clone(), &waivers, today);
+        assert!(w2.is_empty(), "unexpected expiry warnings: {w2:?}");
+        assert_eq!(kept.iter().map(|a| a.id).collect::<Vec<_>>(), vec![2, 3]);
+        assert_eq!(waived.len(), 2);
+        assert_eq!(waived[0].0.id, 1);
+        assert_eq!(waived[0].1, "Known cooling limit");
+        assert_eq!(waived[1].0.id, 4);
+
+        // 2. Boundary: expires_at == today UTC is still active.
+        let mut wb = Vec::new();
+        let same_day = parse_alert_waivers_json(
+            r#"[{"key":"temp:cpu","source":"node-a","reason":"Valid through today","expires_at":"2026-12-29"}]"#,
+            &mut wb,
+        )
+        .unwrap();
+        let (kept_sd, waived_sd, w_sd) = apply_alert_waivers(vec![mk(1, "temp:cpu", "node-a")], &same_day, today);
+        assert!(kept_sd.is_empty());
+        assert_eq!(waived_sd.len(), 1);
+        assert!(w_sd.is_empty());
+
+        // 3. Expired waiver must NOT waive and must emit "waiver expired" warning.
+        let mut we = Vec::new();
+        let expired = parse_alert_waivers_json(
+            r#"[{"key":"temp:cpu","source":"node-a","reason":"Old waiver","expires_at":"2026-12-28"}]"#,
+            &mut we,
+        )
+        .unwrap();
+        let (kept_exp, waived_exp, exp_warns) = apply_alert_waivers(vec![mk(1, "temp:cpu", "node-a")], &expired, today);
+        assert_eq!(kept_exp.len(), 1);
+        assert!(waived_exp.is_empty());
+        assert!(
+            exp_warns.iter().any(|w| w.contains("waiver expired")),
+            "expected 'waiver expired' warning, got {exp_warns:?}"
+        );
+
+        // 4. Missing or blank reason must be rejected/skipped with warning (never waive silently).
+        let mut wm = Vec::new();
+        let no_reason = parse_alert_waivers_json(
+            r#"[
+  {"key":"temp:cpu","source":"node-a"},
+  {"key":"disk:full","reason":"   "}
+]"#,
+            &mut wm,
+        )
+        .unwrap();
+        assert!(no_reason.is_empty());
+        assert_eq!(wm.len(), 2);
+        let (kept_nr, waived_nr, _) = apply_alert_waivers(vec![mk(1, "temp:cpu", "node-a")], &no_reason, today);
+        assert_eq!(kept_nr.len(), 1);
+        assert!(waived_nr.is_empty());
+
+        // 5. Malformed JSON fails open (empty waivers + warning; alert NOT waived).
+        let dir = std::env::temp_dir().join(format!("pure-alert-waivers-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let bad_file = dir.join("bad.json");
+        fs::write(&bad_file, "{not valid json").unwrap();
+        let (loaded_bad, bad_warns) = load_alert_waivers_from(&bad_file);
+        assert!(loaded_bad.is_empty());
+        assert!(bad_warns.iter().any(|w| w.contains("fail-open")), "got {bad_warns:?}");
+        let (kept_bad, waived_bad, _) = apply_alert_waivers(vec![mk(1, "temp:cpu", "node-a")], &loaded_bad, today);
+        assert_eq!(kept_bad.len(), 1);
+        assert!(waived_bad.is_empty());
+
+        // Absent file skips quietly with no warnings.
+        let (loaded_abs, abs_warns) = load_alert_waivers_from(&dir.join("absent.json"));
+        assert!(loaded_abs.is_empty());
+        assert!(abs_warns.is_empty());
+
+        // 6. Mutation: removing waiver flips waived -> passed through.
+        let (kept_mut, waived_mut, _) = apply_alert_waivers(alerts, &[], today);
+        assert_eq!(kept_mut.len(), 4);
+        assert!(waived_mut.is_empty());
+
+        // 7. parse_poll_payload handles online_max_id suppression cleanly.
+        let payload = r#"{"cursor":"42","alerts":[{"id":1,"key":"temp:cpu","level":"warn","title":"hot","detail":"80C","ts":1000,"source":"node-a"},{"id":2,"key":"watch:s1_offline","level":"bad","title":"off","detail":"","ts":1000,"source":"node-a"}],"online_max_id":{"watch:s1_online":3}}"#;
+        let (cur, parsed, sup) = parse_poll_payload(payload, "node-a").unwrap();
+        assert_eq!(cur, "42");
+        assert_eq!(sup, 1);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].key, "temp:cpu");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

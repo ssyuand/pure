@@ -1,12 +1,52 @@
-use pure_alert_poller::{json::push_json_str, run_selftest, run_ssh_poll};
+use pure_alert_poller::{
+    AlertRow, apply_alert_waivers, json::push_json_str, load_alert_waivers, parse_poll_payload,
+    run_selftest, run_ssh_poll, today_utc_days,
+};
 use std::env;
+use std::io::{self, Read};
 use std::process::ExitCode;
 
 fn print_usage() {
     eprintln!(
-        "usage: pure-alert-poller [--selftest] --ssh-target USER@HOST \
+        "usage: pure-alert-poller [--selftest | --filter-stdin] --ssh-target USER@HOST \
          [--lima-vm NAME] [--db-path PATH] [--source NAME] [--timeout SECS]"
     );
+}
+
+fn emit_filtered(new_cur: &str, alerts: Vec<AlertRow>, suppressed: usize) {
+    if suppressed > 0 {
+        eprintln!(
+            "pure-alert-poller: suppressed {suppressed} superseded watch:*_offline alert(s)"
+        );
+    }
+    let (waivers, load_warnings) = load_alert_waivers();
+    for w in load_warnings {
+        eprintln!("pure-alert-poller: warning: {w}");
+    }
+    let (kept, waived, apply_warnings) = apply_alert_waivers(alerts, &waivers, today_utc_days());
+    for w in apply_warnings {
+        eprintln!("pure-alert-poller: warning: {w}");
+    }
+    if !waived.is_empty() {
+        eprintln!("pure-alert-poller: waived {} alert(s)", waived.len());
+        for (a, reason) in &waived {
+            eprintln!(
+                "pure-alert-poller: waived id={} key={} source={} | reason={reason}",
+                a.id, a.key, a.source
+            );
+        }
+    }
+    let mut out = String::from("{\"cursor\":");
+    push_json_str(&mut out, new_cur);
+    out.push_str(",\"alerts\":[");
+    for (idx, a) in kept.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        out.push_str(&a.to_json());
+    }
+    out.push_str("]}");
+    println!("{out}");
 }
 
 fn main() -> ExitCode {
@@ -19,11 +59,13 @@ fn main() -> ExitCode {
         .unwrap_or_else(|| "/var/lib/netlog/netlog.db".to_string());
     let mut source = "livepilot".to_string();
     let mut timeout_s = 12.0f64;
+    let mut filter_stdin = false;
 
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--selftest" => return ExitCode::from(run_selftest() as u8),
+            "--filter-stdin" => filter_stdin = true,
             "-h" | "--help" => {
                 print_usage();
                 return ExitCode::SUCCESS;
@@ -93,6 +135,24 @@ fn main() -> ExitCode {
         i += 1;
     }
 
+    if filter_stdin {
+        let mut buf = String::new();
+        if let Err(err) = io::stdin().read_to_string(&mut buf) {
+            eprintln!("pure-alert-poller: stdin: {err}");
+            return ExitCode::from(2);
+        }
+        return match parse_poll_payload(&buf, &source) {
+            Ok((new_cur, alerts, suppressed)) => {
+                emit_filtered(&new_cur, alerts, suppressed);
+                ExitCode::SUCCESS
+            }
+            Err((rc, msg)) => {
+                eprintln!("{msg}");
+                ExitCode::from((rc.clamp(1, 255)) as u8)
+            }
+        };
+    }
+
     let Some(target) = ssh_target else {
         eprintln!("--ssh-target or PURE_ALERT_SSH_TARGET is required");
         print_usage();
@@ -103,22 +163,7 @@ fn main() -> ExitCode {
 
     match run_ssh_poll(&target, lima_vm.as_deref(), &db_path, &source, cursor, timeout_s) {
         Ok((new_cur, alerts, suppressed)) => {
-            if suppressed > 0 {
-                eprintln!(
-                    "pure-alert-poller: suppressed {suppressed} superseded watch:*_offline alert(s)"
-                );
-            }
-            let mut out = String::from("{\"cursor\":");
-            push_json_str(&mut out, &new_cur);
-            out.push_str(",\"alerts\":[");
-            for (idx, a) in alerts.iter().enumerate() {
-                if idx > 0 {
-                    out.push(',');
-                }
-                out.push_str(&a.to_json());
-            }
-            out.push_str("]}");
-            println!("{out}");
+            emit_filtered(&new_cur, alerts, suppressed);
             ExitCode::SUCCESS
         }
         Err((rc, msg)) => {
