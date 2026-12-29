@@ -162,6 +162,13 @@ VALUE_FLAGS = {
     "--reply-to",
     "--react",
     "--file",
+    "--button",
+    "--select",
+    "--select-json",
+    "--modal-json",
+    "--modal-file",
+    "--components-json",
+    "--components-file",
     "--channel",
     "--mood",
     "--thread",
@@ -169,6 +176,8 @@ VALUE_FLAGS = {
     "--title",
     "--image",
 }
+PYTHON_CMD_RE = re.compile(r"^python(?:\d+(?:\.\d+)*)?$")
+PYTHON_VALUE_FLAGS = {"-W", "-X", "--check-hash-based-pycs"}
 
 
 def detect_schema(payload: dict) -> str:
@@ -319,37 +328,94 @@ def _normalize_quote_splits(seg: str) -> str:
     return nxt
 
 
-def load_protected_rules(config_path: pathlib.Path | None = None) -> list[dict]:
+def load_protected_rules_checked(
+    config_path: pathlib.Path | None = None,
+) -> tuple[list[dict], list[str], list[str]]:
     cfg_path = PROTECTED_PATHS_CONFIG if config_path is None else config_path
+    try:
+        os.lstat(cfg_path)
+    except FileNotFoundError:
+        return [], [], []
+    except OSError as exc:
+        return [], [f"{cfg_path}: {exc}"], []
     if not cfg_path.is_file():
-        return []
+        return [], [f"{cfg_path} is not a regular file"], []
     try:
         data = json.loads(cfg_path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return []
-    raw_rules = data.get("rules", []) if isinstance(data, dict) else (data if isinstance(data, list) else [])
+    except (OSError, ValueError) as exc:
+        return [], [f"{cfg_path}: {exc}"], []
+    if isinstance(data, dict):
+        if "rules" in data and not isinstance(data["rules"], list):
+            return [], [f"{cfg_path}: 'rules' must be a list"], []
+        raw_rules = data.get("rules", [])
+    elif isinstance(data, list):
+        raw_rules = data
+    else:
+        return [], [f"{cfg_path}: root JSON value must be an object or list"], []
     rules: list[dict] = []
-    for item in raw_rules:
+    config_errors: list[str] = []
+    regex_errors: list[str] = []
+    for idx, item in enumerate(raw_rules):
         if not isinstance(item, dict):
+            config_errors.append(f"{cfg_path}: rule[{idx}] must be an object")
             continue
-        paths = [_norm_path(p) for p in item.get("paths", []) if isinstance(p, str) and p.strip()]
-        path_prefixes = [
-            _norm_path(p) for p in item.get("path_prefixes", []) if isinstance(p, str) and p.strip()
-        ]
-        block_reads = bool(item.get("block_reads", False))
-        units = [u.strip() for u in item.get("units", []) if isinstance(u, str) and u.strip()]
-        nft_tables = [t.strip() for t in item.get("nft_tables", []) if isinstance(t, str) and t.strip()]
-        blocked_bash_regexes: list[tuple[str, re.Pattern[str]]] = []
-        for raw_rx in item.get("blocked_bash_regexes", []):
-            if not isinstance(raw_rx, str) or not raw_rx.strip():
-                continue
-            try:
-                blocked_bash_regexes.append((raw_rx, re.compile(raw_rx)))
-            except re.error:
-                # Fail open on individual malformed regex rather than crashing the hook.
-                continue
+        item_schema_err = False
+        for field in ("paths", "path_prefixes", "units", "nft_tables"):
+            val = item.get(field)
+            if val is not None and (not isinstance(val, list) or not all(isinstance(x, str) for x in val)):
+                config_errors.append(f"{cfg_path}: rule[{idx}].{field} must be a list of strings")
+                item_schema_err = True
+        if "block_reads" in item and not isinstance(item["block_reads"], bool):
+            config_errors.append(f"{cfg_path}: rule[{idx}].block_reads must be a boolean")
+            item_schema_err = True
         reason = str(item.get("reason") or "protected resource").strip()
-        if paths or path_prefixes or units or nft_tables or blocked_bash_regexes:
+        raw_paths = item.get("paths")
+        raw_prefixes = item.get("path_prefixes")
+        raw_units = item.get("units")
+        raw_nft = item.get("nft_tables")
+        paths = (
+            [_norm_path(p) for p in raw_paths if isinstance(p, str) and p.strip()]
+            if isinstance(raw_paths, list)
+            else []
+        )
+        path_prefixes = (
+            [_norm_path(p) for p in raw_prefixes if isinstance(p, str) and p.strip()]
+            if isinstance(raw_prefixes, list)
+            else []
+        )
+        block_reads = item.get("block_reads") is True
+        units = (
+            [u.strip() for u in raw_units if isinstance(u, str) and u.strip()]
+            if isinstance(raw_units, list)
+            else []
+        )
+        nft_tables = (
+            [t.strip() for t in raw_nft if isinstance(t, str) and t.strip()]
+            if isinstance(raw_nft, list)
+            else []
+        )
+        raw_regexes = item.get("blocked_bash_regexes")
+        blocked_bash_regexes: list[tuple[str, re.Pattern[str]]] = []
+        if raw_regexes is not None:
+            if not isinstance(raw_regexes, list):
+                config_errors.append(f"{cfg_path}: rule[{idx}].blocked_bash_regexes must be a list")
+                item_schema_err = True
+            else:
+                for rx_idx, raw_rx in enumerate(raw_regexes):
+                    if not isinstance(raw_rx, str):
+                        regex_errors.append(
+                            f"rule[{idx}].blocked_bash_regexes[{rx_idx}] ({reason}) is not a string"
+                        )
+                        continue
+                    if not raw_rx.strip():
+                        continue
+                    try:
+                        blocked_bash_regexes.append((raw_rx, re.compile(raw_rx)))
+                    except (re.error, OverflowError) as exc:
+                        regex_errors.append(
+                            f"invalid regex in rule[{idx}] ({reason}): {exc}"
+                        )
+        if not item_schema_err and (paths or path_prefixes or units or nft_tables or blocked_bash_regexes):
             rules.append(
                 {
                     "paths": paths,
@@ -361,6 +427,11 @@ def load_protected_rules(config_path: pathlib.Path | None = None) -> list[dict]:
                     "reason": reason,
                 }
             )
+    return rules, config_errors, regex_errors
+
+
+def load_protected_rules(config_path: pathlib.Path | None = None) -> list[dict]:
+    rules, _, _ = load_protected_rules_checked(config_path)
     return rules
 
 
@@ -1613,7 +1684,39 @@ def _parse_pure_discord_send_stmt(stmt: str) -> tuple[bool, bool, str | None]:
     bin_base = pathlib.Path(tokens[0]).name
     if bin_base == "cat":
         return False, True, None
-    if bin_base != "pure-discord":
+    if PYTHON_CMD_RE.match(bin_base):
+        pi = 1
+        while pi < len(tokens):
+            tok = tokens[pi]
+            if tok == "--":
+                pi += 1
+                break
+            if tok == "-":
+                return False, False, None
+            if not tok.startswith("-"):
+                break
+            if tok in ("-c", "-m"):
+                return False, False, None
+            if tok in PYTHON_VALUE_FLAGS:
+                pi += 2
+                continue
+            if not tok.startswith("--") and len(tok) > 2:
+                consumed_next = False
+                for pos, ch in enumerate(tok[1:], 1):
+                    if ch in ("c", "m"):
+                        return False, False, None
+                    if ch in ("W", "X"):
+                        consumed_next = pos == len(tok) - 1
+                        break
+                pi += 2 if consumed_next else 1
+                continue
+            pi += 1
+        if pi < len(tokens):
+            script_base = pathlib.Path(tokens[pi]).name
+            if script_base in ("chief-discord", "chief-discord.py"):
+                bin_base = script_base
+                tokens = tokens[pi:]
+    if bin_base not in ("pure-discord", "chief-discord", "chief-discord.py"):
         return False, False, None
     if len(tokens) < 2 or tokens[1] != "send":
         return False, False, None
@@ -1694,7 +1797,7 @@ def extract_pure_discord_send_texts(cmd: str, cwd: str = "") -> list[str]:
       - literal positional `pure-discord send ... '...'` segments
     Skips heredoc bodies owned by other commands (e.g. `python3 - <<'PY'`), `--dry-run`, and `$(...)`.
     """
-    if "pure-discord" not in cmd or "send" not in cmd:
+    if ("pure-discord" not in cmd and "chief-discord" not in cmd) or "send" not in cmd:
         return []
     messages: list[str] = []
     lines = cmd.splitlines()
@@ -1778,8 +1881,20 @@ def check_pure_discord_send(
     if not messages:
         return None
     rl = reply_lint_bin or REPLY_LINT_BIN
-    if not (rl.is_file() and os.access(rl, os.X_OK)):
+    try:
+        os.lstat(rl)
+    except FileNotFoundError:
         return None
+    except OSError as exc:
+        return (
+            f"reply-lint stat failed ({type(exc).__name__}): "
+            "fail-closed for outbound Discord send | fix=repair reply-lint path/permissions"
+        )
+    if not (rl.is_file() and os.access(rl, os.X_OK)):
+        return (
+            f"reply-lint unusable at {rl}: broken symlink, non-regular file, or not executable "
+            "| fix=reinstall executable reply-lint binary"
+        )
     for msg in messages:
         try:
             r = subprocess.run(
@@ -1789,11 +1904,22 @@ def check_pure_discord_send(
                 capture_output=True,
                 timeout=2.0,
             )
-        except (OSError, subprocess.SubprocessError):
-            return None
-        if r.returncode == 1 and r.stdout.strip():
-            first_line = r.stdout.strip().splitlines()[0][:240]
-            return f"reply-lint blocked pure-discord send: {first_line}"
+        except (OSError, subprocess.SubprocessError) as exc:
+            return (
+                f"reply-lint execution failed ({type(exc).__name__}): "
+                "fail-closed for outbound Discord send | fix=verify reply-lint binary is runnable"
+            )
+        if r.returncode == 1:
+            detail = (r.stdout.strip() or r.stderr.strip() or "reply-lint violation").splitlines()[0][:240]
+            if "fix=" not in detail:
+                detail = f"{detail} | fix=revise outbound message to satisfy reply-lint"
+            return f"reply-lint blocked Discord send: {detail}"
+        if r.returncode != 0:
+            detail = (r.stderr.strip() or r.stdout.strip() or f"exit code {r.returncode}").splitlines()[0][:240]
+            return (
+                f"reply-lint failed closed (rc={r.returncode}) for Discord send: {detail} "
+                "| fix=check reply-lint config/binary"
+            )
     return None
 
 
@@ -1807,7 +1933,13 @@ def evaluate_payload(
         return "allow", ""
     name, args = normalized
 
-    rules = load_protected_rules(protected_paths_file)
+    rules, config_errors, regex_errors = load_protected_rules_checked(protected_paths_file)
+    if config_errors and name in ("read_file", "write_file", "edit_file", "apply_patch", "run_command"):
+        return (
+            "deny",
+            f"protected-paths config invalid (fail-closed): {config_errors[0]} "
+            "| fix=repair ~/.config/pure/protected-paths.json",
+        )
     cwd = ""
     raw_cwd = payload.get("cwd") or args.get("Cwd") or args.get("cwd")
     if isinstance(raw_cwd, str) and raw_cwd.strip():
@@ -1868,6 +2000,12 @@ def evaluate_payload(
 
     if name == "run_command":
         cmd = str(args.get("CommandLine") or "")
+        if regex_errors:
+            return (
+                "deny",
+                f"protected-paths regex invalid (fail-closed): {regex_errors[0]} "
+                "| fix=repair blocked_bash_regexes in ~/.config/pure/protected-paths.json",
+            )
         if rules:
             prot_reason = check_protected_command(cmd, rules, cwd=cwd)
             if prot_reason:
@@ -2116,7 +2254,7 @@ def run_selftest() -> int:
                 {"path_prefixes": [ext_rw], "reason": "selftest rw prefix"},
                 {"path_prefixes": [ext_ro], "block_reads": True, "reason": "selftest ro prefix"},
                 {
-                    "blocked_bash_regexes": [r"\bselftest-blocked-cmd\b", "[bad-rx"],
+                    "blocked_bash_regexes": [r"\bselftest-blocked-cmd\b"],
                     "reason": "selftest bash rx",
                 },
             ],
@@ -2151,6 +2289,20 @@ def run_selftest() -> int:
             if dec != "deny" or expected_rsn not in rsn:
                 print(f"SELFTEST_FAIL ext expected deny ({expected_rsn}) for {p}: {dec} {rsn}", file=sys.stderr)
                 return 1
+
+        # Malformed regex in blocked_bash_regexes must fail closed on run_command.
+        bad_rx_cfg = pathlib.Path(td) / "bad-rx.json"
+        bad_rx_cfg.write_text(
+            json.dumps({"version": 1, "rules": [{"blocked_bash_regexes": ["[bad-rx"], "reason": "bad rx selftest"}]}),
+            encoding="utf-8",
+        )
+        dec_br, rsn_br = evaluate_payload(
+            {"toolCall": {"name": "run_command", "args": {"CommandLine": "echo safe"}}},
+            protected_paths_file=bad_rx_cfg,
+        )
+        if dec_br != "deny" or "bad rx selftest" not in rsn_br or "fix=" not in rsn_br:
+            print(f"SELFTEST_FAIL malformed regex did not fail closed: {dec_br} {rsn_br}", file=sys.stderr)
+            return 1
 
         # 9. Bypass hardening (P0-2) + false-positive fixes (P1-1)
         h_dir = pathlib.Path(td) / "harden"

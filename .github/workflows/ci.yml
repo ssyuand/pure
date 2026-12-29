@@ -77,6 +77,7 @@ jobs:
           python3 coo/scripts/check-ci-pins.py --selftest
           python3 coo/scripts/check-ci-pins.py --check
           python3 coo/scripts/test_ci_pins.py
+          python3 coo/scripts/test_pre_tool_guard.py
           python3 coo/scripts/check-worktree-isolation.py --selftest
           python3 coo/scripts/check-worktree-isolation.py scan
           python3 coo/evals/skills/run-skill-evals.py --selftest

@@ -10,7 +10,7 @@
 
 | 層級 | 設定檔（`~/.config/pure/`） | 執行元件 | 壞掉時的預設行為 | 為什麼這樣設計 |
 |---|---|---|---|---|
-| **1. 工具執行前守關** | `protected-paths.json` | `coo/gemini/plugins/syuan-core/scripts/pre-tool-guard.py`（`agy`、Claude Code、Codex） | 缺檔、JSON 損毀或單條 regex 寫錯時 **fail-open**；命中規則或巢狀 shell `depth > 2` 時 **fail-closed** | hook 壞掉不能把正在工作的終端機鎖死；但真的命中鎖定規則或過度巢狀的混淆指令一定要擋下。 |
+| **1. 工具執行前守關** | `protected-paths.json` | `coo/gemini/plugins/syuan-core/scripts/pre-tool-guard.py`（`agy`、Claude Code、Codex） | 僅缺檔時 **fail-open**；`protected-paths.json` 損毀／不可讀、regex 寫錯（擋 `run_command`）、`reply-lint` 非零或執行失敗、命中規則、或巢狀 shell `depth > 2` 時一律 **fail-closed** | 沒設定的機器可正常使用；但鎖定設定檔損毀、regex 無效或 linter 異常時，絕不能靜默繞過防護。 |
 | **2. 回覆與禁用詞檢查** | `banned-terms.json` | `pure-reply-lint`（`reply-lint`）＋直接內嵌於 `pure-discord` | 預設路徑不存在時**跳過**；只要顯式設了 `PURE_BANNED_TERMS_FILE` 卻缺檔／空檔／目錄／格式錯，或預設檔本身損毀，一律 **fail-closed（`rc=2`）** | 沒設定禁用詞的人不該被卡住；但你刻意指定的覆寫路徑打錯字，或禁詞檔壞掉時，絕不能靜默放行。 |
 | **3. 警報豁免** | `alert-waivers.json` | `pure-alert-poller` | JSON 壞掉、缺 `reason`、缺 `expires_at`、已過期，或到期日超過 **365 天**，一律 **fail-open**（不壓警報） | 過期或寫錯的豁免絕不能把真正的故障靜靜吞掉。 |
 | **4. 本機回歸檢查** | `eval-targets.json` | `coo/scripts/ops-eval.py` | 沒設定或在 `--ci` 模式時**跳過**；目標檔缺失且未標 `"required": false` 時 **fail-closed** | 正式機的關鍵檔案不見了應該大聲報錯，除非你明確標記它只是選配。 |
