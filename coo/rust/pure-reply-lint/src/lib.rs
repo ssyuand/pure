@@ -12,6 +12,7 @@ pub struct BannedTerm {
     pub term: String,
     pub replacement: String,
     pub rule: String,
+    pub reason: String,
 }
 
 pub fn resolve_banned_terms_path() -> Option<PathBuf> {
@@ -141,6 +142,7 @@ impl<'a> JsonCursor<'a> {
         let mut term: Option<String> = None;
         let mut replacement = String::new();
         let mut rule = "banned_term".to_string();
+        let mut reason = String::new();
 
         if self.peek() == Some(b'}') {
             self.pos += 1;
@@ -162,6 +164,7 @@ impl<'a> JsonCursor<'a> {
                         rule = r.to_string();
                     }
                 }
+                "reason" => reason = val.trim().to_string(),
                 other => return Err(format!("unknown banned term field '{other}'")),
             }
             match self.peek() {
@@ -180,11 +183,12 @@ impl<'a> JsonCursor<'a> {
             term: t,
             replacement,
             rule,
+            reason,
         })
     }
 }
 
-/// Parses JSON array of `{"term": "...", "replacement": "...", "rule": "..."}` entries.
+/// Parses JSON array of `{"term": "...", "replacement": "...", "rule": "...", "reason": "..."}` entries.
 pub fn parse_banned_terms_json(raw: &str) -> Result<Vec<BannedTerm>, String> {
     let mut cur = JsonCursor::new(raw);
     if cur.peek() != Some(b'[') {
@@ -610,7 +614,7 @@ fn format_finding(path: &str, lineno: usize, category: &str, term: &str) -> Stri
 }
 
 fn format_banned_finding(path: &str, lineno: usize, entry: &BannedTerm) -> String {
-    if entry.replacement.is_empty() {
+    let base = if entry.replacement.is_empty() {
         format!(
             "{path}:{lineno}:{}:{} | fix=remove banned term",
             entry.rule, entry.term
@@ -620,6 +624,11 @@ fn format_banned_finding(path: &str, lineno: usize, entry: &BannedTerm) -> Strin
             "{path}:{lineno}:{}:{} | fix=replace with '{}'",
             entry.rule, entry.term, entry.replacement
         )
+    };
+    if entry.reason.is_empty() {
+        base
+    } else {
+        format!("{base} | reason={}", entry.reason)
     }
 }
 
@@ -1042,5 +1051,48 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn banned_terms_optional_reason_emitted_and_unknown_rejected() {
+        let with_reason = parse_banned_terms_json(
+            r#"[
+  {"term": "legacy_term", "replacement": "modern_term", "rule": "style_term", "reason": "Directive 2026-01: keep naming consistent"},
+  {"term": "drop_only", "reason": "Obsolete internal alias"},
+  {"term": "plain_term", "replacement": "clean_term", "reason": "   "}
+]"#,
+        )
+        .unwrap();
+        assert_eq!(with_reason.len(), 3);
+        assert_eq!(
+            lint_text_with_banned("Avoid legacy_term.\n", "r.md", &with_reason),
+            vec![
+                "r.md:1:style_term:legacy_term | fix=replace with 'modern_term' | reason=Directive 2026-01: keep naming consistent".to_string()
+            ]
+        );
+        assert_eq!(
+            lint_text_with_banned("Avoid drop_only.\n", "r.md", &with_reason),
+            vec![
+                "r.md:1:banned_term:drop_only | fix=remove banned term | reason=Obsolete internal alias".to_string()
+            ]
+        );
+        assert_eq!(
+            lint_text_with_banned("Avoid plain_term.\n", "r.md", &with_reason),
+            vec!["r.md:1:banned_term:plain_term | fix=replace with 'clean_term'".to_string()]
+        );
+
+        // Mutation: removing optional reason yields clean fix= output with no reason suffix.
+        let mut without_reason = with_reason.clone();
+        without_reason[0].reason.clear();
+        assert_eq!(
+            lint_text_with_banned("Avoid legacy_term.\n", "r.md", &without_reason),
+            vec!["r.md:1:style_term:legacy_term | fix=replace with 'modern_term'".to_string()]
+        );
+
+        // Unknown field must still fail closed.
+        assert!(
+            parse_banned_terms_json(r#"[{"term":"x","extra_field":"y"}]"#).is_err(),
+            "unknown field should still be rejected"
+        );
     }
 }
