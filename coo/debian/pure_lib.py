@@ -204,6 +204,7 @@ def run_cmd(
 
     proc = subprocess.Popen(
         argv,
+        stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
@@ -225,6 +226,17 @@ def run_cmd(
             proc.wait(timeout=2.0)
         except subprocess.TimeoutExpired:
             pass
+        finally:
+            if proc.stdout is not None:
+                try:
+                    proc.stdout.close()
+                except OSError:
+                    pass
+            if proc.stderr is not None:
+                try:
+                    proc.stderr.close()
+                except OSError:
+                    pass
         raise
     return proc.returncode, (out or "").strip(), (err or "").strip()
 

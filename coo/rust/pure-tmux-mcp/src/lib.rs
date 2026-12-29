@@ -15,6 +15,7 @@ pub const PROTECTED_CMDS: &[&str] = &["agy", "agy-safe", "claude", "codex"];
 fn run_cmd_timeout(program: &str, args: &[&str], timeout_s: f64) -> (i32, String, String) {
     let mut child = match Command::new(program)
         .args(args)
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -59,11 +60,11 @@ fn run_cmd_timeout(program: &str, args: &[&str], timeout_s: f64) -> (i32, String
             Err(_) => break None,
         }
     };
+    if timed_out {
+        return (124, String::new(), format!("command timed out: {}", args.join(" ")));
+    }
     let out_s = String::from_utf8_lossy(&out_h.and_then(|h| h.join().ok()).unwrap_or_default()).into_owned();
     let err_s = String::from_utf8_lossy(&err_h.and_then(|h| h.join().ok()).unwrap_or_default()).into_owned();
-    if timed_out {
-        return (124, out_s, format!("command timed out: {}", args.join(" ")));
-    }
     (status.and_then(|s| s.code()).unwrap_or(-1), out_s, err_s)
 }
 
@@ -388,6 +389,7 @@ fn tool_send(args: &BTreeMap<String, JsonValue>) -> (String, bool) {
         if literal {
             s_args.push("-l");
         }
+        s_args.push("--");
         s_args.push(keys.as_str());
         let (rc, _, err) = run_tmux(&s_args, 10.0);
         if rc != 0 {

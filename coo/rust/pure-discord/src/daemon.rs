@@ -2282,6 +2282,50 @@ pub fn is_audio_attachment_name(name: &str) -> bool {
     .any(|ext| lower.ends_with(ext))
 }
 
+const STT_TIMEOUT_SECS: u64 = 120;
+const SYSTEMCTL_TIMEOUT_SECS: u64 = 3;
+
+fn run_cmd_bounded(mut cmd: std::process::Command, timeout: Duration) -> Option<(i32, Vec<u8>)> {
+    use std::io::Read as _;
+    use std::process::Stdio;
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .ok()?;
+    let out_h = child.stdout.take().map(|mut p| {
+        std::thread::spawn(move || {
+            let mut b = Vec::new();
+            let _ = p.read_to_end(&mut b);
+            b
+        })
+    });
+    let err_h = child.stderr.take().map(|mut p| {
+        std::thread::spawn(move || {
+            let mut b = Vec::new();
+            let _ = p.read_to_end(&mut b);
+            b
+        })
+    });
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break Some(st),
+            Ok(None) if Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(25)),
+            Err(_) => break None,
+        }
+    };
+    let out = out_h.and_then(|h| h.join().ok()).unwrap_or_default();
+    let _ = err_h.and_then(|h| h.join().ok());
+    Some((status.and_then(|s| s.code()).unwrap_or(-1), out))
+}
+
 fn spawn_audio_sidecar_stt(audio_path: std::path::PathBuf) {
     let Ok(home) = std::env::var("HOME") else {
         return;
@@ -2308,17 +2352,16 @@ fn spawn_audio_sidecar_stt(audio_path: std::path::PathBuf) {
                 return;
             }
             let script = "import sys; from faster_whisper import WhisperModel; m = WhisperModel('small', device='cpu', compute_type='int8'); segs, _ = m.transcribe(sys.argv[1], language='zh'); print(''.join(s.text for s in segs).strip())";
-            let Ok(out) = std::process::Command::new(&py_bin)
-                .args(["-c", script])
-                .arg(&audio_path)
-                .output()
+            let mut cmd = std::process::Command::new(&py_bin);
+            cmd.args(["-c", script]).arg(&audio_path);
+            let Some((rc, stdout)) = run_cmd_bounded(cmd, Duration::from_secs(STT_TIMEOUT_SECS))
             else {
                 return;
             };
-            if !out.status.success() {
+            if rc != 0 {
                 return;
             }
-            let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            let text = String::from_utf8_lossy(&stdout).trim().to_string();
             if !text.is_empty() {
                 let _ = write_atomic_private(&txt_path, format!("{text}\n").as_bytes());
             }
@@ -2353,10 +2396,13 @@ fn spawn_attachment_downloads(cfg: &Config, data: &JsonValue, msg_id: &str, is_t
                 }
                 let tmp_path = media_dir.join(format!(".{}.part", item.saved_name));
                 let status = std::process::Command::new("curl")
+                    .stdin(std::process::Stdio::null())
                     .args([
                         "-q",
                         "-fsSL",
                         "--proto",
+                        "=https",
+                        "--proto-redir",
                         "=https",
                         "--max-time",
                         "30",
@@ -3283,15 +3329,15 @@ pub fn is_pid_alive(pid: u32) -> bool {
 }
 
 pub fn query_service_active() -> String {
-    let Ok(out) = std::process::Command::new("systemctl")
-        .args(["--user", "is-active", "chief-discord.service"])
-        .output()
+    let mut cmd = std::process::Command::new("systemctl");
+    cmd.args(["--user", "is-active", "chief-discord.service"]);
+    let Some((rc, stdout)) = run_cmd_bounded(cmd, Duration::from_secs(SYSTEMCTL_TIMEOUT_SECS))
     else {
-        return "unknown".to_string();
+        return "timeout".to_string();
     };
-    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let s = String::from_utf8_lossy(&stdout).trim().to_string();
     if s.is_empty() {
-        format!("rc={}", out.status.code().unwrap_or(-1))
+        format!("rc={rc}")
     } else {
         s
     }

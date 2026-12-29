@@ -126,6 +126,7 @@ def _run_health_check(cmd: str, dst: Path, timeout_s: float) -> tuple[bool, str]
     env["ATOMIC_INSTALL_DST"] = str(dst)
     proc = subprocess.Popen(
         ["/bin/sh", "-c", cmd],
+        stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,

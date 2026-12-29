@@ -294,13 +294,46 @@ fn round1(v: f64) -> f64 {
 // File & subprocess helpers
 // ---------------------------------------------------------------------------
 
+fn run_cmd_timeout(prog: &str, args: &[&str], timeout_s: f64) -> (i32, String) {
+    let mut child = match Command::new(prog)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(_) => return (127, String::new()),
+    };
+    let out_h = child.stdout.take().map(|mut p| {
+        std::thread::spawn(move || {
+            let mut b = Vec::new();
+            let _ = std::io::Read::read_to_end(&mut p, &mut b);
+            b
+        })
+    });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs_f64(timeout_s.max(0.2));
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break Some(st),
+            Ok(None) if std::time::Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return (124, String::new());
+            }
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(20)),
+            Err(_) => break None,
+        }
+    };
+    let out = out_h.and_then(|h| h.join().ok()).unwrap_or_default();
+    (
+        status.and_then(|s| s.code()).unwrap_or(1),
+        String::from_utf8_lossy(&out).into_owned(),
+    )
+}
+
 fn run_cmd(prog: &str, args: &[&str]) -> (i32, String) {
-    let mut cmd = Command::new(prog);
-    cmd.args(args).stdout(Stdio::piped()).stderr(Stdio::null());
-    match cmd.output() {
-        Ok(o) => (o.status.code().unwrap_or(1), String::from_utf8_lossy(&o.stdout).into_owned()),
-        Err(_) => (127, String::new()),
-    }
+    run_cmd_timeout(prog, args, 10.0)
 }
 
 fn strip_ansi(input: &str) -> String {

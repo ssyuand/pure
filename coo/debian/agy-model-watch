@@ -131,6 +131,7 @@ def fetch_live_models() -> tuple[dict[str, str], str]:
             proc = subprocess.run(
                 [path, "models"],
                 env=env,
+                stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,

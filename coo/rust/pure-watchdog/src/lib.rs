@@ -57,7 +57,10 @@ pub fn run_cmd_timeout(
     extra_env: &[(&str, &str)],
 ) -> (i32, String, String) {
     let mut cmd = Command::new(program);
-    cmd.args(args).stdout(Stdio::piped()).stderr(Stdio::piped());
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
     for (k, v) in extra_env {
         cmd.env(k, v);
     }
@@ -98,6 +101,9 @@ pub fn run_cmd_timeout(
         }
     };
 
+    if timed_out {
+        return (124, String::new(), format!("timeout after {timeout_s:.1}s"));
+    }
     let out_b = stdout_h
         .and_then(|h| h.join().ok())
         .unwrap_or_default();
@@ -106,10 +112,6 @@ pub fn run_cmd_timeout(
         .unwrap_or_default();
     let out_s = String::from_utf8_lossy(&out_b).trim().to_string();
     let err_s = String::from_utf8_lossy(&err_b).trim().to_string();
-
-    if timed_out {
-        return (124, out_s, format!("timeout after {timeout_s:.1}s"));
-    }
     let rc = status.and_then(|s| s.code()).unwrap_or(-1);
     (rc, out_s, err_s)
 }

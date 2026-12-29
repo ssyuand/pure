@@ -1,9 +1,47 @@
 //! Zero-dependency Rust multi-call replacement for `chief`, `chief-portal`, and `pure-sync`.
 
 use std::env;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+fn run_cmd_timeout(mut cmd: Command, timeout: Duration) -> (i32, String) {
+    let mut child = match cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(_) => return (127, String::new()),
+    };
+    let out_h = child.stdout.take().map(|mut p| {
+        std::thread::spawn(move || {
+            let mut b = Vec::new();
+            let _ = p.read_to_end(&mut b);
+            b
+        })
+    });
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break Some(st),
+            Ok(None) if Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return (124, String::new());
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+            Err(_) => break None,
+        }
+    };
+    let out = out_h.and_then(|h| h.join().ok()).unwrap_or_default();
+    (
+        status.and_then(|s| s.code()).unwrap_or(1),
+        String::from_utf8_lossy(&out).into_owned(),
+    )
+}
 
 #[cfg(unix)]
 use std::os::unix::process::CommandExt;
@@ -88,12 +126,13 @@ fn ensure_chief_up(sock: &str, sess: &str) -> bool {
     if has_chief_session(sock, sess) { return true; }
     if sock == "chief" {
         if Path::new("/etc/systemd/system/chief-core.service").is_file() {
-            let active = Command::new("systemctl")
-                .args(["is-active", "--quiet", "chief-core.service"])
-                .status().is_ok_and(|s| s.success());
+            let mut act_cmd = Command::new("systemctl");
+            act_cmd.args(["is-active", "--quiet", "chief-core.service"]);
+            let active = run_cmd_timeout(act_cmd, Duration::from_secs(5)).0 == 0;
             if !active {
-                let _ = Command::new("sudo").args(["-n", "systemctl", "start", "chief-core.service"])
-                    .stdout(Stdio::null()).stderr(Stdio::null()).status();
+                let mut start_cmd = Command::new("sudo");
+                start_cmd.args(["-n", "systemctl", "start", "chief-core.service"]);
+                let _ = run_cmd_timeout(start_cmd, Duration::from_secs(10));
             }
             for _ in 0..20 {
                 if has_chief_session(sock, sess) { return true; }
@@ -103,10 +142,11 @@ fn ensure_chief_up(sock: &str, sess: &str) -> bool {
         let pure_hub = home_dir().join(".local/bin/pure-hub");
         let hub = if pure_hub.is_file() { pure_hub } else { home_dir().join(".config/debian/tmux-hub") };
         if hub.is_file() {
-            let _ = Command::new(hub)
+            let mut hub_cmd = Command::new(hub);
+            hub_cmd
                 .env("CHIEF_TMUX_SOCKET", sock).env("CHIEF_TMUX_SESSION", sess)
-                .arg("--ensure-chief")
-                .stdout(Stdio::null()).stderr(Stdio::null()).status();
+                .arg("--ensure-chief");
+            let _ = run_cmd_timeout(hub_cmd, Duration::from_secs(10));
             if has_chief_session(sock, sess) { return true; }
         }
     }
@@ -175,27 +215,42 @@ pub fn run_pure_sync() -> i32 {
         .unwrap_or_else(|| home_dir().join("pure"));
     let ds = dir.to_string_lossy().into_owned();
     let log = |m: &str| println!("{} [pure-sync] {m}", utc_iso());
-    let is_git = Command::new("git").args(["-C", &ds, "rev-parse", "--is-inside-work-tree"])
-        .stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success());
+    let mut c_wt = Command::new("git");
+    c_wt.args(["-C", &ds, "rev-parse", "--is-inside-work-tree"]);
+    let is_git = run_cmd_timeout(c_wt, Duration::from_secs(5)).0 == 0;
     if !is_git { log(&format!("skip: not a git repository ({ds})")); return 0; }
-    let dirty = Command::new("git").args(["-C", &ds, "status", "--porcelain"]).output()
-        .map(|o| !String::from_utf8_lossy(&o.stdout).trim().is_empty()).unwrap_or(true);
+    let mut c_st = Command::new("git");
+    c_st.args(["-C", &ds, "status", "--porcelain"]);
+    let (rc_st, out_st) = run_cmd_timeout(c_st, Duration::from_secs(10));
+    let dirty = rc_st != 0 || !out_st.trim().is_empty();
     if dirty { log(&format!("skip: working tree is dirty ({ds})")); return 0; }
-    if !Command::new("git").args(["-C", &ds, "fetch", "--quiet", "origin", "main"]).status().is_ok_and(|s| s.success()) {
+    let mut c_fetch = Command::new("git");
+    c_fetch
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .args(["-C", &ds, "fetch", "--quiet", "origin", "main"]);
+    if run_cmd_timeout(c_fetch, Duration::from_secs(30)).0 != 0 {
         log("skip: git fetch origin main failed");
         return 0;
     }
-    let rev = |r: &str| Command::new("git").args(["-C", &ds, "rev-parse", r]).output()
-        .ok().filter(|o| o.status.success()).map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
+    let rev = |r: &str| {
+        let mut c = Command::new("git");
+        c.args(["-C", &ds, "rev-parse", r]);
+        let (rc, out) = run_cmd_timeout(c, Duration::from_secs(5));
+        if rc == 0 { out.trim().to_string() } else { String::new() }
+    };
     let local = rev("HEAD");
     let remote = rev("origin/main");
     if local.is_empty() || remote.is_empty() { log("skip: unable to resolve HEAD or origin/main"); return 0; }
     if local == remote { return 0; }
-    if !Command::new("git").args(["-C", &ds, "merge-base", "--is-ancestor", &local, &remote]).status().is_ok_and(|s| s.success()) {
+    let mut c_mb = Command::new("git");
+    c_mb.args(["-C", &ds, "merge-base", "--is-ancestor", &local, &remote]);
+    if run_cmd_timeout(c_mb, Duration::from_secs(5)).0 != 0 {
         log(&format!("skip: branch diverged from origin/main (HEAD={local} origin/main={remote})"));
         return 0;
     }
-    if !Command::new("git").args(["-C", &ds, "merge", "--ff-only", "origin/main"]).status().is_ok_and(|s| s.success()) {
+    let mut c_mg = Command::new("git");
+    c_mg.args(["-C", &ds, "merge", "--ff-only", "origin/main"]);
+    if run_cmd_timeout(c_mg, Duration::from_secs(15)).0 != 0 {
         return 1;
     }
     let pure_bin = home_dir().join(".local/bin/pure");

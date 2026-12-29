@@ -251,25 +251,55 @@ fn find_agy_safe_bin() -> Option<String> {
 }
 
 fn fetch_agy_usage_raw() -> String {
+    use std::io::Read;
+    use std::time::{Duration, Instant};
     let agy = find_agy_bin();
-    match Command::new(agy)
+    let mut child = match Command::new(agy)
         .env_remove("GEMINI_API_KEY")
         .env_remove("GEMINI_BACKUP_API_KEY")
         .args(["--settings", "{\"modelProvider\":\"\"}", "usage"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .output()
+        .spawn()
     {
-        Ok(o) => {
-            let out = String::from_utf8_lossy(&o.stdout);
-            if !out.trim().is_empty() {
-                out.into_owned()
-            } else {
-                String::from_utf8_lossy(&o.stderr).into_owned()
+        Ok(c) => c,
+        Err(_) => return String::new(),
+    };
+    let out_h = child.stdout.take().map(|mut p| {
+        std::thread::spawn(move || {
+            let mut b = Vec::new();
+            let _ = p.read_to_end(&mut b);
+            b
+        })
+    });
+    let err_h = child.stderr.take().map(|mut p| {
+        std::thread::spawn(move || {
+            let mut b = Vec::new();
+            let _ = p.read_to_end(&mut b);
+            b
+        })
+    });
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return String::new();
             }
+            Ok(None) => std::thread::sleep(Duration::from_millis(25)),
+            Err(_) => break,
         }
-        Err(_) => String::new(),
+    }
+    let out_b = out_h.and_then(|h| h.join().ok()).unwrap_or_default();
+    let out = String::from_utf8_lossy(&out_b);
+    if !out.trim().is_empty() {
+        out.into_owned()
+    } else {
+        let err_b = err_h.and_then(|h| h.join().ok()).unwrap_or_default();
+        String::from_utf8_lossy(&err_b).into_owned()
     }
 }
 

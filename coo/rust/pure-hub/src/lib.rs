@@ -216,11 +216,7 @@ pub fn run_cmd_timeout(prog: &str, args: &[&str], timeout: Duration) -> (i32, St
                 if Instant::now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
-                    let out_s = out_h
-                        .and_then(|h| h.join().ok())
-                        .map(|b| String::from_utf8_lossy(&b).into_owned())
-                        .unwrap_or_default();
-                    return (124, out_s, format!("timeout after {}ms", timeout.as_millis()));
+                    return (124, String::new(), format!("timeout after {}ms", timeout.as_millis()));
                 }
                 std::thread::sleep(Duration::from_millis(15));
             }

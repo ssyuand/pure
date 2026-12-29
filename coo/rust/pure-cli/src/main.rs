@@ -152,7 +152,12 @@ fn main() -> ExitCode {
                         eprintln!("REFUSED: 'pure chief restart' interrupts the live Chief supervisor. Re-run with --yes to confirm.");
                         return ExitCode::from(2);
                     }
-                    passthrough("sudo", &["systemctl".into(), "restart".into(), "chief-core.service".into()])
+                    let mut s_args = Vec::new();
+                    if !std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+                        s_args.push("-n".into());
+                    }
+                    s_args.extend(["systemctl".into(), "restart".into(), "chief-core.service".into()]);
+                    passthrough("sudo", &s_args)
                 }
                 other => {
                     eprintln!("ERROR: unknown chief action: {other}");

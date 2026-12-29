@@ -263,6 +263,8 @@ fn run_cmd_timeout(
     cmd.args(args).stdout(Stdio::piped()).stderr(Stdio::piped());
     if stdin_data.is_some() {
         cmd.stdin(Stdio::piped());
+    } else {
+        cmd.stdin(Stdio::null());
     }
     if scrub_gemini {
         cmd.env_remove("GEMINI_API_KEY");
@@ -280,11 +282,6 @@ fn run_cmd_timeout(
             return (rc, String::new(), e.to_string());
         }
     };
-    if let Some(payload) = stdin_data
-        && let Some(mut stdin_p) = child.stdin.take()
-    {
-        let _ = stdin_p.write_all(payload.as_bytes());
-    }
     let out_h = child.stdout.take().map(|mut p| {
         std::thread::spawn(move || {
             let mut b = Vec::new();
@@ -299,6 +296,14 @@ fn run_cmd_timeout(
             b
         })
     });
+    if let Some(payload) = stdin_data
+        && let Some(mut stdin_p) = child.stdin.take()
+    {
+        let owned = payload.as_bytes().to_vec();
+        let _ = std::thread::spawn(move || {
+            let _ = stdin_p.write_all(&owned);
+        });
+    }
     let deadline = Instant::now() + Duration::from_secs_f64(timeout_s.max(0.5));
     let mut timed_out = false;
     let status = loop {
@@ -315,11 +320,11 @@ fn run_cmd_timeout(
             Err(_) => break None,
         }
     };
+    if timed_out {
+        return (124, String::new(), format!("timeout after {timeout_s:.1}s"));
+    }
     let out_s = String::from_utf8_lossy(&out_h.and_then(|h| h.join().ok()).unwrap_or_default()).into_owned();
     let err_s = String::from_utf8_lossy(&err_h.and_then(|h| h.join().ok()).unwrap_or_default()).into_owned();
-    if timed_out {
-        return (124, out_s, format!("timeout after {timeout_s:.1}s"));
-    }
     (status.and_then(|s| s.code()).unwrap_or(-1), out_s, err_s)
 }
 

@@ -46,6 +46,7 @@ pub fn utc_now_iso() -> String {
 pub fn run_cmd_timeout(program: &str, args: &[&str], timeout_s: f64) -> (i32, String, String) {
     let mut child = match Command::new(program)
         .args(args)
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -90,12 +91,48 @@ pub fn run_cmd_timeout(program: &str, args: &[&str], timeout_s: f64) -> (i32, St
             Err(_) => break None,
         }
     };
+    if timed_out {
+        return (124, String::new(), format!("timeout after {timeout_s:.1}s"));
+    }
     let out_s = String::from_utf8_lossy(&out_h.and_then(|h| h.join().ok()).unwrap_or_default()).into_owned();
     let err_s = String::from_utf8_lossy(&err_h.and_then(|h| h.join().ok()).unwrap_or_default()).into_owned();
-    if timed_out {
-        return (124, out_s, format!("timeout after {timeout_s:.1}s"));
-    }
     (status.and_then(|s| s.code()).unwrap_or(-1), out_s, err_s)
+}
+
+/// Runs a detached command (e.g. `tmux new-session -d`) with TMUX env stripped,
+/// all stdio redirected to null, and a hard wall-clock timeout.
+pub fn run_cmd_timeout_detached(program: &str, args: &[&str], timeout_s: f64) -> i32 {
+    let mut child = match Command::new(program)
+        .env_remove("TMUX")
+        .env_remove("TMUX_PANE")
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            return if e.kind() == std::io::ErrorKind::NotFound {
+                127
+            } else {
+                1
+            };
+        }
+    };
+    let deadline = Instant::now() + Duration::from_secs_f64(timeout_s.max(0.3));
+    loop {
+        match child.try_wait() {
+            Ok(Some(st)) => return st.code().unwrap_or(-1),
+            Ok(None) if Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return 124;
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+            Err(_) => return -1,
+        }
+    }
 }
 
 /// Checks whether Chief's tmux pane text is safe for auto-arm prompt injection.

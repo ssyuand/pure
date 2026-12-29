@@ -278,6 +278,7 @@ pub fn fetch_latest_commit_gh(repo: &str) -> Result<CommitInfo, String> {
     let endpoint = format!("repos/{repo}/commits?per_page=1");
     let mut child = Command::new("gh")
         .args(["api", &endpoint])
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -312,11 +313,11 @@ pub fn fetch_latest_commit_gh(repo: &str) -> Result<CommitInfo, String> {
             Err(_) => break None,
         }
     };
-    let out_s = String::from_utf8_lossy(&out_h.and_then(|h| h.join().ok()).unwrap_or_default()).into_owned();
-    let err_s = String::from_utf8_lossy(&err_h.and_then(|h| h.join().ok()).unwrap_or_default()).into_owned();
     if timed_out {
         return Err(format!("gh api timeout for {repo}"));
     }
+    let out_s = String::from_utf8_lossy(&out_h.and_then(|h| h.join().ok()).unwrap_or_default()).into_owned();
+    let err_s = String::from_utf8_lossy(&err_h.and_then(|h| h.join().ok()).unwrap_or_default()).into_owned();
     let rc = status.and_then(|s| s.code()).unwrap_or(1);
     if rc != 0 {
         let msg = if !err_s.trim().is_empty() {

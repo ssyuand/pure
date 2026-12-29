@@ -1,12 +1,13 @@
 use pure_supervisor::{
     find_leaf_agent_pid, now_unix_i64, pane_safe_for_auto_arm, read_cooldown_ts, run_cmd_timeout,
-    run_shared_selftest, try_claim_auto_arm_cooldown, utc_now_iso, wait_event_running,
+    run_cmd_timeout_detached, run_shared_selftest, try_claim_auto_arm_cooldown, utc_now_iso,
+    wait_event_running,
 };
 use std::env;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode};
+use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
@@ -214,13 +215,13 @@ fn main() -> ExitCode {
         let _ = run_cmd_timeout("tmux", &["-L", &sock, "source-file", conf_file], 5.0);
         log_info(&format!("adopted existing isolated session (socket={sock} session={sess})"));
     } else {
-        let st = Command::new("tmux")
-            .env_remove("TMUX")
-            .env_remove("TMUX_PANE")
-            .args(["-L", &sock, "-f", conf_file, "new-session", "-d", "-s", &sess, "-n", "chief", "-c", &workdir, &launch_cmd])
-            .status();
-        if !st.is_ok_and(|s| s.success()) {
-            log_death(&sock, &err_log, &format!("failed to create isolated session (socket={sock} session={sess})"));
+        let rc = run_cmd_timeout_detached(
+            "tmux",
+            &["-L", &sock, "-f", conf_file, "new-session", "-d", "-s", &sess, "-n", "chief", "-c", &workdir, &launch_cmd],
+            10.0,
+        );
+        if rc != 0 {
+            log_death(&sock, &err_log, &format!("failed to create isolated session (socket={sock} session={sess} rc={rc})"));
             return ExitCode::from(1);
         }
         let _ = run_cmd_timeout("tmux", &["-L", &sock, "source-file", conf_file], 5.0);

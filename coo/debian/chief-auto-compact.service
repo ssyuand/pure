@@ -8,4 +8,4 @@ ExecStart=%h/.local/bin/chief-auto-compact --run
 Nice=15
 IOSchedulingClass=idle
 NoNewPrivileges=yes
-TimeoutStartSec=240
+TimeoutStartSec=360

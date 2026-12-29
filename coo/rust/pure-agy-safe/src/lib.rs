@@ -703,6 +703,7 @@ pub fn check_preflight_quota_exhausted(
     cmd.args(["--settings", "{\"modelProvider\":\"\"}", "usage", "--json"])
         .env_clear()
         .envs(sub_env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
     let Ok(mut child) = cmd.spawn() else { return (false, label); };
@@ -716,7 +717,7 @@ pub fn check_preflight_quota_exhausted(
             Ok(None) if Instant::now() >= deadline => {
                 let _ = child.kill();
                 let _ = child.wait();
-                break None;
+                return (false, label);
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(25)),
             Err(_) => break None,

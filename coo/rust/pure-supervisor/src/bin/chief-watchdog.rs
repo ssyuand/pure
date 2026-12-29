@@ -15,16 +15,16 @@ fn log(msg: &str) {
 }
 
 fn current_uid() -> u32 {
-    run_cmd_timeout("id", &["-u"], 3.0)
-        .1
-        .trim()
-        .parse::<u32>()
-        .unwrap_or(1000)
+    pure_common::fs::current_euid()
 }
 
-fn current_user() -> String {
-    let s = run_cmd_timeout("id", &["-un"], 3.0).1.trim().to_string();
-    if s.is_empty() { "syuan".to_string() } else { s }
+fn current_user() -> Result<String, String> {
+    let (rc, out, err) = run_cmd_timeout("id", &["-un"], 3.0);
+    let s = out.trim().to_string();
+    if rc != 0 || s.is_empty() {
+        return Err(format!("failed to determine current user (rc={rc}): {}", err.trim()));
+    }
+    Ok(s)
 }
 
 fn lookup_user(name: &str) -> Result<(u32, u32, String), String> {
@@ -42,7 +42,10 @@ fn lookup_user(name: &str) -> Result<(u32, u32, String), String> {
 }
 
 fn run_as_user(user_name: &str, user_home: &str, user_uid: u32, cmd: &[&str], timeout_s: f64) -> (i32, String, String) {
-    let me = current_user();
+    let me = match current_user() {
+        Ok(u) => u,
+        Err(e) => return (1, String::new(), e),
+    };
     let xdg = format!("XDG_RUNTIME_DIR=/run/user/{user_uid}");
     let dbus = format!("DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/{user_uid}/bus");
     let home_e = format!("HOME={user_home}");
@@ -81,11 +84,20 @@ fn main() -> ExitCode {
     let mut service = env::var("CHIEF_WATCHDOG_SERVICE").unwrap_or_else(|_| "chief-core.service".into());
     let mut sock = env::var("CHIEF_WATCHDOG_SOCKET").unwrap_or_else(|_| "chief".into());
     let mut sess = env::var("CHIEF_WATCHDOG_SESSION").unwrap_or_else(|_| "chief".into());
-    let mut user_name = env::var("CHIEF_WATCHDOG_USER")
+    let mut user_name = match env::var("CHIEF_WATCHDOG_USER")
         .ok()
         .filter(|s| !s.is_empty())
         .or_else(|| env::var("SUDO_USER").ok().filter(|s| !s.is_empty()))
-        .unwrap_or_else(current_user);
+    {
+        Some(u) => u,
+        None => match current_user() {
+            Ok(u) => u,
+            Err(e) => {
+                eprintln!("[chief-watchdog] ERROR: {e}");
+                return ExitCode::from(1);
+            }
+        },
+    };
     let mut stop_file_opt: Option<String> = None;
     let mut dry_run = false;
     let mut skip_discord = false;

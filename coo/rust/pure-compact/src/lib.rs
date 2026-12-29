@@ -195,6 +195,7 @@ pub fn parse_timestamp_value(val: &JsonValue) -> Option<f64> {
 pub fn run_cmd_timeout(program: &str, args: &[&str], timeout_s: f64) -> (i32, String, String) {
     let mut child = match Command::new(program)
         .args(args)
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -239,11 +240,11 @@ pub fn run_cmd_timeout(program: &str, args: &[&str], timeout_s: f64) -> (i32, St
             Err(_) => break None,
         }
     };
+    if timed_out {
+        return (124, String::new(), format!("timeout after {timeout_s:.1}s"));
+    }
     let out_s = String::from_utf8_lossy(&out_h.and_then(|h| h.join().ok()).unwrap_or_default()).into_owned();
     let err_s = String::from_utf8_lossy(&err_h.and_then(|h| h.join().ok()).unwrap_or_default()).into_owned();
-    if timed_out {
-        return (124, out_s, format!("timeout after {timeout_s:.1}s"));
-    }
     (status.and_then(|s| s.code()).unwrap_or(-1), out_s, err_s)
 }
 

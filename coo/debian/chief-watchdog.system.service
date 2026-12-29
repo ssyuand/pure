@@ -4,6 +4,7 @@ After=network-online.target
 
 [Service]
 Type=oneshot
+TimeoutStartSec=45s
 ExecStart=/usr/local/sbin/chief-watchdog --user __USER__ --service chief-core.service --socket chief --session chief
 StandardOutput=journal
 StandardError=journal

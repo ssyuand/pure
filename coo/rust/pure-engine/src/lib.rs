@@ -10,10 +10,10 @@ use sha1::sha1_hex;
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -165,22 +165,54 @@ pub fn rotate_errors_log(path: &Path, max_bytes: u64, force: bool) -> Result<Jso
     Ok(JsonValue::Object(m))
 }
 
+pub fn run_cmd_timeout(prog: &str, args: &[&str], timeout_s: f64) -> (i32, String) {
+    let mut child = match Command::new(prog)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(_) => return (127, String::new()),
+    };
+    let out_h = child.stdout.take().map(|mut p| {
+        std::thread::spawn(move || {
+            let mut b = Vec::new();
+            let _ = p.read_to_end(&mut b);
+            b
+        })
+    });
+    let deadline = Instant::now() + Duration::from_secs_f64(timeout_s.max(0.2));
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break Some(st),
+            Ok(None) if Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return (124, String::new());
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+            Err(_) => break None,
+        }
+    };
+    let out = out_h.and_then(|h| h.join().ok()).unwrap_or_default();
+    (
+        status.and_then(|s| s.code()).unwrap_or(1),
+        String::from_utf8_lossy(&out).into_owned(),
+    )
+}
+
+pub fn run_tmux_timeout(args: &[&str], timeout_s: f64) -> (i32, String) {
+    run_cmd_timeout("tmux", args, timeout_s)
+}
+
 fn run_tmux(args: &[&str]) -> (i32, String) {
-    let mut cmd = Command::new("tmux");
-    cmd.args(args).stdout(Stdio::piped()).stderr(Stdio::null());
-    match cmd.output() {
-        Ok(o) => (o.status.code().unwrap_or(1), String::from_utf8_lossy(&o.stdout).into_owned()),
-        Err(_) => (127, String::new()),
-    }
+    run_tmux_timeout(args, 10.0)
 }
 
 fn run_cmd(prog: &str, args: &[&str]) -> (i32, String) {
-    let mut cmd = Command::new(prog);
-    cmd.args(args).stdout(Stdio::piped()).stderr(Stdio::null());
-    match cmd.output() {
-        Ok(o) => (o.status.code().unwrap_or(1), String::from_utf8_lossy(&o.stdout).into_owned()),
-        Err(_) => (127, String::new()),
-    }
+    run_cmd_timeout(prog, args, 10.0)
 }
 
 fn strip_ansi(input: &str) -> String {
@@ -683,12 +715,36 @@ pub fn cmd_jump() {
 fn deliver_text(pane_id: &str, text: &str) -> bool {
     let ok1 = if text.contains('\n') {
         let buf = format!("__ai_send_{}", std::process::id());
-        let mut child = match Command::new("tmux").args(["load-buffer", "-b", &buf, "-"]).stdin(Stdio::piped()).spawn() {
+        let mut child = match Command::new("tmux")
+            .args(["load-buffer", "-b", &buf, "-"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
             Ok(c) => c,
             Err(_) => return false,
         };
-        if let Some(mut sin) = child.stdin.take() { let _ = sin.write_all(text.as_bytes()); }
-        if !child.wait().is_ok_and(|s| s.success()) { return false; }
+        if let Some(mut sin) = child.stdin.take() {
+            let owned = text.as_bytes().to_vec();
+            std::thread::spawn(move || {
+                let _ = sin.write_all(&owned);
+            });
+        }
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let ok_load = loop {
+            match child.try_wait() {
+                Ok(Some(st)) => break st.success(),
+                Ok(None) if Instant::now() >= deadline => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break false;
+                }
+                Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+                Err(_) => break false,
+            }
+        };
+        if !ok_load { return false; }
         let (rc, _) = run_tmux(&["paste-buffer", "-p", "-d", "-b", &buf, "-t", pane_id]);
         if rc == 0 {
             let settle_ms = (180 + text.len() / 12).min(450) as u64;

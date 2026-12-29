@@ -129,7 +129,10 @@ pub fn run_cmd_timeout(
     cwd: Option<&Path>,
 ) -> (i32, String, String) {
     let mut cmd = Command::new(program);
-    cmd.args(args).stdout(Stdio::piped()).stderr(Stdio::piped());
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
     if let Some(d) = cwd {
         cmd.current_dir(d);
     }
@@ -174,11 +177,11 @@ pub fn run_cmd_timeout(
             Err(_) => break None,
         }
     };
+    if timed_out {
+        return (124, String::new(), format!("timeout after {timeout_s:.0}s"));
+    }
     let out_s = String::from_utf8_lossy(&out_h.and_then(|h| h.join().ok()).unwrap_or_default()).into_owned();
     let err_s = String::from_utf8_lossy(&err_h.and_then(|h| h.join().ok()).unwrap_or_default()).into_owned();
-    if timed_out {
-        return (124, out_s, format!("timeout after {timeout_s:.0}s"));
-    }
     (status.and_then(|s| s.code()).unwrap_or(-1), out_s, err_s)
 }
 

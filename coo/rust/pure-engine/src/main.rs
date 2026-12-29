@@ -69,12 +69,12 @@ fn main() {
         }
         "approve" if args.len() > 1 => {
             cmd_mark_read(&args[1]);
-            let _ = Command::new("tmux").args(["send-keys", "-t", &args[1], "Enter"]).status();
+            let _ = run_tmux_timeout(&["send-keys", "-t", &args[1], "Enter"], 10.0);
             let _ = show_toast(&format!("✦ approved -> {}", args[1]), 4200, "done", None);
             0
         }
         "cancel" if args.len() > 1 => {
-            let _ = Command::new("tmux").args(["send-keys", "-t", &args[1], "Escape"]).status();
+            let _ = run_tmux_timeout(&["send-keys", "-t", &args[1], "Escape"], 10.0);
             let _ = show_toast(&format!("✦ cancelled -> {}", args[1]), 4200, "info", None);
             0
         }
@@ -92,19 +92,17 @@ fn main() {
         }
         "capture" if args.len() >= 2 => {
             let n = args.get(2).and_then(|s| s.parse::<usize>().ok()).unwrap_or(80).clamp(10, 1000);
-            let out = Command::new("tmux").args(["capture-pane", "-p", "-t", &args[1], "-S", &format!("-{n}")]).output();
-            match out {
-                Ok(o) if o.status.success() => { print!("{}", String::from_utf8_lossy(&o.stdout)); 0 }
-                _ => { eprintln!("Error: cannot capture target '{}'", args[1]); 1 }
-            }
+            let start = format!("-{n}");
+            let (rc, out) = run_tmux_timeout(&["capture-pane", "-p", "-t", &args[1], "-S", &start], 10.0);
+            if rc == 0 { print!("{out}"); 0 }
+            else { eprintln!("Error: cannot capture target '{}'", args[1]); 1 }
         }
         "read" if args.len() >= 2 => {
             let n = args.get(2).and_then(|s| s.parse::<usize>().ok()).unwrap_or(200).clamp(10, 2000);
-            let out = Command::new("tmux").args(["capture-pane", "-p", "-J", "-t", &args[1], "-S", &format!("-{n}")]).output();
-            match out {
-                Ok(o) if o.status.success() => { print!("{}", String::from_utf8_lossy(&o.stdout)); 0 }
-                _ => { eprintln!("Error: cannot read target '{}'", args[1]); 1 }
-            }
+            let start = format!("-{n}");
+            let (rc, out) = run_tmux_timeout(&["capture-pane", "-p", "-J", "-t", &args[1], "-S", &start], 10.0);
+            if rc == 0 { print!("{out}"); 0 }
+            else { eprintln!("Error: cannot read target '{}'", args[1]); 1 }
         }
         "inspect" => {
             let mut sess: Option<&str> = None;
