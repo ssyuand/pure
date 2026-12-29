@@ -27,6 +27,8 @@ pub struct AlertWaiver {
 }
 
 const DEFAULT_WAIVER_LEVEL: &str = "warn";
+/// Cap waiver lifetime so far-future dates (e.g. `2099-12-31`) cannot become de-facto permanent mutes.
+pub const MAX_WAIVER_HORIZON_DAYS: i64 = 365;
 
 impl AlertWaiver {
     fn matches_level(&self, level: &str) -> bool {
@@ -54,11 +56,20 @@ pub fn today_utc_days() -> i64 {
     (now_ts().floor() as i64).div_euclid(86_400)
 }
 
-/// Parses a JSON array of `{"key","source"?,"levels"?,"reason","expires_at"}` waivers.
+/// Parses a JSON array of `{"key","source"?,"levels"?,"reason","expires_at"}` waivers using today (UTC).
 /// Invalid top-level JSON returns `Err` (fail-open). Individual entries missing `key`,
-/// non-empty `reason`, or valid ISO `expires_at` (`YYYY-MM-DD`) are skipped with warnings.
-/// When `levels` is omitted, only `"warn"` alerts are waived (never `critical`/`bad`/`error`).
+/// non-empty `reason`, valid ISO `expires_at` (`YYYY-MM-DD`), or exceeding `MAX_WAIVER_HORIZON_DAYS`
+/// are skipped with warnings. When `levels` is omitted, only `"warn"` alerts are waived.
 pub fn parse_alert_waivers_json(raw: &str, warnings: &mut Vec<String>) -> Result<Vec<AlertWaiver>, String> {
+    parse_alert_waivers_json_with_today(raw, warnings, today_utc_days())
+}
+
+/// Deterministic variant of `parse_alert_waivers_json` taking explicit `today_days` (UTC epoch days).
+pub fn parse_alert_waivers_json_with_today(
+    raw: &str,
+    warnings: &mut Vec<String>,
+    today_days: i64,
+) -> Result<Vec<AlertWaiver>, String> {
     let val = json::parse(raw).map_err(|e| format!("invalid JSON: {}", e.message))?;
     let Some(arr) = val.as_array() else {
         return Err("expected top-level JSON array".to_string());
@@ -144,6 +155,12 @@ pub fn parse_alert_waivers_json(raw: &str, warnings: &mut Vec<String>) -> Result
                     ));
                     continue;
                 } else if let Some(days) = parse_iso_date_days(t) {
+                    if days > today_days + MAX_WAIVER_HORIZON_DAYS {
+                        warnings.push(format!(
+                            "waiver[{idx}] for key='{key}' skipped: expires_at '{t}' exceeds max horizon of {MAX_WAIVER_HORIZON_DAYS} days (fail-open)"
+                        ));
+                        continue;
+                    }
                     (t.to_string(), days)
                 } else {
                     warnings.push(format!(
@@ -670,12 +687,13 @@ mod tests {
 
         // 1. Positive: matching key+source waived, non-matching key or source NOT waived.
         let mut warns = Vec::new();
-        let waivers = parse_alert_waivers_json(
+        let waivers = parse_alert_waivers_json_with_today(
             r#"[
   {"key":"temp:cpu","source":"node-a","reason":"Known cooling limit","expires_at":"2027-03-29"},
   {"key":"global:noisy","reason":"Noisy upstream heartbeat","expires_at":"2027-03-29"}
 ]"#,
             &mut warns,
+            today,
         )
         .unwrap();
         assert!(warns.is_empty(), "unexpected warnings: {warns:?}");
@@ -695,9 +713,10 @@ mod tests {
 
         // 2. Boundary: expires_at == today UTC is still active.
         let mut wb = Vec::new();
-        let same_day = parse_alert_waivers_json(
+        let same_day = parse_alert_waivers_json_with_today(
             r#"[{"key":"temp:cpu","source":"node-a","reason":"Valid through today","expires_at":"2026-12-29"}]"#,
             &mut wb,
+            today,
         )
         .unwrap();
         let (kept_sd, waived_sd, w_sd) = apply_alert_waivers(vec![mk(1, "temp:cpu", "node-a")], &same_day, today);
@@ -707,9 +726,10 @@ mod tests {
 
         // 3. Expired waiver must NOT waive and must emit "waiver expired" warning.
         let mut we = Vec::new();
-        let expired = parse_alert_waivers_json(
+        let expired = parse_alert_waivers_json_with_today(
             r#"[{"key":"temp:cpu","source":"node-a","reason":"Old waiver","expires_at":"2026-12-28"}]"#,
             &mut we,
+            today,
         )
         .unwrap();
         let (kept_exp, waived_exp, exp_warns) = apply_alert_waivers(vec![mk(1, "temp:cpu", "node-a")], &expired, today);
@@ -785,9 +805,10 @@ mod tests {
 
         // 1. Omitted `levels` defaults strictly to ["warn"]: critical/bad/error MUST pass through.
         let mut w1 = Vec::new();
-        let default_warn = parse_alert_waivers_json(
+        let default_warn = parse_alert_waivers_json_with_today(
             r#"[{"key":"recorder:cpu_temp","source":"livepilot","reason":"Cooling limit","expires_at":"2027-03-29"}]"#,
             &mut w1,
+            today,
         )
         .unwrap();
         assert!(w1.is_empty(), "unexpected warnings: {w1:?}");
@@ -803,9 +824,10 @@ mod tests {
 
         // 2. Explicit `levels` allows only listed levels (case-insensitive).
         let mut w2 = Vec::new();
-        let explicit = parse_alert_waivers_json(
+        let explicit = parse_alert_waivers_json_with_today(
             r#"[{"key":"recorder:cpu_temp","source":"livepilot","levels":["WARN","bad"],"reason":"Scoped","expires_at":"2027-03-29"}]"#,
             &mut w2,
+            today,
         )
         .unwrap();
         assert!(w2.is_empty());
@@ -823,7 +845,7 @@ mod tests {
 
         // 3. Permanent waivers (missing, null, empty expires_at) MUST be rejected with warnings.
         let mut wp = Vec::new();
-        let perm = parse_alert_waivers_json(
+        let perm = parse_alert_waivers_json_with_today(
             r#"[
   {"key":"a","reason":"no expiry field"},
   {"key":"b","reason":"null expiry","expires_at":null},
@@ -831,10 +853,28 @@ mod tests {
   {"key":"d","reason":"invalid levels","levels":[],"expires_at":"2027-03-29"}
 ]"#,
             &mut wp,
+            today,
         )
         .unwrap();
         assert!(perm.is_empty(), "permanent/invalid waivers must be rejected: {perm:?}");
         assert_eq!(wp.len(), 4);
         assert!(wp.iter().any(|w| w.contains("permanent waivers rejected")));
+
+        // 4. Horizon cap: <= 365 days accepted, 366 days and 2099-12-31 rejected (fail-open).
+        let mut wh = Vec::new();
+        let horizon = parse_alert_waivers_json_with_today(
+            r#"[
+  {"key":"ok:365d","reason":"Annual maintenance window","expires_at":"2027-12-29"},
+  {"key":"bad:366d","reason":"Too far out","expires_at":"2027-12-30"},
+  {"key":"bad:2099","reason":"Effectively permanent","expires_at":"2099-12-31"}
+]"#,
+            &mut wh,
+            today,
+        )
+        .unwrap();
+        assert_eq!(horizon.len(), 1);
+        assert_eq!(horizon[0].key, "ok:365d");
+        assert_eq!(wh.len(), 2);
+        assert!(wh.iter().all(|w| w.contains("exceeds max horizon of 365 days")));
     }
 }
