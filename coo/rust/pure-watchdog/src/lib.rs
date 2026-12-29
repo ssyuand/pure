@@ -5,7 +5,7 @@ pub use pure_common::json;
 
 use json::{JsonValue, push_json_f64, push_json_str, safe_ts};
 use pure_common::events::{append_chief_event, fnv1a_short};
-use pure_common::fs::{FlockGuard, append_jsonl_0600, resolve_lock_path};
+use pure_common::fs::{FlockGuard, append_jsonl_0600, resolve_lock_path, resolve_real_path};
 use pure_fsm::{redact_secrets, write_atomic_private};
 use std::collections::BTreeMap;
 use std::fs;
@@ -936,9 +936,11 @@ pub fn run_check(config_path: &Path, state_path: &Path, dry_run: bool) -> Result
         .map(|v| v.max(0.0))
         .unwrap_or(3600.0);
 
-    // Hold symlink-resolved advisory flock across the entire load -> modify -> atomic save cycle.
+    // Resolve symlink once so lock, load, and atomic rename(2) target the same real file
+    // without replacing a symlink at `state_path`.
+    let real_state_path = resolve_real_path(state_path);
     let _state_lock = if !dry_run {
-        let lock_path = resolve_lock_path(state_path);
+        let lock_path = resolve_lock_path(&real_state_path);
         Some(
             FlockGuard::acquire(&lock_path, true)
                 .map_err(|e| format!("failed locking state {}: {e}", lock_path.display()))?,
@@ -947,7 +949,7 @@ pub fn run_check(config_path: &Path, state_path: &Path, dry_run: bool) -> Result
         None
     };
     let now_ts = now_unix_secs();
-    let (mut t_states, mut b_states) = load_state(state_path);
+    let (mut t_states, mut b_states) = load_state(&real_state_path);
     let mut summary = CheckSummary::default();
 
     // 1. Evaluate enabled targets.
@@ -1309,8 +1311,8 @@ pub fn run_check(config_path: &Path, state_path: &Path, dry_run: bool) -> Result
     }
 
     if !dry_run {
-        save_state(state_path, &t_states, &b_states, now_ts)
-            .map_err(|e| format!("failed saving state {}: {e}", state_path.display()))?;
+        save_state(&real_state_path, &t_states, &b_states, now_ts)
+            .map_err(|e| format!("failed saving state {}: {e}", real_state_path.display()))?;
     }
     Ok(summary)
 }
