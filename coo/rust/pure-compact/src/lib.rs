@@ -87,6 +87,34 @@ pub fn format_utc_iso(epoch_s: f64) -> String {
     )
 }
 
+fn parse_ascii_digits(b: &[u8]) -> Option<i64> {
+    if b.is_empty() {
+        return None;
+    }
+    let mut val = 0i64;
+    for &byte in b {
+        if !byte.is_ascii_digit() {
+            return None;
+        }
+        val = val.checked_mul(10)?.checked_add((byte - b'0') as i64)?;
+    }
+    Some(val)
+}
+
+fn is_leap_year(y: i64) -> bool {
+    (y % 4 == 0 && y % 100 != 0) || (y % 400 == 0)
+}
+
+fn days_in_month(y: i64, m: i64) -> i64 {
+    match m {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if is_leap_year(y) => 29,
+        2 => 28,
+        _ => 0,
+    }
+}
+
 pub fn parse_timestamp_value(val: &JsonValue) -> Option<f64> {
     match val {
         JsonValue::Number(n) if n.is_finite() => Some(*n),
@@ -100,10 +128,10 @@ pub fn parse_timestamp_value(val: &JsonValue) -> Option<f64> {
             {
                 return Some(n);
             }
-            if s.len() < 19 {
+            let b = s.as_bytes();
+            if b.len() < 19 {
                 return None;
             }
-            let b = s.as_bytes();
             if b[4] != b'-'
                 || b[7] != b'-'
                 || (b[10] != b'T' && b[10] != b' ')
@@ -112,43 +140,53 @@ pub fn parse_timestamp_value(val: &JsonValue) -> Option<f64> {
             {
                 return None;
             }
-            let year: i64 = s[0..4].parse().ok()?;
-            let month: i64 = s[5..7].parse().ok()?;
-            let day: i64 = s[8..10].parse().ok()?;
-            let hour: i64 = s[11..13].parse().ok()?;
-            let min: i64 = s[14..16].parse().ok()?;
-            let sec: i64 = s[17..19].parse().ok()?;
-            if !(1..=12).contains(&month) || !(1..=31).contains(&day) || hour > 23 || min > 59 || sec > 59 {
+            let year = parse_ascii_digits(&b[0..4])?;
+            let month = parse_ascii_digits(&b[5..7])?;
+            let day = parse_ascii_digits(&b[8..10])?;
+            let hour = parse_ascii_digits(&b[11..13])?;
+            let min = parse_ascii_digits(&b[14..16])?;
+            let sec = parse_ascii_digits(&b[17..19])?;
+            if !(1..=12).contains(&month)
+                || day < 1
+                || day > days_in_month(year, month)
+                || !(0..=23).contains(&hour)
+                || !(0..=59).contains(&min)
+                || !(0..=59).contains(&sec)
+            {
                 return None;
             }
             let mut base = (days_from_civil(year, month, day) * 86_400 + hour * 3600 + min * 60 + sec) as f64;
-            let mut rest = &s[19..];
-            if rest.starts_with('.') {
-                let frac_end = rest[1..].bytes().take_while(|c| c.is_ascii_digit()).count();
+            let mut rest = &b[19..];
+            if rest.first() == Some(&b'.') {
+                let frac_end = rest[1..].iter().take_while(|c| c.is_ascii_digit()).count();
                 if frac_end > 0
-                    && let Ok(frac) = format!("0{}", &rest[..1 + frac_end]).parse::<f64>()
+                    && let Ok(digits) = std::str::from_utf8(&rest[1..1 + frac_end])
+                    && let Ok(frac) = format!("0.{digits}").parse::<f64>()
                 {
                     base += frac;
                 }
                 rest = &rest[1 + frac_end..];
             }
-            if rest.is_empty() || rest == "Z" || rest == "z" {
+            if rest.is_empty() || rest == b"Z" || rest == b"z" {
                 return Some(base);
             }
-            let sign = match rest.as_bytes()[0] {
+            let sign = match rest[0] {
                 b'+' => 1.0,
                 b'-' => -1.0,
                 _ => return None,
             };
             let tz = &rest[1..];
-            let (oh, om) = if tz.len() == 5 && tz.as_bytes()[2] == b':' {
-                (tz[0..2].parse::<f64>().ok()?, tz[3..5].parse::<f64>().ok()?)
+            let (oh, om) = if tz.len() == 5 && tz[2] == b':' {
+                (parse_ascii_digits(&tz[0..2])?, parse_ascii_digits(&tz[3..5])?)
             } else if tz.len() == 4 {
-                (tz[0..2].parse::<f64>().ok()?, tz[2..4].parse::<f64>().ok()?)
+                (parse_ascii_digits(&tz[0..2])?, parse_ascii_digits(&tz[2..4])?)
             } else {
                 return None;
             };
-            Some(base - sign * (oh * 3600.0 + om * 60.0))
+            if !(0..=23).contains(&oh) || !(0..=59).contains(&om) {
+                return None;
+            }
+            Some(base - sign * (oh as f64 * 3600.0 + om as f64 * 60.0))
         }
         _ => None,
     }
@@ -329,7 +367,8 @@ impl BusyChild {
 
 fn parse_stat_ppid(stat_text: &str) -> Option<u32> {
     let rparen = stat_text.rfind(')')?;
-    let fields: Vec<&str> = stat_text[rparen + 2..].split_whitespace().collect();
+    let rest = stat_text.get(rparen + 1..)?.strip_prefix(' ')?;
+    let fields: Vec<&str> = rest.split_whitespace().collect();
     fields.get(1)?.parse::<u32>().ok()
 }
 

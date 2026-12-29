@@ -173,42 +173,86 @@ pub fn format_taipei_iso(epoch_s: f64) -> (String, u32) {
     (format!("{y:04}-{m:02}-{d:02}T{hh:02}:{mm:02}:{ss:02}+08:00"), hh)
 }
 
-pub fn parse_iso_epoch(ts: &str) -> Option<f64> {
-    let s = ts.trim();
-    if s.len() < 19 { return None; }
-    let b = s.as_bytes();
-    if b[4] != b'-' || b[7] != b'-' || !matches!(b[10], b'T' | b' ') || b[13] != b':' || b[16] != b':' {
+fn parse_ascii_digits(b: &[u8]) -> Option<i64> {
+    if b.is_empty() {
         return None;
     }
-    let y: i64 = s[0..4].parse().ok()?;
-    let mo: u32 = s[5..7].parse().ok()?;
-    let d: u32 = s[8..10].parse().ok()?;
-    let hh: i64 = s[11..13].parse().ok()?;
-    let mm: i64 = s[14..16].parse().ok()?;
-    let ss: i64 = s[17..19].parse().ok()?;
+    let mut val = 0i64;
+    for &byte in b {
+        if !byte.is_ascii_digit() {
+            return None;
+        }
+        val = val.checked_mul(10)?.checked_add((byte - b'0') as i64)?;
+    }
+    Some(val)
+}
+
+fn is_leap_year(y: i64) -> bool {
+    (y % 4 == 0 && y % 100 != 0) || (y % 400 == 0)
+}
+
+fn days_in_month(y: i64, m: u32) -> u32 {
+    match m {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if is_leap_year(y) => 29,
+        2 => 28,
+        _ => 0,
+    }
+}
+
+fn parse_iso_epoch_bytes(b: &[u8], default_tz_off: i64) -> Option<f64> {
+    if b.len() < 19 {
+        return None;
+    }
+    if b[4] != b'-'
+        || b[7] != b'-'
+        || !matches!(b[10], b'T' | b' ')
+        || b[13] != b':'
+        || b[16] != b':'
+    {
+        return None;
+    }
+    let y = parse_ascii_digits(&b[0..4])?;
+    let mo = parse_ascii_digits(&b[5..7])? as u32;
+    let d = parse_ascii_digits(&b[8..10])? as u32;
+    let hh = parse_ascii_digits(&b[11..13])?;
+    let mm = parse_ascii_digits(&b[14..16])?;
+    let ss = parse_ascii_digits(&b[17..19])?;
+    if !(1..=12).contains(&mo)
+        || d < 1
+        || d > days_in_month(y, mo)
+        || !(0..=23).contains(&hh)
+        || !(0..=59).contains(&mm)
+        || !(0..=59).contains(&ss)
+    {
+        return None;
+    }
     let mut idx = 19usize;
     let mut frac = 0.0f64;
     if idx < b.len() && b[idx] == b'.' {
         idx += 1;
         let fs = idx;
-        while idx < b.len() && b[idx].is_ascii_digit() { idx += 1; }
-        if idx > fs {
-            frac = format!("0.{}", &s[fs..idx]).parse::<f64>().unwrap_or(0.0);
+        while idx < b.len() && b[idx].is_ascii_digit() {
+            idx += 1;
+        }
+        if idx > fs
+            && let Ok(digits) = std::str::from_utf8(&b[fs..idx])
+        {
+            frac = format!("0.{digits}").parse::<f64>().unwrap_or(0.0);
         }
     }
-    let mut tz_off = 0i64;
+    let mut tz_off = default_tz_off;
     if idx < b.len() {
-        let rest = &s[idx..];
-        if rest == "Z" || rest == "z" {
+        let rest = &b[idx..];
+        if rest == b"Z" || rest == b"z" {
             tz_off = 0;
-        } else if rest.starts_with('+') || rest.starts_with('-') {
-            let sign = if rest.starts_with('-') { -1 } else { 1 };
-            let (th, tm) = if rest.len() >= 6 && rest.as_bytes()[3] == b':' {
-                (rest[1..3].parse::<i64>().ok()?, rest[4..6].parse::<i64>().ok()?)
-            } else if rest.len() >= 5
-                && rest.as_bytes()[1..5].iter().all(|c| c.is_ascii_digit())
-            {
-                (rest[1..3].parse::<i64>().ok()?, rest[3..5].parse::<i64>().ok()?)
+        } else if matches!(rest[0], b'+' | b'-') {
+            let sign = if rest[0] == b'-' { -1 } else { 1 };
+            let (th, tm) = if rest.len() == 6 && rest[3] == b':' {
+                (parse_ascii_digits(&rest[1..3])?, parse_ascii_digits(&rest[4..6])?)
+            } else if rest.len() == 5 {
+                (parse_ascii_digits(&rest[1..3])?, parse_ascii_digits(&rest[3..5])?)
             } else {
                 return None;
             };
@@ -223,17 +267,17 @@ pub fn parse_iso_epoch(ts: &str) -> Option<f64> {
     Some((days_from_civil(y, mo, d) * 86_400 + hh * 3600 + mm * 60 + ss - tz_off) as f64 + frac)
 }
 
+pub fn parse_iso_epoch(ts: &str) -> Option<f64> {
+    parse_iso_epoch_bytes(ts.trim().as_bytes(), 0)
+}
+
 fn parse_error_log_ts(line: &str) -> Option<f64> {
-    let s = line.trim();
-    if !s.starts_with('[') || s.len() < 21 || s.as_bytes()[20] != b']' {
+    let b = line.trim().as_bytes();
+    if b.len() < 21 || b[0] != b'[' || b[20] != b']' {
         return None;
     }
     // Interpret naive local timestamp in Asia/Taipei (UTC+8) when running on UTC+8 host.
-    let inner = &s[1..20];
-    let mut fake = String::with_capacity(25);
-    fake.push_str(inner);
-    fake.push_str("+08:00");
-    parse_iso_epoch(&fake)
+    parse_iso_epoch_bytes(&b[1..20], 8 * 3600)
 }
 
 fn is_taipei_waking_hour(hour_tpe: u32) -> bool {
@@ -355,8 +399,8 @@ fn extract_agy_input_box(cap: &str) -> Option<String> {
     let mut stripped = false;
     for ln in box_lines {
         let mut s = ln.trim_start();
-        if !stripped && s.starts_with('>') {
-            s = s[1..].trim_start();
+        if !stripped && let Some(after) = s.strip_prefix('>') {
+            s = after.trim_start();
             stripped = true;
         }
         if !s.is_empty() { cleaned.push(s); }
@@ -656,7 +700,7 @@ fn has_ascii_word(lower: &str, word: &str) -> bool {
         if left_ok && right_ok {
             return true;
         }
-        start = pos + 1;
+        start = pos + lower[pos..].chars().next().map_or(1, char::len_utf8);
     }
     false
 }
