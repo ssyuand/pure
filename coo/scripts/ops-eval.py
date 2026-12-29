@@ -1948,6 +1948,23 @@ def main() -> int:
             return "FAIL", f"llms drift check failed: {(r.stdout + r.stderr).strip()[:160]}"
         return "PASS", f"in sync (llms.txt={idx_size}B llms-full.txt={full_size}B <= {max_bytes}B)"
 
+    # 35. Deterministic Chat FSM v2 codegen drift, selftest, and Rust/Python conformance gate
+    def c_fsm_codegen_in_sync():
+        spec = PURE_REPO / "coo/specs/chat-fsm.v2.json"
+        script = PURE_REPO / "coo/scripts/gen-fsm.py"
+        if not spec.is_file() or not script.is_file():
+            return "FAIL", f"missing {spec} or {script}"
+        r_st = run([sys.executable, str(script), "--selftest"], timeout=20)
+        if r_st.returncode != 0:
+            return "FAIL", f"gen-fsm --selftest failed: {(r_st.stdout + r_st.stderr).strip()[:160]}"
+        r_chk = run([sys.executable, str(script), "--check"], timeout=15)
+        if r_chk.returncode != 0:
+            return "FAIL", f"gen-fsm --check drift: {(r_chk.stdout + r_chk.stderr).strip()[:160]}"
+        r_conf = run([sys.executable, str(script), "--verify-conformance"], timeout=30)
+        if r_conf.returncode != 0:
+            return "FAIL", f"gen-fsm --verify-conformance failed: {(r_conf.stdout + r_conf.stderr).strip()[:160]}"
+        return "PASS", f"{r_chk.stdout.strip()} | {r_conf.stdout.strip()}"
+
     for name, fn in [
         ("reply-lint-selftest", c_reply_lint_selftest),
         ("reply-lint-sc-leak", c_reply_lint_sc),
@@ -1984,6 +2001,7 @@ def main() -> int:
         ("pre-tool-guard-round3-bypasses", c_pre_tool_guard_round3_bypasses),
         ("guard-docs-valid", c_guard_docs_valid),
         ("llms-txt-in-sync", c_llms_txt_in_sync),
+        ("fsm-codegen-in-sync", c_fsm_codegen_in_sync),
     ]:
         check(name, fn)
 
