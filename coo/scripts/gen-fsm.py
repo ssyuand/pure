@@ -118,6 +118,11 @@ def _is_finite_nonneg_num(val: object) -> bool:
     )
 
 
+def _normalize_nonneg_float(val: object) -> float:
+    num = float(val)  # type: ignore[arg-type]
+    return 0.0 if num == 0.0 else num
+
+
 def _no_duplicate_keys_hook(pairs: list[tuple[str, object]]) -> dict[str, object]:
     out: dict[str, object] = {}
     for k, v in pairs:
@@ -347,7 +352,7 @@ def validate_spec(raw: dict[str, object]) -> dict[str, object]:
                 "message_id": step["message_id"],
                 "reason": step["reason"],
                 "target": step["target"],
-                "ts": float(step["ts"]),
+                "ts": _normalize_nonneg_float(step["ts"]),
             }
         )
 
@@ -385,7 +390,7 @@ def validate_spec(raw: dict[str, object]) -> dict[str, object]:
                 "task_op": task_op,
                 "task_state": task_state,
                 "to": ev["to"],
-                "ts": float(ev["ts"]),
+                "ts": _normalize_nonneg_float(ev["ts"]),
             }
         )
 
@@ -1064,36 +1069,65 @@ def _canonical_json(obj: object) -> str:
     return json.dumps(obj, ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\n"
 
 
-def _run_rust_conformance(repo: pathlib.Path, explicit_bin: pathlib.Path | None) -> str:
-    candidates: list[pathlib.Path] = []
+def _is_pure_fsm_bin_fresh(repo: pathlib.Path, bin_path: pathlib.Path) -> bool:
+    """Return False if any pure-fsm Rust source or Cargo.toml is newer than bin_path."""
+    try:
+        bin_mtime_ns = bin_path.stat().st_mtime_ns
+    except OSError:
+        return False
+    crate_dir = repo / "coo/rust/pure-fsm"
+    inputs: list[pathlib.Path] = []
+    cargo_toml = crate_dir / "Cargo.toml"
+    if cargo_toml.is_file():
+        inputs.append(cargo_toml)
+    src_dir = crate_dir / "src"
+    if src_dir.is_dir():
+        inputs.extend(sorted(src_dir.glob("*.rs")))
+    for src_path in inputs:
+        try:
+            if src_path.stat().st_mtime_ns > bin_mtime_ns:
+                return False
+        except OSError:
+            return False
+    return True
+
+
+def _resolve_rust_conformance_cmd(repo: pathlib.Path, explicit_bin: pathlib.Path | None) -> list[str]:
+    explicit_candidates: list[pathlib.Path] = []
     if explicit_bin is not None:
-        candidates.append(explicit_bin)
+        explicit_candidates.append(explicit_bin)
     env_bin = os.environ.get("PURE_FSM_BIN", "").strip()
     if env_bin:
-        candidates.append(pathlib.Path(env_bin).expanduser())
-    candidates.append(repo / "coo/rust/target/release/pure-fsm")
-    candidates.append(repo / "coo/rust/target/debug/pure-fsm")
-
-    cmd: list[str] | None = None
-    for cand in candidates:
+        explicit_candidates.append(pathlib.Path(env_bin).expanduser())
+    for cand in explicit_candidates:
         if cand.is_file() and os.access(cand, os.X_OK):
-            cmd = [str(cand), "conformance"]
-            break
-    if cmd is None:
-        cmd = [
-            "cargo",
-            "run",
-            "--offline",
-            "--quiet",
-            "--manifest-path",
-            str(repo / "coo/rust/Cargo.toml"),
-            "-p",
-            "pure-fsm",
-            "--bin",
-            "pure-fsm",
-            "--",
-            "conformance",
-        ]
+            return [str(cand), "conformance"]
+
+    for auto_cand in (
+        repo / "coo/rust/target/release/pure-fsm",
+        repo / "coo/rust/target/debug/pure-fsm",
+    ):
+        if auto_cand.is_file() and os.access(auto_cand, os.X_OK) and _is_pure_fsm_bin_fresh(repo, auto_cand):
+            return [str(auto_cand), "conformance"]
+
+    return [
+        "cargo",
+        "run",
+        "--offline",
+        "--quiet",
+        "--manifest-path",
+        str(repo / "coo/rust/Cargo.toml"),
+        "-p",
+        "pure-fsm",
+        "--bin",
+        "pure-fsm",
+        "--",
+        "conformance",
+    ]
+
+
+def _run_rust_conformance(repo: pathlib.Path, explicit_bin: pathlib.Path | None) -> str:
+    cmd = _resolve_rust_conformance_cmd(repo, explicit_bin)
     r = subprocess.run(cmd, text=True, capture_output=True, timeout=60)
     if r.returncode != 0:
         raise RuntimeError(f"Rust pure-fsm conformance failed (rc={r.returncode}): {(r.stderr or r.stdout).strip()[:300]}")
@@ -1218,6 +1252,53 @@ def run_selftest() -> int:
         except SpecError as exc:
             assert "duplicate JSON key" in str(exc)
 
+        # 6b. Negative zero (-0.0) normalization in conformance timestamps.
+        nz_spec = copy.deepcopy(live_spec)
+        nz_spec["conformance_vectors"]["transition_steps"][0]["ts"] = -0.0  # type: ignore[index]
+        nz_spec["conformance_vectors"]["replay_sequence"][0]["ts"] = -0.0  # type: ignore[index]
+        pz_spec = copy.deepcopy(live_spec)
+        pz_spec["conformance_vectors"]["transition_steps"][0]["ts"] = 0.0  # type: ignore[index]
+        pz_spec["conformance_vectors"]["replay_sequence"][0]["ts"] = 0.0  # type: ignore[index]
+        val_nz = validate_spec(nz_spec)
+        val_pz = validate_spec(pz_spec)
+        step_ts = float(val_nz["conformance_vectors"]["transition_steps"][0]["ts"])  # type: ignore[index]
+        rep_ts = float(val_nz["conformance_vectors"]["replay_sequence"][0]["ts"])  # type: ignore[index]
+        assert math.copysign(1.0, step_ts) > 0 and math.copysign(1.0, rep_ts) > 0, "-0.0 must normalize to +0.0"
+        assert compute_spec_sha256(val_nz) == compute_spec_sha256(val_pz), "-0.0 and 0.0 must hash identically"
+
+        # 6c. Stale auto-discovered pure-fsm binary falls back to cargo run --offline.
+        stale_repo = root / "stale-bin-repo"
+        fake_crate = stale_repo / "coo/rust/pure-fsm"
+        fake_src = fake_crate / "src"
+        fake_src.mkdir(parents=True, exist_ok=True)
+        fake_cargo = fake_crate / "Cargo.toml"
+        fake_rs = fake_src / "lib.rs"
+        fake_cargo.write_text('[package]\nname = "pure-fsm"\n', encoding="utf-8")
+        fake_rs.write_text("pub fn ok() {}\n", encoding="utf-8")
+        fake_bin = stale_repo / "coo/rust/target/release/pure-fsm"
+        fake_bin.parent.mkdir(parents=True, exist_ok=True)
+        fake_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        fake_bin.chmod(0o755)
+        os.utime(fake_cargo, ns=(1_000_000_000, 1_000_000_000))
+        os.utime(fake_rs, ns=(1_000_000_000, 1_000_000_000))
+        os.utime(fake_bin, ns=(2_000_000_000, 2_000_000_000))
+        old_env_bin = os.environ.pop("PURE_FSM_BIN", None)
+        try:
+            cmd_fresh = _resolve_rust_conformance_cmd(stale_repo, None)
+            assert cmd_fresh == [str(fake_bin), "conformance"], f"fresh bin not selected: {cmd_fresh}"
+            # Touch src/*.rs newer than binary -> must skip stale binary and fall back to cargo.
+            os.utime(fake_rs, ns=(3_000_000_000, 3_000_000_000))
+            cmd_stale_rs = _resolve_rust_conformance_cmd(stale_repo, None)
+            assert cmd_stale_rs[0] == "cargo" and "--offline" in cmd_stale_rs, f"stale bin after rs edit not skipped: {cmd_stale_rs}"
+            # Restore rs older, touch Cargo.toml newer -> must also skip stale binary.
+            os.utime(fake_rs, ns=(1_000_000_000, 1_000_000_000))
+            os.utime(fake_cargo, ns=(3_000_000_000, 3_000_000_000))
+            cmd_stale_toml = _resolve_rust_conformance_cmd(stale_repo, None)
+            assert cmd_stale_toml[0] == "cargo" and "--offline" in cmd_stale_toml, f"stale bin after Cargo.toml edit not skipped: {cmd_stale_toml}"
+        finally:
+            if old_env_bin is not None:
+                os.environ["PURE_FSM_BIN"] = old_env_bin
+
     # 7. Strict negative spec validation suite (15 distinct invalid mutations).
     neg_specs: list[tuple[str, dict[str, object], str]] = []
 
@@ -1279,7 +1360,10 @@ def run_selftest() -> int:
     ok_sha, msg_sha = compare_conformance_reports(_canonical_json(fake_report), fake_report, "0" * 64)
     assert not ok_sha and "spec_sha256 mismatch" in msg_sha, "spec_sha256 mismatch must fail comparator"
 
-    print(f"FSM_CODEGEN_SELFTEST_OK repeat=2 permute=1 drift=1 tamper=2 dup_key=1 neg_specs={len(neg_specs)} conf_mut=2")
+    print(
+        f"FSM_CODEGEN_SELFTEST_OK repeat=2 permute=1 drift=1 tamper=2 dup_key=1 "
+        f"neg_zero=1 stale_bin=2 neg_specs={len(neg_specs)} conf_mut=2"
+    )
     return 0
 
 

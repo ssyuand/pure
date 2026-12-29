@@ -2126,7 +2126,7 @@ def _derived_settle_event_id(event_id):
 def _default_state_snapshot():
     return {
         "version": CHAT_STATE_VERSION,
-        "state": "IDLE",
+        "state": CHAT_STATE_INITIAL,
         "prev_state": "",
         "reason": "",
         "ts": 0.0,

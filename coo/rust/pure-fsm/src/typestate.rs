@@ -112,7 +112,6 @@ impl Machine<Idle> {
     }
 
     /// Transitions `Idle -> Received`.
-    #[must_use]
     pub fn receive(
         self,
         reason: &str,
@@ -124,7 +123,6 @@ impl Machine<Idle> {
     }
 
     /// Transitions `Idle -> Working`.
-    #[must_use]
     pub fn start_work(
         self,
         reason: &str,
@@ -138,7 +136,6 @@ impl Machine<Idle> {
 
 impl Machine<Received> {
     /// Transitions `Received -> Working`.
-    #[must_use]
     pub fn start_work(
         self,
         reason: &str,
@@ -150,7 +147,6 @@ impl Machine<Received> {
     }
 
     /// Transitions `Received -> Warn`.
-    #[must_use]
     pub fn warn(
         self,
         reason: &str,
@@ -162,7 +158,6 @@ impl Machine<Received> {
     }
 
     /// Transitions `Received -> Idle`.
-    #[must_use]
     pub fn cancel(
         self,
         reason: &str,
@@ -176,7 +171,6 @@ impl Machine<Received> {
 
 impl Machine<Working> {
     /// Transitions `Working -> NeedInput`.
-    #[must_use]
     pub fn need_input(
         self,
         reason: &str,
@@ -188,7 +182,6 @@ impl Machine<Working> {
     }
 
     /// Transitions `Working -> Warn`.
-    #[must_use]
     pub fn warn(
         self,
         reason: &str,
@@ -200,7 +193,6 @@ impl Machine<Working> {
     }
 
     /// Transitions `Working -> Done`.
-    #[must_use]
     pub fn finish(
         self,
         reason: &str,
@@ -214,7 +206,6 @@ impl Machine<Working> {
 
 impl Machine<NeedInput> {
     /// Transitions `NeedInput -> Working`.
-    #[must_use]
     pub fn resume(
         self,
         reason: &str,
@@ -226,7 +217,6 @@ impl Machine<NeedInput> {
     }
 
     /// Transitions `NeedInput -> Warn`.
-    #[must_use]
     pub fn warn(
         self,
         reason: &str,
@@ -238,7 +228,6 @@ impl Machine<NeedInput> {
     }
 
     /// Transitions `NeedInput -> Done`.
-    #[must_use]
     pub fn finish(
         self,
         reason: &str,
@@ -252,7 +241,6 @@ impl Machine<NeedInput> {
 
 impl Machine<Warn> {
     /// Transitions `Warn -> Working`.
-    #[must_use]
     pub fn resume(
         self,
         reason: &str,
@@ -264,7 +252,6 @@ impl Machine<Warn> {
     }
 
     /// Transitions `Warn -> Done`.
-    #[must_use]
     pub fn finish(
         self,
         reason: &str,
@@ -276,7 +263,6 @@ impl Machine<Warn> {
     }
 
     /// Transitions `Warn -> Idle`.
-    #[must_use]
     pub fn reset(
         self,
         reason: &str,
@@ -290,7 +276,6 @@ impl Machine<Warn> {
 
 impl Machine<Done> {
     /// Transitions `Done -> Idle`.
-    #[must_use]
     pub fn settle(
         self,
         reason: &str,

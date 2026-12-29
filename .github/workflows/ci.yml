@@ -39,9 +39,9 @@ jobs:
         working-directory: coo/rust
         run: cargo test --offline --workspace
 
-      - name: Cargo clippy (-D warnings, excluding pure-fsm compile_fail doc/test crate)
+      - name: Cargo clippy (-D warnings, all workspace crates)
         working-directory: coo/rust
-        run: cargo clippy --offline --workspace --exclude pure-fsm --all-targets --no-deps -- -D warnings
+        run: cargo clippy --offline --workspace --all-targets --no-deps -- -D warnings
 
       - name: Build release core binaries & run hygiene + selftests
         env:

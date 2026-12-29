@@ -263,7 +263,7 @@ impl Default for ChatSnapshot {
     fn default() -> Self {
         Self {
             version: CHAT_STATE_VERSION,
-            state: ChatState::Idle,
+            state: INITIAL_STATE,
             prev_state: None,
             reason: String::new(),
             ts: 0.0,
@@ -925,6 +925,14 @@ fn is_valid_active_task_state(state: ChatState) -> bool {
     TASK_PRIORITY.contains(&state)
 }
 
+#[derive(Default)]
+struct TaskMutation<'a> {
+    op: Option<TaskOp>,
+    id: &'a str,
+    state: Option<ChatState>,
+    active_tasks_override: Option<BTreeMap<String, TaskEntry>>,
+}
+
 fn compute_transition_internal(
     snap: &ChatSnapshot,
     next_state: ChatState,
@@ -932,10 +940,7 @@ fn compute_transition_internal(
     ts: f64,
     message_id: Option<&str>,
     event_id: &str,
-    task_op: Option<TaskOp>,
-    task_id: &str,
-    task_state: Option<ChatState>,
-    active_tasks_override: Option<BTreeMap<String, TaskEntry>>,
+    task: TaskMutation<'_>,
 ) -> Result<(ChatSnapshot, Option<TransitionEvent>, bool), FsmError> {
     let eid = sanitize_event_id(event_id);
     if !eid.is_empty() && snap.seen_event_ids.iter().any(|seen| seen == &eid) {
@@ -963,14 +968,16 @@ fn compute_transition_internal(
         Some(mid) => sanitize_message_id(mid),
     };
 
-    let clean_task_id = if task_op.is_some() {
-        sanitize_task_id(task_id)
+    let clean_task_id = if task.op.is_some() {
+        sanitize_task_id(task.id)
     } else {
         String::new()
     };
-    let clean_task_state = if task_op.is_some() { task_state } else { None };
+    let clean_task_state = if task.op.is_some() { task.state } else { None };
 
-    let mut next_tasks = active_tasks_override.unwrap_or_else(|| snap.active_tasks.clone());
+    let mut next_tasks = task
+        .active_tasks_override
+        .unwrap_or_else(|| snap.active_tasks.clone());
     cap_active_tasks(&mut next_tasks, CHAT_STATE_ACTIVE_TASKS_MAX);
 
     let mut next_seen = snap.seen_event_ids.clone();
@@ -1015,7 +1022,7 @@ fn compute_transition_internal(
         reason: next_reason,
         ts: next_ts,
         message_id: next_mid,
-        task_op,
+        task_op: task.op,
         task_id: clean_task_id,
         task_state: clean_task_state,
     };
@@ -1039,10 +1046,7 @@ pub fn compute_transition(
         ts,
         message_id,
         event_id,
-        None,
-        "",
-        None,
-        None,
+        TaskMutation::default(),
     )
 }
 
@@ -1080,10 +1084,10 @@ pub fn start_task(
             ts,
             message_id,
             &settle_eid,
-            None,
-            "",
-            None,
-            Some(cur.active_tasks.clone()),
+            TaskMutation {
+                active_tasks_override: Some(cur.active_tasks.clone()),
+                ..TaskMutation::default()
+            },
         )?;
         if let Some(evt) = maybe_evt {
             emitted.push(evt);
@@ -1115,10 +1119,12 @@ pub fn start_task(
         ts,
         message_id,
         &eid,
-        Some(TaskOp::Start),
-        &tid,
-        Some(task_state),
-        Some(next_tasks),
+        TaskMutation {
+            op: Some(TaskOp::Start),
+            id: &tid,
+            state: Some(task_state),
+            active_tasks_override: Some(next_tasks),
+        },
     )?;
     if let Some(evt) = maybe_evt {
         emitted.push(evt);
@@ -1164,10 +1170,10 @@ pub fn finish_task(
                 ts,
                 message_id,
                 &settle_eid,
-                None,
-                "",
-                None,
-                Some(cur.active_tasks.clone()),
+                TaskMutation {
+                    active_tasks_override: Some(cur.active_tasks.clone()),
+                    ..TaskMutation::default()
+                },
             )?;
             if let Some(evt) = maybe_evt {
                 emitted.push(evt);
@@ -1182,10 +1188,12 @@ pub fn finish_task(
             ts,
             message_id,
             &eid,
-            Some(TaskOp::Finish),
-            &tid,
-            Some(outcome),
-            Some(next_tasks),
+            TaskMutation {
+                op: Some(TaskOp::Finish),
+                id: &tid,
+                state: Some(outcome),
+                active_tasks_override: Some(next_tasks),
+            },
         )?;
         if let Some(evt) = maybe_evt {
             emitted.push(evt);
@@ -1203,10 +1211,10 @@ pub fn finish_task(
                 ts,
                 message_id,
                 &settle_eid,
-                None,
-                "",
-                None,
-                Some(BTreeMap::new()),
+                TaskMutation {
+                    active_tasks_override: Some(BTreeMap::new()),
+                    ..TaskMutation::default()
+                },
             )?;
             if let Some(evt) = maybe_evt {
                 emitted.push(evt);
@@ -1220,10 +1228,12 @@ pub fn finish_task(
             ts,
             message_id,
             &eid,
-            Some(TaskOp::Finish),
-            &tid,
-            Some(ChatState::Warn),
-            Some(BTreeMap::new()),
+            TaskMutation {
+                op: Some(TaskOp::Finish),
+                id: &tid,
+                state: Some(ChatState::Warn),
+                active_tasks_override: Some(BTreeMap::new()),
+            },
         )?;
         if let Some(evt) = maybe_evt {
             emitted.push(evt);
@@ -1241,10 +1251,12 @@ pub fn finish_task(
                 ts,
                 message_id,
                 &eid,
-                Some(TaskOp::Finish),
-                &tid,
-                Some(ChatState::Done),
-                Some(BTreeMap::new()),
+                TaskMutation {
+                    op: Some(TaskOp::Finish),
+                    id: &tid,
+                    state: Some(ChatState::Done),
+                    active_tasks_override: Some(BTreeMap::new()),
+                },
             )?;
             if let Some(evt) = maybe_done_evt {
                 emitted.push(evt);
@@ -1257,10 +1269,10 @@ pub fn finish_task(
                 ts,
                 Some(""),
                 &settle_eid,
-                None,
-                "",
-                None,
-                Some(BTreeMap::new()),
+                TaskMutation {
+                    active_tasks_override: Some(BTreeMap::new()),
+                    ..TaskMutation::default()
+                },
             )?;
             if let Some(evt) = maybe_idle_evt {
                 emitted.push(evt);
@@ -1275,10 +1287,12 @@ pub fn finish_task(
                 ts,
                 message_id,
                 &eid,
-                Some(TaskOp::Finish),
-                &tid,
-                Some(ChatState::Done),
-                Some(BTreeMap::new()),
+                TaskMutation {
+                    op: Some(TaskOp::Finish),
+                    id: &tid,
+                    state: Some(ChatState::Done),
+                    active_tasks_override: Some(BTreeMap::new()),
+                },
             )?;
             if let Some(evt) = maybe_evt {
                 emitted.push(evt);
@@ -1349,10 +1363,12 @@ pub fn replay_events_from(
             evt.ts,
             Some(&evt.message_id),
             &eid,
-            evt.task_op,
-            &evt.task_id,
-            evt.task_state,
-            tasks_override,
+            TaskMutation {
+                op: evt.task_op,
+                id: &evt.task_id,
+                state: evt.task_state,
+                active_tasks_override: tasks_override,
+            },
         )?;
         snap = next_snap;
     }
@@ -1992,7 +2008,8 @@ pub fn conformance_report_json() -> Result<String, FsmError> {
     }
     let replay_snap = replay_events(&replay_in)?;
 
-    let mut priority_outcomes: Vec<(Option<ChatState>, &'static [(&'static str, ChatState)])> =
+    type PriorityOutcome = (Option<ChatState>, &'static [(&'static str, ChatState)]);
+    let mut priority_outcomes: Vec<PriorityOutcome> =
         Vec::with_capacity(spec_gen::CONFORMANCE_TASK_PRIORITY_CASES.len());
     for case in spec_gen::CONFORMANCE_TASK_PRIORITY_CASES {
         let mut active = BTreeMap::new();
@@ -2604,6 +2621,7 @@ stateDiagram-v2
     fn generated_spec_conformance_report_is_deterministic() {
         assert_eq!(CHAT_FSM_SPEC_SHA256.len(), 64);
         assert_eq!(INITIAL_STATE, ChatState::Idle);
+        assert_eq!(ChatSnapshot::default().state, INITIAL_STATE);
         assert_eq!(ALL_STATES[0], INITIAL_STATE);
         assert_eq!(TASK_PRIORITY.len(), 4);
         let r1 = conformance_report_json().expect("conformance report should succeed");
