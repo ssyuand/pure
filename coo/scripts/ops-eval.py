@@ -799,8 +799,11 @@ def main() -> int:
             def invoke(argv: list[str]) -> tuple[int, str, str]:
                 buf_out, buf_err = io.StringIO(), io.StringIO()
                 with contextlib.redirect_stdout(buf_out), contextlib.redirect_stderr(buf_err):
-                    ns = parser.parse_args(argv)
-                    rc = ns.func(ns)
+                    try:
+                        ns = parser.parse_args(argv)
+                        rc = ns.func(ns)
+                    except SystemExit as exc:
+                        rc = exc.code if isinstance(exc.code, int) else 2
                 return rc, buf_out.getvalue(), buf_err.getvalue()
 
             r1 = invoke(["add", "--ledger", ledger, "--id", "t-open", "--title", "Open item", "--status", "open"])
@@ -866,7 +869,70 @@ def main() -> int:
             rc = invoke(["check", "--ledger", ledger, "--stale-hours", "2"])
             if r_clean[0] != 0 or rc[0] != 0:
                 return "FAIL", f"check failed unexpectedly: {rc[1]} {rc[2]}".strip()[:160]
-        return "PASS", "evidence gate + reopen clears evidence + secret redaction + exact src_msg + tampered check"
+            # WIP=1 per repo + backlog status hard lock
+            wip_ledger = str(pathlib.Path(td) / "wip.jsonl")
+            rw1 = invoke(["add", "--ledger", wip_ledger, "--id", "w-1", "--title", "First r1", "--repo", "r1", "--status", "open"])
+            if rw1[0] != 0:
+                return "FAIL", f"1st open in r1 failed: rc={rw1[0]} {rw1[2].strip()}"
+            rw2 = invoke(["add", "--ledger", wip_ledger, "--id", "w-2", "--title", "Second r1", "--repo", "r1", "--status", "open"])
+            if rw2[0] != 2 or "w-1" not in rw2[2]:
+                return "FAIL", f"2nd open in r1 not blocked with rc=2+blocker id: rc={rw2[0]} err={rw2[2].strip()}"
+            rw_bl = invoke(["add", "--ledger", wip_ledger, "--id", "w-bl", "--title", "Backlog r1", "--repo", "r1", "--status", "backlog"])
+            rw_bo = invoke(["add", "--ledger", wip_ledger, "--id", "w-bo", "--title", "Blocked r1", "--repo", "r1", "--status", "blocked_owner"])
+            if rw_bl[0] != 0 or rw_bo[0] != 0:
+                return "FAIL", f"backlog/blocked_owner in r1 failed: bl={rw_bl[0]}:{rw_bl[2].strip()} bo={rw_bo[0]}:{rw_bo[2].strip()}"
+            rw_promo_blk = invoke(["set", "--ledger", wip_ledger, "--id", "w-bl", "--status", "open"])
+            if rw_promo_blk[0] != 2 or "w-1" not in rw_promo_blk[2]:
+                return "FAIL", f"promoting backlog while r1 open not blocked: rc={rw_promo_blk[0]} err={rw_promo_blk[2].strip()}"
+            rw_r2 = invoke(["add", "--ledger", wip_ledger, "--id", "w-r2", "--title", "First r2", "--repo", "r2", "--status", "open"])
+            if rw_r2[0] != 0:
+                return "FAIL", f"open in separate repo r2 failed: rc={rw_r2[0]} {rw_r2[2].strip()}"
+            rw_close = invoke(["set", "--ledger", wip_ledger, "--id", "w-1", "--status", "done", "--evidence", "sha:wip0001"])
+            rw_promo_ok = invoke(["set", "--ledger", wip_ledger, "--id", "w-bl", "--status", "open"])
+            if rw_close[0] != 0 or rw_promo_ok[0] != 0:
+                return "FAIL", f"promote after close failed: close={rw_close[0]} promo={rw_promo_ok[0]} {rw_promo_ok[2].strip()}"
+            # Moving done task to backlog clears stale evidence and appears in list --open
+            rw_rebl = invoke(["set", "--ledger", wip_ledger, "--id", "w-1", "--status", "backlog"])
+            if rw_rebl[0] != 0:
+                return "FAIL", f"set done->backlog failed: rc={rw_rebl[0]} {rw_rebl[2].strip()}"
+            rl_wip = invoke(["list", "--ledger", wip_ledger, "--open", "--json"])
+            wip_items = json.loads(rl_wip[1]) if rl_wip[0] == 0 else []
+            rebl_rec = next((it for it in wip_items if it.get("id") == "w-1"), {})
+            if rebl_rec.get("status") != "backlog" or rebl_rec.get("evidence") != "":
+                return "FAIL", f"backlog reopen failed to clear evidence or list: {rebl_rec}"
+            # Omitted repo, whitespace repo, and explicit _default share the same WIP=1 lock
+            rw_def1 = invoke(["add", "--ledger", wip_ledger, "--id", "w-def1", "--title", "Default open", "--status", "open"])
+            rw_def2 = invoke(["add", "--ledger", wip_ledger, "--id", "w-def2", "--title", "Explicit default", "--repo", "_default", "--status", "open"])
+            rw_def3 = invoke(["add", "--ledger", wip_ledger, "--id", "w-def3", "--title", "Whitespace default", "--repo", "   ", "--status", "open"])
+            if rw_def1[0] != 0 or rw_def2[0] != 2 or "w-def1" not in rw_def2[2] or rw_def3[0] != 2 or "w-def1" not in rw_def3[2]:
+                return "FAIL", f"_default repo normalization failed: d1={rw_def1[0]} d2={rw_def2[0]}:{rw_def2[2].strip()} d3={rw_def3[0]}:{rw_def3[2].strip()}"
+            # Clean wip ledger passes check
+            rw_chk_ok = invoke(["check", "--ledger", wip_ledger, "--stale-hours", "2", "--json"])
+            j_wip_ok = json.loads(rw_chk_ok[1]) if rw_chk_ok[0] == 0 else {}
+            if rw_chk_ok[0] != 0 or j_wip_ok.get("wip_violations") != [] or j_wip_ok.get("backlog") != 1:
+                return "FAIL", f"clean wip ledger check failed: rc={rw_chk_ok[0]} out={rw_chk_ok[1].strip()}"
+            # No --force-wip escape hatch
+            rw_force = invoke(["add", "--ledger", wip_ledger, "--id", "w-force", "--title", "Force", "--repo", "r1", "--status", "open", "--force-wip"])
+            if rw_force[0] == 0:
+                return "FAIL", "--force-wip escape hatch unexpectedly accepted"
+            # Hand-crafted ledger with 2 open tasks in same repo triggers WIP_VIOLATION
+            dup_wip = pathlib.Path(td) / "dup-wip.jsonl"
+            dup_wip.write_text(
+                '{"op":"add","id":"d1","title":"d1","status":"open","repo":"","ts":"2026-12-29T18:00:00Z"}\n'
+                '{"op":"add","id":"d2","title":"d2","status":"open","repo":"_default","ts":"2026-12-29T18:01:00Z"}\n',
+                encoding="utf-8",
+            )
+            r_dup_txt = invoke(["check", "--ledger", str(dup_wip)])
+            r_dup_json = invoke(["check", "--ledger", str(dup_wip), "--json"])
+            j_dup = json.loads(r_dup_json[1]) if r_dup_json[1].strip() else {}
+            if r_dup_txt[0] == 0 or "WIP_VIOLATION" not in r_dup_txt[1]:
+                return "FAIL", f"dup-wip text check missed WIP_VIOLATION: rc={r_dup_txt[0]} out={r_dup_txt[1].strip()}"
+            if r_dup_json[0] == 0 or not any(
+                v.get("repo") == "_default" and set(v.get("ids", [])) == {"d1", "d2"}
+                for v in j_dup.get("wip_violations", [])
+            ):
+                return "FAIL", f"dup-wip json check missed violation: rc={r_dup_json[0]} out={r_dup_json[1].strip()}"
+        return "PASS", "evidence gate + reopen clears evidence + secret redaction + exact src_msg + tampered check + wip=1 backlog lock"
 
     # 14. pure-patrol unlogged actionable owner task detector (isolated temp files)
     def c_unlogged_tasks():
