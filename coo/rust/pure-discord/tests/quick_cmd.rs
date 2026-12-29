@@ -4,7 +4,8 @@ use pure_discord::discord::{KeepAliveTransport, SecretToken};
 use pure_discord::json;
 use pure_discord::quick_cmd::{
     LedgerRead, QuickCmd, load_tasks_ledger, parse_quick_cmd, record_quick_cmd_echo,
-    render_quick_cmd, render_status, render_tasks, spawn_reply, take_quick_cmd_echo,
+    render_quick_cmd, render_status, render_tasks, send_reply_with, spawn_reply,
+    take_quick_cmd_echo,
 };
 use std::fs;
 use std::path::PathBuf;
@@ -430,5 +431,65 @@ fn spawn_reply_skips_when_is_test_gw() {
         "12345",
         true
     ));
+    // Empty reply_to must also skip cleanly even when is_test_gw is false.
+    assert!(!spawn_reply(
+        &cfg,
+        &fake_tok,
+        &tr,
+        QuickCmd::Task,
+        &health,
+        "   ",
+        false
+    ));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn send_reply_with_tracks_echo_pre_send_and_rolls_back_on_error() {
+    // Empty/whitespace reply_to fails without calling send_fn.
+    let mut called = false;
+    assert!(send_reply_with("  ", |_| {
+        called = true;
+        Ok(())
+    })
+    .is_err());
+    assert!(!called);
+
+    // Pre-send tracking: echo ID is already present while send_fn is executing.
+    let mut seen_during_send = false;
+    let res = send_reply_with(" pre-send-1 ", |rt| {
+        assert_eq!(rt, "pre-send-1");
+        seen_during_send = take_quick_cmd_echo("pre-send-1");
+        // Re-record to simulate normal path where echo arrives after HTTP finishes.
+        record_quick_cmd_echo(rt);
+        Ok(())
+    });
+    assert!(res.is_ok());
+    assert!(seen_during_send, "echo ID must be recorded BEFORE send_fn runs");
+    assert!(take_quick_cmd_echo("pre-send-1"));
+    assert!(!take_quick_cmd_echo("pre-send-1"));
+
+    // Rollback on Err: ID is removed so future unrelated echoes are not affected.
+    let err_res = send_reply_with("rollback-1", |rt| {
+        assert_eq!(rt, "rollback-1");
+        Err("simulated HTTP 500".to_string())
+    });
+    assert!(err_res.is_err());
+    assert!(
+        !take_quick_cmd_echo("rollback-1"),
+        "failed send must roll back pre-recorded echo ID"
+    );
+}
+
+#[test]
+fn render_status_sanitizes_health_state() {
+    let dir = temp_dir("state-sanitize");
+    let fake_tok = "tok0123456789abcdef012345";
+    let mut health = HealthTelemetry::new(1000.0);
+    health.state = format!("READY\x0bBearer\x0b{fake_tok}");
+    let out = render_status(&health, &dir.join("absent.jsonl"));
+    assert!(!out.contains(fake_tok), "token leaked in state: {out}");
+    assert!(!out.contains('\x0b'), "ctrl char leaked in state: {out}");
+    assert!(out.contains("READY"), "out={out}");
     let _ = fs::remove_dir_all(&dir);
 }
