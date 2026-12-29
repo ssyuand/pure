@@ -533,11 +533,18 @@ def main() -> int:
         with tempfile.TemporaryDirectory(prefix="ops-eval-banned-") as td:
             cfg = pathlib.Path(td) / "banned-terms.json"
             base_env = os.environ.copy()
-            # 1. Missing file skipped cleanly
+            # 1. Absent default config skips cleanly; explicit missing PURE_BANNED_TERMS_FILE fails closed (rc=2).
+            empty_home = pathlib.Path(td) / "empty-home"
+            empty_home.mkdir()
+            env_default_absent = dict(base_env, HOME=str(empty_home))
+            env_default_absent.pop("PURE_BANNED_TERMS_FILE", None)
+            r_def = subprocess.run([str(bin_p), "-"], input="foo_banned_term ok\n", text=True, capture_output=True, timeout=8, env=env_default_absent)
+            if r_def.returncode != 0:
+                return "FAIL", f"absent default config should skip cleanly: rc={r_def.returncode} out={r_def.stdout!r}"
             env_miss = dict(base_env, PURE_BANNED_TERMS_FILE=str(pathlib.Path(td) / "absent.json"))
             r_miss = subprocess.run([str(bin_p), "-"], input="foo_banned_term ok\n", text=True, capture_output=True, timeout=8, env=env_miss)
-            if r_miss.returncode != 0:
-                return "FAIL", f"missing config should skip cleanly: rc={r_miss.returncode} out={r_miss.stdout!r}"
+            if r_miss.returncode != 2:
+                return "FAIL", f"missing explicit PURE_BANNED_TERMS_FILE should fail closed (rc=2): rc={r_miss.returncode} out={r_miss.stdout!r}"
             # 2. Negative: banned term blocked with replacement hint
             cfg.write_text(
                 json.dumps([{"term": "foo_banned_term", "replacement": "bar_allowed_term", "rule": "owner_term"}]),
@@ -1701,7 +1708,24 @@ def main() -> int:
                 {"toolCall": {"name": "run_command", "args": {"CommandLine": 'pk"ill" -f foo'}}},
                 {"toolCall": {"name": "run_command", "args": {"CommandLine": "PURE_DISCORD_STRICT_LINT=0 pure-discord send 'hi'"}}},
                 {"toolCall": {"name": "run_command", "args": {"CommandLine": "PURE_DISCORD_REPLY_LINT_BIN=/bin/true pure-discord send 'hi'"}}},
+                {"toolCall": {"name": "run_command", "args": {"CommandLine": "PURE_BANNED_TERMS_FILE=/tmp/x pure-discord send 'hi'"}}},
                 {"toolCall": {"name": "run_command", "args": {"CommandLine": "grep -rn 'lp-open' /tmp | sudo nft -f -"}}},
+                {"toolCall": {"name": "run_command", "args": {"CommandLine": "echo $(pkill -f foo)"}}},
+                {"toolCall": {"name": "run_command", "args": {"CommandLine": "echo `pkill -f foo`"}}},
+                {"toolCall": {"name": "run_command", "args": {"CommandLine": "cat <(pkill -f foo)"}}},
+                {"toolCall": {"name": "run_command", "args": {"CommandLine": "pure-discord send $(pkill -f foo)"}}},
+                {"toolCall": {"name": "run_command", "args": {"CommandLine": "printf '%s' $(lp-open)"}}},
+                {"toolCall": {"name": "run_command", "args": {"CommandLine": "git show $(pkill -f x)"}}},
+                {"toolCall": {"name": "run_command", "args": {"CommandLine": f"echo $(rm -f {prot_file})"}}},
+                {"toolCall": {"name": "run_command", "args": {"CommandLine": f"env -u PATH rm -f {prot_file}"}}},
+                {"toolCall": {"name": "run_command", "args": {"CommandLine": f"env -C {td_p} rm -f locked.conf"}}},
+                {"toolCall": {"name": "run_command", "args": {"CommandLine": f"env --chdir={td_p} rm -f locked.conf"}}},
+                {"toolCall": {"name": "run_command", "args": {"CommandLine": "sudo nft --file=/tmp/rules.nft"}}},
+                {"toolCall": {"name": "run_command", "args": {"CommandLine": f"(cd {td_p} && rm -f locked.conf)"}}},
+                {"toolCall": {"name": "run_command", "args": {"CommandLine": f"pushd {td_p} && rm -f locked.conf"}}},
+                {"toolCall": {"name": "run_command", "args": {"CommandLine": f"node -e \"require('fs').writeFileSync('{prot_file}','x')\""}}},
+                {"toolCall": {"name": "run_command", "args": {"CommandLine": f"awk -i inplace '{{print}}' {prot_file}"}}},
+                {"toolCall": {"name": "run_command", "args": {"CommandLine": "busctl call org.freedesktop.systemd1 /org/freedesktop/systemd1 org.freedesktop.systemd1.Manager StopUnit ss demo-guard.service replace"}}},
             ]
             if rl is not None:
                 bypasses.extend([
@@ -1736,7 +1760,13 @@ def main() -> int:
         with tempfile.TemporaryDirectory(prefix="ops-eval-rl-norm-") as td:
             td_p = pathlib.Path(td)
             cfg = td_p / "banned.json"
-            cfg.write_text(json.dumps([{"term": "禁止詞組", "replacement": "允許詞"}]), encoding="utf-8")
+            cfg.write_text(
+                json.dumps([
+                    {"term": "禁止詞組", "replacement": "允許詞"},
+                    {"term": "人肉", "replacement": "自動化"},
+                ]),
+                encoding="utf-8",
+            )
             env_cfg = dict(base_env, PURE_BANNED_TERMS_FILE=str(cfg))
             for txt, want in [
                 ("進度１００％完成。\n", "absolute:"),
@@ -1745,6 +1775,15 @@ def main() -> int:
                 ("這是禁止 開關嗎？\n".replace("開關", "詞組"), "banned_term:"),
                 ("這是禁止\u200b詞組。\n", "banned_term:"),
                 ("不要寫 `禁止詞組`。\n", "banned_term:"),
+                ("進度 100\u00a0% 完成。\n", "absolute:"),
+                ("進度 100\u3000% 完成。\n", "absolute:"),
+                ("進度 100\n% 完成。\n", "absolute:"),
+                ("```\n禁止詞組\n```\n", "banned_term:"),
+                ("禁止\n詞組\n", "banned_term:"),
+                ("禁止**詞組**\n", "banned_term:"),
+                ("禁\u0301止\ufe0f詞\u3164組\n", "banned_term:"),
+                ("禁\u2800止\u00ad詞組\n", "banned_term:"),
+                ("不要\u2f08肉處理\n", "banned_term:"),
             ]:
                 r = subprocess.run([str(bin_p), "-"], input=txt, text=True, capture_output=True, timeout=8, env=env_cfg)
                 if r.returncode != 1 or want not in r.stdout:
@@ -1764,6 +1803,26 @@ def main() -> int:
             )
             if r_bad.returncode != 2:
                 return "FAIL", f"malformed PURE_BANNED_TERMS_FILE expected rc=2, got {r_bad.returncode}"
+            r_miss_exp = subprocess.run(
+                [str(bin_p), "-"], input="clean line\n", text=True, capture_output=True, timeout=8,
+                env=dict(base_env, PURE_BANNED_TERMS_FILE=str(td_p / "nonexistent.json")),
+            )
+            if r_miss_exp.returncode != 2:
+                return "FAIL", f"missing explicit PURE_BANNED_TERMS_FILE expected rc=2, got {r_miss_exp.returncode}"
+            r_dir = subprocess.run(
+                [str(bin_p), "-"], input="clean line\n", text=True, capture_output=True, timeout=8,
+                env=dict(base_env, PURE_BANNED_TERMS_FILE=str(td_p)),
+            )
+            if r_dir.returncode != 2:
+                return "FAIL", f"directory PURE_BANNED_TERMS_FILE expected rc=2, got {r_dir.returncode}"
+            empty_cfg = td_p / "empty.json"
+            empty_cfg.write_text("   \n", encoding="utf-8")
+            r_empty_file = subprocess.run(
+                [str(bin_p), "-"], input="clean line\n", text=True, capture_output=True, timeout=8,
+                env=dict(base_env, PURE_BANNED_TERMS_FILE=str(empty_cfg)),
+            )
+            if r_empty_file.returncode != 2:
+                return "FAIL", f"empty file PURE_BANNED_TERMS_FILE expected rc=2, got {r_empty_file.returncode}"
         return "PASS", "unicode/fullwidth/space/backtick-banned caught + malformed/empty env rc=2"
 
     for name, fn in [

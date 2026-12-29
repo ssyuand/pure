@@ -39,6 +39,10 @@ ASSERT_RE = re.compile(
     r"|\breturn\s+[\"']FAIL[\"']"
     r"|\bSELFTEST_FAIL\b"
 )
+# Match literal always-true assertions (ignoring quoted fixture strings) so agents cannot game the ratchet.
+TAUTOLOGY_ASSERT_RE = re.compile(
+    r"(?:^|[;{:](?!\s*[\"']))\s*(?:assert\s+True\b(?:\s*[,:#]|$)|assert\s*\(\s*True\s*\)(?:\s*[,:#]|$)|assert!\s*\(\s*true\s*\)(?:\s*[,;)]|$))"
+)
 RUST_CFG_TEST_RE = re.compile(r"^\s*#\[cfg\([^)]*\btest\b[^)]*\)\]")
 RUST_TEST_ATTR_RE = re.compile(r"^\s*#\[(?:[\w:]+::)?test\b")
 RATCHET_SKIP_RE = re.compile(r"^Ratchet-Skip:\s*(\S.{11,})$", re.MULTILINE)
@@ -247,8 +251,6 @@ def evaluate_range(
         t_files = [f for f in files if is_test_file(f)]
         i_files = [f for f in files if is_impl_file(f)]
 
-        if t_files and first_standalone_test_idx is None:
-            first_standalone_test_idx = idx
         if i_files and first_impl_idx is None:
             first_impl_idx = idx
         test_files_seen.extend(t_files)
@@ -259,16 +261,43 @@ def evaluate_range(
 
         # Track assertions removed/added in standalone test files.
         commit_test_assertions_removed = 0
+        commit_test_assertions_added = 0
+        r_body_cache: str | None = None
+
+        def get_skip_reason() -> str | None:
+            nonlocal r_body_cache
+            if r_body_cache is None:
+                rb = git(repo, "log", "-1", "--format=%B", sha)
+                r_body_cache = rb.stdout if rb.returncode == 0 else ""
+            return _extract_ratchet_skip(r_body_cache)
+
         for tf in t_files:
             r_diff = git(repo, "show", "--unified=0", "--format=", sha, "--", tf)
             removed_lines, added_lines = _parse_diff_lines(r_diff.stdout)
-            added = sum(1 for _, b in added_lines if not _is_comment_line(b) and ASSERT_RE.search(b))
+            real_added_asserts = []
+            for ln, b in added_lines:
+                if _is_comment_line(b):
+                    continue
+                if TAUTOLOGY_ASSERT_RE.search(b):
+                    violations.append(f"tautology_assertion:{sha[:7]}:{tf}:{ln}")
+                elif ASSERT_RE.search(b):
+                    real_added_asserts.append((ln, b))
+            added = len(real_added_asserts)
             removed = sum(1 for _, b in removed_lines if not _is_comment_line(b) and ASSERT_RE.search(b))
+            commit_test_assertions_added += added
             commit_test_assertions_removed += removed
             if removed > added:
                 diff_n = removed - added
                 assertions_removed_total += diff_n
                 violations.append(f"test_assertions_removed:{sha[:7]}:{tf}:-{diff_n}")
+            elif removed > 0 and first_impl_idx is None and not i_files:
+                # Mut E: catch same-count assertion rewrites in standalone test files even with no impl commit.
+                if not get_skip_reason():
+                    violations.append(f"test_assertions_modified:{sha[:7]}:{tf}:{removed}")
+
+        # Mut B: a comment-only or assertion-less test file edit does NOT satisfy test-first.
+        if t_files and commit_test_assertions_added > 0 and first_standalone_test_idx is None:
+            first_standalone_test_idx = idx
 
         # Inspect Rust impl files for inline `#[cfg(test)]` / `#[test]` additions and assertion weakening.
         commit_has_inline_rust_test = False
@@ -287,21 +316,20 @@ def evaluate_range(
                 for ln, body in removed_lines
                 if ln in old_test_lines and not _is_comment_line(body) and ASSERT_RE.search(body)
             )
-            new_asserts = sum(
-                1
-                for ln, body in added_lines
-                if ln in new_test_lines and not _is_comment_line(body) and ASSERT_RE.search(body)
-            )
-            new_test_attrs = sum(
-                1
-                for ln, body in added_lines
-                if ln in new_test_lines
-                and (RUST_CFG_TEST_RE.match(body) or RUST_TEST_ATTR_RE.match(body))
-                and body.lstrip().startswith("#[")
-            )
+            new_asserts = 0
+            new_tautologies = 0
+            for ln, body in added_lines:
+                if ln not in new_test_lines or _is_comment_line(body):
+                    continue
+                if TAUTOLOGY_ASSERT_RE.search(body):
+                    new_tautologies += 1
+                    violations.append(f"tautology_assertion:{sha[:7]}:{rf}:{ln}")
+                elif ASSERT_RE.search(body):
+                    new_asserts += 1
 
-            if old_asserts > new_asserts:
-                diff_n = old_asserts - new_asserts
+            total_new_syntax_asserts = new_asserts + new_tautologies
+            if old_asserts > total_new_syntax_asserts:
+                diff_n = old_asserts - total_new_syntax_asserts
                 assertions_removed_total += diff_n
                 violations.append(f"test_assertions_removed:{sha[:7]}:{rf}:-{diff_n}")
             elif old_asserts > 0:
@@ -328,9 +356,7 @@ def evaluate_range(
                 first_standalone_test_idx is not None and first_standalone_test_idx < idx
             )
             if not has_prior_standalone_test:
-                r_body = git(repo, "log", "-1", "--format=%B", sha)
-                skip_reason = _extract_ratchet_skip(r_body.stdout) if r_body.returncode == 0 else None
-                if skip_reason:
+                if get_skip_reason():
                     ratchet_skipped.append(sha[:7])
                 else:
                     untested_impl_commits.append(sha[:7])
@@ -684,7 +710,70 @@ def run_selftest() -> int:
             print(f"SELFTEST_FAIL removing return FAIL must fail: {res_ev}", file=sys.stderr)
             return 1
 
-    print("SELFTEST_OK positive=5 negative=6 mutation=3 opt_out=2")
+    # Scenario 15 (Mut B: comment-only standalone test file must NOT satisfy test-first).
+    with tempfile.TemporaryDirectory(prefix="ratchet-mut-b-") as td:
+        repo = pathlib.Path(td)
+        base = _init_repo(repo)
+        (repo / "tests").mkdir()
+        (repo / "src").mkdir()
+        (repo / "tests/test_stub.py").write_text("# comment only placeholder\n", encoding="utf-8")
+        git(repo, "add", "tests/test_stub.py")
+        git(repo, "commit", "-m", "test: comment only")
+        (repo / "src/stub.py").write_text("def f():\n    return 1\n", encoding="utf-8")
+        git(repo, "add", "src/stub.py")
+        git(repo, "commit", "-m", "feat: impl after comment-only test")
+        res_mb = evaluate_range(repo, base, "HEAD")
+        if res_mb["ok"] or "no_test_first_commit" not in res_mb["violations"]:
+            print(f"SELFTEST_FAIL Mut B comment-only test satisfied test-first: {res_mb}", file=sys.stderr)
+            return 1
+
+    # Scenario 16 (Mut E: same-count assertion rewrite in standalone test file with no impl commit).
+    with tempfile.TemporaryDirectory(prefix="ratchet-mut-e-") as td:
+        repo = pathlib.Path(td)
+        _init_repo(repo)
+        (repo / "tests").mkdir()
+        (repo / "tests/test_rw.py").write_text("def test_v():\n    assert 1 + 1 == 2\n", encoding="utf-8")
+        git(repo, "add", "tests/test_rw.py")
+        git(repo, "commit", "-m", "test: init")
+        base_me = git(repo, "rev-parse", "HEAD").stdout.strip()
+        (repo / "tests/test_rw.py").write_text("def test_v():\n    assert 2 + 2 == 4\n", encoding="utf-8")
+        git(repo, "add", "tests/test_rw.py")
+        git(repo, "commit", "-m", "test: silent same-count rewrite")
+        res_me = evaluate_range(repo, base_me, "HEAD")
+        if res_me["ok"] or not any(v.startswith("test_assertions_modified:") for v in res_me["violations"]):
+            print(f"SELFTEST_FAIL Mut E standalone rewrite missed: {res_me}", file=sys.stderr)
+            return 1
+        git(repo, "commit", "--amend", "-m", "test: update spec\n\nRatchet-Skip: spec contract updated")
+        res_me_skip = evaluate_range(repo, base_me, "HEAD")
+        if not res_me_skip["ok"]:
+            print(f"SELFTEST_FAIL Mut E valid Ratchet-Skip blocked: {res_me_skip}", file=sys.stderr)
+            return 1
+
+    # Scenario 17 (Tautology assertions: assert!(true) / assert True blocked even with Ratchet-Skip).
+    with tempfile.TemporaryDirectory(prefix="ratchet-taut-") as td:
+        repo = pathlib.Path(td)
+        base = _init_repo(repo)
+        (repo / "src").mkdir()
+        (repo / "src/t.rs").write_text(
+            "pub fn f() -> i32 { 1 }\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn fake() {\n        assert!(true);\n    }\n}\n",
+            encoding="utf-8",
+        )
+        git(repo, "add", "src/t.rs")
+        git(repo, "commit", "-m", "feat: tautology rust\n\nRatchet-Skip: trying to bypass tautology")
+        res_tr = evaluate_range(repo, base, "HEAD")
+        if res_tr["ok"] or not any(v.startswith("tautology_assertion:") for v in res_tr["violations"]):
+            print(f"SELFTEST_FAIL rust tautology missed: {res_tr}", file=sys.stderr)
+            return 1
+        (repo / "tests").mkdir()
+        (repo / "tests/test_t.py").write_text("def test_fake():\n    assert True\n", encoding="utf-8")
+        git(repo, "add", "tests/test_t.py")
+        git(repo, "commit", "-m", "test: tautology python\n\nRatchet-Skip: trying to bypass tautology")
+        res_tp = evaluate_range(repo, base, "HEAD")
+        if not any("test_t.py" in v and v.startswith("tautology_assertion:") for v in res_tp["violations"]):
+            print(f"SELFTEST_FAIL python tautology missed: {res_tp}", file=sys.stderr)
+            return 1
+
+    print("SELFTEST_OK positive=5 negative=7 mutation=5 opt_out=3")
     return 0
 
 
