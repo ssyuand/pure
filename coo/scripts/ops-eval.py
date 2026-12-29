@@ -279,7 +279,7 @@ def eval_readme_links(
 
 README_EN_COUNT_RE = re.compile(r"\b(\d+)\s+built-in\s+regression\s+checks\b")
 README_EN_ZH_COUNT_RE = re.compile(r"ops-eval\.py`[^|\n]*?（(\d+)\s*項內建檢查")
-README_ZHTW_COUNT_RE = re.compile(r"\b(\d+)\s*項內建回歸檢查")
+README_ZHTW_COUNT_RE = re.compile(r"(?<!\d)(\d+)\s*項內建回歸檢查")
 RETIRED_DOC_SCRIPTS: tuple[str, ...] = ("hygiene-check.sh",)
 ACTIVE_DOC_FILES: tuple[str, ...] = (
     "README.md",
@@ -2034,7 +2034,14 @@ def main() -> int:
         r_chk = run([sys.executable, str(script), "--check"], timeout=15)
         if r_chk.returncode != 0:
             return "FAIL", f"gen-fsm --check drift: {(r_chk.stdout + r_chk.stderr).strip()[:160]}"
-        r_conf = run([sys.executable, str(script), "--verify-conformance"], timeout=30)
+        conf_cmd = [sys.executable, str(script), "--verify-conformance"]
+        env_bin_dir = os.environ.get("PURE_BIN_DIR", "").strip()
+        if env_bin_dir:
+            fsm_bin = find_bin("pure-fsm")
+            env_root = pathlib.Path(env_bin_dir).expanduser().resolve()
+            if fsm_bin is not None and fsm_bin.resolve().parent == env_root:
+                conf_cmd.extend(["--pure-fsm-bin", str(fsm_bin)])
+        r_conf = run(conf_cmd, timeout=60)
         if r_conf.returncode != 0:
             return "FAIL", f"gen-fsm --verify-conformance failed: {(r_conf.stdout + r_conf.stderr).strip()[:160]}"
         return "PASS", f"{r_chk.stdout.strip()} | {r_conf.stdout.strip()}"
@@ -2080,11 +2087,15 @@ def main() -> int:
                 return "FAIL", f"neg missing count claim missed: {st_n3} {det_n3}"
             (root / "README.md").write_text(en_ok, encoding="utf-8")
 
-            # Negative 4: stale count in README.zh-TW.md
+            # Negative 4: stale count in README.zh-TW.md (spaced and unspaced CJK)
             (root / "README.zh-TW.md").write_text("| ops-eval.py | 32 項內建回歸檢查 |\n", encoding="utf-8")
             st_n4, det_n4 = eval_docs_eval_sync(root, expected)
             if st_n4 != "FAIL" or "README.zh-TW.md:count=[32]" not in det_n4:
                 return "FAIL", f"neg README.zh-TW count missed: {st_n4} {det_n4}"
+            (root / "README.zh-TW.md").write_text("| ops-eval.py | 共32項內建回歸檢查 |\n", encoding="utf-8")
+            st_n4b, det_n4b = eval_docs_eval_sync(root, expected)
+            if st_n4b != "FAIL" or "README.zh-TW.md:count=[32]" not in det_n4b:
+                return "FAIL", f"neg README.zh-TW unspaced CJK count missed: {st_n4b} {det_n4b}"
             (root / "README.zh-TW.md").write_text(zh_ok, encoding="utf-8")
 
             # Negative 5: retired script re-introduced in active doc
@@ -2104,7 +2115,7 @@ def main() -> int:
         live_st, live_det = eval_docs_eval_sync(PURE_REPO, expected)
         if live_st != "PASS":
             return "FAIL", f"live docs: {live_det}"
-        return "PASS", f"selftest ok (pos+5 neg+mut) + live {live_det}"
+        return "PASS", f"selftest ok (pos+6 neg+mut) + live {live_det}"
 
     builtin_checks.extend([
         ("reply-lint-selftest", c_reply_lint_selftest),
