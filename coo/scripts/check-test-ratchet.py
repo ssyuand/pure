@@ -773,6 +773,44 @@ def run_selftest() -> int:
             print(f"SELFTEST_FAIL python tautology missed: {res_tp}", file=sys.stderr)
             return 1
 
+    # Scenario 18 (Nested #[cfg(all(test, unix))] helper): helper assertions must be tracked.
+    nested_src = (
+        "pub fn f() -> i32 { 1 }\n"
+        "#[cfg(all(test, unix))]\n"
+        "mod tests {\n"
+        "    use super::*;\n"
+        "    fn helper() {\n"
+        "        assert_eq!(f(), 1);\n"
+        "    }\n"
+        "    #[test]\n"
+        "    fn calls_helper() {\n"
+        "        helper();\n"
+        "    }\n"
+        "}\n"
+    )
+    nested_lines = rust_test_line_numbers(nested_src)
+    if 6 not in nested_lines:
+        print(f"SELFTEST_FAIL nested cfg(all(test, unix)) helper line 6 missed: {sorted(nested_lines)}", file=sys.stderr)
+        return 1
+    with tempfile.TemporaryDirectory(prefix="ratchet-nested-cfg-") as td:
+        repo = pathlib.Path(td)
+        _init_repo(repo)
+        (repo / "src").mkdir()
+        (repo / "src/lib.rs").write_text(nested_src, encoding="utf-8")
+        git(repo, "add", "src/lib.rs")
+        git(repo, "commit", "-m", "feat: nested cfg test helper")
+        base_nc = git(repo, "rev-parse", "HEAD").stdout.strip()
+        (repo / "src/lib.rs").write_text(
+            nested_src.replace("assert_eq!(f(), 1);", "let _ = f();"),
+            encoding="utf-8",
+        )
+        git(repo, "add", "src/lib.rs")
+        git(repo, "commit", "-m", "refactor: drop helper assert")
+        res_nc = evaluate_range(repo, base_nc, "HEAD")
+        if res_nc["ok"] or not any(v.startswith("test_assertions_removed:") for v in res_nc["violations"]):
+            print(f"SELFTEST_FAIL nested cfg helper assert removal missed: {res_nc}", file=sys.stderr)
+            return 1
+
     print("SELFTEST_OK positive=5 negative=7 mutation=5 opt_out=3")
     return 0
 

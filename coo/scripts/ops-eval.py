@@ -1825,6 +1825,99 @@ def main() -> int:
                 return "FAIL", f"empty file PURE_BANNED_TERMS_FILE expected rc=2, got {r_empty_file.returncode}"
         return "PASS", "unicode/fullwidth/space/backtick-banned caught + malformed/empty env rc=2"
 
+    # 32. PreToolUse ANSI-C $'...' quoting, bash <<</| recursion, and GNU env attached short flags
+    def c_pre_tool_guard_round3_bypasses():
+        import importlib.util
+        ptg = PURE_REPO / "coo/gemini/plugins/syuan-core/scripts/pre-tool-guard.py"
+        spec = importlib.util.spec_from_file_location("pre_tool_guard_r3", ptg)
+        if spec is None or spec.loader is None:
+            return "FAIL", "cannot load pre-tool-guard.py"
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        rl = find_bin("reply-lint", "pure-reply-lint")
+        with tempfile.TemporaryDirectory(prefix="ops-eval-ptg-r3-") as td:
+            td_p = pathlib.Path(td)
+            prot_file = td_p / "demo-gate"
+            prot_unit_dir = td_p / "systemd"
+            prot_unit_file = prot_unit_dir / "demo-gate.service"
+            cfg = td_p / "protected-paths.json"
+            cfg.write_text(
+                json.dumps({
+                    "version": 1,
+                    "rules": [
+                        {
+                            "paths": [str(prot_file), str(prot_unit_file)],
+                            "blocked_bash_regexes": [
+                                r"\bpkill\b.*(?:\s-[a-zA-Z0-9]*f\b|--full\b)",
+                            ],
+                            "reason": "round3 selftest lock",
+                        }
+                    ],
+                }),
+                encoding="utf-8",
+            )
+            denies = [
+                # ANSI-C $'...' quote desync + escaped backslash closing quote
+                r"echo $'\'' $(pkill -f foo)",
+                rf"echo $'\'' $(rm -f {prot_file})",
+                r"pure-discord send $'\'' $(pkill -f foo)",
+                r"echo $'it\\' $(pkill -f foo)",
+                # Here-strings and piped shells (incl. printf)
+                rf"bash <<< 'rm -f {prot_file}'",
+                'bash<<<"pkill -f foo"',
+                rf"bash <<< $'rm -f {prot_file}'",
+                rf"echo 'rm -f {prot_file}' | bash",
+                rf"printf '%s\n' 'rm -f {prot_file}' | sh",
+                rf"printf '%s' 'rm -f {prot_file}' | sh",
+                # GNU env attached short flags (-S, -C, -u, combined -iS/-iC)
+                rf'env -S"rm -f {prot_file}"',
+                rf'env -iS"rm -f {prot_file}"',
+                rf"env -C{prot_unit_dir} rm -f demo-gate.service",
+                rf"env -uFOO rm -f {prot_file}",
+                # Unbalanced quote must fail closed on blocked_bash_regexes
+                "echo 'unclosed pkill -f foo",
+            ]
+            for cmd in denies:
+                payload = {"toolCall": {"name": "run_command", "args": {"CommandLine": cmd}}}
+                dec, rsn = mod.evaluate_payload(payload, reply_lint_bin=rl, protected_paths_file=cfg)
+                if dec != "deny":
+                    return "FAIL", f"round3 bypass NOT denied: {cmd!r} -> {dec} {rsn}"
+
+            allows = [
+                r"echo $'hello\nworld'",
+                r"echo $'it\'s ok'",
+                "bash <<< 'echo hello'",
+                "echo 'echo hello' | bash",
+                "env -C/tmp ls",
+                'env -S"echo hello"',
+            ]
+            for cmd in allows:
+                payload = {"toolCall": {"name": "run_command", "args": {"CommandLine": cmd}}}
+                dec, rsn = mod.evaluate_payload(payload, reply_lint_bin=rl, protected_paths_file=cfg)
+                if dec != "allow":
+                    return "FAIL", f"round3 benign denied: {cmd!r} -> {dec} {rsn}"
+        return "PASS", f"denies={len(denies)} allows={len(allows)}"
+
+    # 33. Onboarding & enforcement doc relative links + pure-cli Step 2 parity
+    def c_guard_docs_valid():
+        doc_files = (
+            "coo/gemini/plugins/syuan-core/docs/ENFORCEMENT.md",
+            "docs/GUARD-SETUP.md",
+            "docs/GUARD-SETUP.zh-TW.md",
+            "docs/DECISIONS.md",
+        )
+        st, det = eval_readme_links(PURE_REPO, filenames=doc_files)
+        if st != "PASS":
+            return "FAIL", f"doc links broken: {det}"
+        for gname in ("docs/GUARD-SETUP.md", "docs/GUARD-SETUP.zh-TW.md"):
+            txt = (PURE_REPO / gname).read_text(encoding="utf-8")
+            if "-p pure-cli" not in txt or "{pure," not in txt:
+                return "FAIL", f"{gname} missing pure-cli / pure binary install in Step 2"
+        dec_txt = (PURE_REPO / "docs/DECISIONS.md").read_text(encoding="utf-8")
+        if "four required fields" in dec_txt:
+            return "FAIL", "docs/DECISIONS.md header says 'four required fields' but lists 5 bullets"
+        return "PASS", f"doc links ok ({det}) + pure-cli Step 2 + DECISIONS field count"
+
     for name, fn in [
         ("reply-lint-selftest", c_reply_lint_selftest),
         ("reply-lint-sc-leak", c_reply_lint_sc),
@@ -1858,6 +1951,8 @@ def main() -> int:
         ("hook-matchers-include-reads", c_hook_matchers_include_reads),
         ("local-bin-drift", c_local_bin_drift),
         ("pre-tool-guard-hardening", c_pre_tool_guard_hardening),
+        ("pre-tool-guard-round3-bypasses", c_pre_tool_guard_round3_bypasses),
+        ("guard-docs-valid", c_guard_docs_valid),
     ]:
         check(name, fn)
 
