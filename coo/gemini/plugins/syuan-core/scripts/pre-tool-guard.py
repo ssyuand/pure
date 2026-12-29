@@ -533,11 +533,21 @@ def _scan_balanced_paren(cmd: str, open_idx: int) -> tuple[str, int, bool]:
     """Return (inner_text, next_idx_after_close, balanced) starting at '(' index `open_idx`."""
     depth = 1
     in_sq = False
+    in_ansi_sq = False
     in_dq = False
     i = open_idx + 1
     n = len(cmd)
     while i < n:
         ch = cmd[i]
+        if in_ansi_sq:
+            # Why: inside bash ANSI-C `$'...'`, backslash escapes work (`\'` stays open, `\\'` closes).
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == "'":
+                in_ansi_sq = False
+            i += 1
+            continue
         if in_sq:
             if ch == "'":
                 in_sq = False
@@ -558,6 +568,10 @@ def _scan_balanced_paren(cmd: str, open_idx: int) -> tuple[str, int, bool]:
             i += 1
             continue
         if ch == "\\" and i + 1 < n:
+            i += 2
+            continue
+        if ch == "$" and i + 1 < n and cmd[i + 1] == "'":
+            in_ansi_sq = True
             i += 2
             continue
         if ch == "'":
@@ -587,17 +601,31 @@ def _extract_nested_shells(cmd: str) -> tuple[list[str], bool]:
     found: list[str] = []
     unbalanced = False
     in_sq = False
+    in_ansi_sq = False
     in_dq = False
     i = 0
     n = len(cmd)
     while i < n:
         ch = cmd[i]
+        if in_ansi_sq:
+            # Why: track ANSI-C `$'...'` separately from `'...'` so `\'` does not desync quoting.
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == "'":
+                in_ansi_sq = False
+            i += 1
+            continue
         if in_sq:
             if ch == "'":
                 in_sq = False
             i += 1
             continue
         if ch == "\\" and i + 1 < n:
+            i += 2
+            continue
+        if ch == "$" and i + 1 < n and cmd[i + 1] == "'" and not in_dq:
+            in_ansi_sq = True
             i += 2
             continue
         if ch == '"' and not in_sq:
@@ -661,6 +689,9 @@ def _extract_nested_shells(cmd: str) -> tuple[list[str], bool]:
                     i = nxt
                     continue
         i += 1
+    # Why: unbalanced quotes must fail closed so SAFE_REGEX_VERBS cannot skip blocked_bash_regexes.
+    if in_sq or in_dq or in_ansi_sq:
+        unbalanced = True
     return found, unbalanced
 
 
@@ -710,6 +741,29 @@ def _strip_cmd_wrappers_ex(tokens: list[str], cwd: str = "") -> tuple[list[str],
                     extra_cmds.append(tok.split("=", 1)[1])
                     i += 1
                     continue
+                if tok.startswith("-") and not tok.startswith("--") and len(tok) > 2:
+                    # Why: GNU env accepts attached short flags (`-S"cmd"`, `-C/dir`, `-uVAR`, `-iS"cmd"`).
+                    j = 1
+                    handled = False
+                    while j < len(tok):
+                        fc = tok[j]
+                        if fc in ("u", "C", "S", "a"):
+                            rest = tok[j + 1 :]
+                            if not rest and i + 1 < len(tokens):
+                                val = tokens[i + 1]
+                                i += 2
+                            else:
+                                val = rest
+                                i += 1
+                            if fc == "C" and val:
+                                cur_cwd = _norm_path(val, cwd=cur_cwd)
+                            elif fc == "S" and val:
+                                extra_cmds.append(val)
+                            handled = True
+                            break
+                        j += 1
+                    if handled:
+                        continue
                 i += 1
             continue
         if base in ("command", "exec", "nohup", "setsid"):
@@ -813,11 +867,22 @@ def _split_shell_segments_with_ops(cmd: str) -> list[tuple[str, str]]:
     segs: list[tuple[str, str]] = []
     cur: list[str] = []
     in_sq = False
+    in_ansi_sq = False
     in_dq = False
     i = 0
     n = len(cmd)
     while i < n:
         ch = cmd[i]
+        if in_ansi_sq:
+            cur.append(ch)
+            if ch == "\\" and i + 1 < n:
+                cur.append(cmd[i + 1])
+                i += 2
+                continue
+            if ch == "'":
+                in_ansi_sq = False
+            i += 1
+            continue
         if in_sq:
             cur.append(ch)
             if ch == "'":
@@ -835,6 +900,12 @@ def _split_shell_segments_with_ops(cmd: str) -> list[tuple[str, str]]:
             i += 1
             continue
         if ch == "\\" and i + 1 < n:
+            cur.append(ch)
+            cur.append(cmd[i + 1])
+            i += 2
+            continue
+        if ch == "$" and i + 1 < n and cmd[i + 1] == "'":
+            in_ansi_sq = True
             cur.append(ch)
             cur.append(cmd[i + 1])
             i += 2
@@ -872,6 +943,148 @@ def _split_shell_segments_with_ops(cmd: str) -> list[tuple[str, str]]:
     return segs
 
 
+def _extract_herestring_and_strip(seg: str) -> tuple[str | None, str]:
+    """Extract first unquoted `<<<` payload and return `(payload, seg_without_herestring)`.
+
+    Why: stripping `<<<...` also fixes attached forms like `bash<<<"cmd"` where `shlex.split`
+    would otherwise merge `bash` and the payload into a single unknown command token.
+    """
+    in_sq = False
+    in_ansi_sq = False
+    in_dq = False
+    i = 0
+    n = len(seg)
+    while i < n:
+        ch = seg[i]
+        if in_ansi_sq:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == "'":
+                in_ansi_sq = False
+            i += 1
+            continue
+        if in_sq:
+            if ch == "'":
+                in_sq = False
+            i += 1
+            continue
+        if in_dq:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == '"':
+                in_dq = False
+            i += 1
+            continue
+        if ch == "\\" and i + 1 < n:
+            i += 2
+            continue
+        if ch == "$" and i + 1 < n and seg[i + 1] == "'":
+            in_ansi_sq = True
+            i += 2
+            continue
+        if ch == "'":
+            in_sq = True
+            i += 1
+            continue
+        if ch == '"':
+            in_dq = True
+            i += 1
+            continue
+        if seg.startswith("<<<", i):
+            j = i + 3
+            while j < n and seg[j] in (" ", "\t"):
+                j += 1
+            if j >= n:
+                return None, seg
+            buf: list[str] = []
+            if seg.startswith("$'", j):
+                j += 2
+                while j < n:
+                    if seg[j] == "\\" and j + 1 < n:
+                        esc = seg[j + 1]
+                        if esc == "n":
+                            buf.append("\n")
+                        elif esc == "t":
+                            buf.append("\t")
+                        else:
+                            buf.append(esc)
+                        j += 2
+                        continue
+                    if seg[j] == "'":
+                        j += 1
+                        break
+                    buf.append(seg[j])
+                    j += 1
+            elif seg[j] == "'":
+                j += 1
+                while j < n and seg[j] != "'":
+                    buf.append(seg[j])
+                    j += 1
+                if j < n:
+                    j += 1
+            elif seg[j] == '"':
+                j += 1
+                while j < n:
+                    if seg[j] == "\\" and j + 1 < n and seg[j + 1] in ('"', "\\", "$", "`"):
+                        buf.append(seg[j + 1])
+                        j += 2
+                        continue
+                    if seg[j] == '"':
+                        j += 1
+                        break
+                    buf.append(seg[j])
+                    j += 1
+            else:
+                while j < n and not seg[j].isspace() and seg[j] not in (";", "&", "|"):
+                    buf.append(seg[j])
+                    j += 1
+            stripped = (seg[:i] + " " + seg[j:]).strip()
+            payload = "".join(buf)
+            return (payload if payload else None), stripped
+        i += 1
+    return None, seg
+
+
+def _extract_shell_pipe_payload(stmt: str) -> str | None:
+    """Extract executable shell text emitted by `echo` or `printf` before `| sh/bash`."""
+    try:
+        tokens = shlex.split(stmt)
+    except ValueError:
+        return None
+    tokens = _strip_cmd_wrappers(tokens)
+    if not tokens:
+        return None
+    verb = pathlib.Path(tokens[0]).name
+    if verb == "echo":
+        args = tokens[1:]
+        while args and args[0] in ("-n", "-e", "-E"):
+            args = args[1:]
+        return " ".join(args) if args else None
+    if verb == "printf" and len(tokens) >= 2:
+        fmt = tokens[1].replace("%%", "%").replace("\\n", "\n").replace("\\t", "\t")
+        extra = tokens[2:]
+        if not extra:
+            return fmt
+        if "%s" in fmt:
+            # Substitute `%s` slots sequentially so `printf '%s' 'rm -f ...' | sh` starts with `rm`.
+            idx = 0
+            def _sub(_m: re.Match[str]) -> str:
+                nonlocal idx
+                if idx < len(extra):
+                    val = extra[idx]
+                    idx += 1
+                    return val
+                return ""
+            out = re.sub(r"%s", _sub, fmt)
+            if idx < len(extra):
+                out += " " + " ".join(extra[idx:])
+            return out
+        return fmt + " " + " ".join(extra)
+    return None
+
+
 def _check_segment_protected(
     seg: str,
     rules: list[dict],
@@ -905,10 +1118,11 @@ def _check_segment_protected(
         if hit:
             return f"blocked redirect write to protected path {hit[0]}: {hit[1]}", cwd
 
+    herestring_payload, seg_for_tokens = _extract_herestring_and_strip(seg)
     try:
-        raw_tokens = shlex.split(seg)
+        raw_tokens = shlex.split(seg_for_tokens)
     except ValueError:
-        raw_tokens = seg.split()
+        raw_tokens = seg_for_tokens.split()
     # Strip subshell boundary parens so tokens like `(cd` or `foo)` still match their real verbs/paths.
     cleaned_tokens = []
     for tok in raw_tokens:
@@ -966,14 +1180,23 @@ def _check_segment_protected(
             if hit:
                 return f"blocked `xargs {cmd_name}` on protected path {hit[0]}: {hit[1]}", cwd
 
-    # 2. Nested shell (`sh -c`, `bash -lc`, `bash -ec`, `sh -xc`, etc.) and piped `| sh`
+    # 2. Nested shell (`sh -c`, `bash -lc`, `bash -ec`, `sh -xc`, etc.), `<<<` here-string, and piped `| sh`
     if cmd_name in ("sh", "bash", "dash", "zsh"):
         for idx, tok in enumerate(args):
             if SHELL_EXEC_SHORT_FLAG_RE.match(tok) and idx + 1 < len(args):
                 nested = check_protected_command(args[idx + 1], rules, depth=depth + 1, cwd=cwd)
                 if nested:
                     return nested, cwd
+        if herestring_payload:
+            hs_reason = check_protected_command(herestring_payload, rules, depth=depth + 1, cwd=cwd)
+            if hs_reason:
+                return hs_reason, cwd
         if prev_piped_seg:
+            piped_payload = _extract_shell_pipe_payload(prev_piped_seg)
+            if piped_payload:
+                pipe_reason = check_protected_command(piped_payload, rules, depth=depth + 1, cwd=cwd)
+                if pipe_reason:
+                    return pipe_reason, cwd
             rx_hit = _check_blocked_bash_regexes(prev_piped_seg, rules)
             if rx_hit:
                 return rx_hit, cwd
@@ -1993,6 +2216,19 @@ def run_selftest() -> int:
             {"toolCall": {"name": "run_command", "args": {"CommandLine": f"node -e \"require('fs').writeFileSync('{h_file}','x')\""}}},
             {"toolCall": {"name": "run_command", "args": {"CommandLine": f"awk -i inplace '{{print}}' {h_file}"}}},
             {"toolCall": {"name": "run_command", "args": {"CommandLine": "busctl call org.freedesktop.systemd1 /org/freedesktop/systemd1 org.freedesktop.systemd1.Manager StopUnit ss demo-guard.service replace"}}},
+            {"toolCall": {"name": "run_command", "args": {"CommandLine": r"echo $'\'' $(pkill -f foo)"}}},
+            {"toolCall": {"name": "run_command", "args": {"CommandLine": rf"echo $'\'' $(rm -f {h_file})"}}},
+            {"toolCall": {"name": "run_command", "args": {"CommandLine": r"pure-discord send $'\'' $(pkill -f foo)"}}},
+            {"toolCall": {"name": "run_command", "args": {"CommandLine": r"echo $'it\\' $(pkill -f foo)"}}},
+            {"toolCall": {"name": "run_command", "args": {"CommandLine": rf"bash <<< 'rm -f {h_file}'"}}},
+            {"toolCall": {"name": "run_command", "args": {"CommandLine": 'bash<<<"pkill -f foo"'}}},
+            {"toolCall": {"name": "run_command", "args": {"CommandLine": rf"echo 'rm -f {h_file}' | bash"}}},
+            {"toolCall": {"name": "run_command", "args": {"CommandLine": rf"printf '%s\n' 'rm -f {h_file}' | sh"}}},
+            {"toolCall": {"name": "run_command", "args": {"CommandLine": rf'env -S"rm -f {h_file}"'}}},
+            {"toolCall": {"name": "run_command", "args": {"CommandLine": rf'env -iS"rm -f {h_file}"'}}},
+            {"toolCall": {"name": "run_command", "args": {"CommandLine": rf"env -C{h_dir} rm -f locked.conf"}}},
+            {"toolCall": {"name": "run_command", "args": {"CommandLine": rf"env -uFOO rm -f {h_file}"}}},
+            {"toolCall": {"name": "run_command", "args": {"CommandLine": "echo 'unclosed pkill -f foo"}}},
         ]
         if rl_found:
             bypass_probes.extend([
@@ -2011,6 +2247,12 @@ def run_selftest() -> int:
             {"toolCall": {"name": "run_command", "args": {"CommandLine": "pure-discord send '不會執行 lp-open'"}}},
             {"toolCall": {"name": "run_command", "args": {"CommandLine": "grep -rn 'lp-open' ~/hermes/docs/"}}},
             {"toolCall": {"name": "run_command", "args": {"CommandLine": "git log -S 'pkill -f'"}}},
+            {"toolCall": {"name": "run_command", "args": {"CommandLine": r"echo $'hello\nworld'"}}},
+            {"toolCall": {"name": "run_command", "args": {"CommandLine": r"echo $'it\'s ok'"}}},
+            {"toolCall": {"name": "run_command", "args": {"CommandLine": "bash <<< 'echo hello'"}}},
+            {"toolCall": {"name": "run_command", "args": {"CommandLine": "echo 'echo hello' | bash"}}},
+            {"toolCall": {"name": "run_command", "args": {"CommandLine": "env -C/tmp ls"}}},
+            {"toolCall": {"name": "run_command", "args": {"CommandLine": 'env -S"echo hello"'}}},
         ]
         for fp in fp_probes:
             dec, rsn = evaluate_payload(fp, protected_paths_file=h_cfg)

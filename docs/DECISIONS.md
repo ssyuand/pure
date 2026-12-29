@@ -1,7 +1,7 @@
 # Architectural Decisions Log (`DECISIONS.md`)
 
 > Context in chat is ephemeral; durable rationale lives in the repo.
-> Record every significant guard change or trade-off using these four required fields:
+> Record every significant guard change or trade-off using these five required fields:
 > **Decision / Change** · **Trade-off & Why (incl. rejected alternative)** · **Observed Positive Effect** · **Negative Optimization / Regression / Caveat** · **Enforced By**.
 
 ---

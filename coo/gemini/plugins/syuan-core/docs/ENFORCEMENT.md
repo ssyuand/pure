@@ -1,6 +1,6 @@
 # Enforcement Matrix (Honest Status)
 
-Every rule and operational safeguard is classified honestly as either **`HARD-CHECKED`** (verified by real code + positive & negative tests) or **`POLICY-ONLY`** (relies on agent/operator discipline; no OS/runtime hard block yet). Last updated: `2026-12-29`. Setup guide: [`docs/GUARD-SETUP.md`](../../../../docs/GUARD-SETUP.md) ([繁中](../../../../docs/GUARD-SETUP.zh-TW.md)) · Decisions log: [`docs/DECISIONS.md`](../../../../docs/DECISIONS.md).
+Every rule and operational safeguard is classified honestly as either **`HARD-CHECKED`** (verified by real code + positive & negative tests) or **`POLICY-ONLY`** (relies on agent/operator discipline; no OS/runtime hard block yet). Last updated: `2026-12-29`. Setup guide: [`docs/GUARD-SETUP.md`](../../../../../docs/GUARD-SETUP.md) ([繁中](../../../../../docs/GUARD-SETUP.zh-TW.md)) · Decisions log: [`docs/DECISIONS.md`](../../../../../docs/DECISIONS.md).
 
 | Rule / Safeguard | Status | Enforced By / Proof | Why `POLICY-ONLY` (if applicable) |
 |---|---|---|---|
