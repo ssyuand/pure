@@ -11,11 +11,13 @@ Provides:
 from __future__ import annotations
 
 import contextlib
+import errno
 import fcntl
 import os
 import re
 import shlex
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -121,7 +123,8 @@ def flock_guard(lock_path: Path | str, *, blocking: bool = True) -> Iterator[boo
     """
     p = Path(lock_path)
     p.parent.mkdir(parents=True, exist_ok=True)
-    fd = os.open(str(p), os.O_CREAT | os.O_RDWR, 0o600)
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(p), os.O_CREAT | os.O_RDWR | nofollow, 0o600)
     acquired = False
     try:
         os.fchmod(fd, 0o600)
@@ -144,6 +147,12 @@ def flock_guard(lock_path: Path | str, *, blocking: bool = True) -> Iterator[boo
 def atomic_write_0600(path: Path | str, content: str | bytes, mode: int = 0o600) -> None:
     """Atomically write bytes or UTF-8 text to path with fsync and private permissions."""
     p = Path(path)
+    try:
+        st = os.lstat(p)
+    except FileNotFoundError:
+        st = None
+    if st is not None and stat.S_ISLNK(st.st_mode):
+        raise OSError(errno.ELOOP, f"refusing symlink destination: {p}")
     p.parent.mkdir(parents=True, exist_ok=True)
     payload = content.encode("utf-8") if isinstance(content, str) else bytes(content)
     fd, tmp_name = tempfile.mkstemp(dir=str(p.parent), prefix=f".{p.name}.", suffix=".tmp")
@@ -158,6 +167,12 @@ def atomic_write_0600(path: Path | str, content: str | bytes, mode: int = 0o600)
             os.fsync(fh.fileno())
         os.replace(tmp_path, p)
         os.chmod(p, mode)
+        dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+        dir_fd = os.open(str(p.parent), dir_flags)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
     except Exception:
         if not fd_adopted:
             try:
@@ -225,14 +240,16 @@ def rotate_jsonl(
     p = Path(path)
     if not p.is_file():
         return False
-    try:
-        if p.stat().st_size <= max_bytes:
+    lock_path = p.with_name(f"{p.name}.lock")
+    with flock_guard(lock_path, blocking=True):
+        try:
+            if p.stat().st_size <= max_bytes:
+                return False
+            lines = [ln for ln in p.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip()]
+        except OSError:
             return False
-        lines = [ln for ln in p.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip()]
-    except OSError:
-        return False
-    kept = lines[-max(1, int(keep_lines)) :]
-    atomic_write_0600(p, ("\n".join(kept) + "\n") if kept else "", mode=mode)
+        kept = lines[-max(1, int(keep_lines)) :]
+        atomic_write_0600(p, ("\n".join(kept) + "\n") if kept else "", mode=mode)
     return True
 
 

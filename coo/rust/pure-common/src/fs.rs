@@ -5,11 +5,13 @@ use std::env;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 #[cfg(unix)]
 use std::ffi::c_int;
 #[cfg(unix)]
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 #[cfg(unix)]
 use std::os::unix::io::AsRawFd;
 
@@ -19,8 +21,163 @@ const LOCK_EX: c_int = 2;
 const LOCK_NB: c_int = 4;
 #[cfg(unix)]
 const LOCK_UN: c_int = 8;
+
+#[cfg(all(unix, any(target_os = "macos", target_os = "ios", target_os = "freebsd", target_os = "netbsd", target_os = "openbsd")))]
+pub const O_NOFOLLOW: c_int = 0x0100;
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "freebsd", target_os = "netbsd", target_os = "openbsd")), any(target_arch = "aarch64", target_arch = "arm")))]
+pub const O_NOFOLLOW: c_int = 0o100000;
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "freebsd", target_os = "netbsd", target_os = "openbsd")), not(any(target_arch = "aarch64", target_arch = "arm"))))]
+pub const O_NOFOLLOW: c_int = 0o400000;
+
 #[cfg(unix)]
-unsafe extern "C" { fn flock(fd: c_int, operation: c_int) -> c_int; }
+unsafe extern "C" {
+    fn flock(fd: c_int, operation: c_int) -> c_int;
+    fn fchown(fd: c_int, owner: u32, group: u32) -> c_int;
+    fn geteuid() -> u32;
+}
+
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(unix)]
+pub fn current_euid() -> u32 {
+    unsafe { geteuid() }
+}
+
+#[cfg(not(unix))]
+pub fn current_euid() -> u32 {
+    1000
+}
+
+pub fn fchown_file(file: &File, uid: u32, gid: u32) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        if unsafe { fchown(file.as_raw_fd(), uid, gid) } != 0 {
+            return Err(format!("fchown failed: {}", std::io::Error::last_os_error()));
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (file, uid, gid);
+    }
+    Ok(())
+}
+
+pub fn sync_parent_dir(path: &Path) {
+    #[cfg(unix)]
+    {
+        let parent = match path.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        };
+        if let Ok(dir) = File::open(parent) {
+            let _ = dir.sync_all();
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+}
+
+pub fn ensure_private_dir_owned(dir: &Path, owner: Option<(u32, u32)>) -> Result<(), String> {
+    if dir.as_os_str().is_empty() || dir.is_dir() {
+        return Ok(());
+    }
+    let mut missing = Vec::new();
+    let mut cur = dir;
+    while !cur.as_os_str().is_empty() && !cur.exists() {
+        missing.push(cur.to_path_buf());
+        match cur.parent() {
+            Some(p) => cur = p,
+            None => break,
+        }
+    }
+    missing.reverse();
+    for d in missing {
+        #[cfg(unix)]
+        {
+            fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&d)
+                .map_err(|e| format!("mkdir {} failed: {e}", d.display()))?;
+            if let Some((uid, gid)) = owner && current_euid() == 0 {
+                let mut opts = OpenOptions::new();
+                opts.read(true).custom_flags(O_NOFOLLOW);
+                let df = opts.open(&d).map_err(|e| format!("open dir {} failed: {e}", d.display()))?;
+                fchown_file(&df, uid, gid)?;
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = owner;
+            fs::create_dir(&d).map_err(|e| format!("mkdir {} failed: {e}", d.display()))?;
+        }
+    }
+    Ok(())
+}
+
+pub fn create_unique_temp_0600(target_or_dir: &Path, is_dir: bool, prefix: &str) -> Result<(PathBuf, File), String> {
+    let parent = if is_dir {
+        target_or_dir
+    } else {
+        match target_or_dir.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        }
+    };
+    let pid = std::process::id();
+    for _ in 0..32 {
+        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let cand = parent.join(format!(".{prefix}.{pid}.{seq}.{nanos}.tmp"));
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        opts.mode(0o600).custom_flags(O_NOFOLLOW);
+        match opts.open(&cand) {
+            Ok(file) => {
+                #[cfg(unix)]
+                file.set_permissions(fs::Permissions::from_mode(0o600))
+                    .map_err(|e| format!("chmod temp failed: {e}"))?;
+                return Ok((cand, file));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("create temp {} failed: {e}", cand.display())),
+        }
+    }
+    Err(format!("exhausted unique temp filenames in {}", parent.display()))
+}
+
+pub fn write_atomic_0600_owned(path: &Path, content: &[u8], owner: Option<(u32, u32)>) -> Result<(), String> {
+    let real = resolve_real_path(path);
+    if let Some(parent) = real.parent() && !parent.as_os_str().is_empty() {
+        ensure_private_dir_owned(parent, owner)?;
+    }
+    let prefix = real.file_name().and_then(|n| n.to_str()).unwrap_or("tmp");
+    let (tmp_path, mut file) = create_unique_temp_0600(&real, false, prefix)?;
+    let res: Result<(), String> = (|| {
+        #[cfg(unix)]
+        if let Some((uid, gid)) = owner && current_euid() == 0 {
+            fchown_file(&file, uid, gid)?;
+        }
+        file.write_all(content).map_err(|e| format!("write failed: {e}"))?;
+        file.sync_all().map_err(|e| format!("fsync failed: {e}"))?;
+        drop(file);
+        fs::rename(&tmp_path, &real).map_err(|e| format!("rename failed: {e}"))?;
+        sync_parent_dir(&real);
+        Ok(())
+    })();
+    if res.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+    res
+}
+
+pub fn write_atomic_0600(path: &Path, content: &[u8]) -> Result<(), String> {
+    write_atomic_0600_owned(path, content, None)
+}
 
 pub fn home_dir() -> PathBuf {
     env::var("HOME").map(PathBuf::from).unwrap_or_else(|_| PathBuf::from("/tmp"))
@@ -69,7 +226,7 @@ impl FlockGuard {
         let mut opts = OpenOptions::new();
         opts.create(true).write(true).read(true);
         #[cfg(unix)]
-        opts.mode(0o600);
+        opts.mode(0o600).custom_flags(O_NOFOLLOW);
         let file = opts.open(lock_path).map_err(|e| format!("open lock failed: {e}"))?;
         #[cfg(unix)]
         {
@@ -90,6 +247,13 @@ impl FlockGuard {
             }
         }
         Ok(Self { file: Some(file), acquired: true })
+    }
+
+    pub fn fchown(&self, uid: u32, gid: u32) -> Result<(), String> {
+        if let Some(ref f) = self.file {
+            fchown_file(f, uid, gid)?;
+        }
+        Ok(())
     }
 }
 impl Drop for FlockGuard {
@@ -113,7 +277,11 @@ pub fn append_jsonl_0600(path: &Path, record: &JsonValue) -> Result<(), String> 
     opts.create(true).write(true).append(true);
     #[cfg(unix)]
     opts.mode(0o600);
-    let mut f = opts.open(&real).map_err(|e| format!("open failed: {e}"))?;
+    let mut f = {
+        #[cfg(unix)]
+        opts.custom_flags(O_NOFOLLOW);
+        opts.open(&real).map_err(|e| format!("open failed: {e}"))?
+    };
     #[cfg(unix)]
     let _ = f.set_permissions(fs::Permissions::from_mode(0o600));
     f.write_all(payload.as_bytes()).map_err(|e| format!("write failed: {e}"))?;

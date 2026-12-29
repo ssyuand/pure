@@ -2227,7 +2227,9 @@ fn rollback_prune(
     obj_insert_str(&mut audit, "before_sha256", &before_sha);
     obj_insert_str(&mut audit, "after_sha256", &after_sha);
     obj_insert_str(&mut audit, "restored_sha256", &restored_sha);
-    let _ = append_jsonl_0600(archive_path, &JsonValue::Object(audit));
+    if let Err(e) = append_jsonl_0600(archive_path, &JsonValue::Object(audit)) {
+        return err_ret(&format!("audit_append_failed: {e}"), &[]);
+    }
 
     let mut out = BTreeMap::new();
     obj_insert_bool(&mut out, "ok", true);
@@ -2401,7 +2403,9 @@ pub fn rollback_proposal(
     obj_insert_str(&mut audit, "restored_sha256", &restored_sha);
     obj_insert_bool(&mut audit, "forced", force && drifted);
     obj_insert_bool(&mut audit, "removed_file", removed_file);
-    let _ = append_jsonl_0600(proposals_path, &JsonValue::Object(audit));
+    if let Err(e) = append_jsonl_0600(proposals_path, &JsonValue::Object(audit)) {
+        return err_ret(&format!("audit_append_failed: {e}"), &[]);
+    }
 
     let mut out = BTreeMap::new();
     obj_insert_bool(&mut out, "ok", true);

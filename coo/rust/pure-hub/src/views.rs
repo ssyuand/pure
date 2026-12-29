@@ -4,14 +4,11 @@ use crate::{
     C_BOLD, C_DIM, C_MAUVE, C_RESET, C_SKY, error_log_path, git_summary, home_dir, is_executable,
     pure_engine_bin, read_key_safe, run_cmd, strip_ansi, wait_any_key, which,
 };
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io::{IsTerminal, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
-
-#[cfg(unix)]
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
 pub fn get_status(dir: &str, width: usize) -> String {
     if width < 105 {
@@ -221,22 +218,8 @@ pub fn write_quota_cache(raw: &str) {
         return;
     };
     let cache = quota_cache_path();
-    if let Some(parent) = cache.parent() {
-        let _ = fs::create_dir_all(parent);
-        #[cfg(unix)]
-        let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
-        let tmp = parent.join(format!(".agy-usage-cache-{}", std::process::id()));
-        let mut opts = OpenOptions::new();
-        opts.create(true).write(true).truncate(true);
-        #[cfg(unix)]
-        opts.mode(0o600);
-        if let Ok(mut f) = opts.open(&tmp) {
-            let _ = f.write_all(format!("{summary}\n").as_bytes());
-            drop(f);
-            let _ = fs::rename(&tmp, &cache);
-            #[cfg(unix)]
-            let _ = fs::set_permissions(&cache, fs::Permissions::from_mode(0o600));
-        }
+    if let Err(e) = pure_common::fs::write_atomic_0600(&cache, format!("{summary}\n").as_bytes()) {
+        eprintln!("pure-hub: failed writing quota cache {}: {e}", cache.display());
     }
 }
 

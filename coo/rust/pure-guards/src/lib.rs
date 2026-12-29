@@ -712,7 +712,10 @@ fn run_sync_rules_with_env(args: &[String], ov: &SyncRulesOverrides<'_>) -> i32 
                 t.file_name().unwrap_or_default().to_string_lossy(),
                 timestamp_compact()
             ));
-            let _ = fs::rename(t, &bak);
+            if let Err(e) = fs::rename(t, &bak) {
+                eprintln!("[FAIL] backup rename failed ({} -> {}): {e}", t.display(), bak.display());
+                return 1;
+            }
             println!("[BACKUP] {} -> {}", t.display(), bak.display());
         }
         if let Err(e) = make_symlink(&master_real, t) {
@@ -744,7 +747,10 @@ fn run_sync_rules_with_env(args: &[String], ov: &SyncRulesOverrides<'_>) -> i32 
                     sdst.file_name().unwrap_or_default().to_string_lossy(),
                     timestamp_compact()
                 ));
-                let _ = fs::rename(&sdst, &bak);
+                if let Err(e) = fs::rename(&sdst, &bak) {
+                    eprintln!("[FAIL] skill backup rename failed ({} -> {}): {e}", sdst.display(), bak.display());
+                    return 1;
+                }
             }
             if let Err(e) = make_symlink(&sreal, &sdst) {
                 eprintln!("[FAIL] {e}");

@@ -5,7 +5,7 @@ use crate::{
     toast_msg, which,
 };
 use std::env;
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io::{IsTerminal, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -463,10 +463,19 @@ pub fn cmd_memory() {
         print!("{content}");
         return;
     }
-    let tmp = env::temp_dir().join(format!("pure-hub-mem-{}.md", std::process::id()));
-    if let Ok(mut f) = OpenOptions::new().create(true).write(true).truncate(true).open(&tmp) {
-        let _ = f.write_all(content.as_bytes());
+    let (tmp, mut f) = match pure_common::fs::create_unique_temp_0600(&mem_dir, true, "pure-hub-mem") {
+        Ok(pair) => pair,
+        Err(e) => {
+            eprintln!("pure-hub: failed creating private memory temp file: {e}");
+            return;
+        }
+    };
+    if let Err(e) = f.write_all(content.as_bytes()).and_then(|_| f.sync_all()) {
+        let _ = fs::remove_file(&tmp);
+        eprintln!("pure-hub: failed writing private memory temp file: {e}");
+        return;
     }
+    drop(f);
     let ts = tmp.to_string_lossy().into_owned();
     let pager = if which("batcat").is_some() {
         ("batcat", vec!["--language=markdown", "--style=plain", "--paging=always", "--color=always", &ts])

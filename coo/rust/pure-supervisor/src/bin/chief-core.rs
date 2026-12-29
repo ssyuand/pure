@@ -1,6 +1,6 @@
 use pure_supervisor::{
     find_leaf_agent_pid, now_unix_i64, pane_safe_for_auto_arm, read_cooldown_ts, run_cmd_timeout,
-    run_shared_selftest, utc_now_iso, wait_event_running, write_cooldown_ts_atomic_0600,
+    run_shared_selftest, try_claim_auto_arm_cooldown, utc_now_iso, wait_event_running,
 };
 use std::env;
 use std::fs::{self, OpenOptions};
@@ -119,7 +119,14 @@ fn inject_arm_prompt(sock: &str, sess: &str, ready_rx: &str, cd_file: &Path, cd_
     let (_, cap, _) = run_cmd_timeout("tmux", &["-L", sock, "capture-pane", "-p", "-t", pane_id], 5.0);
     match pane_safe_for_auto_arm(ready_rx, &cap) {
         Ok(()) => {
-            write_cooldown_ts_atomic_0600(cd_file, now);
+            match try_claim_auto_arm_cooldown(cd_file, now, cd_sec, None) {
+                Ok(false) => return Some("cooldown"),
+                Err(e) => {
+                    log_info(&format!("WARNING: failed updating cooldown {}: {e}", cd_file.display()));
+                    return Some("cooldown_error");
+                }
+                Ok(true) => {}
+            }
             if run_cmd_timeout("tmux", &["-L", sock, "send-keys", "-t", pane_id, "-l", "--", prompt], 5.0).0 == 0 {
                 std::thread::sleep(Duration::from_millis(200));
                 let _ = run_cmd_timeout("tmux", &["-L", sock, "send-keys", "-t", pane_id, "Enter"], 5.0);

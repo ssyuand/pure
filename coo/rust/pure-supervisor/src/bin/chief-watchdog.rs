@@ -1,7 +1,7 @@
 use pure_supervisor::{
     evaluate_discord_health_warnings, now_unix_i64, pane_safe_for_auto_arm, pane_tree_matches_any,
-    read_cooldown_ts, run_cmd_timeout, run_shared_selftest, utc_now_iso, wait_event_running,
-    write_cooldown_ts_atomic_0600,
+    read_cooldown_ts, run_cmd_timeout, run_shared_selftest, should_chown_cooldown,
+    try_claim_auto_arm_cooldown, utc_now_iso, wait_event_running,
 };
 use std::env;
 use std::path::{Path, PathBuf};
@@ -27,7 +27,7 @@ fn current_user() -> String {
     if s.is_empty() { "syuan".to_string() } else { s }
 }
 
-fn lookup_user(name: &str) -> Result<(u32, String), String> {
+fn lookup_user(name: &str) -> Result<(u32, u32, String), String> {
     let (rc, out, _) = run_cmd_timeout("getent", &["passwd", name], 3.0);
     if rc != 0 || out.trim().is_empty() {
         return Err(format!("user not found: {name}"));
@@ -37,7 +37,8 @@ fn lookup_user(name: &str) -> Result<(u32, String), String> {
         return Err(format!("malformed passwd line for {name}"));
     }
     let uid = parts[2].parse::<u32>().map_err(|_| "invalid uid")?;
-    Ok((uid, parts[5].to_string()))
+    let gid = parts[3].parse::<u32>().map_err(|_| "invalid gid")?;
+    Ok((uid, gid, parts[5].to_string()))
 }
 
 fn run_as_user(user_name: &str, user_home: &str, user_uid: u32, cmd: &[&str], timeout_s: f64) -> (i32, String, String) {
@@ -119,7 +120,7 @@ fn main() -> ExitCode {
         i += 1;
     }
 
-    let (user_uid, user_home) = match lookup_user(&user_name) {
+    let (user_uid, user_gid, user_home) = match lookup_user(&user_name) {
         Ok(v) => v,
         Err(e) => {
             eprintln!("[chief-watchdog] ERROR: {e}");
@@ -228,12 +229,26 @@ fn main() -> ExitCode {
                         let (_, cap, _) = run_as_user(&user_name, &user_home, user_uid, &["tmux", "-L", &sock, "capture-pane", "-p", "-t", pane_id], 5.0);
                         match pane_safe_for_auto_arm("for shortcuts", &cap) {
                             Ok(()) => {
-                                write_cooldown_ts_atomic_0600(&cd_file, now);
-                                let prompt = env::var("CHIEF_WATCHDOG_ARM_PROMPT").unwrap_or_else(|_| DEFAULT_ARM_PROMPT.into());
-                                if run_as_user(&user_name, &user_home, user_uid, &["tmux", "-L", &sock, "send-keys", "-t", pane_id, "-l", "--", &prompt], 5.0).0 == 0 {
-                                    std::thread::sleep(Duration::from_millis(200));
-                                    let _ = run_as_user(&user_name, &user_home, user_uid, &["tmux", "-L", &sock, "send-keys", "-t", pane_id, "Enter"], 5.0);
-                                    log(&format!("HEALED: auto-armed missing wait-event on Chief pane (socket={sock} pane={pane_id})"));
+                                let owner = if should_chown_cooldown(pure_common::fs::current_euid(), user_uid) {
+                                    Some((user_uid, user_gid))
+                                } else {
+                                    None
+                                };
+                                match try_claim_auto_arm_cooldown(&cd_file, now, cd_sec, owner) {
+                                    Ok(false) => {
+                                        log(&format!("SKIPPED_HEAL: cooldown active for {}", cd_file.display()));
+                                    }
+                                    Err(e) => {
+                                        log(&format!("WARNING: failed updating cooldown {}: {e}", cd_file.display()));
+                                    }
+                                    Ok(true) => {
+                                        let prompt = env::var("CHIEF_WATCHDOG_ARM_PROMPT").unwrap_or_else(|_| DEFAULT_ARM_PROMPT.into());
+                                        if run_as_user(&user_name, &user_home, user_uid, &["tmux", "-L", &sock, "send-keys", "-t", pane_id, "-l", "--", &prompt], 5.0).0 == 0 {
+                                            std::thread::sleep(Duration::from_millis(200));
+                                            let _ = run_as_user(&user_name, &user_home, user_uid, &["tmux", "-L", &sock, "send-keys", "-t", pane_id, "Enter"], 5.0);
+                                            log(&format!("HEALED: auto-armed missing wait-event on Chief pane (socket={sock} pane={pane_id})"));
+                                        }
+                                    }
                                 }
                             }
                             Err(reason) => log(&format!("SKIPPED_HEAL: pane not safe (reason={reason})")),

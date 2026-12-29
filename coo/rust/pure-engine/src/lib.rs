@@ -1,5 +1,6 @@
 //! Zero-dependency tmux AI agent engine replacing `tmux-ai-engine.py`.
 
+pub use pure_common::fs::{FlockGuard, O_NOFOLLOW, resolve_lock_path, resolve_real_path};
 pub use pure_common::json;
 pub use pure_common::sha1;
 
@@ -90,19 +91,43 @@ fn ensure_log_dir() {
 }
 
 fn append_0600(path: &Path, line: &str) {
-    if let Some(p) = path.parent() {
-        let _ = fs::create_dir_all(p);
+    let real = resolve_real_path(path);
+    if let Some(p) = real.parent() && !p.as_os_str().is_empty() {
+        if let Err(e) = fs::create_dir_all(p) {
+            eprintln!("pure-engine: mkdir {} failed: {e}", p.display());
+            return;
+        }
         #[cfg(unix)]
         let _ = fs::set_permissions(p, fs::Permissions::from_mode(0o700));
     }
+    let _guard = match FlockGuard::acquire(&resolve_lock_path(&real), true) {
+        Ok(g) => g,
+        Err(e) => {
+            eprintln!("pure-engine: lock {} failed: {e}", real.display());
+            return;
+        }
+    };
     let mut opts = OpenOptions::new();
     opts.create(true).write(true).append(true);
     #[cfg(unix)]
-    opts.mode(0o600);
-    if let Ok(mut f) = opts.open(path) {
-        #[cfg(unix)]
-        let _ = f.set_permissions(fs::Permissions::from_mode(0o600));
-        let _ = f.write_all(line.as_bytes());
+    opts.mode(0o600).custom_flags(O_NOFOLLOW);
+    let mut f = match opts.open(&real) {
+        Ok(f) => f,
+        Err(e) => {
+            eprintln!("pure-engine: open {} failed: {e}", real.display());
+            return;
+        }
+    };
+    #[cfg(unix)]
+    if let Err(e) = f.set_permissions(fs::Permissions::from_mode(0o600)) {
+        eprintln!("pure-engine: chmod {} failed: {e}", real.display());
+    }
+    if let Err(e) = f.write_all(line.as_bytes()) {
+        eprintln!("pure-engine: write {} failed: {e}", real.display());
+        return;
+    }
+    if let Err(e) = f.sync_all() {
+        eprintln!("pure-engine: fsync {} failed: {e}", real.display());
     }
 }
 
@@ -323,7 +348,10 @@ fn load_state() -> BTreeMap<String, JsonValue> {
 
 fn save_state(st: &BTreeMap<String, JsonValue>) {
     ensure_log_dir();
-    let _ = write_atomic_private(&state_file(), to_json_compact(&JsonValue::Object(st.clone())).as_bytes());
+    let real = resolve_real_path(&state_file());
+    if let Err(e) = write_atomic_private(&real, to_json_compact(&JsonValue::Object(st.clone())).as_bytes()) {
+        eprintln!("pure-engine: failed saving state {}: {e}", real.display());
+    }
 }
 
 fn get_client_width() -> usize {
@@ -430,6 +458,14 @@ pub fn scan_all(notify: bool) -> Vec<BTreeMap<String, JsonValue>> {
         rows.push(p);
     }
     let desc_map = build_descendant_ai_map(&pane_pids);
+    let real_state = resolve_real_path(&state_file());
+    let state_guard = match FlockGuard::acquire(&resolve_lock_path(&real_state), true) {
+        Ok(g) => Some(g),
+        Err(e) => {
+            eprintln!("pure-engine: failed locking state {}: {e}", real_state.display());
+            None
+        }
+    };
     let prev_state = load_state();
     let prev_panes = prev_state.get("panes").and_then(JsonValue::as_object);
     let now = now_ts();
@@ -509,6 +545,7 @@ pub fn scan_all(notify: bool) -> Vec<BTreeMap<String, JsonValue>> {
     st.insert("panes".to_string(), JsonValue::Object(new_panes));
     st.insert("updated".to_string(), JsonValue::Number(now));
     save_state(&st);
+    drop(state_guard);
     if notify && !alerts.is_empty() && active_any {
         alerts.sort_by_key(|b| std::cmp::Reverse(b.1));
         let txt = alerts.iter().take(2).map(|a| a.2.as_str()).collect::<Vec<_>>().join("  │  ");
@@ -599,6 +636,14 @@ pub fn cmd_status() {
 }
 
 pub fn cmd_mark_read(pane_id: &str) {
+    let real_state = resolve_real_path(&state_file());
+    let _guard = match FlockGuard::acquire(&resolve_lock_path(&real_state), true) {
+        Ok(g) => g,
+        Err(e) => {
+            eprintln!("pure-engine: failed locking state {}: {e}", real_state.display());
+            return;
+        }
+    };
     let mut st = load_state();
     if let Some(JsonValue::Object(panes)) = st.get_mut("panes")
         && let Some(JsonValue::Object(p)) = panes.get_mut(pane_id)
@@ -712,7 +757,15 @@ pub fn cmd_chief_notify(summary: &str, dur_ms: u64, tone: &str, prio: Option<i32
     let ttxt = if clean.starts_with('✦') { clean.clone() } else { format!("✦ {clean}") };
     let _ = show_toast(&ttxt, dur_ms, tone, prio);
     if is_viewing_chief() { return 0; }
-    let count = fs::read_to_string(chief_unread_file()).ok()
+    let real_unread = resolve_real_path(&chief_unread_file());
+    let _guard = match FlockGuard::acquire(&resolve_lock_path(&real_unread), true) {
+        Ok(g) => g,
+        Err(e) => {
+            eprintln!("pure-engine: failed locking unread state {}: {e}", real_unread.display());
+            return 1;
+        }
+    };
+    let count = fs::read_to_string(&real_unread).ok()
         .and_then(|r| json::parse(&r).ok())
         .and_then(|v| v.as_object()?.get("count")?.as_f64())
         .map(|n| n as u64 + 1)
@@ -721,7 +774,10 @@ pub fn cmd_chief_notify(summary: &str, dur_ms: u64, tone: &str, prio: Option<i32
     m.insert("count".to_string(), JsonValue::Number(count as f64));
     m.insert("summary".to_string(), JsonValue::String(clean));
     m.insert("ts".to_string(), JsonValue::Number((now_ts() as i64) as f64));
-    let _ = write_atomic_private(&chief_unread_file(), to_json_compact(&JsonValue::Object(m)).as_bytes());
+    if let Err(e) = write_atomic_private(&real_unread, to_json_compact(&JsonValue::Object(m)).as_bytes()) {
+        eprintln!("pure-engine: failed writing unread state {}: {e}", real_unread.display());
+        return 1;
+    }
     let (_, cur_k) = run_tmux(&["show-options", "-gqv", "@island_kind"]);
     if cur_k.trim() != "waiting" {
         let _ = run_tmux(&["set-option", "-g", "@island_kind", "chief", ";", "set-option", "-g", "@island_live", "Chief · unread"]);

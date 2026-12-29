@@ -809,11 +809,8 @@ pub fn run_backup(
     push_json_str(&mut status_j, &utc_iso(now_epoch_secs()));
     status_j.push_str("\n}\n");
     let status_p = dest_dir.join("last_status.json");
-    let _ = fs::write(&status_p, status_j).and_then(|_| {
-        #[cfg(unix)]
-        fs::set_permissions(&status_p, fs::Permissions::from_mode(0o600))?;
-        Ok(())
-    });
+    pure_common::fs::write_atomic_0600(&status_p, status_j.as_bytes())
+        .map_err(|e| format!("failed writing {}: {e}", status_p.display()))?;
 
     Ok(BackupSummary {
         snapshot_id: snap_name,
@@ -1011,7 +1008,8 @@ pub fn run_restore(
             let sc = PathBuf::from(format!("{}{suf}", dst_db.display()));
             if fs::symlink_metadata(&sc).is_ok() {
                 let bak = pre_restore_backup_path(&sc, &stamp);
-                let _ = fs::rename(&sc, &bak);
+                fs::rename(&sc, &bak)
+                    .map_err(|e| format!("failed backing up {}: {e}", sc.display()))?;
             }
         }
         sq.integrity_check(&dst_db)?;
@@ -1023,7 +1021,9 @@ pub fn run_restore(
             ensure_private_dir(parent)?;
         }
         if fs::symlink_metadata(&dst_brain).is_ok() {
-            let _ = fs::rename(&dst_brain, pre_restore_backup_path(&dst_brain, &stamp));
+            let bak = pre_restore_backup_path(&dst_brain, &stamp);
+            fs::rename(&dst_brain, &bak)
+                .map_err(|e| format!("failed backing up {}: {e}", dst_brain.display()))?;
         }
         rsync_tree(&src_brain, &dst_brain, None)?;
     }
@@ -1033,7 +1033,9 @@ pub fn run_restore(
             ensure_private_dir(parent)?;
         }
         if fs::symlink_metadata(&target_asst).is_ok() {
-            let _ = fs::rename(&target_asst, pre_restore_backup_path(&target_asst, &stamp));
+            let bak = pre_restore_backup_path(&target_asst, &stamp);
+            fs::rename(&target_asst, &bak)
+                .map_err(|e| format!("failed backing up {}: {e}", target_asst.display()))?;
         }
         rsync_tree(&src_asst, &target_asst, None)?;
     }

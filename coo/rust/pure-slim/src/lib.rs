@@ -17,6 +17,13 @@ use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 #[cfg(unix)]
 use std::os::unix::process::ExitStatusExt;
 
+#[cfg(all(unix, any(target_os = "macos", target_os = "ios", target_os = "freebsd", target_os = "netbsd", target_os = "openbsd")))]
+const O_NOFOLLOW: i32 = 0x0100;
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "freebsd", target_os = "netbsd", target_os = "openbsd")), any(target_arch = "aarch64", target_arch = "arm")))]
+const O_NOFOLLOW: i32 = 0o100000;
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "freebsd", target_os = "netbsd", target_os = "openbsd")), not(any(target_arch = "aarch64", target_arch = "arm"))))]
+const O_NOFOLLOW: i32 = 0o400000;
+
 pub const DEFAULT_MAX_LINES: usize = 60;
 pub const SPILL_RETENTION_SECS: u64 = 24 * 3600;
 const GIT_HUNK_LINE_CAP: usize = 12;
@@ -711,7 +718,14 @@ fn compress_generic(lines: Vec<String>, max_lines: usize) -> (Vec<String>, usize
 }
 
 fn ensure_spill_dir(dir: &Path) -> Result<(), String> {
-    if !dir.exists() {
+    if let Ok(meta) = fs::symlink_metadata(dir) {
+        if meta.file_type().is_symlink() {
+            return Err(format!("refusing symlink spill dir: {}", dir.display()));
+        }
+        if !meta.is_dir() {
+            return Err(format!("spill path is not a directory: {}", dir.display()));
+        }
+    } else {
         #[cfg(unix)]
         {
             let mut b = fs::DirBuilder::new();
@@ -762,15 +776,26 @@ pub fn prune_old_spills(dir: &Path, now_epoch_s: u64) {
 pub fn write_spill_file(dir: &Path, raw: &str, now_epoch_s: u64) -> Result<PathBuf, String> {
     ensure_spill_dir(dir)?;
     prune_old_spills(dir, now_epoch_s);
-    let seq = SPILL_SEQ.fetch_add(1, Ordering::Relaxed);
-    let path = dir.join(format!("{now_epoch_s}-{}-{seq}.raw", std::process::id()));
-    let mut opts = OpenOptions::new();
-    opts.create(true).write(true).truncate(true);
-    #[cfg(unix)]
-    opts.mode(0o600);
-    let mut file = opts
-        .open(&path)
-        .map_err(|e| format!("open spill {} failed: {e}", path.display()))?;
+    let mut attempts = 0usize;
+    let (path, mut file) = loop {
+        let seq = SPILL_SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = dir.join(format!("{now_epoch_s}-{}-{seq}.raw", std::process::id()));
+        let mut opts = OpenOptions::new();
+        opts.create_new(true).write(true);
+        #[cfg(unix)]
+        opts.mode(0o600).custom_flags(O_NOFOLLOW);
+        match opts.open(&path) {
+            Ok(f) => break (path, f),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                attempts += 1;
+                if attempts >= 32 {
+                    return Err(format!("open spill {} failed: {e}", path.display()));
+                }
+                continue;
+            }
+            Err(e) => return Err(format!("open spill {} failed: {e}", path.display())),
+        }
+    };
     #[cfg(unix)]
     {
         file.set_permissions(fs::Permissions::from_mode(0o600))

@@ -1392,10 +1392,63 @@ fn temp_sibling_path(target: &Path) -> PathBuf {
     parent.join(format!(".{name}.{pid}.{seq}.{nanos}.tmp"))
 }
 
+fn resolve_real_path(path: &Path) -> PathBuf {
+    if let Ok(canon) = fs::canonicalize(path) {
+        return canon;
+    }
+    let mut cur = path.to_path_buf();
+    for _ in 0..16 {
+        if let Ok(meta) = fs::symlink_metadata(&cur)
+            && meta.file_type().is_symlink()
+            && let Ok(target) = fs::read_link(&cur)
+        {
+            cur = if target.is_absolute() {
+                target
+            } else {
+                cur.parent().unwrap_or_else(|| Path::new(".")).join(target)
+            };
+            if let Ok(canon) = fs::canonicalize(&cur) {
+                return canon;
+            }
+            continue;
+        }
+        break;
+    }
+    if let (Some(parent), Some(name)) = (cur.parent(), cur.file_name()) {
+        let p = if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        };
+        if let Ok(cp) = fs::canonicalize(p) {
+            return cp.join(name);
+        }
+    }
+    cur
+}
+
+fn sync_parent_dir(path: &Path) {
+    #[cfg(unix)]
+    {
+        let parent = match path.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        };
+        if let Ok(dir) = fs::File::open(parent) {
+            let _ = dir.sync_all();
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+}
+
 /// Atomically writes `content` to `path` using a sibling temp file, `fs::rename`,
-/// and `0600` file permissions on Unix.
+/// symlink resolution, parent-dir fsync, and `0600` file permissions on Unix.
 pub fn write_atomic_private(path: &Path, content: &[u8]) -> Result<(), FsmError> {
-    let parent = match path.parent() {
+    let real_path = resolve_real_path(path);
+    let parent = match real_path.parent() {
         Some(p) if !p.as_os_str().is_empty() => p,
         _ => Path::new("."),
     };
@@ -1410,7 +1463,7 @@ pub fn write_atomic_private(path: &Path, content: &[u8]) -> Result<(), FsmError>
         }
     }
 
-    let tmp_path = temp_sibling_path(path);
+    let tmp_path = temp_sibling_path(&real_path);
     let write_res: Result<(), FsmError> = (|| {
         let mut opts = OpenOptions::new();
         opts.write(true).create_new(true);
@@ -1422,7 +1475,8 @@ pub fn write_atomic_private(path: &Path, content: &[u8]) -> Result<(), FsmError>
         file.write_all(content)?;
         file.sync_all()?;
         drop(file);
-        fs::rename(&tmp_path, path)?;
+        fs::rename(&tmp_path, &real_path)?;
+        sync_parent_dir(&real_path);
         Ok(())
     })();
 

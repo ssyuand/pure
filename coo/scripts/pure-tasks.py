@@ -81,9 +81,11 @@ def resolve_ledger(cli_ledger: str | None) -> pathlib.Path:
 
 def replay_ledger(ledger: pathlib.Path) -> dict[str, dict]:
     tasks: dict[str, dict] = {}
-    if not ledger.is_file():
+    if not ledger.is_symlink() and not ledger.is_file():
         return tasks
-    with ledger.open("r", encoding="utf-8") as f:
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(ledger), os.O_RDONLY | nofollow)
+    with os.fdopen(fd, "r", encoding="utf-8") as f:
         for line in f:
             s = line.strip()
             if not s:
@@ -167,7 +169,13 @@ def _append_event_unlocked(ledger: pathlib.Path, event: dict) -> None:
     fd = os.open(str(ledger), os.O_CREAT | os.O_APPEND | os.O_WRONLY | nofollow, 0o600)
     try:
         os.fchmod(fd, 0o600)
-        os.write(fd, line.encode("utf-8"))
+        data = memoryview(line.encode("utf-8"))
+        total = 0
+        while total < len(data):
+            written = os.write(fd, data[total:])
+            if written <= 0:
+                raise OSError("short write to tasks ledger returned 0 bytes")
+            total += written
         os.fsync(fd)
     finally:
         os.close(fd)

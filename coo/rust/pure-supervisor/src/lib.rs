@@ -1,17 +1,15 @@
 //! Shared zero-dependency helpers for `chief-watchdog` and `chief-core` (zero inline Python).
 
+pub use pure_common::fs::{FlockGuard, ensure_private_dir_owned, resolve_lock_path, resolve_real_path, write_atomic_0600_owned};
 pub use pure_common::json;
 
 use json::JsonValue;
 use std::collections::BTreeSet;
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io::Read;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-
-#[cfg(unix)]
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 
 pub fn now_unix_i64() -> i64 {
     SystemTime::now()
@@ -335,35 +333,51 @@ pub fn read_cooldown_ts(path: &Path) -> i64 {
     digits.parse::<i64>().unwrap_or(0)
 }
 
+pub fn should_chown_cooldown(euid: u32, target_uid: u32) -> bool {
+    euid == 0 && target_uid != 0
+}
+
+pub fn try_write_cooldown_ts_atomic_0600(
+    path: &Path,
+    ts: i64,
+    owner: Option<(u32, u32)>,
+) -> Result<(), String> {
+    let real = resolve_real_path(path);
+    if let Some(parent) = real.parent() && !parent.as_os_str().is_empty() {
+        ensure_private_dir_owned(parent, owner)?;
+    }
+    let guard = FlockGuard::acquire(&resolve_lock_path(&real), true)?;
+    if let Some((uid, gid)) = owner && pure_common::fs::current_euid() == 0 {
+        guard.fchown(uid, gid)?;
+    }
+    write_atomic_0600_owned(&real, format!("{ts}\n").as_bytes(), owner)
+}
+
+pub fn try_claim_auto_arm_cooldown(
+    path: &Path,
+    now: i64,
+    cd_sec: i64,
+    owner: Option<(u32, u32)>,
+) -> Result<bool, String> {
+    let real = resolve_real_path(path);
+    if let Some(parent) = real.parent() && !parent.as_os_str().is_empty() {
+        ensure_private_dir_owned(parent, owner)?;
+    }
+    let guard = FlockGuard::acquire(&resolve_lock_path(&real), true)?;
+    if let Some((uid, gid)) = owner && pure_common::fs::current_euid() == 0 {
+        guard.fchown(uid, gid)?;
+    }
+    let last = read_cooldown_ts(&real);
+    if now - last < cd_sec {
+        return Ok(false);
+    }
+    write_atomic_0600_owned(&real, format!("{now}\n").as_bytes(), owner)?;
+    Ok(true)
+}
+
 pub fn write_cooldown_ts_atomic_0600(path: &Path, ts: i64) {
-    if let Some(parent) = path.parent() {
-        #[cfg(unix)]
-        let _ = fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(parent);
-        #[cfg(not(unix))]
-        let _ = fs::create_dir_all(parent);
-    }
-    let tmp = path.with_file_name(format!(
-        "{}.tmp.{}",
-        path.file_name().and_then(|n| n.to_str()).unwrap_or("ts"),
-        std::process::id()
-    ));
-    let mut opts = OpenOptions::new();
-    opts.create(true).truncate(true).write(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    if let Ok(mut f) = opts.open(&tmp) {
-        use std::io::Write;
-        let _ = writeln!(f, "{ts}");
-        #[cfg(unix)]
-        let _ = f.set_permissions(fs::Permissions::from_mode(0o600));
-        drop(f);
-        let _ = fs::rename(&tmp, path);
+    if let Err(e) = try_write_cooldown_ts_atomic_0600(path, ts, None) {
+        eprintln!("[pure-supervisor] WARNING: failed writing cooldown {}: {e}", path.display());
     }
 }
 

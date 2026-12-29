@@ -173,11 +173,28 @@ fn main() {
         }
         "errors-clear" | "clear-errors" => {
             let ef = error_log_file();
-            let _ = rotate_errors_log(&ef, MAX_ERROR_LOG_BYTES, true);
-            let _ = std::fs::write(patrol_state_file(), br#"{"sig":"","ts":0}"#);
-            if sub == "clear-errors" { let _ = show_toast("✦ error log cleared", 2500, "info", None); }
-            else { println!("{{\"ok\":true,\"rotated\":true}}"); }
-            0
+            let real_patrol = resolve_real_path(&patrol_state_file());
+            if let Err(e) = rotate_errors_log(&ef, MAX_ERROR_LOG_BYTES, true) {
+                eprintln!("pure-engine: errors-clear rotate failed: {e}");
+                1
+            } else {
+                match FlockGuard::acquire(&resolve_lock_path(&real_patrol), true) {
+                    Err(e) => {
+                        eprintln!("pure-engine: errors-clear lock failed: {e}");
+                        1
+                    }
+                    Ok(_guard) => {
+                        if let Err(e) = pure_fsm::write_atomic_private(&real_patrol, br#"{"sig":"","ts":0}"#) {
+                            eprintln!("pure-engine: errors-clear patrol-state write failed: {e}");
+                            1
+                        } else {
+                            if sub == "clear-errors" { let _ = show_toast("✦ error log cleared", 2500, "info", None); }
+                            else { println!("{{\"ok\":true,\"rotated\":true}}"); }
+                            0
+                        }
+                    }
+                }
+            }
         }
         "patrol-check" | "proactive-pulse" => delegate_bin("pure-patrol", &args),
         "wait-event" => delegate_bin("pure-watch", &args),
