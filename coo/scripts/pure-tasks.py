@@ -5,12 +5,14 @@ Zero external dependencies (Python 3 stdlib only). Prevents earlier requests and
 pending decisions from falling out of view across context compactions or busy turns.
 
 Hard gate: transitioning any task to `done` or `dropped` without non-empty
-`--evidence` fails non-zero.
+`--evidence` fails non-zero. Also enforces a `WIP=1` lock per normalized repo
+(empty/omitted `--repo` defaults to `_default`) when opening tasks.
 """
 
 from __future__ import annotations
 
 import argparse
+import contextlib
 import datetime as dt
 import fcntl
 import json
@@ -20,9 +22,10 @@ import re
 import sys
 
 DEFAULT_LEDGER = pathlib.Path.home() / ".local/share/chief/tasks.jsonl"
+DEFAULT_REPO = "_default"
 ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,80}$")
-ADD_STATUSES = ("open", "blocked_owner")
-ALL_STATUSES = ("open", "blocked_owner", "done", "dropped")
+ADD_STATUSES = ("open", "backlog", "blocked_owner")
+ALL_STATUSES = ("open", "backlog", "blocked_owner", "done", "dropped")
 TERMINAL_EVIDENCE_STATUSES = ("done", "dropped")
 
 SECRET_RES = [
@@ -123,27 +126,53 @@ def replay_ledger(ledger: pathlib.Path) -> dict[str, dict]:
     return tasks
 
 
-def append_event(ledger: pathlib.Path, event: dict) -> None:
+def normalize_repo(repo: str | None) -> str:
+    clean = (repo or "").strip()
+    return clean if clean else DEFAULT_REPO
+
+
+def find_open_conflict(tasks: dict[str, dict], repo: str, exclude_id: str) -> str | None:
+    norm = normalize_repo(repo)
+    for other_id in sorted(tasks):
+        if other_id == exclude_id:
+            continue
+        rec = tasks[other_id]
+        if rec.get("status") == "open" and normalize_repo(rec.get("repo")) == norm:
+            return other_id
+    return None
+
+
+@contextlib.contextmanager
+def _ledger_lock(ledger: pathlib.Path):
     ledger.parent.mkdir(parents=True, exist_ok=True)
     try:
         os.chmod(ledger.parent, 0o700)
     except OSError:
         pass
     lock_path = ledger.with_suffix(ledger.suffix + ".lock")
-    line = json.dumps(event, ensure_ascii=False, separators=(",", ":")) + "\n"
     fd_lock = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
     try:
         fcntl.flock(fd_lock, fcntl.LOCK_EX)
-        fd = os.open(str(ledger), os.O_CREAT | os.O_APPEND | os.O_WRONLY, 0o600)
-        try:
-            os.fchmod(fd, 0o600)
-            os.write(fd, line.encode("utf-8"))
-            os.fsync(fd)
-        finally:
-            os.close(fd)
+        yield
     finally:
         fcntl.flock(fd_lock, fcntl.LOCK_UN)
         os.close(fd_lock)
+
+
+def _append_event_unlocked(ledger: pathlib.Path, event: dict) -> None:
+    line = json.dumps(event, ensure_ascii=False, separators=(",", ":")) + "\n"
+    fd = os.open(str(ledger), os.O_CREAT | os.O_APPEND | os.O_WRONLY, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+        os.write(fd, line.encode("utf-8"))
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def append_event(ledger: pathlib.Path, event: dict) -> None:
+    with _ledger_lock(ledger):
+        _append_event_unlocked(ledger, event)
 
 
 def validate_id(tid: str) -> str:
@@ -181,25 +210,37 @@ def cmd_add(args: argparse.Namespace) -> int:
     if not title:
         print("error: --title must be non-empty", file=sys.stderr)
         return 2
-    tasks = replay_ledger(ledger)
-    if tid in tasks:
-        cur_status = tasks[tid]["status"]
-        print(
-            f"error: task '{tid}' already exists (status={cur_status}) "
-            "| fix=use 'set --id' to update or choose a new id",
-            file=sys.stderr,
-        )
-        return 1
-    ev = {
-        "op": "add",
-        "id": tid,
-        "title": title,
-        "status": args.status,
-        "src_msg": (args.src_msg or "").strip(),
-        "repo": (args.repo or "").strip(),
-        "ts": iso_utc(),
-    }
-    append_event(ledger, ev)
+    repo = (args.repo or "").strip()
+    with _ledger_lock(ledger):
+        tasks = replay_ledger(ledger)
+        if tid in tasks:
+            cur_status = tasks[tid]["status"]
+            print(
+                f"error: task '{tid}' already exists (status={cur_status}) "
+                "| fix=use 'set --id' to update or choose a new id",
+                file=sys.stderr,
+            )
+            return 1
+        if args.status == "open":
+            norm_repo = normalize_repo(repo)
+            conflict = find_open_conflict(tasks, norm_repo, tid)
+            if conflict is not None:
+                print(
+                    f"error: WIP=1 lock: repo '{norm_repo}' already has open task '{conflict}' "
+                    "| fix=use --status backlog or close the open task first",
+                    file=sys.stderr,
+                )
+                return 2
+        ev = {
+            "op": "add",
+            "id": tid,
+            "title": title,
+            "status": args.status,
+            "src_msg": (args.src_msg or "").strip(),
+            "repo": repo,
+            "ts": iso_utc(),
+        }
+        _append_event_unlocked(ledger, ev)
     print(f"ADDED {tid} status={args.status}")
     return 0
 
@@ -224,17 +265,28 @@ def cmd_set(args: argparse.Namespace) -> int:
         )
         return 2
 
-    tasks = replay_ledger(ledger)
-    if tid not in tasks:
-        print(f"error: task '{tid}' not found | fix=run 'add --id {tid} --title ...' first", file=sys.stderr)
-        return 1
+    with _ledger_lock(ledger):
+        tasks = replay_ledger(ledger)
+        if tid not in tasks:
+            print(f"error: task '{tid}' not found | fix=run 'add --id {tid} --title ...' first", file=sys.stderr)
+            return 1
+        if status == "open":
+            norm_repo = normalize_repo(tasks[tid].get("repo"))
+            conflict = find_open_conflict(tasks, norm_repo, tid)
+            if conflict is not None:
+                print(
+                    f"error: WIP=1 lock: repo '{norm_repo}' already has open task '{conflict}' "
+                    "| fix=use --status backlog or close the open task first",
+                    file=sys.stderr,
+                )
+                return 2
 
-    ev: dict = {"op": "set", "id": tid, "status": status, "ts": iso_utc()}
-    if evidence:
-        ev["evidence"] = evidence
-    if note:
-        ev["note"] = note
-    append_event(ledger, ev)
+        ev: dict = {"op": "set", "id": tid, "status": status, "ts": iso_utc()}
+        if evidence:
+            ev["evidence"] = evidence
+        if note:
+            ev["note"] = note
+        _append_event_unlocked(ledger, ev)
     print(f"SET {tid} status={status}")
     return 0
 
@@ -253,7 +305,7 @@ def cmd_list(args: argparse.Namespace) -> int:
         item["age_hours"] = round(ah, 2) if ah is not None else None
         rows.append(item)
 
-    status_rank = {"open": 0, "blocked_owner": 1, "done": 2, "dropped": 3}
+    status_rank = {"open": 0, "backlog": 1, "blocked_owner": 2, "done": 3, "dropped": 4}
     rows.sort(key=lambda r: (status_rank.get(r["status"], 9), r["created_ts"], r["id"]))
 
     if args.json:
@@ -277,8 +329,10 @@ def cmd_check(args: argparse.Namespace) -> int:
     tasks = replay_ledger(ledger)
     now = utc_now()
     stale_open: list[dict] = []
+    backlog_count = 0
     blocked_count = 0
     open_count = 0
+    open_by_repo: dict[str, list[str]] = {}
     missing_src: list[str] = []
 
     inbox_ids: set[str] = set()
@@ -304,8 +358,11 @@ def cmd_check(args: argparse.Namespace) -> int:
         st = rec["status"]
         if st == "blocked_owner":
             blocked_count += 1
+        elif st == "backlog":
+            backlog_count += 1
         elif st == "open":
             open_count += 1
+            open_by_repo.setdefault(normalize_repo(rec.get("repo")), []).append(rec["id"])
             ah = age_hours(rec.get("updated_ts") or rec.get("created_ts") or "", now)
             if ah is not None and ah >= args.stale_hours:
                 stale_open.append({"id": rec["id"], "age_hours": round(ah, 2), "title": rec["title"]})
@@ -316,24 +373,37 @@ def cmd_check(args: argparse.Namespace) -> int:
             if str(rec["src_msg"]).strip() not in inbox_ids:
                 missing_src.append(f"{rec['id']}:{rec['src_msg']}")
 
-    ok = len(stale_open) == 0 and len(missing_src) == 0 and len(missing_evidence) == 0
+    wip_violations = [
+        {"repo": repo_name, "ids": sorted(ids)}
+        for repo_name, ids in sorted(open_by_repo.items())
+        if len(ids) > 1
+    ]
+    ok = (
+        len(stale_open) == 0
+        and len(missing_src) == 0
+        and len(missing_evidence) == 0
+        and len(wip_violations) == 0
+    )
     summary = {
         "ok": ok,
         "open": open_count,
+        "backlog": backlog_count,
         "blocked_owner": blocked_count,
         "stale_hours_threshold": args.stale_hours,
         "stale_open": stale_open,
         "inbox_checked": inbox_checked,
         "missing_src_msg": missing_src,
         "missing_evidence": missing_evidence,
+        "wip_violations": wip_violations,
     }
     if args.json:
         print(json.dumps(summary, ensure_ascii=False))
     else:
         tag = "PASS" if ok else "FAIL"
         print(
-            f"TASKS_CHECK {tag} open={open_count} blocked_owner={blocked_count} "
-            f"stale_open={len(stale_open)} missing_src={len(missing_src)} missing_evidence={len(missing_evidence)}"
+            f"TASKS_CHECK {tag} open={open_count} backlog={backlog_count} blocked_owner={blocked_count} "
+            f"stale_open={len(stale_open)} missing_src={len(missing_src)} "
+            f"missing_evidence={len(missing_evidence)} wip_violations={len(wip_violations)}"
         )
         for item in stale_open:
             print(f"  STALE {item['id']} ({item['age_hours']}h): {item['title']}")
@@ -341,6 +411,8 @@ def cmd_check(args: argparse.Namespace) -> int:
             print(f"  MISSING_SRC {m}")
         for me in missing_evidence:
             print(f"  MISSING_EVIDENCE {me}")
+        for v in wip_violations:
+            print(f"  WIP_VIOLATION {v['repo']}: {','.join(v['ids'])}")
     return 0 if ok else 1
 
 
@@ -371,7 +443,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_list = sub.add_parser("list", parents=[common], help="List replayed task states")
     grp = p_list.add_mutually_exclusive_group()
-    grp.add_argument("--open", action="store_true", help="Show open and blocked_owner items (default)")
+    grp.add_argument("--open", action="store_true", help="Show open, backlog, and blocked_owner items (default)")
     grp.add_argument("--all", action="store_true", help="Show all items including done/dropped")
     p_list.add_argument("--json", action="store_true")
     p_list.set_defaults(func=cmd_list)
