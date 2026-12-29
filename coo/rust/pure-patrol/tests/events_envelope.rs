@@ -185,3 +185,94 @@ fn patrol_check_append_error_does_not_write_state_and_returns_error() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn patrol_repo_dirty_filter_ignores_pycache_and_counts_real_files() {
+    let dir = temp_dir("repo-dirty-filter");
+    let repo = dir.join("sample-repo");
+    fs::create_dir_all(repo.join("__pycache__")).unwrap();
+    fs::create_dir_all(repo.join("sub").join("__pycache__")).unwrap();
+
+    let status = std::process::Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(&repo)
+        .status()
+        .unwrap();
+    assert!(status.success());
+
+    // Track sub/.keep so git reports ?? sub/__pycache__/ instead of collapsing to ?? sub/.
+    fs::write(repo.join("sub").join(".keep"), b"").unwrap();
+    assert!(
+        std::process::Command::new("git")
+            .args(["-c", "user.email=test@example.com", "-c", "user.name=test", "add", "sub/.keep"])
+            .current_dir(&repo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        std::process::Command::new("git")
+            .args(["-c", "user.email=test@example.com", "-c", "user.name=test", "commit", "-qm", "init"])
+            .current_dir(&repo)
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    // Only __pycache__ untracked files should be ignored (0 issues).
+    fs::write(repo.join("__pycache__").join("a.pyc"), b"pyc").unwrap();
+    fs::write(repo.join("sub").join("__pycache__").join("b.pyc"), b"pyc").unwrap();
+
+    let repos_cfg = dir.join("patrol.json");
+    fs::write(
+        &repos_cfg,
+        format!("{{\"repos\":[{{\"name\":\"sample\",\"path\":\"{}\"}}]}}\n", repo.display()),
+    )
+    .unwrap();
+
+    let run = |events_file: PathBuf, state_file: PathBuf| {
+        let (_rc, res) = pure_patrol::run_patrol_check(&pure_patrol::PatrolOptions {
+            events_file,
+            events_cursor: dir.join("chief-events.cursor"),
+            state_file,
+            error_log: dir.join("missing-errors.log"),
+            repos_file: Some(repos_cfg.clone()),
+            inbox_file: Some(dir.join("missing-inbox.jsonl")),
+            tasks_file: Some(dir.join("missing-tasks.jsonl")),
+            cooldown_s: None,
+            no_write: true,
+        });
+        res
+    };
+
+    let res_clean = run(dir.join("events-1.jsonl"), dir.join("state-1.json"));
+    let issues_clean = res_clean
+        .as_object()
+        .unwrap()
+        .get("issues")
+        .and_then(JsonValue::as_array)
+        .unwrap();
+    assert!(
+        issues_clean.is_empty(),
+        "expected __pycache__-only untracked files to be ignored, got {issues_clean:?}"
+    );
+
+    // Adding a real untracked file must report dirty=1.
+    fs::write(repo.join("real.txt"), b"dirty").unwrap();
+    let res_dirty = run(dir.join("events-2.jsonl"), dir.join("state-2.json"));
+    let issues_dirty = res_dirty
+        .as_object()
+        .unwrap()
+        .get("issues")
+        .and_then(JsonValue::as_array)
+        .unwrap();
+    assert_eq!(issues_dirty.len(), 1, "expected 1 repo_unclean issue, got {issues_dirty:?}");
+    let dirty_n = issues_dirty[0]
+        .as_object()
+        .unwrap()
+        .get("dirty")
+        .and_then(JsonValue::as_i64_exact);
+    assert_eq!(dirty_n, Some(1), "expected dirty=1 (ignoring 2 __pycache__ dirs), got {dirty_n:?}");
+
+    let _ = fs::remove_dir_all(&dir);
+}
