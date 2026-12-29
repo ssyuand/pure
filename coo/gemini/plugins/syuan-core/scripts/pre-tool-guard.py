@@ -59,6 +59,58 @@ SYSTEMCTL_VALUE_FLAGS = {"-H", "--host", "-M", "--machine", "-t", "--type", "--s
 SUDO_VALUE_FLAGS = {"-u", "-g", "-C", "-D", "-h", "-p", "-r", "-t", "-U", "--user", "--group", "--chroot", "--chdir", "--host", "--prompt"}
 NFT_MUTATE_VERBS = {"delete", "flush", "destroy", "replace", "insert", "add", "create"}
 INTERPRETER_CMDS = {"python", "python3", "perl", "ruby", "node"}
+READ_CMDS = {
+    "cat",
+    "head",
+    "tail",
+    "less",
+    "more",
+    "ls",
+    "find",
+    "stat",
+    "grep",
+    "rg",
+    "awk",
+    "sed",
+    "file",
+    "strings",
+    "xxd",
+    "hexdump",
+    "od",
+    "tar",
+    "zip",
+    "unzip",
+    "ffprobe",
+    "ffmpeg",
+    "mpv",
+    "vlc",
+    "open",
+    "xdg-open",
+}
+SCP_VALUE_FLAGS = {"-P", "-i", "-o", "-F", "-l", "-c", "-S", "-J", "-D"}
+RSYNC_VALUE_FLAGS = {
+    "-e",
+    "--rsh",
+    "--exclude",
+    "--exclude-from",
+    "--include",
+    "--include-from",
+    "--filter",
+    "-f",
+    "--log-file",
+    "--chmod",
+    "--bwlimit",
+    "--port",
+    "--password-file",
+    "--backup-dir",
+    "--suffix",
+    "--compare-dest",
+    "--copy-dest",
+    "--link-dest",
+    "--files-from",
+    "--max-size",
+    "--min-size",
+}
 INTERPRETER_WRITE_RE = re.compile(
     r"(?:\bwrite\s*\(|\bwritelines\s*\(|\bunlink\s*\(|\bremove\s*\(|\brename\s*\(|\breplace\s*\(|"
     r"\bshutil\.|\bchmod\s*\(|\bchown\s*\(|\bopen\s*\([^)]*['\"][wax+])"
@@ -115,6 +167,8 @@ def normalize_tool_call(payload: dict) -> tuple[str, dict] | None:
     if isinstance(tool_name, str) and isinstance(tool_input, dict):
         if tool_name == "Bash":
             return "run_command", {"CommandLine": str(tool_input.get("command") or "")}
+        if tool_name == "Read":
+            return "read_file", {"Path": str(tool_input.get("file_path") or "")}
         if tool_name == "Write":
             return "write_file", {
                 "Path": str(tool_input.get("file_path") or ""),
@@ -176,20 +230,63 @@ def load_protected_rules(config_path: pathlib.Path | None = None) -> list[dict]:
         if not isinstance(item, dict):
             continue
         paths = [_norm_path(p) for p in item.get("paths", []) if isinstance(p, str) and p.strip()]
+        path_prefixes = [
+            _norm_path(p) for p in item.get("path_prefixes", []) if isinstance(p, str) and p.strip()
+        ]
+        block_reads = bool(item.get("block_reads", False))
         units = [u.strip() for u in item.get("units", []) if isinstance(u, str) and u.strip()]
         nft_tables = [t.strip() for t in item.get("nft_tables", []) if isinstance(t, str) and t.strip()]
+        blocked_bash_regexes: list[tuple[str, re.Pattern[str]]] = []
+        for raw_rx in item.get("blocked_bash_regexes", []):
+            if not isinstance(raw_rx, str) or not raw_rx.strip():
+                continue
+            try:
+                blocked_bash_regexes.append((raw_rx, re.compile(raw_rx)))
+            except re.error:
+                # Fail open on individual malformed regex rather than crashing the hook.
+                continue
         reason = str(item.get("reason") or "protected resource").strip()
-        if paths or units or nft_tables:
-            rules.append({"paths": paths, "units": units, "nft_tables": nft_tables, "reason": reason})
+        if paths or path_prefixes or units or nft_tables or blocked_bash_regexes:
+            rules.append(
+                {
+                    "paths": paths,
+                    "path_prefixes": path_prefixes,
+                    "block_reads": block_reads,
+                    "units": units,
+                    "nft_tables": nft_tables,
+                    "blocked_bash_regexes": blocked_bash_regexes,
+                    "reason": reason,
+                }
+            )
     return rules
 
 
-def _match_protected_path(candidate: str, rules: list[dict], allow_parent_dir: bool = False) -> tuple[str, str] | None:
+def _is_under_prefix(norm: str, real: str, prefix: str) -> bool:
+    pfx_norm = prefix.rstrip("/")
+    pfx_real = os.path.realpath(prefix).rstrip("/")
+    if not pfx_norm:
+        return False
+    return (
+        norm == pfx_norm
+        or norm.startswith(pfx_norm + "/")
+        or real == pfx_real
+        or real.startswith(pfx_real + "/")
+    )
+
+
+def _match_protected_path(
+    candidate: str,
+    rules: list[dict],
+    allow_parent_dir: bool = False,
+    is_read: bool = False,
+) -> tuple[str, str] | None:
     if not candidate or candidate.startswith("-"):
         return None
     norm = _norm_path(candidate)
     real = os.path.realpath(norm) if norm.startswith("/") else norm
     for rule in rules:
+        if is_read and not rule.get("block_reads", False):
+            continue
         for pp in rule["paths"]:
             pp_real = os.path.realpath(pp)
             if norm == pp or real == pp_real:
@@ -198,7 +295,51 @@ def _match_protected_path(candidate: str, rules: list[dict], allow_parent_dir: b
                 prefix = norm.rstrip("/") + "/"
                 if pp.startswith(prefix) or pp_real.startswith(real.rstrip("/") + "/"):
                     return pp, rule["reason"]
+        for pfx in rule.get("path_prefixes", []):
+            if _is_under_prefix(norm, real, pfx):
+                return pfx, rule["reason"]
+            if allow_parent_dir and norm not in SYSTEM_DIR_GUARD_EXEMPT:
+                pfx_norm = pfx.rstrip("/")
+                pfx_real = os.path.realpath(pfx).rstrip("/")
+                parent_n = norm.rstrip("/") + "/"
+                parent_r = real.rstrip("/") + "/"
+                if pfx_norm.startswith(parent_n) or pfx_real.startswith(parent_r):
+                    return pfx, rule["reason"]
     return None
+
+
+def _is_remote_spec(arg: str) -> bool:
+    if not arg or arg.startswith(("/", "./", "../")):
+        return False
+    colon = arg.find(":")
+    if colon <= 0:
+        return False
+    slash = arg.find("/")
+    return slash == -1 or colon < slash
+
+
+def _extract_transfer_paths(args: list[str], value_flags: set[str]) -> tuple[list[str], str | None]:
+    positionals: list[str] = []
+    i = 0
+    while i < len(args):
+        t = args[i]
+        if t == "--":
+            positionals.extend(args[i + 1 :])
+            break
+        if t in value_flags and i + 1 < len(args):
+            i += 2
+            continue
+        if any(t.startswith(f + "=") for f in value_flags):
+            i += 1
+            continue
+        if t.startswith("-"):
+            i += 1
+            continue
+        positionals.append(t)
+        i += 1
+    if len(positionals) < 2:
+        return positionals, None
+    return positionals[:-1], positionals[-1]
 
 
 def _unit_matches(candidate: str, protected_unit: str) -> bool:
@@ -328,6 +469,11 @@ def _strip_cmd_wrappers(tokens: list[str]) -> list[str]:
 def _check_segment_protected(seg: str, rules: list[dict], depth: int = 0) -> str | None:
     if depth > 2:
         return None
+    # 0. Data-driven blocked_bash_regexes
+    for rule in rules:
+        for raw_rx, compiled in rule.get("blocked_bash_regexes", []):
+            if compiled.search(seg):
+                return f"blocked command matching /{raw_rx}/: {rule['reason']}"
     # 1. Shell output redirection targets (`>`, `>>`, `>|`, `&>`, `1>`)
     for m in REDIRECT_RE.finditer(seg):
         raw_target = m.group(1)
@@ -440,6 +586,38 @@ def _check_segment_protected(seg: str, rules: list[dict], depth: int = 0) -> str
             hit = _match_protected_path(d, rules, allow_parent_dir=False)
             if hit:
                 return f"blocked `cp` overwriting protected path {hit[0]}: {hit[1]}"
+        if any(r.get("block_reads", False) for r in rules):
+            for src in positionals[:-1] if target_dir is None else positionals:
+                hit = _match_protected_path(src, rules, allow_parent_dir=False, is_read=True)
+                if hit:
+                    return f"blocked `cp` reading protected path {hit[0]}: {hit[1]}"
+        return None
+
+    # 5b. `scp` / `rsync`: block local protected destinations (and local sources when block_reads=true)
+    if cmd_name in ("scp", "rsync"):
+        vf = SCP_VALUE_FLAGS if cmd_name == "scp" else RSYNC_VALUE_FLAGS
+        sources, dest = _extract_transfer_paths(args, vf)
+        if dest is not None and not _is_remote_spec(dest):
+            hit = _match_protected_path(dest, rules, allow_parent_dir=False)
+            if hit:
+                return f"blocked `{cmd_name}` overwriting protected path {hit[0]}: {hit[1]}"
+        if any(r.get("block_reads", False) for r in rules):
+            for src in sources:
+                if _is_remote_spec(src):
+                    continue
+                hit = _match_protected_path(src, rules, allow_parent_dir=False, is_read=True)
+                if hit:
+                    return f"blocked `{cmd_name}` reading protected path {hit[0]}: {hit[1]}"
+        return None
+
+    # 5c. `sftp`: block local paths when block_reads=true
+    if cmd_name == "sftp" and any(r.get("block_reads", False) for r in rules):
+        for a in args:
+            if a == "--" or a.startswith("-") or _is_remote_spec(a):
+                continue
+            hit = _match_protected_path(a, rules, allow_parent_dir=False, is_read=True)
+            if hit:
+                return f"blocked `sftp` accessing protected path {hit[0]}: {hit[1]}"
         return None
 
     # 6. Direct file mutators (`rm`, `mv`, `tee`, `chmod`, etc.)
@@ -478,9 +656,25 @@ def _check_segment_protected(seg: str, rules: list[dict], depth: int = 0) -> str
     if cmd_name in INTERPRETER_CMDS and any(a in ("-c", "-e") for a in args):
         if INTERPRETER_WRITE_RE.search(seg):
             for rule in rules:
-                for pp in rule["paths"]:
+                for pp in rule["paths"] + rule.get("path_prefixes", []):
                     if pp in seg:
                         return f"blocked `{cmd_name}` mutation referencing protected path {pp}: {rule['reason']}"
+        if any(r.get("block_reads", False) for r in rules):
+            for rule in rules:
+                if not rule.get("block_reads", False):
+                    continue
+                for pp in rule["paths"] + rule.get("path_prefixes", []):
+                    if pp in seg:
+                        return f"blocked `{cmd_name}` reading protected path {pp}: {rule['reason']}"
+
+    # 10. Read-only commands when any rule opts into `block_reads: true`
+    if cmd_name in READ_CMDS and any(r.get("block_reads", False) for r in rules):
+        for a in args:
+            if a == "--" or a.startswith("-"):
+                continue
+            hit = _match_protected_path(a, rules, allow_parent_dir=False, is_read=True)
+            if hit:
+                return f"blocked `{cmd_name}` reading protected path {hit[0]}: {hit[1]}"
 
     return None
 
@@ -795,6 +989,14 @@ def evaluate_payload(
 
     rules = load_protected_rules(protected_paths_file)
 
+    if name == "read_file":
+        path_str = str(args.get("Path") or "")
+        if rules:
+            hit = _match_protected_path(path_str, rules, allow_parent_dir=False, is_read=True)
+            if hit:
+                return "deny", f"blocked read_file on protected path {hit[0]}: {hit[1]}"
+        return "allow", ""
+
     if name == "write_file":
         path_str = str(args.get("Path") or "")
         if rules:
@@ -1064,10 +1266,56 @@ def run_selftest() -> int:
                 return 1
             cc_deny_count += 1
 
+        # 8. Extended rules: path_prefixes + block_reads + blocked_bash_regexes
+        ext_rw = str(pathlib.Path(td) / "ext-rw")
+        ext_ro = str(pathlib.Path(td) / "ext-ro")
+        ext_cfg = {
+            "version": 1,
+            "rules": [
+                {"path_prefixes": [ext_rw], "reason": "selftest rw prefix"},
+                {"path_prefixes": [ext_ro], "block_reads": True, "reason": "selftest ro prefix"},
+                {
+                    "blocked_bash_regexes": [r"\bselftest-blocked-cmd\b", "[bad-rx"],
+                    "reason": "selftest bash rx",
+                },
+            ],
+        }
+        cfg_file.write_text(json.dumps(ext_cfg), encoding="utf-8")
+        ext_allow = [
+            {"toolCall": {"name": "run_command", "args": {"CommandLine": f"cat {ext_rw}/f.txt"}}},
+            {"toolCall": {"name": "run_command", "args": {"CommandLine": f"ls {ext_rw}"}}},
+            {"toolCall": {"name": "run_command", "args": {"CommandLine": f"cp {ext_rw}/f.txt /tmp/bak"}}},
+            {"toolCall": {"name": "read_file", "args": {"Path": f"{ext_rw}/f.txt"}}},
+            {"tool_name": "Bash", "tool_input": {"command": f"rm -f {ext_rw}-other/f.txt"}},
+        ]
+        for p in ext_allow:
+            dec, rsn = evaluate_payload(p, protected_paths_file=cfg_file)
+            if dec != "allow":
+                print(f"SELFTEST_FAIL ext expected allow for {p}: {dec} {rsn}", file=sys.stderr)
+                return 1
+        ext_deny = [
+            ({"toolCall": {"name": "write_file", "args": {"Path": f"{ext_rw}/a", "Content": "x"}}}, "selftest rw prefix"),
+            ({"toolCall": {"name": "run_command", "args": {"CommandLine": f"rm -rf {ext_rw}/sub"}}}, "selftest rw prefix"),
+            ({"toolCall": {"name": "run_command", "args": {"CommandLine": f"scp /tmp/x {ext_rw}/a"}}}, "selftest rw prefix"),
+            ({"toolCall": {"name": "run_command", "args": {"CommandLine": f"rsync /tmp/x {ext_rw}/"}}}, "selftest rw prefix"),
+            ({"toolCall": {"name": "run_command", "args": {"CommandLine": f"cat {ext_ro}/a"}}}, "selftest ro prefix"),
+            ({"toolCall": {"name": "run_command", "args": {"CommandLine": f"ls {ext_ro}"}}}, "selftest ro prefix"),
+            ({"toolCall": {"name": "run_command", "args": {"CommandLine": f"scp {ext_ro}/a /tmp/"}}}, "selftest ro prefix"),
+            ({"tool_name": "Read", "tool_input": {"file_path": f"{ext_ro}/a"}}, "selftest ro prefix"),
+            ({"toolCall": {"name": "run_command", "args": {"CommandLine": "selftest-blocked-cmd --flag"}}}, "selftest bash rx"),
+            ({"tool_name": "Bash", "tool_input": {"command": "echo x && selftest-blocked-cmd"}}, "selftest bash rx"),
+        ]
+        for p, expected_rsn in ext_deny:
+            dec, rsn = evaluate_payload(p, protected_paths_file=cfg_file)
+            if dec != "deny" or expected_rsn not in rsn:
+                print(f"SELFTEST_FAIL ext expected deny ({expected_rsn}) for {p}: {dec} {rsn}", file=sys.stderr)
+                return 1
+
     print(
         f"PRE_TOOL_GUARD_SELFTEST_OK allow=7 secret_deny=3 reply_lint_allow={rl_allow_count} "
         f"reply_lint_deny={rl_deny_count} malformed_failopen=4 protected_allow={prot_allow_count} "
-        f"protected_deny={prot_deny_count} protected_mut=1 claude_allow=3 claude_deny={cc_deny_count}"
+        f"protected_deny={prot_deny_count} protected_mut=1 claude_allow=3 claude_deny={cc_deny_count} "
+        f"ext_allow={len(ext_allow)} ext_deny={len(ext_deny)}"
     )
     return 0
 
