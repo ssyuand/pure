@@ -2427,6 +2427,26 @@ stateDiagram-v2
         let benign = "task-1234567890abcdef pure-fsm.0.1.0 正常訊息";
         assert_eq!(redact_secrets(benign), benign);
 
+        // Hyphen/underscore-prefixed tokens must redact without false-positiving benign slugs.
+        let pref_sk = ["sk-", "ant-", "api03-", "ABCDEF1234567890abcdef"].concat();
+        let pref_aq = ["AQ.", "AbCdEfGhIjKlMnOpQrStUvWxYz012345"].concat();
+        for sample in [
+            format!("note-{pref_sk}.txt"),
+            format!("note_{pref_sk}.txt"),
+            format!("tok-{pref_aq}.txt"),
+        ] {
+            let out = redact_secrets(&sample);
+            assert!(!out.contains(&pref_sk), "leaked sk- in {sample} -> {out}");
+            assert!(!out.contains(&pref_aq), "leaked AQ. in {sample} -> {out}");
+        }
+        for slug in [
+            "disk-compact-20261230-check",
+            "task-1234567890abcdef",
+            "risk-1234567890abcdef",
+        ] {
+            assert_eq!(redact_secrets(slug), slug, "benign slug clobbered: {slug}");
+        }
+
         // Transition reason redacts secrets and caps at 160 Unicode chars without panicking.
         let long_cjk = format!("{} {}", "測試".repeat(100), fake_sk);
         let (snap, evt, _) =

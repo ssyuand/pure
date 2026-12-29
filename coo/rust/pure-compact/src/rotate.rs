@@ -357,41 +357,38 @@ fn latest_checkpoint_bytes(brain_dir: &Path) -> (u64, Option<String>) {
 }
 
 fn sanitize_entry(raw: &str, max_chars: usize) -> String {
-    let no_ctrl: String = raw.chars().filter(|c| !c.is_control()).collect();
-    let redacted = collapse_ws(&redact_secrets(&no_ctrl));
+    // Replace control chars with spaces so adjacent secrets cannot fuse across word boundaries.
+    let spaced: String = raw
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let redacted = collapse_ws(&redact_secrets(&spaced));
     truncate_utf8_chars(&redacted, max_chars)
 }
 
-fn parse_porcelain_path(line: &str) -> Option<String> {
-    if line.as_bytes().get(2) != Some(&b' ') {
-        return None;
+fn parse_porcelain_z_entries(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut iter = raw.split('\0');
+    while let Some(rec) = iter.next() {
+        if rec.is_empty() || rec.as_bytes().get(2) != Some(&b' ') {
+            continue;
+        }
+        let code = rec.get(..2).unwrap_or("");
+        if let Some(rest) = rec.get(3..) {
+            let sanitized = sanitize_entry(rest, MAX_ACTIVE_FILE_CHARS);
+            if !sanitized.is_empty() {
+                out.push(sanitized);
+            }
+        }
+        // Under `git status --porcelain -z`, R/C entries emit `<XY> <dest>\0<src>\0`.
+        if code.contains('R') || code.contains('C') {
+            let _src_ignored = iter.next();
+        }
     }
-    let rest = line.get(3..)?.trim();
-    if rest.is_empty() {
-        return None;
-    }
-    let code = line.get(..2).unwrap_or("");
-    let chosen = if (code.starts_with('R') || code.starts_with('C'))
-        && let Some((_, dst)) = rest.rsplit_once(" -> ")
-    {
-        dst.trim()
-    } else {
-        rest
-    };
-    let unquoted = if chosen.len() >= 2 && chosen.starts_with('"') && chosen.ends_with('"') {
-        &chosen[1..chosen.len() - 1]
-    } else {
-        chosen
-    };
-    let sanitized = sanitize_entry(unquoted, MAX_ACTIVE_FILE_CHARS);
-    if sanitized.is_empty() {
-        None
-    } else {
-        Some(sanitized)
-    }
+    out
 }
 
-/// Derives active file paths directly from live git state (`status --porcelain` + HEAD `diff-tree`).
+/// Derives active file paths directly from live git state (`status --porcelain -z` + HEAD `diff-tree -z`).
 /// Returns `available: false` on non-git dirs or git status failure; gracefully ignores unborn HEAD.
 pub fn collect_active_files(repo: &Path, limit: usize) -> ActiveFiles {
     if !repo.join(".git").exists() {
@@ -404,7 +401,7 @@ pub fn collect_active_files(repo: &Path, limit: usize) -> ActiveFiles {
     let rs = repo.to_string_lossy().into_owned();
     let (rc_s, out_s, _) = run_cmd_timeout(
         "git",
-        &["-C", &rs, "-c", "core.quotepath=false", "status", "--porcelain"],
+        &["-C", &rs, "status", "--porcelain", "-z"],
         3.0,
     );
     if rc_s != 0 {
@@ -415,10 +412,8 @@ pub fn collect_active_files(repo: &Path, limit: usize) -> ActiveFiles {
         };
     }
     let mut set = std::collections::BTreeSet::new();
-    for line in out_s.lines() {
-        if let Some(p) = parse_porcelain_path(line) {
-            set.insert(p);
-        }
+    for entry in parse_porcelain_z_entries(&out_s) {
+        set.insert(entry);
     }
     // Include files from the most recent commit; `--root` handles single-commit repos.
     // Ignore non-zero exit so unborn repos (no HEAD yet) still report dirty/untracked files.
@@ -427,30 +422,22 @@ pub fn collect_active_files(repo: &Path, limit: usize) -> ActiveFiles {
         &[
             "-C",
             &rs,
-            "-c",
-            "core.quotepath=false",
             "diff-tree",
             "--no-commit-id",
             "--name-only",
             "-r",
             "--root",
+            "-z",
             "HEAD",
         ],
         3.0,
     );
     if rc_d == 0 {
-        for line in out_d.lines() {
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
+        for rec in out_d.split('\0') {
+            if rec.is_empty() {
                 continue;
             }
-            let unquoted = if trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"')
-            {
-                &trimmed[1..trimmed.len() - 1]
-            } else {
-                trimmed
-            };
-            let sanitized = sanitize_entry(unquoted, MAX_ACTIVE_FILE_CHARS);
+            let sanitized = sanitize_entry(rec, MAX_ACTIVE_FILE_CHARS);
             if !sanitized.is_empty() {
                 set.insert(sanitized);
             }
@@ -486,7 +473,7 @@ pub fn read_dead_ends(path: &Path, limit: usize) -> Vec<String> {
         return Vec::new();
     }
     let mut buf = Vec::new();
-    if file.read_to_end(&mut buf).is_err() {
+    if file.take(DEAD_ENDS_READ_CAP_BYTES).read_to_end(&mut buf).is_err() {
         return Vec::new();
     }
     let raw = String::from_utf8_lossy(&buf);
@@ -907,7 +894,7 @@ fn render_snapshot(
         s.push_str("## Active Files (git)\n");
         if !active_files.available {
             s.push_str("- [unavailable]\n");
-        } else if active_files.files.is_empty() {
+        } else if active_files.files.is_empty() && active_files.omitted == 0 {
             s.push_str("- (none)\n");
         } else if file_cap > 0 {
             let shown = active_files.files.len().min(file_cap);
@@ -1393,5 +1380,42 @@ mod tests {
             assert_eq!(mode, 0o600);
         }
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn render_snapshot_shows_omitted_count_when_files_empty_and_omitted_nonzero() {
+        let gate = evaluate_rotation_gate(0, 0, DEFAULT_MAX_ROTATION_DB_BYTES, DEFAULT_MAX_ROTATION_STEPS);
+        let active = ActiveFiles {
+            available: true,
+            files: Vec::new(),
+            omitted: 3,
+        };
+        let rendered = render_snapshot(
+            "2026-12-29T00:00:00Z",
+            "conv-omitted-1",
+            0,
+            0,
+            0,
+            None,
+            &gate,
+            "abc1234",
+            0,
+            "ok",
+            &active,
+            &[],
+            &[],
+            0,
+            0,
+            &[],
+            "skipped (test)",
+            &[],
+            Path::new("/tmp/missing-docs"),
+            &[],
+        );
+        assert!(rendered.contains("(+3 more active files)"), "rendered={rendered}");
+        assert!(
+            !rendered.contains("## Active Files (git)\n- (none)"),
+            "must not render (none) when omitted > 0: {rendered}"
+        );
     }
 }
