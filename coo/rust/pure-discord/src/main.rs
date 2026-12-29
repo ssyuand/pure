@@ -98,7 +98,8 @@ fn evaluate_embedded_reply_lint_with_banned(
 }
 
 fn evaluate_embedded_reply_lint(text: &str) -> (Option<String>, bool) {
-    evaluate_embedded_reply_lint_with_banned(text, pure_reply_lint::load_banned_terms_checked())
+    // Why: ignore PURE_BANNED_TERMS_FILE so runtime env vars cannot substitute an empty/permissive ban list.
+    evaluate_embedded_reply_lint_with_banned(text, pure_reply_lint::load_default_banned_terms_checked())
 }
 
 fn resolve_send_react_tokens(
@@ -703,7 +704,11 @@ fn main() -> ExitCode {
                 text
             };
 
-            for ignored_var in ["PURE_DISCORD_STRICT_LINT", "PURE_DISCORD_REPLY_LINT_BIN"] {
+            for ignored_var in [
+                "PURE_DISCORD_STRICT_LINT",
+                "PURE_DISCORD_REPLY_LINT_BIN",
+                "PURE_BANNED_TERMS_FILE",
+            ] {
                 if env::var_os(ignored_var).is_some() {
                     eprintln!(
                         "warning: ignoring {ignored_var} (embedded strict reply-lint is mandatory)"
@@ -1325,6 +1330,19 @@ mod tests {
             evaluate_embedded_reply_lint_with_banned("Root cause verified via tests.\n", Ok(vec![]));
         assert!(!b_ok);
         assert!(w_ok.is_none());
+
+        // Embedded default loader ignores PURE_BANNED_TERMS_FILE pointing at a broken/missing path.
+        unsafe {
+            env::set_var("PURE_BANNED_TERMS_FILE", "/nonexistent/override-banned-terms.json");
+        }
+        let default_res = pure_reply_lint::load_default_banned_terms_checked();
+        unsafe {
+            env::remove_var("PURE_BANNED_TERMS_FILE");
+        }
+        assert!(
+            default_res.is_ok(),
+            "load_default_banned_terms_checked must ignore PURE_BANNED_TERMS_FILE: {default_res:?}"
+        );
     }
 
     #[test]
