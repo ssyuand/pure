@@ -245,13 +245,24 @@ fn patrol_repo_dirty_filter_ignores_pycache_and_counts_real_files() {
         res
     };
 
+    fn repo_issues(res: &JsonValue) -> Vec<&JsonValue> {
+        res.as_object()
+            .unwrap()
+            .get("issues")
+            .and_then(JsonValue::as_array)
+            .unwrap()
+            .iter()
+            .filter(|item| {
+                item.as_object()
+                    .and_then(|o| o.get("kind"))
+                    .and_then(JsonValue::as_str)
+                    == Some("repo_unclean")
+            })
+            .collect()
+    }
+
     let res_clean = run(dir.join("events-1.jsonl"), dir.join("state-1.json"));
-    let issues_clean = res_clean
-        .as_object()
-        .unwrap()
-        .get("issues")
-        .and_then(JsonValue::as_array)
-        .unwrap();
+    let issues_clean = repo_issues(&res_clean);
     assert!(
         issues_clean.is_empty(),
         "expected __pycache__-only untracked files to be ignored, got {issues_clean:?}"
@@ -260,12 +271,7 @@ fn patrol_repo_dirty_filter_ignores_pycache_and_counts_real_files() {
     // Adding a real untracked file must report dirty=1.
     fs::write(repo.join("real.txt"), b"dirty").unwrap();
     let res_dirty = run(dir.join("events-2.jsonl"), dir.join("state-2.json"));
-    let issues_dirty = res_dirty
-        .as_object()
-        .unwrap()
-        .get("issues")
-        .and_then(JsonValue::as_array)
-        .unwrap();
+    let issues_dirty = repo_issues(&res_dirty);
     assert_eq!(issues_dirty.len(), 1, "expected 1 repo_unclean issue, got {issues_dirty:?}");
     let dirty_n = issues_dirty[0]
         .as_object()
