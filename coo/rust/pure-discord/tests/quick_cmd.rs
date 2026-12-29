@@ -1,12 +1,14 @@
 use pure_discord::config::Config;
 use pure_discord::daemon::{HealthTelemetry, MessageAction, process_message_create};
+use pure_discord::discord::{KeepAliveTransport, SecretToken};
 use pure_discord::json;
 use pure_discord::quick_cmd::{
-    LedgerRead, QuickCmd, load_tasks_ledger, parse_quick_cmd, render_quick_cmd, render_status,
-    render_tasks,
+    LedgerRead, QuickCmd, load_tasks_ledger, parse_quick_cmd, record_quick_cmd_echo,
+    render_quick_cmd, render_status, render_tasks, spawn_reply, take_quick_cmd_echo,
 };
 use std::fs;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 fn temp_dir(label: &str) -> PathBuf {
@@ -317,5 +319,116 @@ fn process_message_create_intercepts_quick_cmd_without_appending_inbox() {
         MessageAction::Enqueued(_)
     ));
 
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn render_tasks_sanitizes_control_chars_before_redaction_and_caps_repo() {
+    let dir = temp_dir("ctrl-redact");
+    let ledger = dir.join("tasks.jsonl");
+    let fake_tok = "tok0123456789abcdef012345";
+    let fake_sk = ["sk", "-tab0123456789abcdef0123"].concat();
+    let long_repo = "r".repeat(90);
+    let content = [
+        format!(
+            r#"{{"op":"add","id":"c1","title":"Check Bearer\u000b{fake_tok}","status":"open","repo":"{long_repo}","ts":"2026-12-29T01:00:00Z"}}"#
+        ),
+        format!(
+            r#"{{"op":"add","id":"c2","title":"Check Bot\u000b{fake_tok}","status":"backlog","repo":"pure","ts":"2026-12-29T01:01:00Z"}}"#
+        ),
+        format!(
+            r#"{{"op":"add","id":"c3","title":"key\t{fake_sk}","status":"backlog","repo":"pure","ts":"2026-12-29T01:02:00Z"}}"#
+        ),
+    ]
+    .join("\n");
+    fs::write(&ledger, content + "\n").unwrap();
+
+    let out = render_tasks(&ledger);
+    assert!(!out.contains(fake_tok), "token leaked in out={out}");
+    assert!(!out.contains(&fake_sk), "sk leaked in out={out}");
+    assert!(!out.contains('\x0b'), "vertical tab leaked in out={out}");
+    assert!(!out.contains('\t'), "tab leaked in out={out}");
+    assert!(!out.contains(&long_repo), "oversized repo not truncated: {out}");
+    assert!(out.contains("[REDACTED"), "missing redaction marker: {out}");
+    assert!(out.chars().count() <= 1800, "len={} > 1800", out.chars().count());
+    assert!(out.contains("正在做（1 件）"), "leading header lost: {out}");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn load_tasks_ledger_rejects_oversized_file() {
+    let dir = temp_dir("oversized");
+    let ledger = dir.join("huge.jsonl");
+    let line = format!(
+        r#"{{"op":"add","id":"x","title":"{}","status":"backlog"}}"#,
+        "a".repeat(200)
+    );
+    let mut buf = String::with_capacity(2 * 1024 * 1024 + 4096);
+    while buf.len() <= 2 * 1024 * 1024 {
+        buf.push_str(&line);
+        buf.push('\n');
+    }
+    fs::write(&ledger, buf).unwrap();
+
+    let out = render_tasks(&ledger);
+    assert!(out.contains("讀取 tasks.jsonl 失敗"), "out={out}");
+    assert!(out.contains("上限"), "expected size cap message, out={out}");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn quick_cmd_echo_tracker_consumes_once_and_bounds_to_32() {
+    assert!(!take_quick_cmd_echo(""));
+    assert!(!take_quick_cmd_echo("   "));
+    assert!(!take_quick_cmd_echo("unrelated-bot-msg"));
+
+    record_quick_cmd_echo("echo-single-1");
+    assert!(take_quick_cmd_echo("echo-single-1"));
+    assert!(!take_quick_cmd_echo("echo-single-1"));
+
+    for i in 0..35 {
+        record_quick_cmd_echo(&format!("echo-cap-{i}"));
+    }
+    for i in 0..3 {
+        assert!(
+            !take_quick_cmd_echo(&format!("echo-cap-{i}")),
+            "oldest echo-cap-{i} should have been evicted"
+        );
+    }
+    for i in 3..35 {
+        assert!(
+            take_quick_cmd_echo(&format!("echo-cap-{i}")),
+            "echo-cap-{i} should still be retained"
+        );
+    }
+}
+
+#[test]
+fn spawn_reply_skips_when_is_test_gw() {
+    let dir = temp_dir("test-gw-skip");
+    let cfg = make_cfg(&dir);
+    let fake_tok = SecretToken::new(
+        [
+            "MTIzNDU2Nzg5MDEyMzQ1Njc4",
+            "GhIjKl",
+            "MnOpQrStUvWxYz0123456789",
+        ]
+        .join("."),
+    )
+    .unwrap();
+    let tr = Arc::new(KeepAliveTransport::new());
+    let health = HealthTelemetry::new(1000.0);
+
+    assert!(!spawn_reply(
+        &cfg,
+        &fake_tok,
+        &tr,
+        QuickCmd::Task,
+        &health,
+        "12345",
+        true
+    ));
     let _ = fs::remove_dir_all(&dir);
 }
