@@ -480,8 +480,8 @@ const MATCHERS: [fn(&[u8]) -> bool; PATTERN_COUNT] = [
 fn should_skip_matcher(cat_idx: usize, display: &str) -> bool {
     let low = display.to_ascii_lowercase();
     match cat_idx {
-        // Markdown docs legitimately mention the debug probe tag convention.
-        10 => low.ends_with(".md"),
+        // Markdown docs (and the root llms-full.txt bundle generated from them) legitimately mention the debug probe tag convention.
+        10 => low.ends_with(".md") || low == "llms-full.txt",
         // Unverified PUA glyph check applies strictly to UI/theme/source config files.
         15 => !(low.ends_with(".conf") || low.ends_with(".rs") || low.ends_with(".toml")),
         _ => false,
@@ -821,5 +821,18 @@ mod tests {
         assert_eq!(parse_tracked_symlinks(sample_ls), vec!["evil-link"]);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn skips_debug_tag_only_for_root_llms_full_bundle() {
+        assert!(should_skip_matcher(10, "llms-full.txt"));
+        assert!(!should_skip_matcher(10, "sub/llms-full.txt"));
+        assert!(!should_skip_matcher(10, "notes.txt"));
+        // All secret/IP matchers MUST still run on llms-full.txt.
+        for cat in 0..PATTERN_COUNT {
+            if cat != 10 && cat != 15 {
+                assert!(!should_skip_matcher(cat, "llms-full.txt"), "cat {cat} must scan llms-full.txt");
+            }
+        }
     }
 }
