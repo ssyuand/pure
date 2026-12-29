@@ -1,0 +1,1385 @@
+# pure — Full Context Bundle (llms-full.txt)
+
+Repository: https://github.com/ssyuand/pure
+Index: https://raw.githubusercontent.com/ssyuand/pure/main/llms.txt
+Generator: coo/scripts/build-llms-txt.py (deterministic, no timestamps)
+
+Note: Key Python/shell enforcement scripts are summarized as pointers at the end
+rather than inlined verbatim so this bundle stays compact for single-file LLM uploads.
+
+=== REPOSITORY OVERVIEW: coo/rust/Cargo.toml ===
+
+Zero-dependency Rust workspace (26 members, single Cargo.lock, edition 2024):
+
+| Crate | Kind | Binaries | Description |
+| --- | --- | --- | --- |
+| `pure-agy-safe` | `lib+bin` | `pure-agy-safe` | Zero-dependency Rust subscription-first + Gemini API key fallback wrapper for agy |
+| `pure-alert-poller` | `lib+bin` | `pure-alert-poller` | Zero-dependency parameterized read-only SSH/SQLite alert poller bridge for pure-watchdog |
+| `pure-backup` | `lib+bin` | `chief-context-backup` | Zero-dependency Rust rotating backup and verified restore for Chief context (dlopen libsqlite3) |
+| `pure-cli` | `lib+bin` | `pure` | Zero-dependency unified control-plane CLI for Pure v2 |
+| `pure-common` | `lib` | - | Shared zero-dependency core utilities for the Pure Rust workspace |
+| `pure-compact` | `lib+bin` | `chief-auto-compact` | Zero-dependency Rust safe off-peak idle context compaction for Chief |
+| `pure-discord` | `lib+bin` | `pure-discord` | Zero-dependency Rust Discord bridge CLI & TLS Gateway v10 daemon (config, flock atomic store, REST client, RFC 6455 WS codec, TLS gateway loop) |
+| `pure-engine` | `lib+bin` | `pure-engine` | Zero-dependency Rust tmux AI agent engine replacing tmux-ai-engine.py |
+| `pure-fsm` | `lib+bin` | `pure-fsm` | Zero-dependency Rust FSM v2 core, bounded model checker, and Mermaid exporter |
+| `pure-guard` | `lib+bin` | `chief-guard` | Zero-dependency Rust single-instance auto-resume wrapper for Chief |
+| `pure-guards` | `lib+bin` | `pure-guards` | Zero-dependency Rust multi-call SSH/SCP ControlMaster guards and agent rules syncer |
+| `pure-hub` | `lib+bin` | `pure-hub` | Zero-dependency native Rust tmux AI hub replacing tmux-hub |
+| `pure-learn` | `lib+bin` | `pure-learn` | Zero-dependency Rust markdown doc digest and drift tracker |
+| `pure-mail` | `lib+bin` | `project-mail` | Zero-dependency Rust cross-project plain-text JSONL mailbox CLI |
+| `pure-model-watch` | `lib+bin` | `agy-model-watch` | Zero-noise daily Rust radar for newly unlocked Antigravity models |
+| `pure-patrol` | `lib+bin` | `pure-patrol` | Zero-dependency Rust fleet patrol and proactive pulse runner for pure |
+| `pure-portal` | `lib+bin` | `pure-portal` | Zero-dependency Rust multi-call wrapper for chief, chief-portal, and pure-sync |
+| `pure-reflect` | `lib+bin` | `pure-reflect` | Zero-dependency Rust async event-driven self-learning loop for pure |
+| `pure-reply-lint` | `lib+bin` | `reply-lint` | Zero-dependency Rust output linter for AGENTS.md §1 style rules |
+| `pure-slim` | `lib+bin` | `pure-slim` | Zero-dependency Rust output compressor with 0600 raw spill files |
+| `pure-supervisor` | `lib+bin` | `chief-core`, `chief-watchdog` | Zero-dependency Rust supervisor and watchdog for isolated Chief tmux server |
+| `pure-tmux-mcp` | `lib+bin` | `pure-tmux-mcp` | Zero-dependency Rust MCP stdio server for native tmux control |
+| `pure-upstream-watch` | `lib+bin` | `pure-upstream-watch` | Zero-token Rust upstream GitHub repo commit watcher |
+| `pure-watch` | `lib+bin` | `pure-watch` | Zero-dependency Rust event watcher (Discord burst coalescing, alerts, project-mail) and /proc agent PID tracker |
+| `pure-watchdog` | `lib+bin` | `pure-watchdog` | Zero-dependency Rust 3-layer FSM watchdog (systemd, disk_free_pct, file_freshness, probe, alert_bridges) |
+| `pure-yt-read` | `lib+bin` | `pure-yt-read` | Zero-dependency Rust YouTube video/Shorts reader with explicit source attribution |
+
+=== FILE: README.md ===
+
+# pure
+
+**English** | [繁體中文](README.zh-TW.md)
+
+[![CI](https://img.shields.io/github/actions/workflow/status/ssyuand/pure/ci.yml?branch=main&style=flat-square&label=CI&labelColor=1e1e2e&color=94e2d5)](https://github.com/ssyuand/pure/actions/workflows/ci.yml) ![Runtime deps: zero (stdlib)](https://img.shields.io/badge/Runtime%20Deps-zero%20%C2%B7%20stdlib-89dceb?style=flat-square&labelColor=1e1e2e) ![Cross-CLI SSOT: 4/4 harnesses](https://img.shields.io/badge/Cross--CLI%20SSOT-4%2F4%20harnesses-89b4fa?style=flat-square&labelColor=1e1e2e) ![Python 3.12+](https://img.shields.io/badge/Python-3.12%2B-cba6f7?style=flat-square&labelColor=1e1e2e) ![Platform: Linux · macOS · tmux](https://img.shields.io/badge/Platform-Linux%20%C2%B7%20macOS%20%C2%B7%20tmux-b4befe?style=flat-square&labelColor=1e1e2e) [![License: MIT](https://img.shields.io/badge/License-MIT-b4befe?style=flat-square&labelColor=1e1e2e)](LICENSE)
+
+**Don't rely on AI memory or markdown rules — enforce operational invariants in deterministic Rust/Python guards, pre-tool hooks, timers, and fail-closed tests.**
+
+`pure` is a suckless AI agent harness for multi-agent engineering: one cross-CLI rules SSOT (`AGENTS.md`), zero-dependency Rust (`pure-fsm` + `pure-discord` + `pure-cli`) and Python stdlib control-plane primitives, and a tmux-native runtime that keeps Antigravity, Claude Code, and Codex observable, steerable, and mechanically bounded. Code enforces everything that is mechanically decidable; humans keep judgment calls (spending money, external identity posting, architectural trade-offs).
+
+No agent framework, no message broker, no database server: zero-crate Rust, Python stdlib, Bash, and Unix primitives (`tmux`, JSONL, `fcntl.flock`, systemd timers).
+
+> 繁體中文摘要在文末 → [中文摘要](#中文摘要)
+>
+> Single-file LLM / Gemini Gem context: [`llms.txt`](llms.txt) · [`llms-full.txt`](llms-full.txt) (generated by `coo/scripts/build-llms-txt.py`).
+
+---
+
+## Enforcement Core (What Runs in Code)
+
+Markdown tells an agent what you *hope* it remembers. `pure` moves every mechanically decidable rule into deterministic guards with positive, negative, and mutation tests — and tracks what remains human-only in [`ENFORCEMENT.md`](coo/gemini/plugins/syuan-core/docs/ENFORCEMENT.md):
+
+| Primitive | Enforces | Gate / Proof |
+|---|---|---|
+| [**`pure hygiene`**](coo/rust/pure-cli/src/hygiene.rs) | Blocks 17 secret, webhook, API-key (incl. Resend), private/CGNAT IP, debug-tag, PUA-glyph, and symlink patterns | Blocking `pre-push` + CI (`HYGIENE_OK files=N patterns=17`) |
+| [**`pure-reply-lint`**](coo/rust/pure-reply-lint/) | Catches Simplified Chinese leaks, backticked URLs, pipe tables, sycophancy, and absolute claims with actionable ` \| fix=` hints | `reply-lint --selftest` + `ops-eval.py` |
+| [**`pure-discord` strict-lint**](coo/rust/pure-discord/) | Always-on fail-closed embedded `pure-reply-lint` gate before send (ignores env overrides) | Rust unit tests (blocks violations, Unicode/fullwidth evasions, and malformed banned-terms config) |
+| [**`agy-pre-tool-guard`**](coo/gemini/plugins/syuan-core/scripts/pre-tool-guard.py) | `PreToolUse` hook (`agy` + Claude Code + Codex): blocks secret literals on write/edit/`apply_patch`, lints `pure-discord send` (positional, heredoc, pipe, `<<<`, `< file`), enforces `protected-paths.json` (incl. `read_file`/`Read`, `cd`/`cwd` tracking, wrapper stripping, `nft -f/-i`, mutating `find`, quote-splits), and skips `blocked_bash_regexes` only on passive read-only/messaging verbs | `pre-tool-guard.py --selftest` + `ops-eval.py` (`agy-pre-tool-guard`, `pre-tool-guard-hardening`) |
+| [**`ops-eval.py`**](coo/scripts/ops-eval.py) | 32 built-in regression checks in **~2–3 s**, plus optional out-of-git `~/.config/pure/eval-targets.json` (`required: true` by default; `json_equals`, `file_regex`, `file_not_regex`, `command_regex`, `symptom_map_valid`, `systemd_enabled`, `file_mode_max`) | Blocking `pre-push` + CI (`--ci`) |
+| [**`check-test-ratchet.py`**](coo/scripts/check-test-ratchet.py) | Test-first commit ratchet: requires tests before impl (or inline Rust `#[cfg(test)]`) and blocks assertion removal | Blocking `pre-push` (no `--warn`) |
+| [**`SYMPTOM-MAP.md`**](coo/gemini/plugins/syuan-core/docs/SYMPTOM-MAP.md) | Generic symptom -> root cause -> 1-line check -> fix -> guard template (host-specific maps stay out of public git) | `ops-eval.py` (`symptom-map-template-clean`) |
+| [**`ENFORCEMENT.md`**](coo/gemini/plugins/syuan-core/docs/ENFORCEMENT.md) | Honest status matrix distinguishing `HARD-CHECKED`, `HELPER-READY`, and `POLICY-ONLY` rules plus the code-vs-human boundary | Audited on every guard change |
+
+Host-specific bindings (protected paths/units/tables, `systemd_enabled` drift targets, private symptom maps) live strictly out-of-git in `~/.config/pure/` (`0600`) so the public repository stays generic and zero-leak. Start with [**docs/GUARD-SETUP.md**](docs/GUARD-SETUP.md) (templates in [`examples/`](examples/pure/)) and [**docs/DECISIONS.md**](docs/DECISIONS.md) (architectural trade-offs & rationale).
+
+---
+
+## Pure v1.0.0 Highlights
+
+- **Unified zero-dependency Rust workspace**: single `Cargo.lock` and `target/` with shared `pure-common` — no external crates at runtime or build time.
+- **`pure-discord` low-latency bridge**: persistent keep-alive HTTPS (`3.4x–3.8x` faster than cold `curl`), 7s self-healing typing refresh, semantic intake reactions, rolling 5-emoji recency buffer with persistent per-mood anti-repeat, smart 12s real-state silence-guard (60s cooldown), dynamic `X-RateLimit-Bucket` / `Reset-After` tracking, and Cloudflare HTML `429`/`1015` protection.
+- **Fast default listener tuning**: `pure-watch wait-event --interval 0.05 --coalesce 0.35 --coalesce-max 1.0` paired with a concise, conversational `#chief` rhythm.
+- **Native Rust control plane**: `pure-hub` (`--status` `18ms -> 7ms`), `pure hygiene`, `pure setup`, `pure-engine`, `pure-portal`, `pure-guards`, `pure-patrol`, `pure-agy-safe`, `pure-reflect`, `pure-watch`, `pure-watchdog`, and `pure-supervisor`.
+- **Verified gates**: pure Rust CI (`.github/workflows/ci.yml`), `pure test --fast --ci` **22/22 PASS** (0 skip, 0 fail), and `pure doctor` **4/4 PASS**.
+
+---
+
+## Verified Numbers
+
+Syntax checks, the full unified `pure test --ci` self-test suite, and a public-hygiene scan (no private IPs or credential-shaped strings) run on every push and pull request via [GitHub Actions](.github/workflows/ci.yml).
+
+| Metric | Value | Reproduce |
+|---|---|---|
+| Unified control-plane test suite (positive + negative, hermetic CI) | **9 / 9 gates PASS** | `python3 coo/bin/pure test --ci` |
+| Discord bridge self-test suite (offline, positive + negative cases, incl. #39 `reconciler_control_loop_drift_healing` & #40 `macos_launchd_label_mapping_and_log_tail_fallback`) | **40 / 40 PASS** | `python3 coo/debian/chief-discord.py --selftest` |
+| Rust FSM v2 core (`pure-fsm`, edition 2024, zero external deps) | **20 / 20 unit + 1 / 1 `compile_fail` doctest PASS · 797 KB release binary** | `cargo test --manifest-path coo/rust/pure-fsm/Cargo.toml` |
+| Rust Discord daemon (`pure-discord`, edition 2024, zero external crates) | **73 / 73 PASS (67 lib + 6 bin) · 0 clippy warnings · embedded `pure-reply-lint`** | `cargo test --manifest-path coo/rust/Cargo.toml -p pure-discord` |
+| Cross-harness rule SSOT (Antigravity · Claude Code ×2 · Codex) | **4 / 4 linked, 0 drift** | `coo/debian/sync-agent-rules.sh --check` |
+| Real-time progress watcher | **1.5 s poll / 2.0 s min PATCH interval**, zero LLM calls | `PROGRESS_WATCH_POLL_S`, `PROGRESS_WATCH_MIN_PATCH_S` |
+| Event bus wakeup polling | **0.05 s default** (`wait-event --interval 0.05 --coalesce 0.35 --coalesce-max 1.0`) | `pure-watch` |
+| Gateway liveness | zombie socket declared after **2 missed heartbeat ACKs** | `HeartbeatTracker` |
+| Concurrency safety | cross-process registry locking via **`fcntl.flock`** | `chief-discord.py` registry lock |
+| Third-party runtime dependencies | **0** (stdlib only, hand-rolled RFC 6455 WebSocket) | `grep -hE '^(import\|from) ' coo/debian/*.py` |
+
+---
+
+## Pure v2 Control Plane (`pure` CLI)
+
+Pure v2 consolidates health monitoring, online context backups, idle compaction, model tracking, and full verification behind one zero-dependency CLI (`coo/bin/pure`). See [**docs/ARCHITECTURE.md**](docs/ARCHITECTURE.md) for the full topology diagram, state/security contract, and failure-recovery matrix.
+
+| Command | Description |
+|---|---|
+| `pure status [--json] [--quota]` | Single-screen cockpit covering Chief PID/OOM, Discord Gateway, backup age/integrity, model baseline, and host health. |
+| `pure doctor [--fix]` | Alignment gates: `tmux-hub --doctor`, `sync-agent-rules.sh --check`, `chief-discord health`, and `patrol-check`. |
+| `pure test [--fast] [--ci]` | Runs `py_compile`, `bash -n`, `agy-safe`, `agy-model-watch`, `chief-context-backup`, `chief-auto-compact`, `chief-discord.py`, `pure --selftest`, and `hygiene-check.sh`. |
+| `pure chief <attach\|status\|logs\|backup\|restore\|compact\|restart>` | Manages the isolated PID 1 `chief-core.service` (`tmux -L chief`), online SQLite snapshots, safe off-peak `/compact`, and `--yes`-guarded restarts. |
+| `pure models <status\|check\|list>` | Tracks Antigravity model inventory and official release diffs with zero-noise reporting. |
+| `pure logs [--tail N] [--rotate] [--clear-stale]` | Bounds and inspects `~/.local/state/tmux-ai/errors.log`. |
+| [`pure-learn`](coo/rust/pure-learn/) | Zero-dependency Rust markdown doc digest & SHA-256 drift tracker that builds a redacted local overlay (`LEARNED-INDEX.local.md`, `0600` atomic write). |
+| [`pure-watchdog`](coo/rust/pure-watchdog/) | Zero-token Rust 3-layer FSM watchdog (`HEALTHY`/`SUSPECT`/`HEALING`/`ALERTING`/`RECOVERED`) with L1 systemd, L2 effect probes, L3 debounced self-heal/alert cooldown, and atomic `0600` state/event logs. |
+
+### Code-Level Enforcement Guardrails
+
+Runtime rules are enforced directly in code rather than prose alone:
+
+- **Single SSH `ControlMaster` reuse** ([`pure-guards`](coo/rust/pure-guards/)): multi-call Rust replacement for the retired `ssh-guard.sh`/`scp-guard.sh` scripts — intercepts SSH/SCP invocations, dynamically normalizes target host aliases from `~/.ssh/config`, and rejects `ControlMaster=no` / `ControlPath=none` overrides with exit code `2`.
+- **Send-time secret leak gate** ([`chief-discord.py`](coo/debian/chief-discord.py)): `detect_send_secret_leaks()` runs fail-closed before any outbound Discord network or history call, blocking credential-shaped payloads before they leave the host.
+- **CI wiring** ([`coo/bin/pure`](coo/bin/pure)): `pure test --fast --ci` exercises the fast self-test and hygiene gates in CI to prevent drift or accidental secret exposure.
+
+---
+
+## Architecture
+
+```mermaid
+flowchart TD
+    owner(["Owner on Discord (mobile / desktop)"])
+
+    subgraph bridge["chief-discord.py — pure-stdlib Discord bridge"]
+        direction LR
+        gw["Gateway WebSocket (RFC 6455, heartbeat, zombie detection)"]
+        watch["Sticky progress cards (1.5 s poll / 2.0 s PATCH, 429-aware)"]
+        ui["Buttons, selects, modals, zero-LLM commands"]
+        gw ~~~ watch ~~~ ui
+    end
+
+    subgraph bus["pure-engine — zero-daemon Rust event bus"]
+        direction LR
+        inbox["JSONL inbox + (inode, offset) cursors"]
+        state["Agent state detection + toasts"]
+        patrol["Fleet patrol (systemd timers)"]
+        inbox ~~~ state ~~~ patrol
+    end
+
+    subgraph runtime["Tiered hybrid multi-agent runtime"]
+        direction LR
+        chief["Chief agent (auto-resume via chief-guard)"]
+        subs["Native subagents (fast, parallel)"]
+        workers["Persistent tmux workers (agy / claude / codex)"]
+        chief ~~~ subs ~~~ workers
+    end
+
+    subgraph rules["Rules SSOT — sync-agent-rules.sh --check"]
+        direction LR
+        master["AGENTS.md (this repo)"]
+        harness["Antigravity · Claude Code · Codex"]
+        master -->|"symlink"| harness
+    end
+
+    owner <==>|"text, voice, reactions, live cards"| bridge
+    bridge <==>|"inbox enqueue / chief events"| bus
+    bus <==>|"dispatch / report / verify"| runtime
+    rules ==>|"one rulebook for every harness"| runtime
+```
+
+| Component | Role |
+|---|---|
+| [`chief-discord.py`](coo/debian/chief-discord.py) | Discord Gateway + REST v10 client written on `ssl`/`socket`/`urllib`. Two-way text, images, documents and voice messages (Gemini / Edge TTS), native buttons, string selects and dynamic modals, in-place live progress cards, zero-LLM diagnostics, token / API-key redaction in logs, errors and debug embeds. |
+| [`pure-engine`](coo/rust/pure-engine/) | Zero-daemon Rust agent engine: detects `waiting / working / done / idle` per pane, cursor-based JSONL event bus between Chief, workers and Discord, `dispatch` / `verify` / `report` / `fleet` / `usage` subcommands (patrol/watch split into `pure-patrol` and `pure-watch`). |
+| [`pure-tmux-mcp`](coo/rust/pure-tmux-mcp/) | Zero-dependency Rust MCP stdio server exposing tmux control (capture, send, dispatch, verify, fleet) to agent harnesses, with protected-pane guards. |
+| [`tmux-hub`](coo/debian/tmux-hub) | Live `fzf --listen` project / window navigator and `--doctor --check` health audit (sync drift, rules SSOT, plugins, backups). |
+| [`chief-guard`](coo/debian/chief-guard) | Single-instance supervisor that auto-resumes the Chief conversation after unexpected exits. |
+| [`sync-agent-rules.sh`](coo/debian/sync-agent-rules.sh) | Symlinks one canonical `AGENTS.md` into every harness and proves zero drift with `--check`. |
+| [`AGENTS.md`](coo/gemini/plugins/syuan-core/rules/AGENTS.md) | The global engineering standard every agent runs under: delegation tiers, positive + negative verification, git-first deploys, two-layer language separation. |
+
+---
+
+## Engineering Deep Dive & Tradeoffs
+
+### Why stdlib Python + Unix primitives instead of an agent framework
+Agent harnesses already provide planning, tool use and model routing. What they lack is **durable plumbing around them**: a human-reachable control channel, a crash-safe event log, and one rulebook shared across vendors. Those are plumbing problems, so they are solved with plumbing — `tmux` panes as process isolation, append-only JSONL as the bus, `fcntl.flock` as the lock manager, systemd user timers as the scheduler. Result: zero dependency drift, a single-file deploy per component, and failure modes that can be debugged with `tail`, `jq` and `tmux capture-pane`.
+
+### HTTP 429 pacing and retry
+Discord rate limits are per-route and bursty (reactions are especially tight). The REST layer parses `Retry-After`, `X-RateLimit-Reset-After` and the JSON `retry_after` body field, raises a typed error carrying the wait time, and callers back off instead of hammering. Multi-reaction sends are paced, and the progress watcher's own cadence (≥ 2.0 s between PATCHes) stays under the edit budget by construction.
+
+### TOCTOU-safe live card gliding (no-clobber invariant)
+Progress cards are edited in place and re-posted to stay at the bottom of the channel ("sticky glide"). A watcher thread and a `done`/`failed` transition from an agent can race. Every read-modify-write on the card registry runs under an exclusive `flock`, and the watcher **re-loads disk state immediately before each POST/PATCH** — if the card reached a terminal state mid-flight, the PATCH is aborted rather than resurrecting a stale `working` card. A dedicated negative self-test forces this race and asserts zero PATCHes.
+
+### Zero-LLM telemetry
+Health, tab state, quota usage and live progress are answered locally — `!usage`, `!health`, `!tabs`, `!ping` never touch a model. The progress watcher tails tmux panes and agent transcript JSONL (UTF-8-safe seeking), extracts the latest step, and streams it into the card at 1.5 s / 2.0 s cadence. Observability costs zero tokens and keeps working when model quota is exhausted.
+
+### Crash-safe event bus
+Readers persist `(inode, offset)` cursors, so restarts resume exactly where they stopped, log rotation is detected via inode change, and no message is processed twice or skipped.
+
+### One rulebook, many harnesses
+`AGENTS.md` is the only copy. Antigravity, Claude Code (`~/.claude/CLAUDE.md`, `~/CLAUDE.md`) and Codex (`~/.codex/AGENTS.md`) resolve to it via symlinks; `--check` fails on any drift or on a duplicate `~/.gemini/GEMINI.md`. Machine-local `*.local.md` overlays (git-ignored) carry personal or business-specific context without ever entering the public repo; a dangling overlay link is also reported as drift.
+
+### Portable engineering playbooks (zero-dependency gates)
+Six tool-agnostic, zero-dependency Markdown playbooks inspired by [`mattpocock/skills`](https://github.com/mattpocock/skills) live under `coo/gemini/plugins/syuan-core/skills/` and plug into any agent harness that can read plain text:
+
+| Playbook | Gate |
+|---|---|
+| [`grill.md`](coo/gemini/plugins/syuan-core/skills/grill.md) | Frontier-first design grilling — ground workspace facts first, walk the decision tree one branch at a time with recommendations, probe invariants/failure modes, and emit a decision ledger. |
+| [`diagnose.md`](coo/gemini/plugins/syuan-core/skills/diagnose.md) | Hard-gated bug diagnosis — require a failing repro command before editing, tag probes `[DEBUG-<tag>]`, prove fixes with positive + negative tests and a mutation sanity check, and grep debug tags to zero. |
+| [`review.md`](coo/gemini/plugins/syuan-core/skills/review.md) | Dual-axis unblended code review — score **Standards** (hygiene, scope, safety, tests) and **Spec** (requirements, invariants, removals, real data) separately with severity labels; never average them. |
+| [`handoff.md`](coo/gemini/plugins/syuan-core/skills/handoff.md) | Anti-staleness handoffs — ISO-8601 point-in-time snapshot timestamps, pointers over pasted blobs, explicit `[UNKNOWN]` markers, and a live re-grounding checklist before acting. |
+| [`alert-triage.md`](coo/gemini/plugins/syuan-core/skills/alert-triage.md) | Quiet-alert triage gate — verify live state before escalating, auto-remediate real outages silently, and keep self-recovered blips out of owner chat. |
+| [`deploy-gate.md`](coo/gemini/plugins/syuan-core/skills/deploy-gate.md) | Pre-deploy verification gate — check git HEAD/cleanliness, live traffic, positive/negative/mutation proofs, and rollback command before cutting over. |
+
+---
+
+## Discord Bridge FSM v2, Snapshots & Model Checker
+
+`chief-discord.py` models chat/task lifecycle with a strict finite state machine (`CHAT_STATE_VERSION = 2`) backed by atomic persistence, idempotent replay, an exhaustive stdlib model checker, and a self-healing reconciler. Together, these guarantee that **interrupted tasks, sudden restarts, and duplicate retries always converge cleanly to the exact same state** without getting stuck, corrupting files, or losing track of active work.
+
+| Mechanism | What It Does | Why It Matters |
+|---|---|---|
+| **Finite State Machine (FSM v2)** | Replaces error-prone boolean combinations with 6 legal states (`IDLE`, `RECEIVED`, `WORKING`, `NEED_INPUT`, `WARN`, `DONE`) and 24 explicit transition edges. | Invalid transitions immediately raise `ValueError`, eliminating impossible runtime states. |
+| **Atomic Snapshot** (`state-snapshot.json`, `0600`) | Writes a crash-safe save point atomically (write + rename) alongside per-task tracking (`active_tasks`, cap 32). | A sudden kill or power loss never leaves a half-written corrupt file; on restart, the daemon loads the last valid snapshot directly and resumes cleanly. |
+| **Idempotency** (`f(f(x)) = f(x)`) | Every event can carry a unique `event_id` tracked in `seen_event_ids` (cap 128). | Replaying the same event any number of times is a strict no-op on duplicates — exact same state and `seq`. |
+| **Append-Only Event Log & Replay** (`state-events.jsonl`, `0600`) | Bounded rotating event log paired with pure `replay_state_events()`. | Rebuilds state deterministically from scratch for audits, debugging, and recovery. |
+| **Exhaustive Model Checker** (`verify_chat_state_model()`) | Lightweight TLA+-style BFS checker run over the real transition table. | *Proves* all 6 states are reachable from `IDLE`, all can return to `IDLE` (no deadlocks), all 24 edges are deterministic & idempotent, and all 39 two-task concurrent interleavings never settle to `IDLE` while a task is still running. |
+| **Self-Healing Reconciler** (`reconcile_chief_state()`) | Kubernetes-inspired `Observe -> Diff -> Act` control loop running every 30 s. | Detects drift or corruption in `presence.json` and atomically heals it back to match `state-snapshot.json` (SSOT), verified by selftest #39 (`reconciler_control_loop_drift_healing`). |
+
+Additional operational guards:
+- **Anti-stuck & concurrency hygiene**: `settle_state_on_send` avoids clobbering active concurrent tasks, a 30-minute stale `WORKING` watchdog transitions `working_timeout` to `WARN`, and `on_transition` listeners run strictly outside the state lock so slow side effects never block transitions.
+- **Discord presence & topic sync**: drives Bot Presence (`OP 2 Identify` + `OP 3` `Watching`) and cooldown-throttled `#chief` channel topic sync (`seq#`, CST `HH:MM`, `PREV->STATE`, secret redaction).
+
+```mermaid
+stateDiagram-v2
+    [*] --> IDLE
+    IDLE --> RECEIVED
+    IDLE --> WARN
+    IDLE --> WORKING
+    RECEIVED --> IDLE
+    RECEIVED --> NEED_INPUT
+    RECEIVED --> WARN
+    RECEIVED --> WORKING
+    WORKING --> DONE
+    WORKING --> IDLE
+    WORKING --> NEED_INPUT
+    WORKING --> WARN
+    WORKING --> WORKING
+    NEED_INPUT --> DONE
+    NEED_INPUT --> IDLE
+    NEED_INPUT --> NEED_INPUT
+    NEED_INPUT --> WARN
+    NEED_INPUT --> WORKING
+    WARN --> DONE
+    WARN --> IDLE
+    WARN --> NEED_INPUT
+    WARN --> WARN
+    WARN --> WORKING
+    DONE --> IDLE
+    DONE --> RECEIVED
+```
+
+```bash
+python3 ~/.config/debian/chief-discord.py state [--json|--mermaid]
+python3 ~/.config/debian/chief-discord.py status <working|warn|done> [--reason TEXT]
+```
+
+### Rust FSM v2 Core (`coo/rust/pure-fsm/`)
+
+A standalone Rust port (`edition = "2024"`, zero external dependencies; `Cargo.lock` contains only `pure-fsm 0.1.0`) that promotes the FSM v2 invariants from runtime checks to compile-time guarantees.
+
+- **Zero-cost Typestate Pattern**: `Machine<S>` encodes the current state via `PhantomData<S>` and zero-sized markers (`Idle`, `Received`, `Working`, `NeedInput`, `Warn`, `Done`). `size_of::<Machine<Idle>>() == size_of::<ChatSnapshot>()` (zero runtime memory overhead), and illegal jumps such as `Machine::<Idle>::new().finish(...)` are rejected at compile time with `E0599`.
+- **RAII `TaskGuard`**: On early return or panic unwind, `Drop` automatically invokes `finish_task(..., ChatState::Warn, "task_dropped")`, guaranteeing zero leaked `active_tasks`.
+- **Parity & verification**: `20 / 20` unit tests + `1 / 1` `compile_fail,E0599` doctest passing; release binary is **797 KB** (`815,848 bytes`, 0 errors, 0 warnings); `pure-fsm mermaid` matches `chief-discord.py state --mermaid` byte-for-byte.
+
+```bash
+cd coo/rust/pure-fsm
+cargo test                      # 20/20 unit + 1/1 compile_fail,E0599 doctest
+cargo build --release           # 797 KB (815,848 bytes) zero-dep binary
+./target/release/pure-fsm verify   # ok=true states=6 edges=24 interleavings=39
+./target/release/pure-fsm demo     # replay_match=true events=5
+./target/release/pure-fsm mermaid  # byte-for-byte match with chief-discord.py
+```
+
+### Rust Discord Daemon (`coo/rust/pure-discord/`)
+
+A zero-crate Rust daemon (`edition = "2024"`, local path dependencies on `pure-common`, `pure-fsm`, and embedded `pure-reply-lint`) implementing the live Discord Gateway, REST transport, atomic state persistence, and self-healing control loop without third-party dependencies. Runs as the live `chief-discord.service` daemon; legacy `chief-discord.py` remains in `coo/debian/` for reference/fallback selftests.
+
+- `src/crypto.rs`: SHA-1, Base64, and `/dev/urandom` entropy for RFC 6455 handshakes.
+- `src/lock.rs`: RAII `flock` cross-process locking.
+- `src/json.rs`: zero-dependency RFC 8259 JSON parser.
+- `src/config.rs`: config loading with redacted `Debug`/`Display` implementations.
+- `src/store.rs`: atomic `0600` snapshot/events/presence/topic persistence, `reconcile_presence`, and `check_stale_working_state`.
+- `src/discord.rs`: `CurlTransport` with stdin auth, `send`/`react`/`topic` REST operations.
+- `src/ws.rs`: RFC 6455 codec and Gateway OP 1/2/3/6 frame builders.
+- `src/gateway.rs`: `openssl s_client` TLS transport, `HeartbeatTracker`, and `GatewaySession`.
+- `src/daemon.rs`: `SIGTERM`/`SIGINT` handling, ACL filter → `inbox.jsonl`, 30 s self-healing loop, and `health.json` output.
+
+```bash
+cd coo/rust/pure-discord
+cargo clippy --all-targets -- -D warnings       # 0 warnings
+cargo test --manifest-path coo/rust/Cargo.toml -p pure-discord  # 73/73 PASS (67 lib + 6 bin)
+cargo build --release --manifest-path coo/rust/Cargo.toml -p pure-discord
+./coo/rust/target/release/pure-discord daemon --dry-run
+```
+
+---
+
+## Observability (`o11y`)
+
+Every state transition, gateway tick, and operator action is observable locally with zero external monitoring stack (no Prometheus, Grafana, or Loki) and zero LLM tokens:
+
+| Pillar | Mechanism | What It Exposes |
+|---|---|---|
+| **Logs** | Append-only redacted `state-events.jsonl` (`0600`, auto-rotated keeping **1000** lines once hitting **2000** lines or **512 KiB**), `journalctl --user -u chief-discord.service`, pure `replay_state_events()` | Bounded, secret-redacted audit trail of every FSM transition; deterministic replay rebuilds state from scratch for post-mortems and recovery. |
+| **Metrics & Health** | Atomic redacted `health.json` (`0600`), `HeartbeatTracker` (missed `OP 11` ACK count, zombie declared after **2** missed ACKs), `state-snapshot.json` (`seq#`, `active_tasks`, `seen_event_ids`), `pure-discord state [--json\|--mermaid]` / `verify` / `reconcile`, `tmux-hub --doctor --check` | Zero-LLM liveness, gateway health, drift detection, and alignment audits; every persisted file enforces `0600` permissions and redacts tokens/keys before write. |
+| **Traces / Correlation & Live Status** | `event_id` + `message_id` + monotonic `seq#` correlation across every transition, `#chief` Channel Topic (`seq#`, CST `HH:MM`, `PREV->STATE`, cooldown-throttled), Bot Presence (`OP 2 Identify` + `OP 3` `Watching`), and 3-stage message reactions (`💭` → `⚙️`/`⚠️` → `👌`) | End-to-end correlation from incoming Discord message through FSM transitions to outbound status surfaces, visible in real time on desktop or mobile. |
+
+```bash
+# Inspect live state, FSM invariants, and drift
+./target/release/pure-discord state --json      # snapshot + seq# + active_tasks
+./target/release/pure-discord state --mermaid   # live state graph
+./target/release/pure-discord verify            # exhaustive FSM model check
+./target/release/pure-discord reconcile         # Observe -> Diff -> Act presence heal
+
+# Logs & host-level health
+journalctl --user -u chief-discord.service -n 50 --no-pager
+~/.config/debian/tmux-hub --doctor --check      # SUMMARY ... fail=0
+```
+
+---
+
+## Repository Layout
+
+```text
+pure/
+├── launch.sh                      # one-command bootstrap (tools, system tuning, dotfiles, agent stack)
+├── docs/ARCHITECTURE.md           # Pure v2 topology, control plane, security & failure-recovery spec
+├── pkg.txt                        # CLI / dev toolchain packages
+└── coo/
+    ├── rust/                      # zero-dependency Rust workspace (pure-discord, pure-engine, pure-tmux-mcp, pure-hub, pure-reply-lint, pure-alert-poller, …)
+    ├── debian/                    # agent harness + tmux workbench (deployed to ~/.config/debian)
+    │   ├── chief-discord.py       # legacy Python Discord bridge reference (+ --selftest)
+    │   ├── tmux-hub               # navigator + --doctor health audit
+    │   ├── chief-core             # isolated -L chief PID 1 supervisor + auto-arm hook
+    │   ├── chief-guard            # Chief auto-resume supervisor
+    │   ├── chief-auto-compact     # safe off-peak idle compaction (+ --selftest)
+    │   ├── agy-model-watch        # daily model/release baseline radar (+ --selftest)
+    │   ├── agy-safe               # quota & backup-key wrapper (+ --selftest)
+    │   ├── sync-agent-rules.sh    # rules SSOT sync / --check
+    │   └── *.service, *.timer     # systemd user/system units (bridge, patrol, backup, compact)
+    ├── macos/                     # launchd plist templates (chief-discord, patrol, proactive)
+    ├── gemini/plugins/syuan-core/ # global agent rules (AGENTS.md) as an Antigravity plugin
+    ├── bin/
+    │   ├── pure                   # unified Pure v2 control-plane CLI
+    │   ├── chief                  # workspace portal launcher (assistant:1)
+    │   ├── chief-context-backup   # online SQLite + brain + assistant backup/restore
+    │   └── chief-watch            # blocking wait-for-event helper
+    ├── windows/                   # Windows 11 terminal bootstrap (Alacritty + AltSnap)
+    └── custom/, alacritty.toml …  # editor, terminal and font configuration
+```
+
+## Quick Start
+
+```bash
+git clone https://github.com/ssyuand/pure.git ~/pure && cd ~/pure
+
+./launch.sh --dotfiles   # agent stack + tmux workbench + rules SSOT only (no sudo)
+./launch.sh              # full Ubuntu 24.04/26.04 bootstrap: toolchain + SSD/IO/CPU tuning + dotfiles
+./launch.sh --desktop    # additionally: alacritty, fcitx5, fonts, NvChad
+
+# verify
+~/.config/debian/sync-agent-rules.sh --check       # RULES_CHECK_OK linked=4/4
+python3 ~/.config/debian/chief-discord.py --selftest
+~/.config/debian/tmux-hub --doctor --check         # SUMMARY ... fail=0
+```
+
+Secrets (Discord bot token, TTS keys) are installed via `chief-discord.py install-token --stdin` / `install-gemini-key --stdin` into `0600` files outside the repo. Machine-specific hosts for `fleet --remote` live in `~/.config/pure/fleet-hosts.tsv` (never committed). `./launch.sh --pack-memory` creates a `0600` backup of local agent memory and host config for machine migration.
+
+**Customize reply tone & structure**: copy [`coo/gemini/plugins/syuan-core/rules/VOICE.local.md.example`](coo/gemini/plugins/syuan-core/rules/VOICE.local.md.example) to `~/.gemini/config/plugins/syuan-core/rules/VOICE.local.md` (git-ignored) and edit language, structure, domain context, and guardrails.
+
+Workbench keys: `Alt+s` live project / window hub · `Alt+a` floating Chief popup · `Alt+1..9` jump to window.
+
+### macOS
+
+Only `./launch.sh --dotfiles` is supported on macOS; the full bootstrap, `--desktop` and `--recorder` rely on apt/systemd and exit with a hint instead. `--pack-memory` works as on Linux.
+
+```bash
+brew install tmux fzf fd bat ripgrep flock python ffmpeg   # Homebrew python is 3.12+ (system 3.9 is too old); ffmpeg is used by voice & --selftest
+git clone https://github.com/ssyuand/pure.git ~/pure && cd ~/pure
+./launch.sh --dotfiles
+
+# add ~/.local/bin to your shell PATH (macOS defaults to zsh; --dotfiles does not edit ~/.zshrc)
+echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.zshrc && source ~/.zshrc
+
+# verify
+~/.config/debian/sync-agent-rules.sh --check       # RULES_CHECK_OK linked=4/4
+python3 ~/.config/debian/chief-discord.py --selftest
+~/.config/debian/tmux-hub --doctor --check         # SUMMARY ... fail=0
+pure test --fast
+```
+
+- Instead of systemd units, `--dotfiles` renders `coo/macos/*.plist` into `~/Library/LaunchAgents/com.pure.{chief-discord,tmux-fleet-patrol,chief-proactive}.plist`, preferring a `python3` ≥ 3.12 from `PATH`, `/opt/homebrew/bin/python3`, or `/usr/local/bin/python3`. They are written but not loaded.
+- Optional Discord bridge: install your bot token with `python3 ~/.config/debian/chief-discord.py install-token --stdin` (writes `0600` outside the repo) before bootstrapping `com.pure.chief-discord`.
+- Load: `launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.pure.chief-discord.plist` (same for the other two). Unload: `launchctl bootout gui/$(id -u)/com.pure.chief-discord`. Inspect: `launchctl print gui/$(id -u)/com.pure.chief-discord`.
+- Logs: `~/.local/state/tmux-ai/launchd/<job>.log`.
+- Optional auto-sync: `coo/macos/com.pure.auto-sync.plist` (not installed automatically) runs `coo/bin/pure-sync` every 15 minutes to fast-forward a clean `~/pure` from `origin/main`.
+- `sync-agent-rules.sh` moves an existing regular file (for example your own `~/.claude/CLAUDE.md`) to `<file>.bak.<timestamp>` before replacing it with the symlink on both Linux and macOS.
+- If you use bash and source `~/.config/debian/bashrc`, add `export DISABLE_AUTO_TMUX=1` to skip auto-attaching to `assistant` on new terminal tabs.
+
+### Windows 11 terminal bootstrap
+
+Idempotent, no UAC: borderless Catppuccin Alacritty with direct SSH, Cascadia Mono, and AltSnap rebound to the `Win` key so it never collides with tmux `Alt` bindings.
+
+```powershell
+# remote one-liner (set the SSH target first, or you will be prompted)
+$env:PURE_SSH_HOST = "<host-or-ssh-alias>"; irm https://raw.githubusercontent.com/ssyuand/pure/main/coo/windows/setup.ps1 | iex
+
+# from a clone
+powershell -NoProfile -ExecutionPolicy Bypass -File .\coo\windows\setup.ps1 -SshHost <host> -SshUser <user> [-FullDecorations]
+```
+
+The SSH target is validated (rejects option-injection and TOML-breaking characters) and resolved before any install starts.
+
+## License
+
+[MIT](LICENSE) © 2026 syuan
+
+---
+
+## 中文摘要
+
+`pure` 的核心主張：**不靠 AI 記憶或 Markdown 規範，而是把可機械判定的營運不變量下沉到確定性的 Rust／Python 守關、PreToolUse hook、定時器與 fail-closed 測試**；把真正需要判斷力的決策（花錢、真實身分對外發布、架構取捨）留給人類。
+
+- **確定性守關核心**：`pure hygiene`（17 條規則，含 Resend API key、私有／CGNAT IP、webhook 與 symlink）、`pure-reply-lint`（附 `fix=` 修正提示、Unicode/全形正規化與 fail-closed `rc=2`）、`pure-discord` 內嵌必開 fail-closed strict-lint、`agy-pre-tool-guard`（支援 `read_file`/`Read` 與選配 `~/.config/pure/protected-paths.json`）、`ops-eval.py`（32 項內建檢查＋選配 `eval-targets.json`）、`check-test-ratchet.py`（blocking `pre-push` 測試先行棘輪），並於 `ENFORCEMENT.md` 誠實標示 `HARD-CHECKED`／`HASH-LOCK + RUBRIC-SELFTEST ONLY`／`HELPER-READY`／`POLICY-ONLY` 邊界；設定教學見 [`docs/GUARD-SETUP.zh-TW.md`](docs/GUARD-SETUP.zh-TW.md)，架構決策與取捨見 [`docs/DECISIONS.md`](docs/DECISIONS.md)
+- **跨 CLI 規則單一真理來源**：一份 `AGENTS.md` 同時餵給 Antigravity、Claude Code、Codex，`sync-agent-rules.sh --check` 驗證 4/4 零飄移；個人化與主機專屬設定走不進 git 的 `~/.config/pure/`（`0600`）與 `*.local.md` 疊加層
+- **零相依 Rust（`pure-fsm` + `pure-discord` + `pure-cli`）與純 Python 標準庫 Discord 指揮中心**：自寫 RFC 6455 WebSocket，雙向文字／圖片／語音、原生按鈕／選單／Modal、即時置底進度卡（1.5 秒輪詢、2 秒節流、零 LLM 成本）、FSM v2 狀態機（原子快照、冪等事件重放、防卡死 watchdog、窮舉模型檢查器與 30 秒自我修復 Reconciler）
+- **併發與限流**：`fcntl.flock` 跨行程鎖、HTTP 429 `Retry-After` 退避、送出前重讀狀態的 no-clobber 防競態
+- **tmux 原生多 Agent 執行環境**：Chief 主控＋原生 subagent＋常駐跨模型 tmux worker，JSONL 事件匯流排以 `(inode, offset)` 游標保證不漏不重
+- **一鍵建置與持續整合**：`./launch.sh` 建好 Ubuntu 工具鏈與 Agent 工作台；每次 push／PR 由 GitHub Actions 與本機 `pre-push` 跑語法檢查、回歸評估、測試棘輪與公開倉庫衛生掃描
+
+=== FILE: README.zh-TW.md ===
+
+# pure
+
+[English](README.md) | **繁體中文**
+
+[![CI](https://img.shields.io/github/actions/workflow/status/ssyuand/pure/ci.yml?branch=main&style=flat-square&label=CI&labelColor=1e1e2e&color=94e2d5)](https://github.com/ssyuand/pure/actions/workflows/ci.yml) ![Runtime deps: zero (stdlib)](https://img.shields.io/badge/Runtime%20Deps-zero%20%C2%B7%20stdlib-89dceb?style=flat-square&labelColor=1e1e2e) ![Cross-CLI SSOT: 4/4 harnesses](https://img.shields.io/badge/Cross--CLI%20SSOT-4%2F4%20harnesses-89b4fa?style=flat-square&labelColor=1e1e2e) ![Python 3.12+](https://img.shields.io/badge/Python-3.12%2B-cba6f7?style=flat-square&labelColor=1e1e2e) ![Platform: Linux · macOS · tmux](https://img.shields.io/badge/Platform-Linux%20%C2%B7%20macOS%20%C2%B7%20tmux-b4befe?style=flat-square&labelColor=1e1e2e) [![License: MIT](https://img.shields.io/badge/License-MIT-b4befe?style=flat-square&labelColor=1e1e2e)](LICENSE)
+
+**不靠 AI 記憶或 Markdown 規範 — 把營運不變量寫進確定性的 Rust／Python 守關、PreToolUse hook、定時器與 fail-closed 測試。**
+
+`pure` 是一套極簡（Suckless）多 Agent 工程基礎設施：一份跨 CLI 規則單一真理來源（`AGENTS.md`）、零外部相依 Rust（`pure-fsm` + `pure-discord` + `pure-cli`）與純 Python 標準庫控制平面，以及 tmux 原生執行環境，讓 Antigravity、Claude Code 與 Codex 可觀測、可操控、且受程式邊界約束。所有可機械判定的規則交給程式碼守關；人類保留真正需要判斷力的決策（花錢、真實身分對外發布、架構取捨）。
+
+不依賴 Agent 框架、不架設訊息佇列、不啟動資料庫伺服器：零外部 crate Rust、Python 標準庫、Bash 與 Unix 原生元件（`tmux`、JSONL、`fcntl.flock`、systemd timers）。
+
+> 供網頁版 LLM／Gemini Gem 單檔讀取：[`llms.txt`](llms.txt) · [`llms-full.txt`](llms-full.txt)（由 `coo/scripts/build-llms-txt.py` 自動產生）。
+
+---
+
+## 守關核心（真正跑在程式裡的規則）
+
+Markdown 寫的是你*希望* Agent 記住的事；`pure` 把每一條可機械判定的規則移進確定性守關，搭配正例、反例與變異測試驗證，並在 [`ENFORCEMENT.md`](coo/gemini/plugins/syuan-core/docs/ENFORCEMENT.md) 誠實區分哪些已由程式硬擋、哪些屬於人類判斷：
+
+| 元件 | 守住的不變量 | 關卡／驗證 |
+|---|---|---|
+| [**`pure hygiene`**](coo/rust/pure-cli/src/hygiene.rs) | 攔截 17 類金鑰、webhook、API key（含 Resend）、私有／CGNAT IP、除錯標籤、PUA 字元與 symlink | Blocking `pre-push` + CI（`HYGIENE_OK files=N patterns=17`） |
+| [**`pure-reply-lint`**](coo/rust/pure-reply-lint/) | 偵測簡體漏字、反引號 URL、Markdown 表格、奉承與絕對語氣，並輸出 ` \| fix=` 修正提示 | `reply-lint --selftest` + `ops-eval.py` |
+| [**`pure-discord` strict-lint**](coo/rust/pure-discord/) | 送出前強制執行內嵌 `pure-reply-lint`（fail-closed，忽略環境變數覆寫） | Rust 單元測試（擋違規、Unicode/全形繞過與損毀禁用詞設定） |
+| [**`agy-pre-tool-guard`**](coo/gemini/plugins/syuan-core/scripts/pre-tool-guard.py) | `PreToolUse` hook（`agy` + Claude Code + Codex）：寫入／編輯／`apply_patch` 擋金鑰、`pure-discord send`（含管線、herestring、stdin 檔）跑 `reply-lint`，強制 `protected-paths.json`（含 `read_file`/`Read`、`cd`/`cwd` 追蹤、wrapper 剝除、`nft -f/-i`、`find` 異動與引號拆分），僅在被動唯讀／傳訊指令跳過 `blocked_bash_regexes` | `pre-tool-guard.py --selftest` + `ops-eval.py`（`agy-pre-tool-guard`、`pre-tool-guard-hardening`） |
+| [**`ops-eval.py`**](coo/scripts/ops-eval.py) | 32 項內建回歸檢查（**~2–3 s**），另可載入 git 外選配的 `~/.config/pure/eval-targets.json`（預設 `required: true`；`json_equals`、`file_regex`、`file_not_regex`、`command_regex`、`symptom_map_valid`、`systemd_enabled`、`file_mode_max`） | Blocking `pre-push` + CI（`--ci`） |
+| [**`check-test-ratchet.py`**](coo/scripts/check-test-ratchet.py) | 測試先行提交棘輪：要求測試先於實作（或 Rust 內嵌 `#[cfg(test)]`），禁止刪弱鎖定斷言 | Blocking `pre-push`（無 `--warn`） |
+| [**`SYMPTOM-MAP.md`**](coo/gemini/plugins/syuan-core/docs/SYMPTOM-MAP.md) | 通用「症狀 → 根因 → 一行檢查 → 修復 → 守關」範本（主機專屬對照表留於私有倉庫） | `ops-eval.py`（`symptom-map-template-clean`） |
+| [**`ENFORCEMENT.md`**](coo/gemini/plugins/syuan-core/docs/ENFORCEMENT.md) | 誠實狀態表，清楚標示 `HARD-CHECKED`、`HELPER-READY` 與 `POLICY-ONLY` 邊界 | 每次修改守關同步稽核 |
+
+主機專屬綁定（受保護路徑／unit／nft table、`systemd_enabled` 飄移檢查目標、私有症狀地圖）一律放在 git 外的 `~/.config/pure/`（`0600`），確保公開倉庫維持通用、零機密外洩。三分鐘上手教學見 [**docs/GUARD-SETUP.zh-TW.md**](docs/GUARD-SETUP.zh-TW.md)（範本位於 [`examples/`](examples/pure/)），重大決策與取捨見 [**docs/DECISIONS.md**](docs/DECISIONS.md)。
+
+---
+
+## 實測驗證數據
+
+每次 push 與 Pull Request 都會透過 [GitHub Actions](.github/workflows/ci.yml) 自動執行語法檢查、完整 `pure test --ci` 自測套件，以及公開倉庫衛生掃描（零私有 IP、零憑證格式字串）。
+
+| 指標 | 數值 | 重現方式 |
+|---|---|---|
+| 統一控制平面測試套件（正反向案例，封閉式 CI） | **9 / 9 gates PASS** | `python3 coo/bin/pure test --ci` |
+| Discord 橋接層自測套件（離線、正反向案例，含 #39 `reconciler_control_loop_drift_healing` 與 #40 `macos_launchd_label_mapping_and_log_tail_fallback`） | **40 / 40 PASS** | `python3 coo/debian/chief-discord.py --selftest` |
+| Rust FSM v2 核心（`pure-fsm`，edition 2024，零外部相依） | **20 / 20 單元測試 + 1 / 1 `compile_fail` 文件測試 PASS · 797 KB release 執行檔** | `cargo test --manifest-path coo/rust/pure-fsm/Cargo.toml` |
+| Rust Discord 守護行程（`pure-discord`，edition 2024，零外部 crate） | **73 / 73 PASS（67 lib + 6 bin）· 0 clippy warnings · 內嵌 `pure-reply-lint`** | `cargo test --manifest-path coo/rust/Cargo.toml -p pure-discord` |
+| 跨 CLI 規則 SSOT（Antigravity · Claude Code ×2 · Codex） | **4 / 4 已連結，0 飄移** | `coo/debian/sync-agent-rules.sh --check` |
+| 即時進度監看器 | **1.5 s 輪詢 / 最短 2.0 s PATCH 間隔**，零 LLM 呼叫 | `PROGRESS_WATCH_POLL_S`、`PROGRESS_WATCH_MIN_PATCH_S` |
+| 事件匯流排喚醒輪詢 | **預設 0.05 s**（`wait-event --interval 0.05 --coalesce 0.35 --coalesce-max 1.0`） | `pure-watch` |
+| Gateway 存活偵測 | 連續漏接 **2 次 heartbeat ACK** 即判定為殭屍連線 | `HeartbeatTracker` |
+| 併發安全 | 透過 **`fcntl.flock`** 實作跨行程登錄表鎖定 | `chief-discord.py` registry lock |
+| 第三方執行期相依套件 | **0**（僅使用標準庫，手刻 RFC 6455 WebSocket） | `grep -hE '^(import\|from) ' coo/debian/*.py` |
+
+---
+
+## Pure v2 控制平面（`pure` CLI）
+
+Pure v2 將健康監控、線上上下文備份、離峰自動壓縮、模型版本追蹤與完整驗證整合在單一零相依 CLI（`coo/bin/pure`）背後。完整拓撲圖、狀態與安全契約及故障復原矩陣請參閱 [**docs/ARCHITECTURE.md**](docs/ARCHITECTURE.md)。
+
+| 指令 | 說明 |
+|---|---|
+| `pure status [--json] [--quota]` | 單畫面總覽 Chief PID/OOM、Discord Gateway、備份時效與完整性、模型基準與主機健康狀態。 |
+| `pure doctor [--fix]` | 一致性檢查關卡：`tmux-hub --doctor`、`sync-agent-rules.sh --check`、`chief-discord health` 與 `patrol-check`。 |
+| `pure test [--fast] [--ci]` | 依序執行 `py_compile`、`bash -n`、`agy-safe`、`agy-model-watch`、`chief-context-backup`、`chief-auto-compact`、`chief-discord.py`、`pure --selftest` 與 `hygiene-check.sh`。 |
+| `pure chief <attach\|status\|logs\|backup\|restore\|compact\|restart>` | 管理隔離的 PID 1 `chief-core.service`（`tmux -L chief`）、線上 SQLite 快照、安全離峰 `/compact` 與需 `--yes` 保護的重啟。 |
+| `pure models <status\|check\|list>` | 追蹤 Antigravity 模型清單與官方發布差異，零雜訊回報。 |
+| `pure logs [--tail N] [--rotate] [--clear-stale]` | 檢視並限制 `~/.local/state/tmux-ai/errors.log` 大小與輪替。 |
+
+---
+
+## 系統架構
+
+```mermaid
+flowchart TD
+    owner(["Owner on Discord (mobile / desktop)"])
+
+    subgraph bridge["chief-discord.py — pure-stdlib Discord bridge"]
+        direction LR
+        gw["Gateway WebSocket (RFC 6455, heartbeat, zombie detection)"]
+        watch["Sticky progress cards (1.5 s poll / 2.0 s PATCH, 429-aware)"]
+        ui["Buttons, selects, modals, zero-LLM commands"]
+        gw ~~~ watch ~~~ ui
+    end
+
+    subgraph bus["pure-engine — zero-daemon Rust event bus"]
+        direction LR
+        inbox["JSONL inbox + (inode, offset) cursors"]
+        state["Agent state detection + toasts"]
+        patrol["Fleet patrol (systemd timers)"]
+        inbox ~~~ state ~~~ patrol
+    end
+
+    subgraph runtime["Tiered hybrid multi-agent runtime"]
+        direction LR
+        chief["Chief agent (auto-resume via chief-guard)"]
+        subs["Native subagents (fast, parallel)"]
+        workers["Persistent tmux workers (agy / claude / codex)"]
+        chief ~~~ subs ~~~ workers
+    end
+
+    subgraph rules["Rules SSOT — sync-agent-rules.sh --check"]
+        direction LR
+        master["AGENTS.md (this repo)"]
+        harness["Antigravity · Claude Code · Codex"]
+        master -->|"symlink"| harness
+    end
+
+    owner <==>|"text, voice, reactions, live cards"| bridge
+    bridge <==>|"inbox enqueue / chief events"| bus
+    bus <==>|"dispatch / report / verify"| runtime
+    rules ==>|"one rulebook for every harness"| runtime
+```
+
+| 元件 | 職責 |
+|---|---|
+| [`chief-discord.py`](coo/debian/chief-discord.py) | 以 `ssl`/`socket`/`urllib` 實作的 Discord Gateway + REST v10 客戶端。支援雙向文字、圖片、文件與語音訊息（Gemini / Edge TTS）、原生按鈕、下拉選單與動態 Modal、原地更新的置底即時進度卡、零 LLM 診斷，以及日誌／錯誤／除錯 Embed 的 Token 與 API Key 自動遮蔽。 |
+| [`pure-engine`](coo/rust/pure-engine/) | 零背景常駐 Rust Agent 引擎：逐 pane 偵測 `waiting / working / done / idle` 狀態，提供 Chief、worker 與 Discord 之間基於游標的 JSONL 事件匯流排，內建 `dispatch` / `verify` / `report` / `fleet` / `usage` 子指令（巡檢與喚醒拆分為 `pure-patrol` 與 `pure-watch`）。 |
+| [`pure-tmux-mcp`](coo/rust/pure-tmux-mcp/) | 零相依 Rust MCP stdio 伺服器，對外提供 tmux 控制能力（capture、send、dispatch、verify、fleet），並具備受保護 pane 防呆機制。 |
+| [`tmux-hub`](coo/debian/tmux-hub) | 即時 `fzf --listen` 專案／視窗導覽器，以及 `--doctor --check` 健康稽核（同步飄移、規則 SSOT、外掛、備份）。 |
+| [`chief-guard`](coo/debian/chief-guard) | 單實例守護行程，在異常退出後自動接續 Chief 對話。 |
+| [`sync-agent-rules.sh`](coo/debian/sync-agent-rules.sh) | 將單一權威 `AGENTS.md` symlink 至各家 CLI harness，並以 `--check` 證明零飄移。 |
+| [`AGENTS.md`](coo/gemini/plugins/syuan-core/rules/AGENTS.md) | 所有 Agent 共用的全域工程規範：分層派工、正反向驗證、git-first 部署與雙層語言分離。 |
+
+---
+
+## 工程設計深潛與權衡
+
+### 為什麼選擇純標準庫 Python + Unix 原生元件，而非 Agent 框架
+各家 Agent harness 本身已具備規劃、工具呼叫與模型路由能力，真正欠缺的是**外圍耐久管線**：人類可直達的控制通道、當機安全的事件日誌，以及跨廠商共用的單一規則書。既然是管線問題，就用管線解法處理 — `tmux` pane 作為行程隔離、append-only JSONL 作為匯流排、`fcntl.flock` 作為鎖管理器、systemd user timer 作為排程器。結果是零相依飄移、單檔部署，任何故障都能直接用 `tail`、`jq` 與 `tmux capture-pane` 排查。
+
+### HTTP 429 節流與退避重試
+Discord 限流採逐路由（per-route）且易有突發限制（尤其 reaction 最嚴格）。REST 層會解析 `Retry-After`、`X-RateLimit-Reset-After` 與 JSON 本體的 `retry_after` 欄位，拋出攜帶等待秒數的型別化例外，由呼叫端退避而非硬打。多重 reaction 傳送會主動 pacing，進度監看器本身也以 ≥ 2.0 s 的 PATCH 間隔確保不超過編輯配額。
+
+### TOCTOU 安全的置底進度卡滑動（No-Clobber 不變式）
+進度卡會原地編輯並在必要時重發，以維持在頻道最底部（"sticky glide"）。監看執行緒與 Agent 的 `done`/`failed` 狀態轉換可能發生競態。所有對卡片登錄表的讀改寫皆在獨佔 `flock` 下執行，且監看器在**每次 POST/PATCH 前都會重新讀取磁碟狀態** — 若卡片在中途已進入終態，直接中止 PATCH，絕不把已完成的卡片「復活」成舊的 `working` 狀態。套件中設有專門的負向自測，強制重現此競態並斷言發出零次 PATCH。
+
+### 零 LLM 遙測
+健康狀態、分頁狀態、配額用量與即時進度全部在本地回答 — `!usage`、`!health`、`!tabs`、`!ping` 從不呼叫模型。進度監看器直接尾隨 tmux pane 與 Agent transcript JSONL（UTF-8 安全的 seek），擷取最新步驟並以 1.5 s / 2.0 s 節奏更新至卡片。可觀測性零 Token 成本，即使模型配額耗盡仍可正常運作。
+
+### 當機安全的事件匯流排
+讀取端會持久化 `(inode, offset)` 游標，重啟後可精準從中斷處接續，透過 inode 變化偵測 log rotation，確保訊息不遺漏、不重複處理。
+
+### 一份規則書，多套 Harness 共用
+`AGENTS.md` 是唯一正本。Antigravity、Claude Code（`~/.claude/CLAUDE.md`、`~/CLAUDE.md`）與 Codex（`~/.codex/AGENTS.md`）皆透過 symlink 指向它；只要有任何飄移或存在重複的 `~/.gemini/GEMINI.md`，`--check` 就會失敗。機器本機的 `*.local.md` 疊加層（已由 git 忽略）用來承載個人或業務專屬脈絡，不會進入公開倉庫；懸空的疊加層連結也會被視為飄移回報。
+
+### 可攜式工程 Playbook（零相依性關卡）
+六份與工具無關、零相依性的 Markdown Playbook，靈感來自 [`mattpocock/skills`](https://github.com/mattpocock/skills)，位於 `coo/gemini/plugins/syuan-core/skills/`，可接入任何能讀取純文字的 Agent Harness：
+
+| Playbook | 關卡 |
+|---|---|
+| [`grill.md`](coo/gemini/plugins/syuan-core/skills/grill.md) | 前緣優先的設計詰問 — 先核對工作區事實，逐分支附建議走過決策樹，追問不變式與失敗模式，並輸出決策台帳。 |
+| [`diagnose.md`](coo/gemini/plugins/syuan-core/skills/diagnose.md) | 硬性關卡的除錯流程 — 動手修改前必須先有失敗的重現指令，探針加上 `[DEBUG-<tag>]` 標記，以正向＋負向測試與突變健全性檢查證明修復，並確認除錯標記 grep 歸零。 |
+| [`review.md`](coo/gemini/plugins/syuan-core/skills/review.md) | 雙軸不混分的程式碼審查 — 將 **Standards**（衛生、範圍、安全性、測試）與 **Spec**（需求、不變式、移除項目、真實資料）分開評分並標示嚴重度；絕不平均混為一談。 |
+| [`handoff.md`](coo/gemini/plugins/syuan-core/skills/handoff.md) | 防過期的任務交接 — 使用 ISO-8601 時間點快照時間戳記、以指標取代大段貼上內容、明確標示 `[UNKNOWN]`，並在動手前執行即時狀態重新對齊檢查清單。 |
+| [`alert-triage.md`](coo/gemini/plugins/syuan-core/skills/alert-triage.md) | 靜音警報分流關卡 — 升級前先驗證即時狀態，真實故障直接靜默修復，短暫閃斷不打擾負責人。 |
+| [`deploy-gate.md`](coo/gemini/plugins/syuan-core/skills/deploy-gate.md) | 部署前驗證關卡 — 切換前檢查 HEAD／工作樹乾淨度、線上流量、正反變異證明與回滾指令。 |
+
+---
+
+## Discord 橋接層 FSM v2、快照與模型檢查器
+
+`chief-discord.py` 以嚴格的有限狀態機（`CHAT_STATE_VERSION = 2`）建立對話與任務生命週期模型，背後搭配原子持久化、冪等重放、窮舉式標準庫模型檢查器與自我修復 Reconciler。這組機制確保**中斷的任務、突發重啟與重複重試，最終都會收斂回完全一致的狀態**，不會卡死、不會寫壞檔案，也不會遺失進行中的任務追蹤。
+
+| 機制 | 作用 | 為什麼重要 |
+|---|---|---|
+| **有限狀態機（FSM v2）** | 以 6 個合法狀態（`IDLE`、`RECEIVED`、`WORKING`、`NEED_INPUT`、`WARN`、`DONE`）與 24 條明確轉移邊取代容易出錯的布林組合。 | 非法轉移會立即拋出 `ValueError`，從根本消除不可能的執行期狀態。 |
+| **原子快照**（`state-snapshot.json`，`0600`） | 以 write + rename 原子寫入當機安全的存檔點，並同步追蹤 `active_tasks`（上限 32）。 | 突發 kill 或斷電絕不會留下寫到一半的毀損檔案；重啟後直接載入最後有效快照並乾淨接續。 |
+| **冪等性**（`f(f(x)) = f(x)`） | 每個事件皆可攜帶唯一 `event_id`，記錄於 `seen_event_ids`（上限 128）。 | 同一事件無論重放幾次，對重複項目皆為嚴格 no-op — 狀態與 `seq` 完全一致。 |
+| **Append-Only 事件日誌與重放**（`state-events.jsonl`，`0600`） | 具容量上限的輪替事件日誌，搭配純函式 `replay_state_events()`。 | 可從頭確定性重建狀態，方便稽核、除錯與災難復原。 |
+| **窮舉模型檢查器**（`verify_chat_state_model()`） | 針對真實轉移表執行的輕量 TLA+ 風格 BFS 檢查器。 | *證明* 所有 6 個狀態都可從 `IDLE` 到達、全數可回到 `IDLE`（無死鎖）、所有 24 條邊皆具確定性與冪等性，且全部 39 種雙任務併發交錯絕不會在尚有任務執行時提前落入 `IDLE`。 |
+| **自我修復 Reconciler**（`reconcile_chief_state()`） | 受 Kubernetes 啟發的 `Observe -> Diff -> Act` 控制迴圈，每 30 秒執行一次。 | 偵測 `presence.json` 的飄移或損毀，並原子修復至與 `state-snapshot.json`（SSOT）一致，由自測 #39（`reconciler_control_loop_drift_healing`）驗證。 |
+
+其他維運防護：
+- **防卡死與併發衛生**：`settle_state_on_send` 避免覆蓋仍在執行中的併發任務；30 分鐘過期 `WORKING` watchdog 會將 `working_timeout` 轉為 `WARN`；`on_transition` 監聽器嚴格在狀態鎖外執行，避免慢速副作用阻塞狀態轉換。
+- **Discord Presence 與 Topic 同步**：驅動 Bot Presence（`OP 2 Identify` + `OP 3` `Watching`）與具冷卻節流的 `#chief` 頻道主題同步（`seq#`、CST `HH:MM`、`PREV->STATE`、機密自動遮蔽）。
+
+```mermaid
+stateDiagram-v2
+    [*] --> IDLE
+    IDLE --> RECEIVED
+    IDLE --> WARN
+    IDLE --> WORKING
+    RECEIVED --> IDLE
+    RECEIVED --> NEED_INPUT
+    RECEIVED --> WARN
+    RECEIVED --> WORKING
+    WORKING --> DONE
+    WORKING --> IDLE
+    WORKING --> NEED_INPUT
+    WORKING --> WARN
+    WORKING --> WORKING
+    NEED_INPUT --> DONE
+    NEED_INPUT --> IDLE
+    NEED_INPUT --> NEED_INPUT
+    NEED_INPUT --> WARN
+    NEED_INPUT --> WORKING
+    WARN --> DONE
+    WARN --> IDLE
+    WARN --> NEED_INPUT
+    WARN --> WARN
+    WARN --> WORKING
+    DONE --> IDLE
+    DONE --> RECEIVED
+```
+
+```bash
+python3 ~/.config/debian/chief-discord.py state [--json|--mermaid]
+python3 ~/.config/debian/chief-discord.py status <working|warn|done> [--reason TEXT]
+```
+
+### Rust FSM v2 核心（`coo/rust/pure-fsm/`）
+
+獨立的 Rust 實作（`edition = "2024"`、零外部相依套件；`Cargo.lock` 僅含 `pure-fsm 0.1.0`），將 FSM v2 不變式從執行期檢查提升為編譯期保證。
+
+- **零成本 Typestate 模式**：`Machine<S>` 以 `PhantomData<S>` 與零大小標記型別（`Idle`、`Received`、`Working`、`NeedInput`、`Warn`、`Done`）編碼狀態，`size_of::<Machine<Idle>>() == size_of::<ChatSnapshot>()`（零額外記憶體開銷）；像 `Machine::<Idle>::new().finish(...)` 這類非法跳轉會在編譯期直接被 `E0599` 擋下。
+- **RAII `TaskGuard`**：提早返回或 panic 展開時，`Drop` 會自動呼叫 `finish_task(..., ChatState::Warn, "task_dropped")`，確保零洩漏的 `active_tasks`。
+- **對齊與實測**：`20 / 20` 單元測試 + `1 / 1` `compile_fail,E0599` 文件測試全過；release 執行檔僅 **797 KB**（`815,848 bytes`，0 error、0 warning）；`pure-fsm mermaid` 輸出與 `chief-discord.py state --mermaid` 位元組級完全一致。
+
+```bash
+cd coo/rust/pure-fsm
+cargo test                      # 20/20 unit + 1/1 compile_fail,E0599 doctest
+cargo build --release           # 797 KB (815,848 bytes) zero-dep binary
+./target/release/pure-fsm verify   # ok=true states=6 edges=24 interleavings=39
+./target/release/pure-fsm demo     # replay_match=true events=5
+./target/release/pure-fsm mermaid  # byte-for-byte match with chief-discord.py
+```
+
+### Rust Discord 守護行程（`coo/rust/pure-discord/`）
+
+零外部 crate 的 Rust 守護行程（`edition = "2024"`、僅依賴本地路徑 `pure-common`、`pure-fsm` 與內嵌 `pure-reply-lint`），以零第三方相依實作 Discord Gateway、REST 傳輸、原子狀態持久化與自我修復控制迴圈。目前已作為正式線上 `chief-discord.service` 運行；舊版 Python `chief-discord.py` 留於 `coo/debian/` 作為參考與離線自測。
+
+- `src/crypto.rs`：RFC 6455 握手所需的 SHA-1、Base64 與 `/dev/urandom` 亂數。
+- `src/lock.rs`：RAII `flock` 跨行程鎖定。
+- `src/json.rs`：零相依 RFC 8259 JSON 解析器。
+- `src/config.rs`：設定載入與自動遮蔽機密的 `Debug`/`Display` 實作。
+- `src/store.rs`：原子 `0600` snapshot/events/presence/topic 持久化、`reconcile_presence` 與 `check_stale_working_state`。
+- `src/discord.rs`：`CurlTransport` stdin 驗證傳輸、`send`/`react`/`topic` REST 操作。
+- `src/ws.rs`：RFC 6455 編解碼器與 Gateway OP 1/2/3/6 封包建構器。
+- `src/gateway.rs`：`openssl s_client` TLS 傳輸、`HeartbeatTracker` 與 `GatewaySession`。
+- `src/daemon.rs`：`SIGTERM`/`SIGINT` 訊號處理、ACL 過濾 → `inbox.jsonl`、30 秒自我修復迴圈與 `health.json` 輸出。
+
+```bash
+cd coo/rust/pure-discord
+cargo clippy --all-targets -- -D warnings       # 0 warnings
+cargo test --manifest-path coo/rust/Cargo.toml -p pure-discord  # 73/73 PASS (67 lib + 6 bin)
+cargo build --release --manifest-path coo/rust/Cargo.toml -p pure-discord
+./coo/rust/target/release/pure-discord daemon --dry-run
+```
+
+---
+
+## 可觀測性（Observability / `o11y`）
+
+每次狀態轉換、Gateway 心跳與維運操作皆可在本地直接觀測，無須外掛監控平台（零 Prometheus／Grafana／Loki）且零 LLM Token 成本：
+
+| 支柱 | 機制 | 提供什麼 |
+|---|---|---|
+| **日誌（Logs）** | Append-only 且自動遮蔽機密的 `state-events.jsonl`（`0600`，達 **2000** 行或 **512 KiB** 時自動輪替保留最新 **1000** 行）、`journalctl --user -u chief-discord.service`、純函式 `replay_state_events()` | 具容量上限與機密遮蔽的 FSM 轉移稽核紀錄；可從頭確定性重放重建狀態，用於事故回溯與災難復原。 |
+| **指標與健康（Metrics & Health）** | 原子寫入且自動遮蔽機密的 `health.json`（`0600`）、`HeartbeatTracker`（追蹤漏接 `OP 11` ACK 次數，連續 **2** 次即判定殭屍連線）、`state-snapshot.json`（`seq#`、`active_tasks`、`seen_event_ids`）、`pure-discord state [--json\|--mermaid]` / `verify` / `reconcile`、`tmux-hub --doctor --check` | 零 LLM 的存活度、Gateway 健康、飄移偵測與環境對齊稽核；所有持久化檔案皆強制 `0600` 權限並在寫入前遮蔽 Token／金鑰。 |
+| **追蹤關聯與即時狀態（Traces / Correlation & Live Status）** | 跨轉移的 `event_id` + `message_id` + 單調遞增 `seq#` 關聯、`#chief` 頻道主題（`seq#`、CST `HH:MM`、`PREV->STATE`，具冷卻節流）、Bot Presence（`OP 2 Identify` + `OP 3` `Watching`），以及三階段訊息反應（`💭` → `⚙️`/`⚠️` → `👌`） | 從進線 Discord 訊息、FSM 狀態轉換到對外狀態呈現的端到端關聯追蹤，在桌面或手機上皆可即時掌握。 |
+
+```bash
+# 檢視即時狀態、FSM 不變式與飄移修復
+./target/release/pure-discord state --json      # 快照 + seq# + active_tasks
+./target/release/pure-discord state --mermaid   # 狀態機圖表
+./target/release/pure-discord verify            # 窮舉 FSM 模型檢查
+./target/release/pure-discord reconcile         # Observe -> Diff -> Act 修復 presence
+
+# 日誌與主機級健康稽核
+journalctl --user -u chief-discord.service -n 50 --no-pager
+~/.config/debian/tmux-hub --doctor --check      # SUMMARY ... fail=0
+```
+
+---
+
+## 倉庫目錄結構
+
+```text
+pure/
+├── launch.sh                      # 一鍵建置腳本（工具鏈、系統調校、dotfiles、Agent 套件）
+├── docs/ARCHITECTURE.md           # Pure v2 拓撲、控制平面、安全與故障復原規格
+├── pkg.txt                        # CLI / 開發工具鏈套件清單
+└── coo/
+    ├── rust/                      # 零相依 Rust 工作區（pure-discord、pure-engine、pure-tmux-mcp、pure-hub、pure-reply-lint、pure-alert-poller 等）
+    ├── debian/                    # Agent harness + tmux 工作台（部署至 ~/.config/debian）
+    │   ├── chief-discord.py       # 舊版 Python Discord 參考實作（含 --selftest）
+    │   ├── tmux-hub               # 導覽器 + --doctor 健康稽核
+    │   ├── chief-core             # 隔離的 -L chief PID 1 守護行程 + 自動武裝 hook
+    │   ├── chief-guard            # Chief 自動接續守護行程
+    │   ├── chief-auto-compact     # 安全離峰閒置壓縮（含 --selftest）
+    │   ├── agy-model-watch        # 每日模型／發布基準雷達（含 --selftest）
+    │   ├── agy-safe               # 配額與備用金鑰封裝器（含 --selftest）
+    │   ├── sync-agent-rules.sh    # 規則 SSOT 同步／--check
+    │   └── *.service, *.timer     # systemd user/system units（bridge、patrol、backup、compact）
+    ├── macos/                     # launchd plist 範本（chief-discord、patrol、proactive）
+    ├── gemini/plugins/syuan-core/ # 以 Antigravity 外掛形式封裝的全域 Agent 規則（AGENTS.md）
+    ├── bin/
+    │   ├── pure                   # 統一 Pure v2 控制平面 CLI
+    │   ├── chief                  # 工作區入口啟動器（assistant:1）
+    │   ├── chief-context-backup   # 線上 SQLite + brain + assistant 備份／還原
+    │   └── chief-watch            # 阻塞式 wait-for-event 輔助腳本
+    ├── windows/                   # Windows 11 終端機建置腳本（Alacritty + AltSnap）
+    └── custom/, alacritty.toml …  # 編輯器、終端機與字型設定
+```
+
+## 快速開始
+
+```bash
+git clone https://github.com/ssyuand/pure.git ~/pure && cd ~/pure
+
+./launch.sh --dotfiles   # 僅安裝 Agent 套件 + tmux 工作台 + 規則 SSOT（免 sudo）
+./launch.sh              # 完整 Ubuntu 24.04/26.04 建置：工具鏈 + SSD/IO/CPU 調校 + dotfiles
+./launch.sh --desktop    # 額外安裝：alacritty、fcitx5、字型、NvChad
+
+# 驗證
+~/.config/debian/sync-agent-rules.sh --check       # RULES_CHECK_OK linked=4/4
+python3 ~/.config/debian/chief-discord.py --selftest
+~/.config/debian/tmux-hub --doctor --check         # SUMMARY ... fail=0
+```
+
+機密（Discord bot token、TTS 金鑰）透過 `chief-discord.py install-token --stdin` / `install-gemini-key --stdin` 寫入倉庫外的 `0600` 檔案。`fleet --remote` 使用的機器專屬主機清單放在 `~/.config/pure/fleet-hosts.tsv`（永不進 git）。執行 `./launch.sh --pack-memory` 可建立本機 Agent 記憶與主機設定的 `0600` 備份，方便換機遷移。
+
+**自訂回覆語氣與結構**：複製 [`coo/gemini/plugins/syuan-core/rules/VOICE.local.md.example`](coo/gemini/plugins/syuan-core/rules/VOICE.local.md.example) 到 `~/.gemini/config/plugins/syuan-core/rules/VOICE.local.md`（git 已忽略），即可調整語言、回覆結構、領域脈絡與禁忌清單。
+
+工作台快捷鍵：`Alt+s` 即時專案／視窗總覽 · `Alt+a` 浮動 Chief 視窗 · `Alt+1..9` 切換至指定視窗。
+
+### macOS
+
+macOS 目前僅支援 `./launch.sh --dotfiles`；完整建置、`--desktop` 與 `--recorder` 依賴 apt/systemd，執行時會顯示提示並退出。`--pack-memory` 可正常使用。
+
+```bash
+brew install tmux fzf fd bat ripgrep flock python ffmpeg   # Homebrew Python 為 3.12+（系統內建 3.9 版本過舊）；ffmpeg 供語音與 --selftest 使用
+git clone https://github.com/ssyuand/pure.git ~/pure && cd ~/pure
+./launch.sh --dotfiles
+
+# 將 ~/.local/bin 加入 PATH（macOS 預設為 zsh；--dotfiles 不會自動修改 ~/.zshrc）
+echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.zshrc && source ~/.zshrc
+
+# 驗證
+~/.config/debian/sync-agent-rules.sh --check       # RULES_CHECK_OK linked=4/4
+python3 ~/.config/debian/chief-discord.py --selftest
+~/.config/debian/tmux-hub --doctor --check         # SUMMARY ... fail=0
+pure test --fast
+```
+
+- `--dotfiles` 會優先選用 `PATH`、`/opt/homebrew/bin/python3` 或 `/usr/local/bin/python3` 中的 Python 3.12+，將 `coo/macos/*.plist` 產生至 `~/Library/LaunchAgents/com.pure.{chief-discord,tmux-fleet-patrol,chief-proactive}.plist`（只寫入、不自動載入）。
+- 選用 Discord 橋接：載入 `com.pure.chief-discord` 前先執行 `python3 ~/.config/debian/chief-discord.py install-token --stdin`（寫入倉庫外的 `0600` 檔案）。
+- 載入：`launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.pure.chief-discord.plist`（其餘兩個同理）；卸載：`launchctl bootout gui/$(id -u)/com.pure.chief-discord`；檢視：`launchctl print gui/$(id -u)/com.pure.chief-discord`。
+- 日誌路徑：`~/.local/state/tmux-ai/launchd/<job>.log`。
+- 選用自動同步：`coo/macos/com.pure.auto-sync.plist`（不會自動安裝）每 15 分鐘執行 `coo/bin/pure-sync`，在工作樹乾淨時將 `~/pure` fast-forward 同步至 `origin/main`。
+- `sync-agent-rules.sh` 在 Linux 與 macOS 皆會先將既有的普通檔案（例如自己的 `~/.claude/CLAUDE.md`）備份為 `<file>.bak.<timestamp>` 再建立 symlink。
+- 若使用 bash 並載入 `~/.config/debian/bashrc`，可加 `export DISABLE_AUTO_TMUX=1` 避免開新終端機自動 attach 至 `assistant`。
+
+### Windows 11 終端機建置
+
+冪等、免 UAC：無邊框 Catppuccin Alacritty 直連 SSH、Cascadia Mono 字型，並將 AltSnap 改綁至 `Win` 鍵，避免與 tmux 的 `Alt` 快捷鍵衝突。
+
+```powershell
+# 遠端單行安裝（請先設定 SSH 目標，否則會互動詢問）
+$env:PURE_SSH_HOST = "<host-or-ssh-alias>"; irm https://raw.githubusercontent.com/ssyuand/pure/main/coo/windows/setup.ps1 | iex
+
+# 從本地 clone 執行
+powershell -NoProfile -ExecutionPolicy Bypass -File .\coo\windows\setup.ps1 -SshHost <host> -SshUser <user> [-FullDecorations]
+```
+
+SSH 目標會在開始任何安裝前通過驗證（拒絕 option-injection 與會破壞 TOML 的字元）並完成解析。
+
+## 授權條款
+
+[MIT](LICENSE) © 2026 syuan
+
+=== FILE: docs/GUARD-SETUP.md ===
+
+# Guard Stack Setup Guide
+
+[繁體中文](GUARD-SETUP.zh-TW.md) | **English** | [Decisions](DECISIONS.md) | [Enforcement Matrix](../coo/gemini/plugins/syuan-core/docs/ENFORCEMENT.md)
+
+`pure` keeps machine-specific rules **out of git** under `~/.config/pure/` (`0600`) so the public repo stays safe to share. This guide explains the four config-driven guard layers in plain words, how to set them up in about three minutes, and how to fix common mistakes.
+
+---
+
+## 1. The 4 Config-Driven Guard Layers
+
+| Layer | Config file (`~/.config/pure/`) | Enforced by | Failure mode | Why it behaves that way |
+|---|---|---|---|---|
+| **1. Pre-tool guard** | `protected-paths.json` | `coo/gemini/plugins/syuan-core/scripts/pre-tool-guard.py` (`agy`, Claude Code, Codex) | **Fail-open** on missing config, malformed JSON, or individual bad regex; **fail-closed** on matched rules and nested shell `depth > 2` | A broken hook must not brick an active coding session, while an intentional lock must still block mutations and deeply nested shell obfuscation. |
+| **2. Output / banned-term linter** | `banned-terms.json` | `pure-reply-lint` (`reply-lint`) + embedded directly inside `pure-discord` | **Skip** when the default file does not exist; **fail-closed** (`rc=2`) on explicit `PURE_BANNED_TERMS_FILE` missing/empty/dir/malformed, or malformed default file | Unconfigured machines should work cleanly, while a typo in an explicit override or a corrupted ban list must never silently disable checks. |
+| **3. Alert waivers** | `alert-waivers.json` | `pure-alert-poller` | **Fail-open** on missing/corrupt JSON, missing `reason`, missing `expires_at`, expired date, or `expires_at > 365 days` ahead | A bad or stale waiver must let real alerts come through instead of silently hiding an outage. |
+| **4. Host regression evals** | `eval-targets.json` | `coo/scripts/ops-eval.py` | **Skip** when absent or in `--ci`; **fail-closed** when a target file is missing and `required` is omitted (defaults to `true`) | Missing production files should fail loudly by default unless you explicitly mark a target `"required": false`. |
+
+### Why every rule carries `"reason"`
+
+When a guard blocks an action, skips an alert waiver, or fails an eval, the message prints your `"reason"` verbatim. Future agents and operators should know **why** a lock exists before trying to change or work around it — instead of guessing from a bare regex or file path.
+
+---
+
+## 2. Three-Minute Setup
+
+### Step 1: Copy starter templates (`0600`)
+
+```bash
+mkdir -p ~/.config/pure
+chmod 700 ~/.config/pure
+
+cp examples/pure/protected-paths.example.json ~/.config/pure/protected-paths.json
+cp examples/pure/banned-terms.example.json    ~/.config/pure/banned-terms.json
+cp examples/pure/alert-waivers.example.json   ~/.config/pure/alert-waivers.json
+cp examples/pure/eval-targets.example.json    ~/.config/pure/eval-targets.json
+
+chmod 600 ~/.config/pure/*.json
+```
+
+Edit each file to match your own services, paths, naming rules, and timers. Do **not** commit `~/.config/pure/*.json` to a public repo.
+
+### Step 2: Build and install the guard binaries (Rust workspace)
+
+```bash
+cargo build --release --manifest-path coo/rust/Cargo.toml \
+  -p pure-cli -p pure-reply-lint -p pure-discord -p pure-alert-poller -p pure-hub -p pure-reflect
+mkdir -p ~/.local/bin
+install -m 755 coo/rust/target/release/{pure,reply-lint,pure-discord,pure-alert-poller,pure-hub,pure-reflect} ~/.local/bin/
+```
+
+### Step 3: Wire `PreToolUse` hooks
+
+- **Antigravity (`agy`)**: `coo/gemini/plugins/syuan-core/hooks.json` is already wired to `./scripts/pre-tool-guard.py` (matching `run_command|write_file|edit_file|read_file`).
+- **Claude Code (`~/.claude/settings.json`)**: merge [`examples/hooks/claude-settings.PreToolUse.example.json`](../examples/hooks/claude-settings.PreToolUse.example.json) and replace `/path/to/pure` with your clone path.
+- **Codex CLI (`~/.codex/hooks.json`)**: merge [`examples/hooks/codex-hooks.example.json`](../examples/hooks/codex-hooks.example.json) and replace `/path/to/pure` with your clone path.
+
+### Step 4: Verify everything works
+
+```bash
+python3 coo/gemini/plugins/syuan-core/scripts/pre-tool-guard.py --selftest
+python3 coo/scripts/check-worktree-isolation.py --selftest
+python3 coo/scripts/check-test-ratchet.py --selftest
+python3 coo/scripts/ops-eval.py
+```
+
+All four commands should exit `0`.
+
+---
+
+## 3. Running Regression Evals & Test-First Ratchet
+
+- **`ops-eval.py`**: runs built-in positive/negative regression checks in ~2–3 seconds, plus every enabled entry in `~/.config/pure/eval-targets.json`. Pass `--ci` to skip host-local targets.
+- **`check-test-ratchet.py --base <ref> --head HEAD`**: enforces test-first commits across a git range:
+  - Standalone test commits must actually add real assertions (comment-only edits do not count).
+  - Removing assertions or adding literal tautologies (`assert!(true)`, `assert True`) fails closed and **cannot** be waived with `Ratchet-Skip`.
+  - Same-count assertion rewrites in standalone test files also fail unless explicitly justified with `Ratchet-Skip: <reason (>=12 chars)>`.
+  - Install the local blocking hook with `ln -sf ../../coo/scripts/pre-push .git/hooks/pre-push`.
+
+---
+
+## 4. Troubleshooting FAQ
+
+**Why did `pre-tool-guard` block my `echo` / `grep` / `pure-discord` command?**
+Passive outer commands skip `blocked_bash_regexes` only when they contain **no** dynamic substitutions (`$(...)`, backticks, `<(...)`, `>(...)`, or subshells). If a blocked pattern sits inside an executable substitution, the guard extracts and checks the inner command. Quote plain text warnings in single quotes (`'...'`) so the shell will not execute them.
+
+**Why did `pure-discord send` ignore `PURE_DISCORD_STRICT_LINT=0` or `PURE_BANNED_TERMS_FILE=...`?**
+By design. `pure-discord` embeds `pure-reply-lint` directly and loads strictly `~/.config/pure/banned-terms.json`. Runtime env vars cannot downgrade or swap out the send-time gate; if those env vars are set, `pure-discord` prints a warning to stderr and ignores them.
+
+**Why did `reply-lint` exit `2` instead of `0`?**
+If `PURE_BANNED_TERMS_FILE` is set explicitly and points to a missing, empty, directory, or invalid JSON path — or if the default `~/.config/pure/banned-terms.json` exists but is empty or malformed — `reply-lint` fails closed with exit code `2`. Fix the JSON file or unset `PURE_BANNED_TERMS_FILE`.
+
+**Why did my `alert-waivers.json` entry get ignored?**
+Check four things: (1) `reason` must be non-empty, (2) `expires_at` is required in `YYYY-MM-DD` format and must be **at most 365 days** ahead of today (UTC), (3) `levels` defaults strictly to `["warn"]` — `critical`/`bad`/`error` alert through unless explicitly listed, and (4) invalid top-level JSON fails open with warnings on stderr.
+
+**Why did `ops-eval.py` fail on a missing file in `eval-targets.json`?**
+Targets default to `"required": true`. If a file is optional on some machines (such as a dev laptop), set `"required": false` so missing files report `SKIP` instead of `FAIL`.
+
+**Why did `pure-hub --doctor --check` warn about a deleted binary?**
+The doctor scans all `/proc/*/exe` symlinks under `~/.local/bin/` for `(deleted)` executables. This means a binary was replaced on disk while an older process is still running; restart that process when it is safe to pick up the new build.
+
+=== FILE: docs/GUARD-SETUP.zh-TW.md ===
+
+# 守關系統安裝與設定指南
+
+**繁體中文** | [English](GUARD-SETUP.md) | [決策紀錄](DECISIONS.md) | [執行邊界矩陣](../coo/gemini/plugins/syuan-core/docs/ENFORCEMENT.md)
+
+`pure` 把機器專屬規則一律放在 git 之外的 `~/.config/pure/`（權限 `0600`），確保公開倉庫乾淨、零機密外洩。這份文件用白話說明四層設定驅動守關在做什麼、為什麼有些關卡「壞了就擋」（fail-closed）、有些「壞了就放行」（fail-open），以及三分鐘內怎麼自己裝起來。
+
+---
+
+## 1. 四層設定驅動守關
+
+| 層級 | 設定檔（`~/.config/pure/`） | 執行元件 | 壞掉時的預設行為 | 為什麼這樣設計 |
+|---|---|---|---|---|
+| **1. 工具執行前守關** | `protected-paths.json` | `coo/gemini/plugins/syuan-core/scripts/pre-tool-guard.py`（`agy`、Claude Code、Codex） | 缺檔、JSON 損毀或單條 regex 寫錯時 **fail-open**；命中規則或巢狀 shell `depth > 2` 時 **fail-closed** | hook 壞掉不能把正在工作的終端機鎖死；但真的命中鎖定規則或過度巢狀的混淆指令一定要擋下。 |
+| **2. 回覆與禁用詞檢查** | `banned-terms.json` | `pure-reply-lint`（`reply-lint`）＋直接內嵌於 `pure-discord` | 預設路徑不存在時**跳過**；只要顯式設了 `PURE_BANNED_TERMS_FILE` 卻缺檔／空檔／目錄／格式錯，或預設檔本身損毀，一律 **fail-closed（`rc=2`）** | 沒設定禁用詞的人不該被卡住；但你刻意指定的覆寫路徑打錯字，或禁詞檔壞掉時，絕不能靜默放行。 |
+| **3. 警報豁免** | `alert-waivers.json` | `pure-alert-poller` | JSON 壞掉、缺 `reason`、缺 `expires_at`、已過期，或到期日超過 **365 天**，一律 **fail-open**（不壓警報） | 過期或寫錯的豁免絕不能把真正的故障靜靜吞掉。 |
+| **4. 本機回歸檢查** | `eval-targets.json` | `coo/scripts/ops-eval.py` | 沒設定或在 `--ci` 模式時**跳過**；目標檔缺失且未標 `"required": false` 時 **fail-closed** | 正式機的關鍵檔案不見了應該大聲報錯，除非你明確標記它只是選配。 |
+
+### 為什麼每條規則都要寫 `"reason"`
+
+當守關擋下操作、跳過警報豁免或 eval 失敗時，輸出會直接附上你寫的 `"reason"`。這樣不管是未來的 Agent 還是你自己，不用猜 regex 在擋什麼，一眼就知道當初為什麼加這把鎖。
+
+---
+
+## 2. 三分鐘快速安裝
+
+### 步驟 1：複製範本並鎖權限（`0600`）
+
+```bash
+mkdir -p ~/.config/pure
+chmod 700 ~/.config/pure
+
+cp examples/pure/protected-paths.example.json ~/.config/pure/protected-paths.json
+cp examples/pure/banned-terms.example.json    ~/.config/pure/banned-terms.json
+cp examples/pure/alert-waivers.example.json   ~/.config/pure/alert-waivers.json
+cp examples/pure/eval-targets.example.json    ~/.config/pure/eval-targets.json
+
+chmod 600 ~/.config/pure/*.json
+```
+
+依你的機器修改路徑、服務名稱、禁詞與 timer。**不要**把 `~/.config/pure/*.json` 提交進公開倉庫。
+
+### 步驟 2：編譯並安裝 Rust 守關執行檔
+
+```bash
+cargo build --release --manifest-path coo/rust/Cargo.toml \
+  -p pure-cli -p pure-reply-lint -p pure-discord -p pure-alert-poller -p pure-hub -p pure-reflect
+mkdir -p ~/.local/bin
+install -m 755 coo/rust/target/release/{pure,reply-lint,pure-discord,pure-alert-poller,pure-hub,pure-reflect} ~/.local/bin/
+```
+
+### 步驟 3：接上 `PreToolUse` hook
+
+- **Antigravity（`agy`）**：`coo/gemini/plugins/syuan-core/hooks.json` 已直接指向 `./scripts/pre-tool-guard.py`（涵蓋 `run_command|write_file|edit_file|read_file`）。
+- **Claude Code（`~/.claude/settings.json`）**：合併 [`examples/hooks/claude-settings.PreToolUse.example.json`](../examples/hooks/claude-settings.PreToolUse.example.json)，把 `/path/to/pure` 換成你的倉庫路徑。
+- **Codex CLI（`~/.codex/hooks.json`）**：合併 [`examples/hooks/codex-hooks.example.json`](../examples/hooks/codex-hooks.example.json)，把 `/path/to/pure` 換成你的倉庫路徑。
+
+### 步驟 4：跑一遍自測確認全過
+
+```bash
+python3 coo/gemini/plugins/syuan-core/scripts/pre-tool-guard.py --selftest
+python3 coo/scripts/check-worktree-isolation.py --selftest
+python3 coo/scripts/check-test-ratchet.py --selftest
+python3 coo/scripts/ops-eval.py
+```
+
+四條指令都應該回傳退出碼 `0`。
+
+---
+
+## 3. 日常怎麼跑回歸檢查與測試棘輪
+
+- **`ops-eval.py`**：約 2–3 秒跑完內建正反例回歸檢查，加上 `~/.config/pure/eval-targets.json` 中已啟用的項目。加上 `--ci` 可略過本機限定檢查。
+- **`check-test-ratchet.py --base <ref> --head HEAD`**：檢查一段 git commit 是否遵守測試先行：
+  - 只在測試檔寫註解不算測試先行，必須真的新增斷言。
+  - 刪減斷言或塞入永遠為真的假斷言（`assert!(true)`、`assert True`）會直接失敗，而且**不能**用 `Ratchet-Skip` 跳過。
+  - 獨立測試檔即使在尚未改實作前做等量斷言改寫，也需要明確的 `Ratchet-Skip: <至少 12 字原因>`。
+  - 啟用本機 `pre-push` 守關：`ln -sf ../../coo/scripts/pre-push .git/hooks/pre-push`。
+
+---
+
+## 4. 常見踩坑排錯 FAQ
+
+**為什麼 `echo`、`grep`、`pure-discord` 被 `pre-tool-guard` 擋下來？**
+被動讀取或發訊指令只有在**沒有**動態替換（`$(...)`、反引號、`<(...)`、`>(...)`、subshell）時才會略過 `blocked_bash_regexes`。只要文字裡包含可執行的命令替換，守關就會拆開遞迴檢查內層指令。單純想在訊息裡引用危險指令文字，請用單引號（`'...'`）包起來，shell 就不會執行它。
+
+**為什麼設了 `PURE_DISCORD_STRICT_LINT=0` 或 `PURE_BANNED_TERMS_FILE=...` 對 `pure-discord send` 沒用？**
+這是故意的。`pure-discord` 直接內嵌 `pure-reply-lint` 且固定只讀 `~/.config/pure/banned-terms.json`，不接受執行期環境變數關閉檢查或替換禁詞檔；有設這些變數時只會在 stderr 印警告並直接忽略。
+
+**為什麼 `reply-lint` 回傳退出碼 `2`？**
+當你顯式指定 `PURE_BANNED_TERMS_FILE` 但路徑不存在、是空檔、是目錄或 JSON 格式錯誤，或是預設 `~/.config/pure/banned-terms.json` 存在卻是空檔／損毀時，`reply-lint` 會 fail-closed 回傳 `2`。修正 JSON 或取消 `PURE_BANNED_TERMS_FILE` 即可。
+
+**為什麼 `alert-waivers.json` 寫了規則但警報還是跳出來？**
+檢查四點：（1）`reason` 不可為空；（2）`expires_at` 必填 `YYYY-MM-DD`，且距今（UTC）最多 **365 天**；（3）未填 `levels` 時預設只豁免 `"warn"`，`critical`/`bad`/`error` 不會被靜音；（4）頂層 JSON 壞掉會 fail-open 並印警告到 stderr。
+
+**為什麼 `ops-eval.py` 因為 `eval-targets.json` 缺檔而失敗？**
+每條 target 預設 `"required": true`。如果某個檔案只在特定機器存在，請加上 `"required": false`，缺檔時就會顯示 `SKIP` 而不是 `FAIL`。
+
+**為什麼 `pure-hub --doctor --check` 警告某個執行檔 `(deleted)`？**
+Doctor 會掃描 `/proc/*/exe` 底下所有指向 `~/.local/bin/` 的執行檔。出現 `(deleted)` 代表磁碟上的執行檔已更新，但舊行程還沒重啟；在安全時機重啟該行程即可載入新版。
+
+=== FILE: docs/DECISIONS.md ===
+
+# Architectural Decisions Log (`DECISIONS.md`)
+
+> Context in chat is ephemeral; durable rationale lives in the repo.
+> Record every significant guard change or trade-off using these five required fields:
+> **Decision / Change** · **Trade-off & Why (incl. rejected alternative)** · **Observed Positive Effect** · **Negative Optimization / Regression / Caveat** · **Enforced By**.
+
+---
+
+## Entry Template
+
+```markdown
+### YYYY-MM-DD — Short Title
+- **Decision / Change**: What changed in concrete terms.
+- **Trade-off & Why**: Why this option won, and what alternative was rejected.
+- **Observed Positive Effect**: Verified command, test count, or measured improvement.
+- **Negative Optimization / Regression / Caveat**: Honest downside, past regression, or remaining boundary.
+- **Enforced By**: Exact `file:symbol`, unit test, or eval name.
+```
+
+---
+
+## Guard Hardening Arc (2026-12)
+
+### 2026-12-29 — Embed `pure-reply-lint` inside `pure-discord` and ignore bypass env vars
+- **Decision / Change**: Link `pure-reply-lint` directly into `pure-discord`, load strictly `~/.config/pure/banned-terms.json`, and ignore `PURE_DISCORD_STRICT_LINT`, `PURE_DISCORD_REPLY_LINT_BIN`, and `PURE_BANNED_TERMS_FILE` with a stderr warning.
+- **Trade-off & Why**: Rejected shelling out to an external binary or honoring runtime env overrides because `PURE_DISCORD_REPLY_LINT_BIN=/bin/true`, `PURE_DISCORD_STRICT_LINT=0`, and swapping `PURE_BANNED_TERMS_FILE` completely bypassed strict-lint. Trade-off: changing `reply-lint` rules requires rebuilding `pure-discord`.
+- **Observed Positive Effect**: `pure-discord` unit tests (`73/73`) verify violations and malformed configs fail closed and `PURE_BANNED_TERMS_FILE` cannot redirect the default loader.
+- **Negative Optimization / Regression / Caveat**: Operators can no longer temporarily skip lint via env var for emergency sends; fix the message or edit the ban list instead.
+- **Enforced By**: `coo/rust/pure-discord/src/main.rs:evaluate_embedded_reply_lint`, `coo/rust/pure-reply-lint/src/lib.rs:load_default_banned_terms_checked`, `reply_lint_spawn_err_and_embedded_gate_fail_closed`.
+
+### 2026-12-29 — Fail closed on explicit `PURE_BANNED_TERMS_FILE` and check fenced/normalized text
+- **Decision / Change**: Distinguish absent default config (skip cleanly) from explicit `PURE_BANNED_TERMS_FILE` (missing/empty/directory/malformed returns `Err`, `rc=2`). Check banned terms before `strip_fenced_blocks`, compact CJK terms across newlines and inline markdown (`*`, `_`, `` ` ``, `~`), fold all Unicode whitespace before `%`, strip combining marks/variation selectors/fillers, and normalize all 214 Kangxi radicals (`U+2F00..U+2FD5`).
+- **Trade-off & Why**: Rejected keeping fenced blocks exempt for banned terms and rejected silent skip on missing explicit overrides, because both let forbidden terms or typoed configs slip through undetected. Cross-line/markdown compaction is restricted to CJK terms so ASCII word boundaries do not trigger false positives.
+- **Observed Positive Effect**: `pure-reply-lint` `10/10` unit tests pass (covering NBSP, ideographic space, `100\n%`, combining marks, variation selector, Hangul filler, Braille blank, soft hyphen, Kangxi `U+2F08`, fenced blocks, cross-line splits, and `**` splits); `2100\n%` remains clean.
+- **Negative Optimization / Regression / Caveat**: Updating the spec required changing the prior fenced-block expectation in `banned_terms_config_pos_neg_missing_mutation_and_validation`; documentation quoting a literal owner-banned term inside a code fence is now flagged intentionally.
+- **Enforced By**: `coo/rust/pure-reply-lint/src/lib.rs:load_banned_terms_from_checked_mode`, `normalize_text`, `compact_for_banned_scan`, `round2_evasion_whitespace_combining_kangxi_fenced_and_crossline`, `ops-eval.py:c_reply_lint_normalization`.
+
+### 2026-12-29 — Recurse into shell substitutions/subshells before `SAFE_REGEX_VERBS` exemption
+- **Decision / Change**: Add `_extract_nested_shells` in `pre-tool-guard.py` to extract and recursively check `$(...)`, backticks, `<(...)`, `>(...)`, and command-position subshells `(...)` (up to `depth > 2`, fail-closed). Also handle `env -u/-C/--chdir/-S`, `nft --file=`, `pushd`, Node `fs` write/unlink verbs, `awk -i inplace`, `busctl` unit mutations, `PURE_BANNED_TERMS_FILE=`, and `os.getcwd()` fallback in `apply_patch`.
+- **Trade-off & Why**: Rejected disabling `SAFE_REGEX_VERBS` entirely because quoting literal warnings inside `pure-discord send '...'`, `grep`, or `git log -S` would cause constant false positives. Single-quoted strings stay exempt inside `_extract_nested_shells` while unquoted and double-quoted substitutions always execute and are inspected.
+- **Observed Positive Effect**: `pre-tool-guard.py --selftest` passes `bypass_deny=39 fp_allow=4` (all Round-2 bypasses caught, all 4 FP allows preserved).
+- **Negative Optimization / Regression / Caveat**: **Round-1 regression caught in Round-2 audit**: Round 1 added `SAFE_REGEX_VERBS` to fix false positives, which accidentally skipped `blocked_bash_regexes` for `echo $(...)`, `pure-discord send $(...)`, and `grep foo <(...)`. Also guards agent `PreToolUse` calls only — direct human/root shells outside agent harnesses remain an OS permission boundary.
+- **Enforced By**: `coo/gemini/plugins/syuan-core/scripts/pre-tool-guard.py:_extract_nested_shells`, `_strip_cmd_wrappers_ex`, `ops-eval.py:c_pre_tool_guard_hardening`.
+
+### 2026-12-29 — Cap `alert-waivers.json` horizon to `<= 365` days and default `levels` to `["warn"]`
+- **Decision / Change**: Require ISO `expires_at` within `MAX_WAIVER_HORIZON_DAYS = 365` of today (UTC) in `pure-alert-poller`, rejecting far-future dates such as `2099-12-31` (fail-open with warning). Keep omitted `levels` scoped strictly to `["warn"]`.
+- **Trade-off & Why**: Rejected trusting arbitrary future dates because `2099-12-31` acts as a permanent mute, and rejected waiving all severities by default so critical thermal/hardware faults (`critical`/`bad`/`error`) never vanish silently. Extracted `parse_alert_waivers_json_with_today` so unit tests remain deterministic instead of drifting with wall-clock time.
+- **Observed Positive Effect**: `pure-alert-poller` `4/4` unit tests pass (`today+365d` accepted; `today+366d` and `2099-12-31` rejected with explicit warnings).
+- **Negative Optimization / Regression / Caveat**: Legitimate multi-year hardware quirks must be renewed annually; horizon uses host UTC date.
+- **Enforced By**: `coo/rust/pure-alert-poller/src/lib.rs:MAX_WAIVER_HORIZON_DAYS`, `parse_alert_waivers_json_with_today`, `alert_waivers_level_scoping_and_required_expiry`.
+
+### 2026-12-29 — Route `pure-reflect` output to `docs/INSIGHTS.local.md` (on-demand)
+- **Decision / Change**: Change `default_insights_path()` from `rules/INSIGHTS.local.md` to `docs/INSIGHTS.local.md`.
+- **Trade-off & Why**: Rejected keeping reflections in always-loaded `rules/` because accumulated operational reflections bloated every prompt and duplicated guidance already codified in guards.
+- **Observed Positive Effect**: `pure-reflect` `4/4` unit tests pass; local duplicate `rules/INSIGHTS.local.md` merged into `docs/INSIGHTS.local.md` (`0600`) and removed.
+- **Negative Optimization / Regression / Caveat**: **Past negative optimization**: writing to `rules/` silently increased baseline prompt size over time. Now agents must read `docs/INSIGHTS.local.md` on demand when reviewing lessons.
+- **Enforced By**: `coo/rust/pure-reflect/src/lib.rs:default_insights_path`, `default_insights_path_targets_docs_not_rules`.
+
+### 2026-12-29 — Scan all `/proc/*/exe` under `~/.local/bin/` in `pure-hub --doctor`
+- **Decision / Change**: Replace the hardcoded 8-binary allowlist in `check_running_exe_deleted` with a prefix scan of every `/proc/*/exe` symlink under `~/.local/bin/`.
+- **Trade-off & Why**: Rejected maintaining a manual binary list because every new tool (`agy`, `pure-watch`, `chief-guard`) silently slipped past stale-process checks.
+- **Observed Positive Effect**: `pure-hub` `6/6` unit tests pass; doctor now truthfully surfaces live un-restarted `~/.local/bin/` binaries including `agy`.
+- **Negative Optimization / Regression / Caveat**: May emit `[WARN]` for long-lived interactive sessions intentionally left un-restarted after an install; does not auto-kill processes.
+- **Enforced By**: `coo/rust/pure-hub/src/doctor.rs:check_running_exe_deleted`, `running_exe_deleted_check_flags_stale_only`.
+
+### 2026-12-29 — Out-of-git `~/.config/pure/*.json` with sanitized `examples/` + onboarding guides
+- **Decision / Change**: Keep host-specific guard configs strictly out of git (`~/.config/pure/`, `0600`) and ship zero-secret starter templates under `examples/` plus plain-language `docs/GUARD-SETUP.md` and `docs/GUARD-SETUP.zh-TW.md`.
+- **Trade-off & Why**: Rejected checking live host configs into git (secret/IP/topology leak risk) and rejected leaving schemas undocumented (poor onboarding for new users and future agents).
+- **Observed Positive Effect**: Public repo stays `pure hygiene` clean while exposing valid, copy-pasteable JSON schemas for all 4 guard layers plus Claude Code and Codex hooks.
+- **Negative Optimization / Regression / Caveat**: Example files are static snapshots; any schema change in Rust/Python must update `examples/` in lockstep.
+- **Enforced By**: `examples/pure/*.example.json`, `examples/hooks/*.example.json`, `docs/GUARD-SETUP.md`, `docs/GUARD-SETUP.zh-TW.md`, `pure hygiene`.
+
+### 2026-12-29 — What we deliberately did NOT copy from `@poteto/noodle`
+- **Decision / Change**: Keep `pure` as a single-writer suckless Unix harness (Rust std/zero-crate + Python stdlib + JSONL + `flock` + `tmux` + systemd timers) instead of adopting `@poteto/noodle`-style heavy orchestration.
+- **Trade-off & Why**: Explicitly rejected (1) 4x parallel blind builders (merge thrash and review bottleneck), (2) 3-OS VM merge queues (heavy infra cost for a lean repo), (3) blanket TLA+/Lean formalization beyond the compact BFS model checker already in `pure-fsm`, and (4) automated LLM A/B CI on small markdown tweaks (non-deterministic cost and noise).
+- **Observed Positive Effect**: Full `ops-eval.py` suite runs in ~2–3 seconds with zero network calls, zero third-party runtime dependencies, and deterministic pass/fail signals.
+- **Negative Optimization / Regression / Caveat**: Cross-OS bugs outside local Linux/macOS harnesses and semantic policy violations remain bounded by targeted tests and human review rather than automated VM fleets or LLM judges.
+- **Enforced By**: `coo/scripts/ops-eval.py`, `coo/rust/pure-fsm`, `coo/gemini/plugins/syuan-core/docs/ENFORCEMENT.md`.
+
+=== FILE: coo/gemini/plugins/syuan-core/docs/ENFORCEMENT.md ===
+
+# Enforcement Matrix (Honest Status)
+
+Every rule and operational safeguard is classified honestly as either **`HARD-CHECKED`** (verified by real code + positive & negative tests) or **`POLICY-ONLY`** (relies on agent/operator discipline; no OS/runtime hard block yet). Last updated: `2026-12-29`. Setup guide: [`docs/GUARD-SETUP.md`](../../../../../docs/GUARD-SETUP.md) ([繁中](../../../../../docs/GUARD-SETUP.zh-TW.md)) · Decisions log: [`docs/DECISIONS.md`](../../../../../docs/DECISIONS.md).
+
+| Rule / Safeguard | Status | Enforced By / Proof | Why `POLICY-ONLY` (if applicable) |
+|---|---|---|---|
+| Simplified Chinese leak in TC replies (`其实`, `这个`, `运营`, etc.) | `HARD-CHECKED` | `pure-reply-lint` (`~/.local/bin/reply-lint`) + `ops-eval.py` (`reply-lint-sc-leak`) + 0 FP sweep across real TC docs | — |
+| Reply style (`sycophancy`, `hype`, `absolute`, `rest_reminder`, `trivial_defer`, `backticked_url`, `markdown_table`) + config-driven `~/.config/pure/banned-terms.json` (optional `reason`) with `fix=` hints, Unicode `Cf`/combining/variation/filler/Kangxi/fullwidth/whitespace normalization, fenced + cross-line + markdown (`**`) banned-term check, and fail-closed `rc=2` on missing/empty/dir/malformed explicit `PURE_BANNED_TERMS_FILE` (absent default skips cleanly) | `HARD-CHECKED` | `pure-reply-lint` + `ops-eval.py` (`reply-lint-selftest`, `reply-lint-style-guards`, `reply-lint-banned-terms`, `reply-lint-normalization`) | — |
+| Zero secrets / webhooks / private & CGNAT IPs in `~/pure` | `HARD-CHECKED` | `pure hygiene` (17 patterns, incl. Resend API key) + `ops-eval.py` (`symptom-map-complete-clean`) | — |
+| Discord button labels strictly zero-emoji plain text | `HELPER-READY (no CLI component sender wired yet)` | `pure-discord` `validate_label_no_emoji` (`src/discord.rs`, unit-tested helper) | No `--button`/`--select`/`--components` CLI sender calls it at runtime yet |
+| Chief deaf / `pure-watch` missing detection + honest OP 3 `dnd`/`idle` + 25s alert | `HARD-CHECKED` | `pure-discord` 5s liveness loop (`4e79501`) + `watchdog.json` `chief-listener` + `ops-eval.py` (`pure-discord-health`) | — |
+| `pane_safe_for_auto_arm` checks `busy` (`esc to cancel`) before `not_ready` (`for shortcuts`) | `HARD-CHECKED` | `pure-supervisor` unit test + `coo/debian/chief-core` (`4e79501`) | — |
+| `PROACTIVE_PULSE` staleness & live-source guard (`stale_history_source`) | `HARD-CHECKED` | `pure-patrol` (`dbb680f`) + `ops-eval.py` (`pure-patrol-stale-guard`) + `chief-proactive.timer` disabled | — |
+| `learn-sources.json` zero missing doc paths & zero broken local symlinks | `HARD-CHECKED` | `ops-eval.py` (`learn-sources-valid`, `broken-symlinks-zero`) | — |
+| Host-specific operator invariants (JSON values, no-poll guards, private symptom map, `systemd_enabled`, `file_mode_max`, optional `reason` on `FAIL`) | `HARD-CHECKED` | `ops-eval.py` (`systemd-enabled-eval`, `file-mode-max-eval`, `eval-local-reason`) loading optional `~/.config/pure/eval-targets.json` (`0600`) | — |
+| Test-first commit ratchet (`tests/` with real assertions committed before impl, inline Rust `#[cfg(test)]` / `#[test]` assertion check, no modifying/weakening locked tests even before impl, no literal tautologies) | `HARD-CHECKED` | `coo/scripts/check-test-ratchet.py` (`--selftest` in `ops-eval.py` + blocking `coo/scripts/pre-push` hook) | Fails closed on `pre-push`: comment-only test commits do not satisfy test-first (Mut B), same-count standalone test rewrites fail even with no impl commit (Mut E), literal tautologies (`assert!(true)`/`assert True`) fail unskippably; `Ratchet-Skip: <reason>` (`>= 12` chars) waives `no_test_first_commit` and non-tautology pre-impl rewrites only |
+| `tasks.jsonl` commitment close requires non-empty `--evidence` | `HARD-CHECKED` | `coo/scripts/pure-tasks.py` (`set --status done\|dropped` exits `2` without `--evidence`) + `ops-eval.py` (`pure-tasks-evidence-gate`) | — |
+| Unlogged actionable owner message detection (`inbox.jsonl` vs `tasks.jsonl` `src_msg`) | `HARD-CHECKED (heuristic filter)` | `pure-patrol` (`unlogged-tasks` + `patrol-check` every 10m via `tmux-fleet-patrol.timer`; bare URLs & short object-less approvals suppressed; supports `unlogged_ignore_before` / `ignored_msg_ids`; deterministic `event_id` on `PATROL_ALERT`) + `ops-eval.py` (`pure-patrol-unlogged-tasks`) | Heuristic keyword/question filter skips short acks (`好`/`對`/`?`/`補`/`好你去做`), bare URLs, and recent messages inside 15m grace; may miss terse imperatives or flag non-task questions |
+| CI & local `pre-push` guard wiring (`ops-eval.py`, ratchet, `pure-patrol`, `reply-lint`, `pure-tasks`, `pure hygiene`) | `HARD-CHECKED` | `.github/workflows/ci.yml` + `coo/scripts/pre-push` (blocking `pure hygiene`, `ops-eval.py`, and `check-test-ratchet.py`) | Local `pre-push` fails closed on all three checks (no `--warn` on ratchet) |
+| Worktree test isolation & live-state reference lint (incl. inline Rust `#[cfg(test)]` blocks) | `HARD-CHECKED` | `coo/scripts/check-worktree-isolation.py` + `ops-eval.py` (`worktree-isolation-guard`, `scanned >= 10`) | Catches accidental hardcoded live state/port refs in test fixtures and Rust `#[cfg(test)]` blocks; does not provide OS mount/namespace sandboxing |
+| Offline 5-case skill fixture rubric + `source_hash` drift lock (`grill`, `diagnose`, `review`, `deploy-gate`, `alert-triage`) | `HASH-LOCK + RUBRIC-SELFTEST ONLY (no live agent behavioral check)` | `coo/evals/skills/run-skill-evals.py --selftest` & `--check-hashes` + `test_skill_evals.py` + `ops-eval.py` (`skill-behavioral-evals`) | Validates skill-doc SHA-256 hashes and offline static regex fixtures only; does not test live agent behavior |
+| `pure-discord send` `reply-lint` runtime gate | `HARD-CHECKED (embedded always-ON fail-closed)` | `coo/rust/pure-discord/src/main.rs` embeds `pure-reply-lint` directly (ignores `PURE_DISCORD_STRICT_LINT`, `PURE_DISCORD_REPLY_LINT_BIN`, and `PURE_BANNED_TERMS_FILE`) + unit tests | Fails closed on lint violations and malformed default banned-terms config with zero external subprocess or env override surface |
+| `agy` + Claude Code + Codex CLI `0.171.0` `PreToolUse` hook guard (secrets on file write/`apply_patch`, `reply-lint` on `pure-discord send` incl. piped/herestring/file stdin, config-driven `protected-paths`, `read_file`/`Read` hook parity) | `HARD-CHECKED` | `coo/gemini/plugins/syuan-core/scripts/pre-tool-guard.py` + `ops-eval.py` (`agy-pre-tool-guard`, `pre-tool-guard-extended-rules`, `pre-tool-guard-codex-parity`, `pre-tool-guard-hardening`, `hook-matchers-include-reads`) | Recurses into `$(...)`, backticks, `<(...)`/`>(...)`, and subshells before any `SAFE_REGEX_VERBS` exemption; tracks `cwd` across `cd`/`pushd`/`env -C`/`apply_patch`, strips wrappers (incl. `env -u/-C/-S`), fails closed on nested shell `depth > 2`, blocks `nft -f/--file=/-i`, `busctl` unit mutations, `awk -i inplace`, Node `fs` writes, mutating `find`, quote-split bypasses, and `PURE_DISCORD_*`/`PURE_BANNED_TERMS_FILE=` overrides; `agy` (`hooks.json`) matches `run_command\|write_file\|edit_file\|read_file`, Claude Code (`~/.claude/settings.json`) matches `Bash\|Write\|Edit\|MultiEdit\|Read`, Codex (`~/.codex/hooks.json`) matches `Bash\|exec_command\|shell\|shell_command\|apply_patch\|Write\|Edit\|MultiEdit\|Read` |
+| Config-driven `protected-paths` tool guard (`paths`, `path_prefixes`, `block_reads`, `units`, `nft_tables`, `blocked_bash_regexes`; blocks `write_file`/`edit_file`/`apply_patch`, mutating `cp`/`scp`/`rsync`/`mv`/`rm`/`tee`/`sed -i`/`awk -i inplace`/`>`/`chmod`/`find -delete\|-exec`, `read_file`/`Read`/`sftp`/read cmds when `block_reads=true`, `systemctl`/`busctl` mutations, `nft` mutations + `-f/--file=/-i`; malformed regexes fail open per entry) | `HARD-CHECKED` | `coo/gemini/plugins/syuan-core/scripts/pre-tool-guard.py` + optional `~/.config/pure/protected-paths.json` (`0600`) | Guards agent `PreToolUse` calls only; direct root/human shell commands outside agent harnesses remain an OS permission boundary |
+| Config-driven expiring level-scoped alert waivers (`alert-waivers.json`, fail-open expiry, `<= 365` days horizon) | `HARD-CHECKED` | `pure-alert-poller` (`levels` defaults strictly to `["warn"]`, required ISO `expires_at <= today+365d`, unit-tested) | Permanent, far-future (`> 365d`), expired, or malformed entries fail open so alerts resume rather than silently muting; `critical`/`bad`/`error` are never waived unless explicitly listed |
+| Read-only cross-repo patrol with live repro probes (`clean_on_head` vs `active_failure`) | `HARD-CHECKED (workflow)` | `coo/workflows/cross_repo_patrol.py` (`70d02a6`, upgraded with `run_readonly_live_probes`) | On-demand via `run_workflow`; not a blocking CI gate |
+| `chief-core.system.service` template parity (`KillMode`, `ExecStart`, `CHIEF_CORE_AUTO_ARM`) | `HARD-CHECKED` | `ops-eval.py` (`chief-core-template-parity`; skipped in `--ci` when live unit absent) | — |
+| SSH `ControlMaster` policy (`pure-alert-poller` must not bypass ControlMaster) | `HARD-CHECKED` | `pure-alert-poller` unit test `ssh_args_do_not_bypass_control_master` (`cbb24104`) | — |
+| Git worktree / read-only subagent filesystem isolation | `POLICY-ONLY` | — | `agy` / `chief-guard` run on the host filesystem without OS mount/namespace sandboxing; `coo/rust/pure-guard` is strictly a single-instance `flock` launcher crate (not installed as `~/.local/bin/pure-guard` on every host). Adding a regex check there would be fake theater. |
+| Single writer per repo (`git worktree` for parallel edits) | `POLICY-ONLY` | — | Enforced by Chief dispatch discipline only; no cross-process repo lock daemon exists. |
+| Owner payment / real-identity external posting escalation | `POLICY-ONLY` | — | Requires human authority; `scripts/xhs` blocks write actions locally, while external platforms rely on owner handoff. |
+| Zero fabrication / `〔未知〕` labeling for unproven claims | `POLICY-ONLY` | — | Semantic honesty cannot be decided by regex alone (beyond `pure-reply-lint` flagging absolute terms like `100%`/`永不`). |
+| Pushback once, then execute cleanly | `POLICY-ONLY` | — | Behavioral register rule, not mechanically checkable. |
+| No blind `tmux send-keys` into booting Chief pane during ad-hoc cutovers | `POLICY-ONLY` | — | `chief-core` auto-arm is safe, but an ad-hoc `systemd-run` / shell command running `tmux send-keys` directly bypasses it. |
+
+## Boundary: Deterministic Invariants vs Human Judgment
+
+`pure` drives every **mechanically decidable** invariant into `HARD-CHECKED` code (compile-time types, Rust/Python guards, `PreToolUse` hooks, `pre-push` ratchets, systemd timers, and `ops-eval.py`). It explicitly refuses to fake-automate **inherently human** decisions or semantic claims:
+
+- **Deterministic (keep pushing to `HARD-CHECKED`)**: secret/IP/key leaks, output formatting & Simplified Chinese leaks, FSM transitions & crash recovery, disabled-target expiry, unit `enabled`/`disabled` drift, protected-path mutation blocking on agent tool calls, test-first ratchets, and template parity.
+- **Inherently human / owner judgment (`POLICY-ONLY`)**: spending money, real-identity external posting, architectural risk trade-offs, semantic honesty (beyond lexical red-flags), and OS/root actions executed outside the agent harness.
+- **Helper-ready, not yet wired**: `pure-discord` `validate_label_no_emoji` stays honestly marked `HELPER-READY` until a CLI component sender (`--button`/`--select`/`--components`) invokes it at runtime.
+
+=== FILE: coo/gemini/plugins/syuan-core/rules/AGENTS.md ===
+
+# Global Bottom-Layer Agent Standard — syuan Workbench
+
+Applies to every agent and workspace on this machine. Project `AGENTS.md` adds domain context; never contradict §0.
+> SSOT symlinked via `sync-agent-rules --check` (zero drift). Local `*.local.md` overlays tune tone/ops only — never §0.
+
+## 0. Sovereign Owner Rule
+- **Owner (syuan) is the rules**: every line here is a living default; update immediately on standing rule changes.
+- **Pushback once, then execute**: object bluntly once with evidence on real risk (outage, leak, bad architecture); once decided, execute cleanly without preaching or stalling.
+- **Safety Floor** (unless explicitly directed):
+  - **Zero secret leaks**: no credentials, keys, tokens, customer identities, or private/CGNAT IPs in git, logs, or chat.
+  - **Zero fabrication**: unknown = `[UNKNOWN]` / `〔未知〕`; never state assumptions as facts.
+  - **Host respect**: leave desktop session (mouse, focus, windows) and remote terminal/WM untouched unless instructed.
+
+## 1. Communication & Two-Layer Language
+- **Answer first**: line 1 = conclusion, decision, or blocker; evidence/trade-offs follow. Mission: delivery, stability, revenue via suckless Unix.
+- **Direct, calibrated register**: zero sycophancy, hype, fluff, apology loops, or unproven absolutes. Treat premises as unverified, state verification scope, weigh competing hypotheses with confidence on ambiguity, and own mistakes plainly. Quote UI literals verbatim.
+- **Layer 1 — Internal (EN)**: briefs, progress, turn-ins, `pure-engine report`, and Dynamic Island toasts.
+- **Layer 2 — User-facing (Traditional Chinese, or `*.local.md`)**: conclusion-first with `file://` links; plain prose in casual chat, full technical detail on engineering/ops (paths, commands, counts, PIDs, SHAs, caveats; secrets redacted). Mirror channel; text-only default.
+- **Discord rhythm & UI**: start multi-second replies with 1 short plain-text line (keep `💭`); pass explicit `--react` matching mood on key replies (`pure-discord send --reply-to` auto-adds varied `mood:ack` unless `--no-react`/`--no-settle`); buttons/Select Menus (`type=3`) strictly zero-emoji plain text; casual `#chief`/`#war-room` uses natural sentences (no bullet walls).
+
+## 2. Execution, Delegation & Verification
+- **Chief delegates (Discord / owner-first)**: owner messages take top priority — reply immediately on the main thread before any check/build/script; delegate multi-step shell/research/edit/build/test/deploy work. Chief owns triage, architecture, delegation, diff/acceptance review, and owner dialogue. No external copy-paste handoffs (except brief unreachable-host recovery hints).
+- **No Discord Progress Cards**: keep `#chief` fast text; report technical details on completion.
+- **Quiet alerts & immediate remediation**: route raw technical/system alerts to Chief's background event queue only (never post raw diagnostics directly to owner chat); investigate and fix real outages immediately (especially live-production paths), stay silent on self-recovered blips, and notify the owner in plain language only when sustained, unfixable, or requiring hardware/provider action.
+- **Tiered delegation & single writer**: default to `invoke_subagent` — Chief `Gemini Helium (High)` (single-model fast loop, no 30-step stalls); routine `Gemini Helium (Medium)`; coding/verification `Gemini Helium (High)`; adversarial/arch `Gemini Helium (XHigh)` / `Gemini Neon (High)` (cross-pool Claude fallback). Use tmux workers sparingly (warm context / quota split) and prune idle tabs. One writer per repo (`git worktree` for parallel edits). Use lean XML briefs (`<context>`, `<preflight>`, `<task>`, `<verification>`, `<constraints>`).
+- **Co-owner authority**: decide, commit, push, manage tabs, and report directly — never ask trivial engineering/QA questions. Escalate only owner payment, real-identity external posting/sending, or §0 overrides.
+- **Verification & release**: pre-flight read-only HEAD/`git status`/live state; prove fixes with positive + negative + mutation tests; 3-strike breaker stops and escalates with failing command + 3 hypotheses; attach visual proof screenshot for UI changes; surgical scope + cross-language grep sweeps before deletes + git-first deploys with rollback; check live traffic before prod restarts.
+- **Dual-axis review**: independently verify **Standards** (hygiene, scope, tests) and **Spec** (invariants, acceptance) before done.
+- **Taste**: cold Catppuccin Mocha (`#cba6f7` / `#b4befe` / `#89dceb` / `#89b4fa` / `#94e2d5`), zero orange, verified font glyphs only. Keep public repos (`ssyuand/pure`, `ssyuand/ssyuand`) recruiter-ready.
+
+## 3. Code Guards & Playbooks
+Enforced in Rust/Python (do not duplicate as prose — edit the guard or config when a rule changes):
+- Style, SC leak, backticked URLs, EN/ZH `trivial_defer`, tables, custom `banned-terms.json`: `pure-reply-lint` (`reply-lint`) + `pure-discord` (`validate_label_no_emoji`, strict-lint fail-closed).
+- `PreToolUse` secrets, `reply-lint`, & `protected-paths.json` (`path_prefixes`, `block_reads`, `blocked_bash_regexes`): `pre-tool-guard.py` (`agy`, Claude Code, Codex CLI `0.171.0`).
+- Secrets, private/CGNAT IPs, webhooks, `[DEBUG-` tags, UI PUA glyphs, symlinks: `pure hygiene`; persistence redaction: `project-mail` & `pure-engine`.
+- Zero orange hex, rules SSOT, doctor checks: `pure-hub doctor` + `sync-agent-rules --check`; regression evals (`eval-targets.json`, `file_mode_max`, `reason`): `ops-eval.py`.
+- SSH `ControlMaster` policy & fail-open expiring `alert-waivers.json`: `pure-guards` + `pure-alert-poller`.
+- Cross-project mailbox: `project-mail` (`send`, `inbox`, `ack`, `list`; `~/.local/share/chief/mail/<project>/inbox.jsonl`, `0700`/`0600`).
+- On-demand playbooks: `coo/gemini/plugins/syuan-core/skills/{grill,diagnose,review,handoff,alert-triage,deploy-gate}.md`.
+
+=== FILE: examples/hooks/claude-settings.PreToolUse.example.json ===
+
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash|Write|Edit|MultiEdit|Read",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/path/to/pure/coo/gemini/plugins/syuan-core/scripts/pre-tool-guard.py",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}
+
+=== FILE: examples/hooks/codex-hooks.example.json ===
+
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash|exec_command|shell|shell_command|apply_patch|Write|Edit|MultiEdit|Read",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/path/to/pure/coo/gemini/plugins/syuan-core/scripts/pre-tool-guard.py",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}
+
+=== FILE: examples/pure/alert-waivers.example.json ===
+
+[
+  {
+    "key": "sensor:cpu_temp",
+    "source": "edge-node-a",
+    "reason": "Known transient burst during nightly backup; critical/bad/error still alert because levels defaults to [\"warn\"]",
+    "expires_at": "2027-06-30"
+  },
+  {
+    "key": "heartbeat:staging_probe",
+    "source": "staging",
+    "levels": ["warn", "bad"],
+    "reason": "Scheduled staging maintenance window (max horizon 365 days from today UTC)",
+    "expires_at": "2027-03-31"
+  }
+]
+
+=== FILE: examples/pure/banned-terms.example.json ===
+
+[
+  {
+    "term": "legacy_term",
+    "replacement": "current_term",
+    "rule": "naming_term",
+    "reason": "Example policy: standardize terminology across replies"
+  },
+  {
+    "term": "forbidden_phrase",
+    "rule": "banned_term",
+    "reason": "Example policy: remove deprecated phrase instead of replacing it"
+  }
+]
+
+=== FILE: examples/pure/eval-targets.example.json ===
+
+{
+  "targets": [
+    {
+      "name": "example-config-mode-0600",
+      "enabled": true,
+      "type": "file_mode_max",
+      "path": "~/.config/pure/protected-paths.json",
+      "max_mode": "0600",
+      "required": false,
+      "reason": "Guard configs should stay owner-read/write only"
+    },
+    {
+      "name": "example-json-flag",
+      "enabled": false,
+      "type": "json_equals",
+      "path": "~/.config/example-app/config.json",
+      "key": "auto_update",
+      "equals": false,
+      "reason": "Prevent unattended restarts during live traffic"
+    },
+    {
+      "name": "example-file-has-rule",
+      "enabled": false,
+      "type": "file_regex",
+      "path": "/etc/example-service/policy.conf",
+      "pattern": "deny_port\\s+8080",
+      "reason": "Admin port must remain blocked externally"
+    },
+    {
+      "name": "example-file-forbids-pattern",
+      "enabled": false,
+      "type": "file_not_regex",
+      "path": "/etc/example-service/policy.conf",
+      "pattern": "debug_bypass\\s*=\\s*true",
+      "reason": "Never ship debug bypass enabled"
+    },
+    {
+      "name": "example-command-check",
+      "enabled": false,
+      "type": "command_regex",
+      "cmd": ["git", "status", "--porcelain=v1"],
+      "pattern": "^$",
+      "reason": "Ensure clean working tree before deploy"
+    },
+    {
+      "name": "example-symptom-map",
+      "enabled": false,
+      "type": "symptom_map_valid",
+      "path": "~/docs/SYMPTOM-MAP.md",
+      "required_scopes": ["app", "network"],
+      "forbid_private_ips": true,
+      "reason": "Private symptom map must cover core scopes with zero leaked private IPs"
+    },
+    {
+      "name": "example-systemd-timer",
+      "enabled": false,
+      "type": "systemd_enabled",
+      "scope": "user",
+      "unit": "example-patrol.timer",
+      "expected": "enabled",
+      "reason": "Patrol timer must stay enabled to detect silent stalls"
+    }
+  ]
+}
+
+=== FILE: examples/pure/protected-paths.example.json ===
+
+{
+  "version": 1,
+  "rules": [
+    {
+      "paths": [
+        "/usr/local/sbin/example-guard",
+        "/etc/systemd/system/example-guard.service",
+        "/etc/systemd/system/example-guard.timer"
+      ],
+      "path_prefixes": [
+        "/etc/example-service/secrets"
+      ],
+      "block_reads": false,
+      "units": [
+        "example-guard"
+      ],
+      "nft_tables": [
+        "example_guard_tbl"
+      ],
+      "blocked_bash_regexes": [
+        "\\bpkill\\b.*(?:\\s-[a-zA-Z0-9]*f\\b|--full\\b)"
+      ],
+      "reason": "Example lock: protect critical service units, nft table, and prevent broad pkill -f kills"
+    },
+    {
+      "path_prefixes": [
+        "~/.config/example-private"
+      ],
+      "block_reads": true,
+      "reason": "Example read+write lock: keep private operator credentials unreadable by agent tool calls"
+    }
+  ]
+}
+
+=== KEY ENTRY SCRIPTS (pointers only, not inlined) ===
+
+- coo/scripts/ops-eval.py: Fast regression eval suite (built-in checks + optional out-of-git eval-targets.json).
+  blob: https://github.com/ssyuand/pure/blob/main/coo/scripts/ops-eval.py
+  raw:  https://raw.githubusercontent.com/ssyuand/pure/main/coo/scripts/ops-eval.py
+- coo/scripts/check-test-ratchet.py: Test-first commit ratchet blocking untested impl commits and assertion removal.
+  blob: https://github.com/ssyuand/pure/blob/main/coo/scripts/check-test-ratchet.py
+  raw:  https://raw.githubusercontent.com/ssyuand/pure/main/coo/scripts/check-test-ratchet.py
+- coo/scripts/check-worktree-isolation.py: Single-writer git worktree isolation checker.
+  blob: https://github.com/ssyuand/pure/blob/main/coo/scripts/check-worktree-isolation.py
+  raw:  https://raw.githubusercontent.com/ssyuand/pure/main/coo/scripts/check-worktree-isolation.py
+- coo/gemini/plugins/syuan-core/scripts/pre-tool-guard.py: Cross-harness PreToolUse hook (secrets, reply-lint, protected-paths.json).
+  blob: https://github.com/ssyuand/pure/blob/main/coo/gemini/plugins/syuan-core/scripts/pre-tool-guard.py
+  raw:  https://raw.githubusercontent.com/ssyuand/pure/main/coo/gemini/plugins/syuan-core/scripts/pre-tool-guard.py
+- coo/scripts/pre-push: Local blocking pre-push hook (pure hygiene, ops-eval.py, check-test-ratchet.py).
+  blob: https://github.com/ssyuand/pure/blob/main/coo/scripts/pre-push
+  raw:  https://raw.githubusercontent.com/ssyuand/pure/main/coo/scripts/pre-push

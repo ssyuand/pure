@@ -10,6 +10,8 @@
 
 不依賴 Agent 框架、不架設訊息佇列、不啟動資料庫伺服器：零外部 crate Rust、Python 標準庫、Bash 與 Unix 原生元件（`tmux`、JSONL、`fcntl.flock`、systemd timers）。
 
+> 供網頁版 LLM／Gemini Gem 單檔讀取：[`llms.txt`](llms.txt) · [`llms-full.txt`](llms-full.txt)（由 `coo/scripts/build-llms-txt.py` 自動產生）。
+
 ---
 
 ## 守關核心（真正跑在程式裡的規則）

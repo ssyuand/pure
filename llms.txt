@@ -1,0 +1,67 @@
+# pure
+
+> Suckless, zero-dependency multi-agent engineering harness: cross-CLI rules SSOT (`AGENTS.md`), zero-crate Rust guards and control plane, Python stdlib hooks, and tmux-native runtime.
+
+For single-file ingestion (e.g. web LLMs or Gemini Gems), use [llms-full.txt](https://github.com/ssyuand/pure/blob/main/llms-full.txt) ([raw](https://raw.githubusercontent.com/ssyuand/pure/main/llms-full.txt)). This index follows the llmstxt.org format and is generated deterministically by `coo/scripts/build-llms-txt.py`.
+
+## Core Documentation
+
+- [README.md](https://github.com/ssyuand/pure/blob/main/README.md) ([raw](https://raw.githubusercontent.com/ssyuand/pure/main/README.md)): Project overview, enforcement core, verified metrics, and bootstrap (English).
+- [README.zh-TW.md](https://github.com/ssyuand/pure/blob/main/README.zh-TW.md) ([raw](https://raw.githubusercontent.com/ssyuand/pure/main/README.zh-TW.md)): Project overview, enforcement core, verified metrics, and bootstrap (Traditional Chinese).
+- [docs/GUARD-SETUP.md](https://github.com/ssyuand/pure/blob/main/docs/GUARD-SETUP.md) ([raw](https://raw.githubusercontent.com/ssyuand/pure/main/docs/GUARD-SETUP.md)): Three-minute setup guide for out-of-git guard configs and hooks (English).
+- [docs/GUARD-SETUP.zh-TW.md](https://github.com/ssyuand/pure/blob/main/docs/GUARD-SETUP.zh-TW.md) ([raw](https://raw.githubusercontent.com/ssyuand/pure/main/docs/GUARD-SETUP.zh-TW.md)): Three-minute setup guide for out-of-git guard configs and hooks (Traditional Chinese).
+- [docs/DECISIONS.md](https://github.com/ssyuand/pure/blob/main/docs/DECISIONS.md) ([raw](https://raw.githubusercontent.com/ssyuand/pure/main/docs/DECISIONS.md)): Architectural decisions, trade-offs, and rejected alternatives.
+- [coo/gemini/plugins/syuan-core/docs/ENFORCEMENT.md](https://github.com/ssyuand/pure/blob/main/coo/gemini/plugins/syuan-core/docs/ENFORCEMENT.md) ([raw](https://raw.githubusercontent.com/ssyuand/pure/main/coo/gemini/plugins/syuan-core/docs/ENFORCEMENT.md)): Honest enforcement matrix distinguishing HARD-CHECKED vs POLICY-ONLY rules.
+- [coo/gemini/plugins/syuan-core/rules/AGENTS.md](https://github.com/ssyuand/pure/blob/main/coo/gemini/plugins/syuan-core/rules/AGENTS.md) ([raw](https://raw.githubusercontent.com/ssyuand/pure/main/coo/gemini/plugins/syuan-core/rules/AGENTS.md)): Cross-CLI global agent standard SSOT symlinked across harnesses.
+
+## Examples
+
+- [examples/hooks/claude-settings.PreToolUse.example.json](https://github.com/ssyuand/pure/blob/main/examples/hooks/claude-settings.PreToolUse.example.json) ([raw](https://raw.githubusercontent.com/ssyuand/pure/main/examples/hooks/claude-settings.PreToolUse.example.json)): Example configuration template.
+- [examples/hooks/codex-hooks.example.json](https://github.com/ssyuand/pure/blob/main/examples/hooks/codex-hooks.example.json) ([raw](https://raw.githubusercontent.com/ssyuand/pure/main/examples/hooks/codex-hooks.example.json)): Example configuration template.
+- [examples/pure/alert-waivers.example.json](https://github.com/ssyuand/pure/blob/main/examples/pure/alert-waivers.example.json) ([raw](https://raw.githubusercontent.com/ssyuand/pure/main/examples/pure/alert-waivers.example.json)): Example configuration template.
+- [examples/pure/banned-terms.example.json](https://github.com/ssyuand/pure/blob/main/examples/pure/banned-terms.example.json) ([raw](https://raw.githubusercontent.com/ssyuand/pure/main/examples/pure/banned-terms.example.json)): Example configuration template.
+- [examples/pure/eval-targets.example.json](https://github.com/ssyuand/pure/blob/main/examples/pure/eval-targets.example.json) ([raw](https://raw.githubusercontent.com/ssyuand/pure/main/examples/pure/eval-targets.example.json)): Example configuration template.
+- [examples/pure/protected-paths.example.json](https://github.com/ssyuand/pure/blob/main/examples/pure/protected-paths.example.json) ([raw](https://raw.githubusercontent.com/ssyuand/pure/main/examples/pure/protected-paths.example.json)): Example configuration template.
+
+## Key Entry Scripts
+
+- [coo/scripts/ops-eval.py](https://github.com/ssyuand/pure/blob/main/coo/scripts/ops-eval.py) ([raw](https://raw.githubusercontent.com/ssyuand/pure/main/coo/scripts/ops-eval.py)): Fast regression eval suite (built-in checks + optional out-of-git eval-targets.json).
+- [coo/scripts/check-test-ratchet.py](https://github.com/ssyuand/pure/blob/main/coo/scripts/check-test-ratchet.py) ([raw](https://raw.githubusercontent.com/ssyuand/pure/main/coo/scripts/check-test-ratchet.py)): Test-first commit ratchet blocking untested impl commits and assertion removal.
+- [coo/scripts/check-worktree-isolation.py](https://github.com/ssyuand/pure/blob/main/coo/scripts/check-worktree-isolation.py) ([raw](https://raw.githubusercontent.com/ssyuand/pure/main/coo/scripts/check-worktree-isolation.py)): Single-writer git worktree isolation checker.
+- [coo/gemini/plugins/syuan-core/scripts/pre-tool-guard.py](https://github.com/ssyuand/pure/blob/main/coo/gemini/plugins/syuan-core/scripts/pre-tool-guard.py) ([raw](https://raw.githubusercontent.com/ssyuand/pure/main/coo/gemini/plugins/syuan-core/scripts/pre-tool-guard.py)): Cross-harness PreToolUse hook (secrets, reply-lint, protected-paths.json).
+- [coo/scripts/pre-push](https://github.com/ssyuand/pure/blob/main/coo/scripts/pre-push) ([raw](https://raw.githubusercontent.com/ssyuand/pure/main/coo/scripts/pre-push)): Local blocking pre-push hook (pure hygiene, ops-eval.py, check-test-ratchet.py).
+
+## Rust Crates (26 zero-dep workspace members)
+
+- [pure-agy-safe](https://github.com/ssyuand/pure/blob/main/coo/rust/pure-agy-safe/Cargo.toml) (lib+bin; bin: pure-agy-safe): Zero-dependency Rust subscription-first + Gemini API key fallback wrapper for agy
+- [pure-alert-poller](https://github.com/ssyuand/pure/blob/main/coo/rust/pure-alert-poller/Cargo.toml) (lib+bin; bin: pure-alert-poller): Zero-dependency parameterized read-only SSH/SQLite alert poller bridge for pure-watchdog
+- [pure-backup](https://github.com/ssyuand/pure/blob/main/coo/rust/pure-backup/Cargo.toml) (lib+bin; bin: chief-context-backup): Zero-dependency Rust rotating backup and verified restore for Chief context (dlopen libsqlite3)
+- [pure-cli](https://github.com/ssyuand/pure/blob/main/coo/rust/pure-cli/Cargo.toml) (lib+bin; bin: pure): Zero-dependency unified control-plane CLI for Pure v2
+- [pure-common](https://github.com/ssyuand/pure/blob/main/coo/rust/pure-common/Cargo.toml) (lib): Shared zero-dependency core utilities for the Pure Rust workspace
+- [pure-compact](https://github.com/ssyuand/pure/blob/main/coo/rust/pure-compact/Cargo.toml) (lib+bin; bin: chief-auto-compact): Zero-dependency Rust safe off-peak idle context compaction for Chief
+- [pure-discord](https://github.com/ssyuand/pure/blob/main/coo/rust/pure-discord/Cargo.toml) (lib+bin; bin: pure-discord): Zero-dependency Rust Discord bridge CLI & TLS Gateway v10 daemon (config, flock atomic store, REST client, RFC 6455 WS codec, TLS gateway loop)
+- [pure-engine](https://github.com/ssyuand/pure/blob/main/coo/rust/pure-engine/Cargo.toml) (lib+bin; bin: pure-engine): Zero-dependency Rust tmux AI agent engine replacing tmux-ai-engine.py
+- [pure-fsm](https://github.com/ssyuand/pure/blob/main/coo/rust/pure-fsm/Cargo.toml) (lib+bin; bin: pure-fsm): Zero-dependency Rust FSM v2 core, bounded model checker, and Mermaid exporter
+- [pure-guard](https://github.com/ssyuand/pure/blob/main/coo/rust/pure-guard/Cargo.toml) (lib+bin; bin: chief-guard): Zero-dependency Rust single-instance auto-resume wrapper for Chief
+- [pure-guards](https://github.com/ssyuand/pure/blob/main/coo/rust/pure-guards/Cargo.toml) (lib+bin; bin: pure-guards): Zero-dependency Rust multi-call SSH/SCP ControlMaster guards and agent rules syncer
+- [pure-hub](https://github.com/ssyuand/pure/blob/main/coo/rust/pure-hub/Cargo.toml) (lib+bin; bin: pure-hub): Zero-dependency native Rust tmux AI hub replacing tmux-hub
+- [pure-learn](https://github.com/ssyuand/pure/blob/main/coo/rust/pure-learn/Cargo.toml) (lib+bin; bin: pure-learn): Zero-dependency Rust markdown doc digest and drift tracker
+- [pure-mail](https://github.com/ssyuand/pure/blob/main/coo/rust/pure-mail/Cargo.toml) (lib+bin; bin: project-mail): Zero-dependency Rust cross-project plain-text JSONL mailbox CLI
+- [pure-model-watch](https://github.com/ssyuand/pure/blob/main/coo/rust/pure-model-watch/Cargo.toml) (lib+bin; bin: agy-model-watch): Zero-noise daily Rust radar for newly unlocked Antigravity models
+- [pure-patrol](https://github.com/ssyuand/pure/blob/main/coo/rust/pure-patrol/Cargo.toml) (lib+bin; bin: pure-patrol): Zero-dependency Rust fleet patrol and proactive pulse runner for pure
+- [pure-portal](https://github.com/ssyuand/pure/blob/main/coo/rust/pure-portal/Cargo.toml) (lib+bin; bin: pure-portal): Zero-dependency Rust multi-call wrapper for chief, chief-portal, and pure-sync
+- [pure-reflect](https://github.com/ssyuand/pure/blob/main/coo/rust/pure-reflect/Cargo.toml) (lib+bin; bin: pure-reflect): Zero-dependency Rust async event-driven self-learning loop for pure
+- [pure-reply-lint](https://github.com/ssyuand/pure/blob/main/coo/rust/pure-reply-lint/Cargo.toml) (lib+bin; bin: reply-lint): Zero-dependency Rust output linter for AGENTS.md §1 style rules
+- [pure-slim](https://github.com/ssyuand/pure/blob/main/coo/rust/pure-slim/Cargo.toml) (lib+bin; bin: pure-slim): Zero-dependency Rust output compressor with 0600 raw spill files
+- [pure-supervisor](https://github.com/ssyuand/pure/blob/main/coo/rust/pure-supervisor/Cargo.toml) (lib+bin; bin: chief-core, chief-watchdog): Zero-dependency Rust supervisor and watchdog for isolated Chief tmux server
+- [pure-tmux-mcp](https://github.com/ssyuand/pure/blob/main/coo/rust/pure-tmux-mcp/Cargo.toml) (lib+bin; bin: pure-tmux-mcp): Zero-dependency Rust MCP stdio server for native tmux control
+- [pure-upstream-watch](https://github.com/ssyuand/pure/blob/main/coo/rust/pure-upstream-watch/Cargo.toml) (lib+bin; bin: pure-upstream-watch): Zero-token Rust upstream GitHub repo commit watcher
+- [pure-watch](https://github.com/ssyuand/pure/blob/main/coo/rust/pure-watch/Cargo.toml) (lib+bin; bin: pure-watch): Zero-dependency Rust event watcher (Discord burst coalescing, alerts, project-mail) and /proc agent PID tracker
+- [pure-watchdog](https://github.com/ssyuand/pure/blob/main/coo/rust/pure-watchdog/Cargo.toml) (lib+bin; bin: pure-watchdog): Zero-dependency Rust 3-layer FSM watchdog (systemd, disk_free_pct, file_freshness, probe, alert_bridges)
+- [pure-yt-read](https://github.com/ssyuand/pure/blob/main/coo/rust/pure-yt-read/Cargo.toml) (lib+bin; bin: pure-yt-read): Zero-dependency Rust YouTube video/Shorts reader with explicit source attribution
+
+## Optional
+
+- [docs/ARCHITECTURE.md](https://github.com/ssyuand/pure/blob/main/docs/ARCHITECTURE.md) ([raw](https://raw.githubusercontent.com/ssyuand/pure/main/docs/ARCHITECTURE.md)): Full control-plane topology, state/security contract, and recovery matrix.
+- [coo/gemini/plugins/syuan-core/docs/SYMPTOM-MAP.md](https://github.com/ssyuand/pure/blob/main/coo/gemini/plugins/syuan-core/docs/SYMPTOM-MAP.md) ([raw](https://raw.githubusercontent.com/ssyuand/pure/main/coo/gemini/plugins/syuan-core/docs/SYMPTOM-MAP.md)): Generic symptom -> check -> fix -> guard template.
+- [.github/workflows/ci.yml](https://github.com/ssyuand/pure/blob/main/.github/workflows/ci.yml) ([raw](https://raw.githubusercontent.com/ssyuand/pure/main/.github/workflows/ci.yml)): GitHub Actions CI workflow for Linux and macOS.
