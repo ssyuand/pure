@@ -689,5 +689,105 @@ class ContextBackupRestoreRollbackTests(unittest.TestCase):
         self.assertEqual(shm.read_bytes(), b"shm-bytes")
 
 
+class W2cSubprocessHardeningTests(unittest.TestCase):
+    def test_systemd_units_have_bounded_timeout_start_sec(self) -> None:
+        compact_unit = (REPO_ROOT / "coo" / "debian" / "chief-auto-compact.service").read_text(encoding="utf-8")
+        compact_sec = None
+        for line in compact_unit.splitlines():
+            if line.startswith("TimeoutStartSec="):
+                raw = line.split("=", 1)[1].strip().rstrip("s")
+                compact_sec = int(raw)
+        self.assertIsNotNone(compact_sec, "chief-auto-compact.service missing TimeoutStartSec")
+        assert compact_sec is not None
+        self.assertGreaterEqual(compact_sec, 360)
+
+        watchdog_unit = (REPO_ROOT / "coo" / "debian" / "chief-watchdog.system.service").read_text(encoding="utf-8")
+        wd_sec = None
+        for line in watchdog_unit.splitlines():
+            if line.startswith("TimeoutStartSec="):
+                raw = line.split("=", 1)[1].strip().rstrip("s")
+                wd_sec = int(raw)
+        self.assertIsNotNone(wd_sec, "chief-watchdog.system.service missing TimeoutStartSec")
+        assert wd_sec is not None
+        self.assertGreater(wd_sec, 0)
+        self.assertLessEqual(wd_sec, 60)
+
+    def test_chief_watchdog_run_as_user_has_timeout_and_devnull(self) -> None:
+        script = (REPO_ROOT / "coo" / "debian" / "chief-watchdog").read_text(encoding="utf-8")
+        start = script.index("run_as_user() {")
+        end = script.index("\n}", start)
+        body = script[start:end]
+        self.assertIn("timeout 10s ", body)
+        self.assertIn("</dev/null", body)
+
+    def test_pure_lib_run_cmd_nulls_stdin_and_closes_pipes_on_timeout(self) -> None:
+        pure_lib_py = REPO_ROOT / "coo" / "debian" / "pure_lib.py"
+        code = (
+            "import importlib.util, sys\n"
+            f"spec = importlib.util.spec_from_file_location('pure_lib', {str(pure_lib_py)!r})\n"
+            "mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod)\n"
+            "rc, out, _ = mod.run_cmd(['sh', '-c', 'cat'], timeout_s=2.0)\n"
+            "assert rc == 0 and out == '', f'stole stdin: {out!r}'\n"
+        )
+        res = subprocess.run(
+            [sys.executable, "-c", code],
+            input="SECRET_STDIN\n",
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(res.returncode, 0, f"stdout={res.stdout} stderr={res.stderr}")
+
+        src = pure_lib_py.read_text(encoding="utf-8")
+        self.assertIn("stdin=subprocess.DEVNULL", src)
+        self.assertIn("proc.stdout.close()", src)
+        self.assertIn("proc.stderr.close()", src)
+
+    def test_atomic_install_health_check_nulls_stdin(self) -> None:
+        code = (
+            "import importlib.util, pathlib\n"
+            f"spec = importlib.util.spec_from_file_location('ai', {str(ATOMIC_INSTALL)!r})\n"
+            "mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod)\n"
+            "ok, msg = mod._run_health_check('read line && exit 1 || exit 0', pathlib.Path('/tmp/x'), 2.0)\n"
+            "assert ok, f'health check stole stdin: {msg}'\n"
+        )
+        res = subprocess.run(
+            [sys.executable, "-c", code],
+            input="SECRET_STDIN\n",
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(res.returncode, 0, f"stdout={res.stdout} stderr={res.stderr}")
+
+    def test_agy_model_watch_nulls_stdin(self) -> None:
+        script = REPO_ROOT / "coo" / "debian" / "agy-model-watch"
+        with tempfile.TemporaryDirectory(prefix="pure-mw-stdin-") as td:
+            fake_agy = Path(td) / "agy"
+            log = Path(td) / "stdin.log"
+            fake_agy.write_text(
+                f"#!/bin/sh\ncat > {str(log)!r}\nprintf 'gemini-2.5-pro\\tGemini 2.5 Pro\\n'\n",
+                encoding="utf-8",
+            )
+            os.chmod(fake_agy, 0o755)
+            code = (
+                "import importlib.machinery, importlib.util, os\n"
+                f"loader = importlib.machinery.SourceFileLoader('amw', {str(script)!r})\n"
+                "spec = importlib.util.spec_from_loader(loader.name, loader)\n"
+                "mod = importlib.util.module_from_spec(spec); loader.exec_module(mod)\n"
+                f"mod.find_model_cli_candidates = lambda: [('agy', {str(fake_agy)!r})]\n"
+                "mod.fetch_live_models()\n"
+            )
+            res = subprocess.run(
+                [sys.executable, "-c", code],
+                input="SECRET_STDIN\n",
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(res.returncode, 0, f"stdout={res.stdout} stderr={res.stderr}")
+            self.assertEqual(log.read_text(encoding="utf-8"), "")
+
+
 if __name__ == "__main__":
     unittest.main()
