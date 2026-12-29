@@ -53,10 +53,15 @@ fn resolve_reply_lint_bin() -> Option<PathBuf> {
     is_executable_file(&cand).then_some(cand)
 }
 
+fn strict_reply_lint_enabled_from(raw: Option<&str>) -> bool {
+    match raw.map(|v| v.trim().to_ascii_lowercase()) {
+        Some(ref v) if matches!(v.as_str(), "0" | "false" | "no") => false,
+        _ => true,
+    }
+}
+
 fn strict_reply_lint_enabled() -> bool {
-    env::var("PURE_DISCORD_STRICT_LINT")
-        .ok()
-        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+    strict_reply_lint_enabled_from(env::var("PURE_DISCORD_STRICT_LINT").ok().as_deref())
 }
 
 fn evaluate_reply_lint(bin: Option<&Path>, text: &str, strict: bool) -> (Option<String>, bool) {
@@ -1212,6 +1217,22 @@ mod tests {
                 "expected parse_args to reject {bad:?}"
             );
         }
+    }
+
+    #[test]
+    fn strict_reply_lint_defaults_on_and_respects_opt_out() {
+        // Unset / empty / truthy / unrecognized -> strict fail-closed (default ON)
+        assert!(strict_reply_lint_enabled_from(None));
+        assert!(strict_reply_lint_enabled_from(Some("")));
+        assert!(strict_reply_lint_enabled_from(Some("1")));
+        assert!(strict_reply_lint_enabled_from(Some("true")));
+        assert!(strict_reply_lint_enabled_from(Some("yes")));
+        assert!(strict_reply_lint_enabled_from(Some("  ON  ")));
+        // Explicit opt-out -> warn-only
+        assert!(!strict_reply_lint_enabled_from(Some("0")));
+        assert!(!strict_reply_lint_enabled_from(Some("false")));
+        assert!(!strict_reply_lint_enabled_from(Some("FALSE")));
+        assert!(!strict_reply_lint_enabled_from(Some(" no ")));
     }
 
     #[test]
