@@ -292,10 +292,10 @@ mark_auto_arm_ts() {
   mkdir -p -m 700 "$dir" 2>/dev/null || true
   tmp="$(mktemp "${ARM_COOLDOWN_FILE}.tmp.XXXXXX")" || return 0
   (
-    umask 077
-    printf '%s\n' "$now" > "$tmp"
-    chmod 600 "$tmp" 2>/dev/null || true
-    mv -f -- "$tmp" "$ARM_COOLDOWN_FILE"
+    umask 077 &&
+      printf '%s\n' "$now" > "$tmp" &&
+      chmod 600 "$tmp" &&
+      mv -f -- "$tmp" "$ARM_COOLDOWN_FILE"
   ) 2>/dev/null || rm -f -- "$tmp" 2>/dev/null || true
 }
 

@@ -4,4 +4,5 @@ Description=Pure zero-token 3-layer FSM watchdog check
 [Service]
 Type=oneshot
 TimeoutStartSec=90s
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
 ExecStart=%h/.local/bin/pure-watchdog --check

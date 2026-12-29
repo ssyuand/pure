@@ -145,14 +145,14 @@ esac
 __tmux_session_picker() {
     if command -v fzf >/dev/null 2>&1 && [[ -x "$HOME/.local/bin/pure-hub" ]]; then
         local cmd_file action="" target="" extra=""
-        cmd_file="$(mktemp)"
-        trap 'rm -f -- "${cmd_file:-}"' RETURN EXIT
+        cmd_file="$(mktemp)" || return 1
+        trap 'rm -f -- "${cmd_file:-}"' RETURN
         "$HOME/.local/bin/pure-hub" --workspace --login --cmd-file="$cmd_file" || true
         if [[ -s "$cmd_file" ]]; then
             IFS=$'\t' read -r action target extra <"$cmd_file" || true
         fi
         rm -f -- "$cmd_file"
-        trap - RETURN EXIT
+        trap - RETURN
         if [[ "$action" == "attach" && -n "$target" ]]; then
             clear
             if [[ "$target" == *:* ]]; then

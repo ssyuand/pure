@@ -968,7 +968,11 @@ def main():
         final_usage_args = pre_args + post_args
         want_json = "--json" in post_args
         if want_json:
-            r = subprocess.run([agy_bin] + final_usage_args, env=sub_env, capture_output=True, text=True, timeout=30)
+            try:
+                r = subprocess.run([agy_bin] + final_usage_args, env=sub_env, capture_output=True, text=True, timeout=30)
+            except subprocess.TimeoutExpired:
+                sys.stderr.write("agy-safe: usage --json timed out after 30s\n")
+                sys.exit(124)
             if r.stderr:
                 sys.stderr.write(r.stderr)
             if r.returncode == 0 and (r.stdout or "").strip():
