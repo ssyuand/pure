@@ -31,6 +31,7 @@ ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 CARGO_SUBCOMMANDS = frozenset({"test", "clippy", "build"})
 CARGO_VALUE_FLAGS = frozenset({
     "-C",
+    "-Z",
     "--color",
     "--config",
     "--explain",
@@ -38,6 +39,8 @@ CARGO_VALUE_FLAGS = frozenset({
     "--target-dir",
 })
 SHELL_WRAPPERS = frozenset({"env", "sudo", "command", "exec", "time"})
+SHELL_PREFIX_KEYWORDS = frozenset({"if", "then", "elif", "else", "do", "!", "{", "("})
+BLOCK_SCALAR_RE = re.compile(r"^[|>](?:[+-]?\d+|\d+[+-]?|[+-]?)$")
 
 
 class Violation(NamedTuple):
@@ -186,7 +189,14 @@ def _check_cargo_script(
         idx = 0
         while idx < len(tokens):
             tok = tokens[idx]
-            if ENV_ASSIGN_RE.match(tok) or tok in SHELL_WRAPPERS:
+            stripped_prefix = tok.lstrip("({")
+            if stripped_prefix != tok:
+                if not stripped_prefix:
+                    idx += 1
+                    continue
+                tokens[idx] = stripped_prefix
+                tok = stripped_prefix
+            if ENV_ASSIGN_RE.match(tok) or tok in SHELL_WRAPPERS or tok in SHELL_PREFIX_KEYWORDS:
                 idx += 1
                 continue
             break
@@ -197,29 +207,31 @@ def _check_cargo_script(
             continue
         idx += 1
         subcmd: str | None = None
+        cargo_args: list[str] = []
         while idx < len(tokens):
             tok = tokens[idx]
             if tok == "--":
                 break
-            if tok.startswith("+"):
+            tok_stripped = tok.rstrip(")}")
+            if subcmd is None:
+                if tok_stripped.startswith("+"):
+                    idx += 1
+                    continue
+                if tok_stripped in CARGO_VALUE_FLAGS:
+                    cargo_args.append(tok_stripped)
+                    idx += 2
+                    continue
+                if tok_stripped.startswith("-"):
+                    cargo_args.append(tok_stripped)
+                    idx += 1
+                    continue
+                subcmd = tok_stripped
                 idx += 1
                 continue
-            if tok in CARGO_VALUE_FLAGS:
-                idx += 2
-                continue
-            if tok.startswith("-"):
-                idx += 1
-                continue
-            subcmd = tok
+            cargo_args.append(tok_stripped)
             idx += 1
-            break
         if subcmd not in CARGO_SUBCOMMANDS:
             continue
-        cargo_args: list[str] = []
-        for tok in tokens[idx:]:
-            if tok == "--":
-                break
-            cargo_args.append(tok)
         if "--locked" not in cargo_args:
             out.append(
                 Violation(
@@ -304,11 +316,40 @@ def _finalize_step(step: dict | None, filename: str, out: list[Violation]) -> No
             )
 
 
+def _flush_run_block(
+    run_block_lines: list[tuple[int, str]],
+    folded: bool,
+    filename: str,
+    out: list[Violation],
+) -> None:
+    if not run_block_lines:
+        return
+    if not folded:
+        _check_cargo_script([(ln, txt) for ln, txt in run_block_lines if txt], filename, out)
+        return
+    paragraphs: list[tuple[int, str]] = []
+    cur_start = 0
+    cur_parts: list[str] = []
+    for ln, txt in run_block_lines:
+        if not txt or txt.startswith("#"):
+            if cur_parts:
+                paragraphs.append((cur_start, " ".join(cur_parts)))
+                cur_parts = []
+            continue
+        if not cur_parts:
+            cur_start = ln
+        cur_parts.append(txt)
+    if cur_parts:
+        paragraphs.append((cur_start, " ".join(cur_parts)))
+    _check_cargo_script(paragraphs, filename, out)
+
+
 def check_workflow_text(text: str, filename: str = "ci.yml") -> list[Violation]:
     out: list[Violation] = []
     lines = text.splitlines()
 
     run_block_indent: int | None = None
+    run_block_folded = False
     run_block_lines: list[tuple[int, str]] = []
 
     runs_on_list_indent: int | None = None
@@ -321,18 +362,18 @@ def check_workflow_text(text: str, filename: str = "ci.yml") -> list[Violation]:
 
         if run_block_indent is not None:
             if not stripped or indent > run_block_indent:
-                if stripped:
-                    run_block_lines.append((lineno, stripped))
+                run_block_lines.append((lineno, stripped))
                 continue
-            _check_cargo_script(run_block_lines, filename, out)
+            _flush_run_block(run_block_lines, run_block_folded, filename, out)
             run_block_indent = None
+            run_block_folded = False
             run_block_lines = []
 
         if not stripped or stripped.startswith("#"):
             continue
 
         if runs_on_list_indent is not None:
-            if indent > runs_on_list_indent and stripped.startswith("- "):
+            if indent >= runs_on_list_indent and stripped.startswith("- "):
                 _check_runner_label(stripped[2:], lineno, filename, out)
                 continue
             runs_on_list_indent = None
@@ -350,9 +391,12 @@ def check_workflow_text(text: str, filename: str = "ci.yml") -> list[Violation]:
             if step is not None:
                 _finalize_step(step, filename, out)
                 in_with_indent = None
+            dash_ws = re.match(r"^- +", raw[indent:])
+            key_indent = indent + (len(dash_ws.group(0)) if dash_ws else 2)
             step = {"indent": indent, "repo": "", "line": lineno, "with": {}}
-            content = stripped[2:].strip()
+            content = raw[key_indent:].strip()
         else:
+            key_indent = indent
             content = stripped
 
         content_nocomment = _strip_yaml_comment(content)
@@ -362,7 +406,7 @@ def check_workflow_text(text: str, filename: str = "ci.yml") -> list[Violation]:
         key = key.strip()
         val = rest.strip()
 
-        if step is not None and in_with_indent is not None and indent > in_with_indent:
+        if step is not None and in_with_indent is not None and key_indent > in_with_indent:
             step["with"][key] = _unquote(val)
             continue
 
@@ -372,24 +416,25 @@ def check_workflow_text(text: str, filename: str = "ci.yml") -> list[Violation]:
                 step["repo"] = repo
                 step["line"] = lineno
         elif key == "with" and step is not None and not val:
-            in_with_indent = indent
+            in_with_indent = key_indent
         elif key == "runs-on":
             if not val:
-                runs_on_list_indent = indent
+                runs_on_list_indent = key_indent
             elif val.startswith("[") and val.endswith("]"):
                 for item in val[1:-1].split(","):
                     _check_runner_label(item, lineno, filename, out)
             else:
                 _check_runner_label(val, lineno, filename, out)
         elif key == "run":
-            if re.match(r"^[|>][+-]?$", val):
-                run_block_indent = indent
+            if BLOCK_SCALAR_RE.match(val):
+                run_block_indent = key_indent
+                run_block_folded = val.startswith(">")
                 run_block_lines = []
             elif val:
-                _check_cargo_script([(lineno, val)], filename, out)
+                _check_cargo_script([(lineno, _unquote(val))], filename, out)
 
     if run_block_indent is not None:
-        _check_cargo_script(run_block_lines, filename, out)
+        _flush_run_block(run_block_lines, run_block_folded, filename, out)
     _finalize_step(step, filename, out)
     return out
 
