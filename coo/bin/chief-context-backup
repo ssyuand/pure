@@ -584,22 +584,51 @@ def pre_restore_backup_path(target: Path, stamp: str) -> Path:
         seq += 1
 
 
-def restore_file_atomic(src: Path, dst: Path, stamp: str, backups: list[str]) -> None:
-    ensure_private_dir(dst.parent)
-    if dst.exists() or dst.is_symlink():
-        bak = pre_restore_backup_path(dst, stamp)
-        os.replace(dst, bak)
-        backups.append(str(bak))
-    tmp_dst = dst.parent / f".{dst.name}.restore.{os.getpid()}"
+def _fsync_dir(directory: Path) -> None:
+    fd = os.open(str(directory), os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
     try:
-        shutil.copy2(src, tmp_dst)
-        os.chmod(tmp_dst, 0o600)
-        with tmp_dst.open("rb") as fh:
-            os.fsync(fh.fileno())
-        os.replace(tmp_dst, dst)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def restore_file_atomic(src: Path, dst: Path, stamp: str, backups: list[str]) -> Path | None:
+    ensure_private_dir(dst.parent)
+    fd, tmp_name = tempfile.mkstemp(dir=str(dst.parent), prefix=f".{dst.name}.", suffix=".stage")
+    tmp_dst = Path(tmp_name)
+    closed = False
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "wb") as out_fh:
+            closed = True
+            with src.open("rb") as in_fh:
+                shutil.copyfileobj(in_fh, out_fh)
+            out_fh.flush()
+            os.fsync(out_fh.fileno())
     except Exception:
-        if tmp_dst.exists():
-            tmp_dst.unlink(missing_ok=True)
+        if not closed:
+            os.close(fd)
+        tmp_dst.unlink(missing_ok=True)
+        raise
+
+    bak: Path | None = None
+    moved_existing = False
+    try:
+        if dst.exists() or dst.is_symlink():
+            bak = pre_restore_backup_path(dst, stamp)
+            os.replace(dst, bak)
+            moved_existing = True
+            backups.append(str(bak))
+        os.replace(tmp_dst, dst)
+        _fsync_dir(dst.parent)
+        return bak
+    except Exception:
+        tmp_dst.unlink(missing_ok=True)
+        if moved_existing and bak is not None and bak.exists():
+            os.replace(bak, dst)
+            _fsync_dir(dst.parent)
+            if backups and backups[-1] == str(bak):
+                backups.pop()
         raise
 
 
@@ -702,7 +731,8 @@ def run_restore(
     pre_backups: list[str] = []
     restored_dbs: dict[str, str] = {}
     for src_db, dst_db in db_mapping:
-        restore_file_atomic(src_db, dst_db, stamp, pre_backups)
+        db_bak = restore_file_atomic(src_db, dst_db, stamp, pre_backups)
+        sidecar_moves: list[tuple[Path, Path]] = []
         # Move aside stale WAL/SHM sidecars so SQLite opens the restored DB cleanly.
         for suffix in ("-wal", "-shm"):
             sidecar = Path(f"{dst_db}{suffix}")
@@ -710,7 +740,19 @@ def run_restore(
                 bak = pre_restore_backup_path(sidecar, stamp)
                 os.replace(sidecar, bak)
                 pre_backups.append(str(bak))
-        restored_dbs[dst_db.name] = check_sqlite_integrity(dst_db)
+                sidecar_moves.append((sidecar, bak))
+        try:
+            restored_dbs[dst_db.name] = check_sqlite_integrity(dst_db)
+        except Exception:
+            if db_bak is not None and db_bak.exists():
+                os.replace(db_bak, dst_db)
+            else:
+                dst_db.unlink(missing_ok=True)
+            for sidecar, bak in reversed(sidecar_moves):
+                if bak.exists() or bak.is_symlink():
+                    os.replace(bak, sidecar)
+            _fsync_dir(dst_db.parent)
+            raise
 
     if src_brain.is_dir():
         restore_dir_safe(src_brain, dst_brain, stamp, pre_backups)

@@ -75,6 +75,44 @@ realpath_f() {
   readlink -f "$1" 2>/dev/null || python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$1" 2>/dev/null
 }
 
+fsync_path() {
+  python3 -c '
+import os, sys
+p = sys.argv[1]
+fd = os.open(p, os.O_RDONLY)
+try:
+    os.fsync(fd)
+finally:
+    os.close(fd)
+' "$1"
+}
+
+atomic_symlink() {
+  python3 -c '
+import os, sys, tempfile
+target, dst = sys.argv[1], sys.argv[2]
+parent = os.path.dirname(dst) or "."
+base = os.path.basename(dst)
+fd, tmp = tempfile.mkstemp(dir=parent, prefix=f".{base}.", suffix=".sym")
+os.close(fd)
+os.unlink(tmp)
+try:
+    os.symlink(target, tmp)
+    os.replace(tmp, dst)
+    dfd = os.open(parent, os.O_RDONLY)
+    try:
+        os.fsync(dfd)
+    finally:
+        os.close(dfd)
+except Exception:
+    try:
+        os.unlink(tmp)
+    except FileNotFoundError:
+        pass
+    raise
+' "$1" "$2"
+}
+
 MASTER="${AGENT_RULES_MASTER:-$HOME/pure/coo/gemini/plugins/syuan-core/rules/AGENTS.md}"
 if [[ ! -f "$MASTER" ]]; then
   echo "[FAIL] master rules file missing: $MASTER" >&2
@@ -123,7 +161,9 @@ if [[ "$MODE" == "export" ]]; then
   trap 'rm -f "$tmp_export"' EXIT
   cp "$MASTER_REAL" "$tmp_export"
   chmod 644 "$tmp_export"
+  fsync_path "$tmp_export"
   mv -f "$tmp_export" "$dest"
+  fsync_path "$dest_dir"
   trap - EXIT
   echo "[EXPORT] $MASTER_REAL -> $dest"
   echo "RULES_EXPORT_OK dest=$dest master=$MASTER_REAL"
@@ -167,15 +207,30 @@ if [[ "$MODE" == "import" ]]; then
     bak="${bak}.$$"
   fi
   cp -p "$MASTER_REAL" "$bak"
+  fsync_path "$bak"
   echo "[BACKUP] $MASTER_REAL -> $bak"
   tmp_import="$(mktemp "$master_dir/.agents-import.XXXXXX")"
   trap 'rm -f "$tmp_import"' EXIT
   cp "$src" "$tmp_import"
   chmod 644 "$tmp_import"
+  fsync_path "$tmp_import"
   mv -f "$tmp_import" "$MASTER_REAL"
+  fsync_path "$master_dir"
   trap - EXIT
   echo "[IMPORT] $src -> $MASTER_REAL"
-  exec "$0" --check
+  if "$0" --check; then
+    exit 0
+  else
+    rc=$?
+    tmp_rb="$(mktemp "$master_dir/.agents-rollback.XXXXXX")"
+    if cp -p "$bak" "$tmp_rb" && fsync_path "$tmp_rb" && mv -f "$tmp_rb" "$MASTER_REAL" && fsync_path "$master_dir"; then
+      echo "[ROLLBACK] post-import --check failed (exit $rc); rollback restored $MASTER_REAL from $bak" >&2
+    else
+      rm -f "$tmp_rb"
+      echo "[CRITICAL] post-import --check failed (exit $rc) AND rollback failed; backup preserved at $bak" >&2
+    fi
+    exit "$rc"
+  fi
 fi
 
 if [[ "$MODE" == "check" ]]; then
@@ -258,10 +313,14 @@ for t in "${TARGETS[@]}"; do
   fi
   if [[ -e "$t" && ! -L "$t" ]]; then
     bak="$t.bak.$(date +%Y%m%d-%H%M%S)"
-    mv "$t" "$bak"
+    if [[ -e "$bak" || -L "$bak" ]]; then
+      bak="${bak}.$$"
+    fi
+    cp -p "$t" "$bak"
+    fsync_path "$bak"
     echo "[BACKUP] $t -> $bak"
   fi
-  ln -sfn "$MASTER_REAL" "$t"
+  atomic_symlink "$MASTER_REAL" "$t"
   echo "[SYNC] linked: $t -> $MASTER_REAL"
 done
 
@@ -278,11 +337,15 @@ if [[ -d "$SKILLS_SRC" ]]; then
     if [[ -e "$skill_dst" && ! -L "$skill_dst" ]]; then
       if ! cmp -s "$skill_real" "$skill_dst"; then
         bak="$skill_dst.bak.$(date +%Y%m%d-%H%M%S)"
-        mv "$skill_dst" "$bak"
+        if [[ -e "$bak" || -L "$bak" ]]; then
+          bak="${bak}.$$"
+        fi
+        cp -p "$skill_dst" "$bak"
+        fsync_path "$bak"
         echo "[BACKUP] $skill_dst -> $bak"
       fi
     fi
-    ln -sfn "$skill_real" "$skill_dst"
+    atomic_symlink "$skill_real" "$skill_dst"
     echo "[SYNC] skill linked: $skill_dst -> $skill_real"
   done
 fi

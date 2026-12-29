@@ -11,13 +11,17 @@
 //! - Never restarts `chief-core.service` or touches `~/.config/debian/chief-portal`.
 
 use std::env;
-use std::fs;
+use std::fs::{self, File, OpenOptions};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[cfg(unix)]
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 const REQUIRED_TOOLS: [&str; 4] = ["git", "curl", "openssl", "tmux"];
 const OPTIONAL_TOOLS: [&str; 2] = ["fzf", "ffmpeg"];
@@ -136,6 +140,101 @@ fn ensure_dir(path: &Path, mode: u32, mutate: bool) -> Result<&'static str, Stri
     Ok("SYNC")
 }
 
+fn fsync_dir(dir: &Path) -> Result<(), String> {
+    let f = File::open(dir).map_err(|e| format!("open dir {} failed: {e}", dir.display()))?;
+    f.sync_all()
+        .map_err(|e| format!("fsync dir {} failed: {e}", dir.display()))?;
+    Ok(())
+}
+
+fn next_backup_path(backup_dir: &Path, name: &str) -> PathBuf {
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let base = backup_dir.join(format!("{name}.bak.{ts}"));
+    if fs::symlink_metadata(&base).is_err() {
+        return base;
+    }
+    let mut seq: u64 = 1;
+    loop {
+        let cand = backup_dir.join(format!("{name}.bak.{ts}-{seq}"));
+        if fs::symlink_metadata(&cand).is_err() {
+            return cand;
+        }
+        seq += 1;
+    }
+}
+
+fn write_atomic_file(dst: &Path, content: &[u8], mode: u32) -> Result<(), String> {
+    let parent = dst
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    if !parent.exists() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("mkdir {} failed: {e}", parent.display()))?;
+    }
+    let fname = dst
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("file");
+    let pid = std::process::id();
+    let (tmp_path, mut file) = loop {
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let cand = parent.join(format!(".{fname}.stage.{pid}.{seq}"));
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        opts.mode(mode);
+        match opts.open(&cand) {
+            Ok(f) => break (cand, f),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("create temp {} failed: {e}", cand.display())),
+        }
+    };
+    let write_res = (|| -> Result<(), String> {
+        #[cfg(unix)]
+        file.set_permissions(fs::Permissions::from_mode(mode))
+            .map_err(|e| format!("chmod {} failed: {e}", tmp_path.display()))?;
+        file.write_all(content)
+            .map_err(|e| format!("write {} failed: {e}", tmp_path.display()))?;
+        file.sync_all()
+            .map_err(|e| format!("fsync {} failed: {e}", tmp_path.display()))?;
+        drop(file);
+        fs::rename(&tmp_path, dst)
+            .map_err(|e| format!("rename {} -> {} failed: {e}", tmp_path.display(), dst.display()))?;
+        fsync_dir(parent)?;
+        Ok(())
+    })();
+    if write_res.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+    write_res
+}
+
+fn replace_symlink_atomic(target: &Path, dst: &Path) -> Result<(), String> {
+    let parent = dst
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let fname = dst
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("link");
+    let pid = std::process::id();
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_link = parent.join(format!(".{fname}.sym.{pid}.{seq}"));
+    let _ = fs::remove_file(&tmp_link);
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(target, &tmp_link)
+        .map_err(|e| format!("symlink {} failed: {e}", tmp_link.display()))?;
+    if let Err(e) = fs::rename(&tmp_link, dst) {
+        let _ = fs::remove_file(&tmp_link);
+        return Err(format!("rename symlink {} -> {} failed: {e}", tmp_link.display(), dst.display()));
+    }
+    fsync_dir(parent)
+}
+
 fn backup_and_install(
     src: &Path,
     dst: &Path,
@@ -144,10 +243,20 @@ fn backup_and_install(
     mutate: bool,
 ) -> Result<&'static str, String> {
     let src_bytes = fs::read(src).map_err(|e| format!("read {} failed: {e}", src.display()))?;
-    if let Ok(dst_bytes) = fs::read(dst)
-        && dst_bytes == src_bytes
-    {
-        return Ok("OK");
+    let mut existed = false;
+    if let Ok(meta) = fs::symlink_metadata(dst) {
+        if meta.file_type().is_symlink() {
+            return Err(format!("refusing symlink destination: {}", dst.display()));
+        }
+        if !meta.file_type().is_file() {
+            return Err(format!("refusing non-regular destination: {}", dst.display()));
+        }
+        existed = true;
+        if let Ok(dst_bytes) = fs::read(dst)
+            && dst_bytes == src_bytes
+        {
+            return Ok("OK");
+        }
     }
     if !mutate {
         return Ok("DRIFT");
@@ -158,27 +267,24 @@ fn backup_and_install(
         fs::create_dir_all(parent)
             .map_err(|e| format!("mkdir {} failed: {e}", parent.display()))?;
     }
-    if dst.exists() {
+    if existed {
         fs::create_dir_all(backup_dir)
             .map_err(|e| format!("mkdir {} failed: {e}", backup_dir.display()))?;
-        let ts = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs());
         let name = dst
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("dotfile");
-        let bak = backup_dir.join(format!("{name}.bak.{ts}"));
-        fs::copy(dst, &bak).map_err(|e| format!("backup {} failed: {e}", dst.display()))?;
+        let bak = next_backup_path(backup_dir, name);
+        let old_bytes = fs::read(dst).map_err(|e| format!("read {} for backup failed: {e}", dst.display()))?;
+        #[cfg(unix)]
+        let bak_mode = fs::symlink_metadata(dst)
+            .map(|m| m.permissions().mode() & 0o7777)
+            .unwrap_or(mode);
+        #[cfg(not(unix))]
+        let bak_mode = mode;
+        write_atomic_file(&bak, &old_bytes, bak_mode)?;
     }
-    fs::write(dst, &src_bytes).map_err(|e| format!("write {} failed: {e}", dst.display()))?;
-    #[cfg(unix)]
-    {
-        fs::set_permissions(dst, fs::Permissions::from_mode(mode))
-            .map_err(|e| format!("chmod {} failed: {e}", dst.display()))?;
-    }
-    #[cfg(not(unix))]
-    let _ = mode;
+    write_atomic_file(dst, &src_bytes, mode)?;
     Ok("SYNC")
 }
 
@@ -271,10 +377,7 @@ pub fn run_setup(opts: &SetupOptions) -> Result<(Vec<SetupItem>, i32), String> {
                 detail: "~/.local/bin/tmux-hub -> pure-hub".into(),
             });
         } else if mutate {
-            let _ = fs::remove_file(&tmux_hub_link);
-            #[cfg(unix)]
-            std::os::unix::fs::symlink("pure-hub", &tmux_hub_link)
-                .map_err(|e| format!("symlink tmux-hub failed: {e}"))?;
+            replace_symlink_atomic(Path::new("pure-hub"), &tmux_hub_link)?;
             items.push(SetupItem {
                 category: "bin",
                 status: "SYNC",
@@ -407,7 +510,13 @@ pub fn run_setup(opts: &SetupOptions) -> Result<(Vec<SetupItem>, i32), String> {
         next.push('\n');
         next.push_str(source_line);
         next.push('\n');
-        fs::write(&bashrc, next).map_err(|e| format!("write ~/.bashrc failed: {e}"))?;
+        #[cfg(unix)]
+        let mode = fs::metadata(&bashrc)
+            .map(|m| m.permissions().mode() & 0o7777)
+            .unwrap_or(0o644);
+        #[cfg(not(unix))]
+        let mode = 0o644;
+        write_atomic_file(&bashrc, next.as_bytes(), mode)?;
         items.push(SetupItem {
             category: "shell",
             status: "SYNC",

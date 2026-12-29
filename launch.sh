@@ -71,13 +71,35 @@ fi
 
 install_dotfile() {
   local src="$1" dst="$2" mode="${3:-644}"
+  local atomic_helper="$PURE_DIR/coo/scripts/atomic-install.py"
+  local dst_real src_real bak_dir bak_base bak_path seq
   mkdir -p "$(dirname "$dst")"
-  if [ -e "$dst" ] && ! cmp -s "$src" "$dst"; then
-    local bak_dir="$HOME/.config/debian/.backups"
-    mkdir -p "$bak_dir"
-    cp -a "$dst" "$bak_dir/$(basename "$dst").bak.$(date +%Y%m%d-%H%M%S)"
+  if [ -L "$dst" ]; then
+    dst_real="$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$dst" 2>/dev/null || true)"
+    src_real="$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$src" 2>/dev/null || true)"
+    if [ -n "$dst_real" ] && [ "$dst_real" = "$src_real" ]; then
+      return 0
+    fi
+    echo "[pure] 錯誤：拒絕覆寫指向不同目標的符號連結：$dst" >&2
+    return 1
   fi
-  install -m "$mode" "$src" "$dst"
+  if [ -e "$dst" ] && ! cmp -s "$src" "$dst"; then
+    bak_dir="$HOME/.config/debian/.backups"
+    mkdir -p "$bak_dir"
+    bak_base="$bak_dir/$(basename "$dst").bak.$(date +%Y%m%d-%H%M%S)"
+    bak_path="$bak_base"
+    seq=1
+    while [ -e "$bak_path" ] || [ -L "$bak_path" ]; do
+      bak_path="${bak_base}-${seq}"
+      seq=$((seq + 1))
+    done
+    cp -a "$dst" "$bak_path"
+  fi
+  if [ ! -f "$atomic_helper" ]; then
+    echo "[pure] 錯誤：找不到 $atomic_helper，拒絕非原子覆寫 $dst" >&2
+    return 1
+  fi
+  python3 "$atomic_helper" --src "$src" --dst "$dst" --mode "$mode" >/dev/null
 }
 
 install_tmux_plugin() {
