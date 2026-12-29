@@ -768,6 +768,27 @@ pub fn promote_received_to_working_at(
     Ok(true)
 }
 
+/// Returns `true` when an own-bot `MESSAGE_CREATE` echo should attempt to settle
+/// `snap` back to `IDLE`. Skips settling when:
+/// - `ref_id` references a different message than `snap.message_id` (stale reply echo), or
+/// - `snap.state == ChatState::Received` and `unread_count > 0` (new unread message queued).
+pub fn should_settle_on_bot_echo(
+    snap: &ChatSnapshot,
+    ref_id: Option<&str>,
+    unread_count: u64,
+) -> bool {
+    if let Some(r) = ref_id.map(str::trim).filter(|s| !s.is_empty())
+        && !snap.message_id.is_empty()
+        && r != snap.message_id
+    {
+        return false;
+    }
+    if snap.state == ChatState::Received && unread_count > 0 {
+        return false;
+    }
+    true
+}
+
 /// Auto-settles `WORKING` or `RECEIVED` back to `IDLE` after an outbound Discord send,
 /// ONLY when `active_tasks` is empty. Preserves `WARN`, `NEED_INPUT`, `IDLE`, and active tasks.
 pub fn settle_state_on_send(cfg: &Config) -> Result<bool, FsmError> {
@@ -775,10 +796,34 @@ pub fn settle_state_on_send(cfg: &Config) -> Result<bool, FsmError> {
 }
 
 pub fn settle_state_on_send_at(cfg: &Config, now_ts: f64) -> Result<bool, FsmError> {
+    settle_state_inner(cfg, None, 0, false, now_ts)
+}
+
+/// Like [`settle_state_on_send_at`], atomically enforcing [`should_settle_on_bot_echo`]
+/// under `FileLock` so stale reply echoes or newly queued unread messages never lose state.
+pub fn settle_state_on_bot_echo_at(
+    cfg: &Config,
+    ref_id: Option<&str>,
+    unread_count: u64,
+    now_ts: f64,
+) -> Result<bool, FsmError> {
+    settle_state_inner(cfg, ref_id, unread_count, true, now_ts)
+}
+
+fn settle_state_inner(
+    cfg: &Config,
+    ref_id: Option<&str>,
+    unread_count: u64,
+    check_echo_guards: bool,
+    now_ts: f64,
+) -> Result<bool, FsmError> {
     let clean_ts = safe_ts(now_ts);
     {
         let _snap_lock = FileLock::acquire(&cfg.state_snapshot_file)?;
         let snap = read_snapshot_or_default(&cfg.state_snapshot_file);
+        if check_echo_guards && !should_settle_on_bot_echo(&snap, ref_id, unread_count) {
+            return Ok(false);
+        }
         if !snap.active_tasks.is_empty() {
             return Ok(false);
         }

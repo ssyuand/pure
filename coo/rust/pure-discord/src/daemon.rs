@@ -1457,6 +1457,62 @@ fn write_last_silence_nudge_ts(data_dir: &Path, now_ts: f64) {
     let _ = write_atomic_private(&path, body.as_bytes());
 }
 
+const MAX_NON_SETTLING_ECHO_IDS: usize = 64;
+static NON_SETTLING_ECHO_IDS: std::sync::Mutex<VecDeque<String>> =
+    std::sync::Mutex::new(VecDeque::new());
+
+/// Records a daemon-originated non-settling message or reference ID (e.g., silence guard
+/// or deaf alert) so its own `MESSAGE_CREATE` echo never settles FSM state, clears `💭`,
+/// or pollutes reply-lag telemetry.
+pub fn record_non_settling_echo(id: &str) {
+    let trimmed = id.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let mut guard = NON_SETTLING_ECHO_IDS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if guard.iter().any(|existing| existing == trimmed) {
+        return;
+    }
+    while guard.len() >= MAX_NON_SETTLING_ECHO_IDS {
+        guard.pop_front();
+    }
+    guard.push_back(trimmed.to_string());
+}
+
+/// Consumes a tracked daemon-originated non-settling echo ID once.
+pub fn take_non_settling_echo(id: &str) -> bool {
+    let trimmed = id.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let mut guard = NON_SETTLING_ECHO_IDS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(pos) = guard.iter().position(|existing| existing == trimmed) {
+        guard.remove(pos);
+        true
+    } else {
+        false
+    }
+}
+
+/// Returns `true` when an own-bot `MESSAGE_CREATE` echo belongs to a daemon-originated
+/// non-settling reply/alert (`quick_cmd`, silence guard, or deaf alert) and consumes it.
+pub fn consume_non_settling_bot_echo(bot_msg_id: Option<&str>, ref_id: Option<&str>) -> bool {
+    if ref_id.is_some_and(crate::quick_cmd::take_quick_cmd_echo) {
+        return true;
+    }
+    if bot_msg_id.is_some_and(take_non_settling_echo) {
+        return true;
+    }
+    if ref_id.is_some_and(take_non_settling_echo) {
+        return true;
+    }
+    false
+}
+
 fn clean_live_reason(raw: &str) -> Option<String> {
     let collapsed: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
     let trimmed = collapsed.trim();
@@ -1472,6 +1528,8 @@ fn clean_live_reason(raw: &str) -> Option<String> {
                 | "status:done"
                 | "status:warn"
                 | "status:idle"
+                | "inbox"
+                | "processing"
                 | "received"
                 | "working"
                 | "done"
@@ -1606,9 +1664,13 @@ fn spawn_silence_guard(
                 return;
             };
             let url = format!("{DISCORD_API_BASE}/channels/{channel_id}/messages");
-            // Persist cooldown before sending? Only persist on success so transient failures can retry next message.
+            // Pre-record ref_id so the echo never settles state, clears `💭`, or pollutes reply lag.
+            record_non_settling_echo(&msg_id);
+            // Persist cooldown only on success so transient failures can retry next message.
             if discord_post(&tr_clone, &url, &tok_clone, &payload).is_ok() {
                 write_last_silence_nudge_ts(&cfg_clone.data_dir, now_ts);
+            } else {
+                take_non_settling_echo(&msg_id);
             }
         });
 }
@@ -2937,7 +2999,11 @@ fn spawn_deaf_alert(
         .name("pure-deaf-alert".to_string())
         .spawn(move || {
             let outcome = send_message_chunks_opts(&cfg_c, &tok_c, &tr_c, &message, None, now_ts, false)
-                .map(|_| ())
+                .map(|res| {
+                    for mid in &res.message_ids {
+                        record_non_settling_echo(mid);
+                    }
+                })
                 .map_err(|e| e.to_string());
             if let Err(ref err) = outcome {
                 eprintln!("[pure-discord] deaf-alert send failed (will retry in {}s): {err}", DEAF_ALERT_RETRY_BACKOFF_S as u64);
@@ -4138,19 +4204,10 @@ pub fn run_daemon_loop<T: HttpTransport>(
         while !stop_flag.load(Ordering::SeqCst) && !ws.is_closed() {
             let now_m = mono_secs(origin);
 
-            // Lightweight 5s liveness check (listener alive + unread age -> FSM RECEIVED->WORKING + OP 3 + out-of-band alert).
-            if health.state == "READY"
-                && deaf_alert_enabled
-                && next_liveness_mono.is_none_or(|due| now_m >= due)
-            {
+            // Lightweight 5s FSM promotion (RECEIVED -> WORKING) + liveness check (listener alive + unread age -> OP 3 + out-of-band alert).
+            if health.state == "READY" && next_liveness_mono.is_none_or(|due| now_m >= due) {
                 next_liveness_mono = Some(now_m + LIVENESS_CHECK_INTERVAL_S);
                 let now_ts = now_unix_secs();
-                if let Ok(mut slot) = alert_result_slot.lock()
-                    && let Some((prev_snap, outcome)) = slot.take()
-                    && outcome.is_err()
-                {
-                    liveness_state.revert_failed_alert(prev_snap, now_ts);
-                }
                 let cursor_path = resolve_inbox_cursor_path(cfg);
                 let inbox = get_inbox_stats(&cfg.inbox_file, &cursor_path, now_ts);
                 if let Err(err) =
@@ -4160,50 +4217,67 @@ pub fn run_daemon_loop<T: HttpTransport>(
                     health.sync_from_runtime(&session, &hb, now_ts);
                     let _ = write_health_telemetry(&cfg.health_file, &health);
                 }
-                let listener_alive = is_wait_event_running(Path::new("/proc"));
-                let base_pres = read_presence_or_default(&cfg.presence_file);
-                let prev_alert_snap = liveness_state.alert_snapshot();
-                let decision = liveness_state.evaluate(
-                    &base_pres,
-                    listener_alive,
-                    inbox.unread_count,
-                    inbox.oldest_unread_age_s,
-                    now_ts,
-                );
-                let health_changed = health.listener_alive != liveness_state.listener_alive
-                    || health.deaf != liveness_state.deaf
-                    || (health.listener_missing_s - liveness_state.listener_missing_s).abs() >= 1.0;
-                health.listener_alive = liveness_state.listener_alive;
-                health.listener_missing_s = liveness_state.listener_missing_s;
-                health.deaf = liveness_state.deaf;
-                deaf_override = if decision.effective_presence != base_pres {
-                    Some(decision.effective_presence.clone())
-                } else {
-                    None
-                };
-                if let Err(err) = sync_presence_op3_if_changed(
+                if deaf_alert_enabled {
+                    if let Ok(mut slot) = alert_result_slot.lock()
+                        && let Some((prev_snap, outcome)) = slot.take()
+                        && outcome.is_err()
+                    {
+                        liveness_state.revert_failed_alert(prev_snap, now_ts);
+                    }
+                    let listener_alive = is_wait_event_running(Path::new("/proc"));
+                    let base_pres = read_presence_or_default(&cfg.presence_file);
+                    let prev_alert_snap = liveness_state.alert_snapshot();
+                    let decision = liveness_state.evaluate(
+                        &base_pres,
+                        listener_alive,
+                        inbox.unread_count,
+                        inbox.oldest_unread_age_s,
+                        now_ts,
+                    );
+                    let health_changed = health.listener_alive != liveness_state.listener_alive
+                        || health.deaf != liveness_state.deaf
+                        || (health.listener_missing_s - liveness_state.listener_missing_s).abs()
+                            >= 1.0;
+                    health.listener_alive = liveness_state.listener_alive;
+                    health.listener_missing_s = liveness_state.listener_missing_s;
+                    health.deaf = liveness_state.deaf;
+                    deaf_override = if decision.effective_presence != base_pres {
+                        Some(decision.effective_presence.clone())
+                    } else {
+                        None
+                    };
+                    if let Err(err) = sync_presence_op3_if_changed(
+                        cfg,
+                        deaf_override.as_ref(),
+                        &mut tick_state.last_presence_sig,
+                        |op3| ws.send_text(op3),
+                    ) {
+                        health.set_error(&err.to_string());
+                        break;
+                    }
+                    if let Some(alert_msg) = decision.alert_message {
+                        spawn_deaf_alert(
+                            cfg,
+                            token,
+                            &hot_transport,
+                            alert_msg,
+                            now_ts,
+                            prev_alert_snap,
+                            Arc::clone(&alert_result_slot),
+                        );
+                    }
+                    if health_changed {
+                        health.sync_from_runtime(&session, &hb, now_ts);
+                        let _ = write_health_telemetry(&cfg.health_file, &health);
+                    }
+                } else if let Err(err) = sync_presence_op3_if_changed(
                     cfg,
-                    deaf_override.as_ref(),
+                    None,
                     &mut tick_state.last_presence_sig,
                     |op3| ws.send_text(op3),
                 ) {
                     health.set_error(&err.to_string());
                     break;
-                }
-                if let Some(alert_msg) = decision.alert_message {
-                    spawn_deaf_alert(
-                        cfg,
-                        token,
-                        &hot_transport,
-                        alert_msg,
-                        now_ts,
-                        prev_alert_snap,
-                        Arc::clone(&alert_result_slot),
-                    );
-                }
-                if health_changed {
-                    health.sync_from_runtime(&session, &hb, now_ts);
-                    let _ = write_health_telemetry(&cfg.health_file, &health);
                 }
             }
 
@@ -4269,7 +4343,6 @@ pub fn run_daemon_loop<T: HttpTransport>(
                 wait_s = wait_s.min((t_due - cur_m).max(0.01));
             }
             if health.state == "READY"
-                && deaf_alert_enabled
                 && let Some(l_due) = next_liveness_mono
             {
                 wait_s = wait_s.min((l_due - cur_m).max(0.01));
@@ -4498,15 +4571,34 @@ pub fn run_daemon_loop<T: HttpTransport>(
                                         }
                                         Ok(MessageAction::IgnoredBot) => {
                                             let ref_id = extract_message_reference_id(&data);
+                                            let bot_msg_id = data
+                                                .as_object()
+                                                .and_then(|o| o.get("id"))
+                                                .and_then(JsonValue::as_str)
+                                                .map(str::trim)
+                                                .filter(|s| !s.is_empty());
                                             if is_own_bot_channel_message(
                                                 cfg,
                                                 &data,
                                                 &session.bot_user_id,
-                                            ) && !ref_id.is_some_and(
-                                                crate::quick_cmd::take_quick_cmd_echo,
+                                            ) && !consume_non_settling_bot_echo(
+                                                bot_msg_id,
+                                                ref_id,
                                             ) && !is_no_settle_active(&cfg.data_dir, ts) {
                                                 let mut ws_broken = false;
-                                                match crate::store::settle_state_on_send_at(cfg, ts) {
+                                                let cursor_path = resolve_inbox_cursor_path(cfg);
+                                                let unread_count = get_inbox_stats(
+                                                    &cfg.inbox_file,
+                                                    &cursor_path,
+                                                    ts,
+                                                )
+                                                .unread_count;
+                                                match crate::store::settle_state_on_bot_echo_at(
+                                                    cfg,
+                                                    ref_id,
+                                                    unread_count,
+                                                    ts,
+                                                ) {
                                                     Ok(true) => {
                                                         if let Err(err) =
                                                             sync_presence_op3_if_changed(
@@ -5141,10 +5233,22 @@ mod tests {
             }
             stop_server.store(true, Ordering::SeqCst);
 
-            // 7. Drain any immediate OP 3 presence update pushed on RECEIVED, then expect graceful CLOSE(1000).
+            // 7. Drain any immediate OP 3 presence / OP 1 heartbeat frames (capped), then expect graceful CLOSE(1000).
             let mut close_frame = server_recv_frame(&mut stream, &mut sbuf);
-            while close_frame.opcode == WsOpcode::Text {
+            for _ in 0..8 {
+                if close_frame.opcode != WsOpcode::Text {
+                    break;
+                }
                 let frame_json = json::parse(close_frame.as_text().unwrap()).unwrap();
+                let op = frame_json
+                    .as_object()
+                    .unwrap()
+                    .get("op")
+                    .and_then(JsonValue::as_u64_exact);
+                if op == Some(1) {
+                    close_frame = server_recv_frame(&mut stream, &mut sbuf);
+                    continue;
+                }
                 assert_eq!(
                     frame_json
                         .as_object()

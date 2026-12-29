@@ -63,6 +63,7 @@ pub fn parse_quick_cmd(text: &str) -> Option<QuickCmd> {
     } else if trimmed.eq_ignore_ascii_case("status")
         || trimmed.eq_ignore_ascii_case("!status")
         || trimmed.eq_ignore_ascii_case("ping")
+        || trimmed.eq_ignore_ascii_case("!ping")
         || matches!(trimmed, "狀態" | "健康" | "在嗎")
     {
         Some(QuickCmd::Status)
@@ -360,7 +361,7 @@ pub fn render_alerts_at(patrol_state_path: &Path, ledger_path: &Path, now_s: f64
                     } else {
                         let sig_clean = sanitize_text(sig_raw);
                         let sig_short: String = if sig_clean.contains("[REDACTED") {
-                            sig_clean
+                            "[REDACTED]".to_string()
                         } else {
                             sig_clean.chars().take(8).collect()
                         };
@@ -597,6 +598,7 @@ fn is_private_or_cgnat_ipv4(octets: [u8; 4]) -> bool {
     let [a, b, _, _] = octets;
     a == 10
         || a == 127
+        || (a == 169 && b == 254)
         || (a == 192 && b == 168)
         || (a == 172 && (16..=31).contains(&b))
         || (a == 100 && (64..=127).contains(&b))
