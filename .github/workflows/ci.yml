@@ -21,33 +21,40 @@ concurrency:
 jobs:
   verify:
     name: Pure Rust workspace (tests, clippy, hygiene, selftests)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
-
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: "1.93.1"
           components: clippy
+
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: "3.14"
 
       - name: Install ffmpeg (voice pipeline self-tests)
         run: |
           command -v ffmpeg >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends ffmpeg; }
           ffmpeg -version | head -1
 
-      - name: Cargo workspace tests (offline, zero external crates)
+      - name: Cargo workspace tests (offline, locked, zero external crates)
         working-directory: coo/rust
-        run: cargo test --offline --workspace
+        run: cargo test --offline --locked --workspace
 
       - name: Cargo clippy (-D warnings, all workspace crates)
         working-directory: coo/rust
-        run: cargo clippy --offline --workspace --all-targets --no-deps -- -D warnings
+        run: cargo clippy --offline --locked --workspace --all-targets --no-deps -- -D warnings
 
       - name: Build release core binaries & run hygiene + selftests
         env:
           PURE_REPO: ${{ github.workspace }}
         run: |
-          cargo build --offline --release --manifest-path coo/rust/Cargo.toml -p pure-cli -p pure-fsm -p pure-discord -p pure-hub -p pure-guards -p pure-engine -p pure-portal -p pure-patrol -p pure-reply-lint
+          cargo build --offline --locked --release --manifest-path coo/rust/Cargo.toml -p pure-cli -p pure-fsm -p pure-discord -p pure-hub -p pure-guards -p pure-engine -p pure-portal -p pure-patrol -p pure-reply-lint
           ./coo/rust/target/release/pure hygiene
           ./coo/rust/target/release/pure-fsm verify
           ./coo/rust/target/release/pure-discord verify
@@ -67,6 +74,9 @@ jobs:
           python3 coo/scripts/gen-fsm.py --verify-conformance --pure-fsm-bin ./coo/rust/target/release/pure-fsm
           python3 coo/scripts/ops-eval.py --ci
           python3 coo/scripts/check-test-ratchet.py --selftest
+          python3 coo/scripts/check-ci-pins.py --selftest
+          python3 coo/scripts/check-ci-pins.py --check
+          python3 coo/scripts/test_ci_pins.py
           python3 coo/scripts/check-worktree-isolation.py --selftest
           python3 coo/scripts/check-worktree-isolation.py scan
           python3 coo/evals/skills/run-skill-evals.py --selftest
@@ -92,22 +102,30 @@ jobs:
 
   verify-macos:
     name: macOS (Rust workspace, bash 3.2 syntax, plists)
-    runs-on: macos-latest
+    runs-on: macos-26
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: "1.93.1"
 
-      - name: Cargo workspace tests (offline, zero external crates)
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: "3.14"
+
+      - name: Cargo workspace tests (offline, locked, zero external crates)
         working-directory: coo/rust
-        run: cargo test --offline --workspace
+        run: cargo test --offline --locked --workspace
 
       - name: Build pure CLI & run hygiene scan + FSM codegen gate
         env:
           PURE_REPO: ${{ github.workspace }}
         run: |
-          cargo build --offline --release --manifest-path coo/rust/Cargo.toml -p pure-cli -p pure-fsm -p pure-guards
+          cargo build --offline --locked --release --manifest-path coo/rust/Cargo.toml -p pure-cli -p pure-fsm -p pure-guards
           ./coo/rust/target/release/pure hygiene
           ./coo/rust/target/release/pure-fsm verify
           ./coo/rust/target/release/pure-guards --selftest
