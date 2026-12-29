@@ -489,6 +489,10 @@ pub struct CompactStatus {
     pub disk_compact_note: Option<String>,
     pub snapshot_refreshed: Option<bool>,
     pub snapshot_note: Option<String>,
+    pub rotation_needed: Option<bool>,
+    pub rotation_reason: Option<String>,
+    pub rotation_db_bytes: Option<u64>,
+    pub rotation_step_count: Option<u64>,
     pub compact_sent: bool,
     pub last_compact_ts: Option<f64>,
     pub error: Option<String>,
@@ -558,6 +562,19 @@ impl CompactStatus {
         if let Some(note) = &self.snapshot_note {
             out.push_str(",\"snapshot_note\":");
             push_json_str(&mut out, note);
+        }
+        if let Some(needed) = self.rotation_needed {
+            out.push_str(&format!(",\"rotation_needed\":{needed}"));
+        }
+        if let Some(reason) = &self.rotation_reason {
+            out.push_str(",\"rotation_reason\":");
+            push_json_str(&mut out, reason);
+        }
+        if let Some(bytes) = self.rotation_db_bytes {
+            out.push_str(&format!(",\"rotation_db_bytes\":{bytes}"));
+        }
+        if let Some(steps) = self.rotation_step_count {
+            out.push_str(&format!(",\"rotation_step_count\":{steps}"));
         }
         if let Some(err) = &self.error {
             out.push_str(",\"error\":");
@@ -689,6 +706,10 @@ pub fn execute_auto_compact(opts: &CompactOptions) -> (i32, CompactStatus) {
         disk_compact_note: None,
         snapshot_refreshed: None,
         snapshot_note: None,
+        rotation_needed: None,
+        rotation_reason: None,
+        rotation_db_bytes: None,
+        rotation_step_count: None,
         compact_sent: false,
         last_compact_ts: prev_last_compact_ts,
         error: None,
@@ -772,6 +793,15 @@ pub fn execute_auto_compact(opts: &CompactOptions) -> (i32, CompactStatus) {
     }
 
     if opts.dry_run {
+        let mut rot_opts = rotate::RotateOptions::from_env(false, Some(opts.snapshot_path.clone()));
+        rot_opts.inbox_path = opts.inbox_path.clone();
+        rot_opts.run_systemctl = !opts.skip_systemd_check;
+        rot_opts.now_s = opts.now_s;
+        let gate = rotate::measure_rotation_gate(&rot_opts);
+        status.rotation_needed = Some(gate.rotation_needed);
+        status.rotation_reason = Some(gate.reason);
+        status.rotation_db_bytes = Some(gate.db_bytes);
+        status.rotation_step_count = Some(gate.step_count);
         status.ok = true;
         status.reason = "dry_run_ready".to_string();
         save_status(&opts.status_path, &status);
@@ -830,8 +860,12 @@ pub fn execute_auto_compact(opts: &CompactOptions) -> (i32, CompactStatus) {
         rot_opts.run_systemctl = !opts.skip_systemd_check;
         rot_opts.now_s = opts.now_s;
         match rotate::write_snapshot_only(&rot_opts) {
-            Ok(_) => {
+            Ok(rep) => {
                 status.snapshot_refreshed = Some(true);
+                status.rotation_needed = Some(rep.rotation_gate.rotation_needed);
+                status.rotation_reason = Some(rep.rotation_gate.reason);
+                status.rotation_db_bytes = Some(rep.rotation_gate.db_bytes);
+                status.rotation_step_count = Some(rep.rotation_gate.step_count);
             }
             Err(err) => {
                 status.snapshot_refreshed = Some(false);

@@ -579,7 +579,7 @@ fn redact_prefixed_keys(
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
-        let boundary_ok = !require_boundary || is_word_boundary_before(bytes, i);
+        let boundary_ok = !require_boundary || i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
         if boundary_ok && bytes[i..].starts_with(prefix) {
             let start = i + prefix.len();
             let mut end = start;

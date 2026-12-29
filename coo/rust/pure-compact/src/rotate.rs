@@ -10,8 +10,34 @@ use std::path::{Path, PathBuf};
 
 pub const MAX_SNAPSHOT_BYTES: usize = 4096;
 pub const DEFAULT_SNAPSHOT_REL: &str = ".local/share/chief/handoff-snapshot.md";
+pub const DEFAULT_DEAD_ENDS_REL: &str = ".local/share/chief/dead-ends.md";
+pub const DEFAULT_MAX_ROTATION_DB_BYTES: u64 = 50 * 1024 * 1024;
+pub const DEFAULT_MAX_ROTATION_STEPS: u64 = 1000;
+pub const MAX_ACTIVE_FILES: usize = 12;
+pub const MAX_DEAD_ENDS: usize = 8;
+const MAX_ACTIVE_FILE_CHARS: usize = 80;
+const MAX_DEAD_END_CHARS: usize = 120;
+const DEAD_ENDS_READ_CAP_BYTES: u64 = 64 * 1024;
+const TRANSCRIPT_TAIL_BYTES: u64 = 256 * 1024;
 const OWNER_MSG_LIMIT: usize = 5;
 const INBOX_TAIL_BYTES: u64 = 256 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActiveFiles {
+    pub available: bool,
+    pub files: Vec<String>,
+    pub omitted: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RotationGate {
+    pub rotation_needed: bool,
+    pub db_bytes: u64,
+    pub step_count: u64,
+    pub max_db_bytes: u64,
+    pub max_steps: u64,
+    pub reason: String,
+}
 
 #[derive(Debug, Clone)]
 pub struct RotateOptions {
@@ -20,13 +46,23 @@ pub struct RotateOptions {
     pub inbox_path: PathBuf,
     pub health_path: PathBuf,
     pub tasks_path: PathBuf,
+    pub dead_ends_path: PathBuf,
     pub conv_id_file: PathBuf,
     pub backup_bin: PathBuf,
     pub out_path: PathBuf,
     pub docs_dir: PathBuf,
+    pub max_rotation_db_bytes: u64,
+    pub max_rotation_steps: u64,
     pub apply: bool,
     pub run_systemctl: bool,
     pub now_s: f64,
+}
+
+fn env_u64(key: &str, default: u64) -> u64 {
+    env::var(key)
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .unwrap_or(default)
 }
 
 impl RotateOptions {
@@ -54,6 +90,11 @@ impl RotateOptions {
             .filter(|s| !s.trim().is_empty())
             .map(PathBuf::from)
             .unwrap_or_else(|| home_dir.join(".local/share/chief/tasks.jsonl"));
+        let dead_ends_path = env::var("CHIEF_DEAD_ENDS_PATH")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home_dir.join(DEFAULT_DEAD_ENDS_REL));
         let conv_id_file = home_dir.join(".local/state/assistant/chief-conversation-id");
         let backup_bin = env::var("CHIEF_AUTO_COMPACT_BACKUP_BIN")
             .ok()
@@ -62,6 +103,9 @@ impl RotateOptions {
             .unwrap_or_else(|| home_dir.join(".local/bin/chief-context-backup"));
         let out_path = out_override.unwrap_or_else(|| home_dir.join(DEFAULT_SNAPSHOT_REL));
         let docs_dir = home_dir.join(".gemini/config/plugins/syuan-core/docs");
+        let max_rotation_db_bytes =
+            env_u64("CHIEF_ROTATE_MAX_DB_BYTES", DEFAULT_MAX_ROTATION_DB_BYTES);
+        let max_rotation_steps = env_u64("CHIEF_ROTATE_MAX_STEPS", DEFAULT_MAX_ROTATION_STEPS);
 
         Self {
             home_dir,
@@ -69,10 +113,13 @@ impl RotateOptions {
             inbox_path,
             health_path,
             tasks_path,
+            dead_ends_path,
             conv_id_file,
             backup_bin,
             out_path,
             docs_dir,
+            max_rotation_db_bytes,
+            max_rotation_steps,
             apply,
             run_systemctl: true,
             now_s: now_epoch_secs(),
@@ -84,12 +131,122 @@ impl RotateOptions {
 pub struct RotateReport {
     pub conv_id: String,
     pub db_bytes: u64,
+    pub step_count: u64,
     pub sysgen_bytes: u64,
     pub checkpoint_bytes: u64,
+    pub active_files: ActiveFiles,
+    pub dead_ends: Vec<String>,
+    pub rotation_gate: RotationGate,
     pub snapshot_bytes: usize,
     pub snapshot: String,
     pub written_path: Option<PathBuf>,
     pub backup_ran: bool,
+}
+
+fn fmt_mib_compact(bytes: u64) -> String {
+    if bytes.is_multiple_of(1_048_576) {
+        format!("{}MiB", bytes / 1_048_576)
+    } else {
+        format!("{:.1}MiB", bytes as f64 / 1_048_576.0)
+    }
+}
+
+/// Evaluates whether the active conversation has crossed rotation thresholds.
+/// A threshold of `0` disables that specific check.
+pub fn evaluate_rotation_gate(
+    db_bytes: u64,
+    step_count: u64,
+    max_db_bytes: u64,
+    max_steps: u64,
+) -> RotationGate {
+    let mut reasons = Vec::new();
+    if max_db_bytes > 0 && db_bytes >= max_db_bytes {
+        reasons.push(format!(
+            "db_bytes={}>={}",
+            fmt_mib_compact(db_bytes),
+            fmt_mib_compact(max_db_bytes)
+        ));
+    }
+    if max_steps > 0 && step_count >= max_steps {
+        reasons.push(format!("step={step_count}>={max_steps}"));
+    }
+    let rotation_needed = !reasons.is_empty();
+    let reason = if rotation_needed {
+        reasons.join(",")
+    } else if max_db_bytes == 0 && max_steps == 0 {
+        "thresholds_disabled".to_string()
+    } else {
+        "below_thresholds".to_string()
+    };
+    RotationGate {
+        rotation_needed,
+        db_bytes,
+        step_count,
+        max_db_bytes,
+        max_steps,
+        reason,
+    }
+}
+
+fn conv_db_bytes(agy_dir: &Path, conv_id: &str) -> u64 {
+    let db_base = agy_dir.join("conversations").join(format!("{conv_id}.db"));
+    let mut db_bytes = fs::metadata(&db_base).map_or(0, |m| m.len());
+    for ext in ["-wal", "-shm"] {
+        let p = PathBuf::from(format!("{}{ext}", db_base.display()));
+        db_bytes = db_bytes.saturating_add(fs::metadata(&p).map_or(0, |m| m.len()));
+    }
+    db_bytes
+}
+
+fn latest_step_count(brain_dir: &Path) -> u64 {
+    let logs = brain_dir.join(".system_generated/logs");
+    let candidates = [logs.join("transcript.jsonl"), logs.join("transcript_full.jsonl")];
+    for cand in candidates {
+        let Ok(mut file) = File::open(&cand) else {
+            continue;
+        };
+        let Ok(meta) = file.metadata() else {
+            continue;
+        };
+        let start = meta.len().saturating_sub(TRANSCRIPT_TAIL_BYTES);
+        if file.seek(SeekFrom::Start(start)).is_err() {
+            continue;
+        }
+        let mut buf = Vec::new();
+        if file.read_to_end(&mut buf).is_err() {
+            continue;
+        }
+        let raw = String::from_utf8_lossy(&buf);
+        let lines: Vec<&str> = raw.lines().collect();
+        let skip_first = start > 0 && !lines.is_empty();
+        for line in lines.iter().skip(usize::from(skip_first)).rev() {
+            if !line.contains("\"step_index\"") {
+                continue;
+            }
+            if let Ok(JsonValue::Object(obj)) = json::parse(line.trim())
+                && let Some(step) = obj.get("step_index").and_then(JsonValue::as_f64)
+                && step.is_finite()
+                && step >= 0.0
+            {
+                return step as u64;
+            }
+        }
+    }
+    0
+}
+
+pub fn measure_rotation_gate(opts: &RotateOptions) -> RotationGate {
+    let conv_id = resolve_conv_id(opts);
+    let agy_dir = opts.home_dir.join(".gemini/antigravity-cli");
+    let db_bytes = conv_db_bytes(&agy_dir, &conv_id);
+    let brain_dir = agy_dir.join("brain").join(&conv_id);
+    let step_count = latest_step_count(&brain_dir);
+    evaluate_rotation_gate(
+        db_bytes,
+        step_count,
+        opts.max_rotation_db_bytes,
+        opts.max_rotation_steps,
+    )
 }
 
 fn fmt_bytes(b: u64) -> String {
@@ -197,6 +354,182 @@ fn latest_checkpoint_bytes(brain_dir: &Path) -> (u64, Option<String>) {
         }
     }
     (0, None)
+}
+
+fn sanitize_entry(raw: &str, max_chars: usize) -> String {
+    let no_ctrl: String = raw.chars().filter(|c| !c.is_control()).collect();
+    let redacted = collapse_ws(&redact_secrets(&no_ctrl));
+    truncate_utf8_chars(&redacted, max_chars)
+}
+
+fn parse_porcelain_path(line: &str) -> Option<String> {
+    if line.as_bytes().get(2) != Some(&b' ') {
+        return None;
+    }
+    let rest = line.get(3..)?.trim();
+    if rest.is_empty() {
+        return None;
+    }
+    let code = line.get(..2).unwrap_or("");
+    let chosen = if (code.starts_with('R') || code.starts_with('C'))
+        && let Some((_, dst)) = rest.rsplit_once(" -> ")
+    {
+        dst.trim()
+    } else {
+        rest
+    };
+    let unquoted = if chosen.len() >= 2 && chosen.starts_with('"') && chosen.ends_with('"') {
+        &chosen[1..chosen.len() - 1]
+    } else {
+        chosen
+    };
+    let sanitized = sanitize_entry(unquoted, MAX_ACTIVE_FILE_CHARS);
+    if sanitized.is_empty() {
+        None
+    } else {
+        Some(sanitized)
+    }
+}
+
+/// Derives active file paths directly from live git state (`status --porcelain` + HEAD `diff-tree`).
+/// Returns `available: false` on non-git dirs or git status failure; gracefully ignores unborn HEAD.
+pub fn collect_active_files(repo: &Path, limit: usize) -> ActiveFiles {
+    if !repo.join(".git").exists() {
+        return ActiveFiles {
+            available: false,
+            files: Vec::new(),
+            omitted: 0,
+        };
+    }
+    let rs = repo.to_string_lossy().into_owned();
+    let (rc_s, out_s, _) = run_cmd_timeout(
+        "git",
+        &["-C", &rs, "-c", "core.quotepath=false", "status", "--porcelain"],
+        3.0,
+    );
+    if rc_s != 0 {
+        return ActiveFiles {
+            available: false,
+            files: Vec::new(),
+            omitted: 0,
+        };
+    }
+    let mut set = std::collections::BTreeSet::new();
+    for line in out_s.lines() {
+        if let Some(p) = parse_porcelain_path(line) {
+            set.insert(p);
+        }
+    }
+    // Include files from the most recent commit; `--root` handles single-commit repos.
+    // Ignore non-zero exit so unborn repos (no HEAD yet) still report dirty/untracked files.
+    let (rc_d, out_d, _) = run_cmd_timeout(
+        "git",
+        &[
+            "-C",
+            &rs,
+            "-c",
+            "core.quotepath=false",
+            "diff-tree",
+            "--no-commit-id",
+            "--name-only",
+            "-r",
+            "--root",
+            "HEAD",
+        ],
+        3.0,
+    );
+    if rc_d == 0 {
+        for line in out_d.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let unquoted = if trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"')
+            {
+                &trimmed[1..trimmed.len() - 1]
+            } else {
+                trimmed
+            };
+            let sanitized = sanitize_entry(unquoted, MAX_ACTIVE_FILE_CHARS);
+            if !sanitized.is_empty() {
+                set.insert(sanitized);
+            }
+        }
+    }
+    let total = set.len();
+    let files: Vec<String> = set.into_iter().take(limit).collect();
+    let omitted = total.saturating_sub(files.len());
+    ActiveFiles {
+        available: true,
+        files,
+        omitted,
+    }
+}
+
+/// Reads up to `limit` most recent non-empty dead-end entries from the tail of `path`.
+/// Ignores missing files, directories, and symlinks; redacts secrets and caps line length.
+pub fn read_dead_ends(path: &Path, limit: usize) -> Vec<String> {
+    if limit == 0 {
+        return Vec::new();
+    }
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return Vec::new();
+    };
+    if !meta.file_type().is_file() {
+        return Vec::new();
+    }
+    let Ok(mut file) = File::open(path) else {
+        return Vec::new();
+    };
+    let start = meta.len().saturating_sub(DEAD_ENDS_READ_CAP_BYTES);
+    if file.seek(SeekFrom::Start(start)).is_err() {
+        return Vec::new();
+    }
+    let mut buf = Vec::new();
+    if file.read_to_end(&mut buf).is_err() {
+        return Vec::new();
+    }
+    let raw = String::from_utf8_lossy(&buf);
+    let lines: Vec<&str> = raw.lines().collect();
+    let skip_first = start > 0 && !lines.is_empty();
+    let mut seen = std::collections::BTreeSet::new();
+    let mut out = Vec::new();
+    for line in lines.iter().skip(usize::from(skip_first)).rev() {
+        let trimmed = line.trim();
+        if trimmed.is_empty()
+            || trimmed.starts_with('#')
+            || (trimmed.starts_with("<!--") && trimmed.ends_with("-->"))
+        {
+            continue;
+        }
+        let body = trimmed
+            .strip_prefix("- ")
+            .or_else(|| trimmed.strip_prefix("* "))
+            .unwrap_or(trimmed)
+            .trim();
+        let entry = sanitize_entry(body, MAX_DEAD_END_CHARS);
+        if entry.is_empty() || !seen.insert(entry.clone()) {
+            continue;
+        }
+        out.push(entry);
+        if out.len() >= limit {
+            break;
+        }
+    }
+    out.reverse();
+    out
+}
+
+fn ensure_not_symlink(path: &Path) -> Result<(), String> {
+    if let Ok(meta) = fs::symlink_metadata(path)
+        && meta.file_type().is_symlink()
+    {
+        return Err(format!(
+            "refusing to write symlink output path: {}",
+            path.display()
+        ));
+    }
+    Ok(())
 }
 
 fn collect_git_state(repo: &Path) -> (String, usize) {
@@ -490,9 +823,12 @@ fn render_snapshot(
     sysgen_bytes: u64,
     checkpoint_bytes: u64,
     checkpoint_meta: Option<&str>,
+    rotation_gate: &RotationGate,
     git_head: &str,
     git_dirty: usize,
     health: &str,
+    active_files: &ActiveFiles,
+    dead_ends: &[String],
     messages: &[(String, String, String)],
     open_tasks_count: usize,
     blocked_tasks_count: usize,
@@ -502,18 +838,42 @@ fn render_snapshot(
     docs_dir: &Path,
     docs_files: &[String],
 ) -> String {
-    let build = |msg_chars: usize, task_cap: usize, task_chars: usize, unit_cap: usize| -> String {
+    #[allow(clippy::too_many_arguments)]
+    let build = |msg_limit: usize,
+                 msg_chars: usize,
+                 task_cap: usize,
+                 task_chars: usize,
+                 file_cap: usize,
+                 file_chars: usize,
+                 dead_cap: usize,
+                 dead_chars: usize,
+                 unit_cap: usize,
+                 include_docs: bool|
+     -> String {
         let mut s = String::new();
         s.push_str("# Chief Handoff Snapshot\n");
         s.push_str(&format!("- generated_utc: {ts_utc}\n"));
         s.push_str(&format!("- pinned_conv_id: {conv_id}\n"));
         s.push_str(&format!("- conv_db_bytes: {}\n", fmt_bytes(db_bytes)));
-        s.push_str(&format!("- system_generated_bytes: {}\n", fmt_bytes(sysgen_bytes)));
+        s.push_str(&format!(
+            "- system_generated_bytes: {}\n",
+            fmt_bytes(sysgen_bytes)
+        ));
         if let Some(meta) = checkpoint_meta {
-            s.push_str(&format!("- latest_checkpoint: {} ({meta})\n", fmt_bytes(checkpoint_bytes)));
+            s.push_str(&format!(
+                "- latest_checkpoint: {} ({meta})\n",
+                fmt_bytes(checkpoint_bytes)
+            ));
         } else {
-            s.push_str(&format!("- latest_checkpoint: {}\n", fmt_bytes(checkpoint_bytes)));
+            s.push_str(&format!(
+                "- latest_checkpoint: {}\n",
+                fmt_bytes(checkpoint_bytes)
+            ));
         }
+        s.push_str(&format!(
+            "- rotation_needed: {} ({})\n",
+            rotation_gate.rotation_needed, rotation_gate.reason
+        ));
         s.push_str(&format!("- pure_repo: HEAD={git_head} dirty={git_dirty}\n"));
         s.push_str(&format!("- chief_discord: {health}\n\n"));
 
@@ -525,7 +885,11 @@ fn render_snapshot(
         } else if task_cap > 0 {
             for t in open_tasks.iter().take(task_cap) {
                 let preview = truncate_utf8_chars(&t.title, task_chars);
-                let scope = if t.repo.is_empty() { "-" } else { t.repo.as_str() };
+                let scope = if t.repo.is_empty() {
+                    "-"
+                } else {
+                    t.repo.as_str()
+                };
                 s.push_str(&format!("- [{}] {} ({scope}): {preview}\n", t.status, t.id));
             }
             let extra = open_tasks.len().saturating_sub(task_cap);
@@ -533,72 +897,144 @@ fn render_snapshot(
                 s.push_str(&format!("- (+{extra} more non-done in tasks.jsonl)\n"));
             }
         } else {
-            s.push_str(&format!("- (see tasks.jsonl: {} non-done)\n", open_tasks.len()));
+            s.push_str(&format!(
+                "- (see tasks.jsonl: {} non-done)\n",
+                open_tasks.len()
+            ));
         }
         s.push('\n');
 
-        s.push_str("## Last 5 Owner Messages (redacted)\n");
-        if messages.is_empty() {
+        s.push_str("## Active Files (git)\n");
+        if !active_files.available {
+            s.push_str("- [unavailable]\n");
+        } else if active_files.files.is_empty() {
             s.push_str("- (none)\n");
-        } else {
-            for (ts, author, content) in messages {
-                let preview = truncate_utf8_chars(content, msg_chars);
-                let safe_author = truncate_utf8_chars(author, 40);
-                s.push_str(&format!("- [{ts}] {safe_author}: {preview}\n"));
+        } else if file_cap > 0 {
+            let shown = active_files.files.len().min(file_cap);
+            for path in active_files.files.iter().take(shown) {
+                s.push_str(&format!("- {}\n", truncate_utf8_chars(path, file_chars)));
             }
-        }
-        s.push('\n');
-
-        s.push_str("## User Systemd\n");
-        s.push_str(&format!("- summary: {systemd_summary}\n"));
-        if !key_units.is_empty() && unit_cap > 0 {
-            let shown: Vec<&str> = key_units.iter().take(unit_cap).map(String::as_str).collect();
-            let extra = key_units.len().saturating_sub(shown.len());
+            let extra = active_files
+                .omitted
+                .saturating_add(active_files.files.len().saturating_sub(shown));
             if extra > 0 {
-                s.push_str(&format!("- key_units: {} (+{extra} more)\n", shown.join(", ")));
-            } else {
-                s.push_str(&format!("- key_units: {}\n", shown.join(", ")));
+                s.push_str(&format!("- (+{extra} more active files)\n"));
             }
         }
         s.push('\n');
 
-        s.push_str("## On-Demand Docs\n");
-        s.push_str(&format!("- dir: {}/\n", docs_dir.display()));
-        if !docs_files.is_empty() {
-            s.push_str(&format!("- files: {}\n", docs_files.join(", ")));
+        if !dead_ends.is_empty() && dead_cap > 0 {
+            s.push_str("## Dead Ends\n");
+            let start = dead_ends.len().saturating_sub(dead_cap);
+            for entry in &dead_ends[start..] {
+                s.push_str(&format!("- {}\n", truncate_utf8_chars(entry, dead_chars)));
+            }
+            if start > 0 {
+                s.push_str(&format!("- (+{start} older in dead-ends.md)\n"));
+            }
+            s.push('\n');
+        }
+
+        if msg_limit > 0 {
+            s.push_str("## Last 5 Owner Messages (redacted)\n");
+            if messages.is_empty() {
+                s.push_str("- (none)\n");
+            } else {
+                let start = messages.len().saturating_sub(msg_limit);
+                for (ts, author, content) in &messages[start..] {
+                    let preview = truncate_utf8_chars(content, msg_chars);
+                    let safe_author = truncate_utf8_chars(author, 40);
+                    s.push_str(&format!("- [{ts}] {safe_author}: {preview}\n"));
+                }
+            }
+            s.push('\n');
+        }
+
+        if unit_cap > 0 {
+            s.push_str("## User Systemd\n");
+            s.push_str(&format!("- summary: {systemd_summary}\n"));
+            if !key_units.is_empty() {
+                let shown: Vec<&str> =
+                    key_units.iter().take(unit_cap).map(String::as_str).collect();
+                let extra = key_units.len().saturating_sub(shown.len());
+                if extra > 0 {
+                    s.push_str(&format!(
+                        "- key_units: {} (+{extra} more)\n",
+                        shown.join(", ")
+                    ));
+                } else {
+                    s.push_str(&format!("- key_units: {}\n", shown.join(", ")));
+                }
+            }
+            s.push('\n');
+        }
+
+        if include_docs {
+            s.push_str("## On-Demand Docs\n");
+            s.push_str(&format!("- dir: {}/\n", docs_dir.display()));
+            if !docs_files.is_empty() {
+                s.push_str(&format!("- files: {}\n", docs_files.join(", ")));
+            }
         }
         s
     };
 
-    for (msg_chars, task_cap, task_chars, unit_cap) in [
-        (220, 12, 96, 14),
-        (160, 10, 72, 10),
-        (110, 8, 56, 8),
-        (72, 5, 48, 4),
-        (40, 3, 32, 0),
+    for (
+        msg_limit,
+        msg_chars,
+        task_cap,
+        task_chars,
+        file_cap,
+        file_chars,
+        dead_cap,
+        dead_chars,
+        unit_cap,
+        include_docs,
+    ) in [
+        (5, 180, 12, 96, 12, 80, 8, 120, 14, true),
+        (5, 120, 10, 72, 10, 64, 6, 96, 10, true),
+        (3, 90, 8, 56, 8, 56, 5, 80, 6, true),
+        (2, 64, 6, 48, 6, 48, 4, 64, 0, false),
+        (0, 0, 5, 40, 5, 40, 3, 48, 0, false),
+        (0, 0, 3, 32, 3, 32, 2, 36, 0, false),
     ] {
-        let candidate = build(msg_chars, task_cap, task_chars, unit_cap);
+        let candidate = build(
+            msg_limit,
+            msg_chars,
+            task_cap,
+            task_chars,
+            file_cap,
+            file_chars,
+            dead_cap,
+            dead_chars,
+            unit_cap,
+            include_docs,
+        );
         if candidate.len() <= MAX_SNAPSHOT_BYTES {
             return candidate;
         }
     }
-    truncate_to_bytes(build(24, 0, 0, 0), MAX_SNAPSHOT_BYTES)
+    truncate_to_bytes(build(0, 0, 2, 24, 2, 24, 1, 24, 0, false), MAX_SNAPSHOT_BYTES)
 }
 
 pub fn build_rotate_snapshot(opts: &RotateOptions) -> RotateReport {
     let conv_id = resolve_conv_id(opts);
     let agy_dir = opts.home_dir.join(".gemini/antigravity-cli");
-    let db_base = agy_dir.join("conversations").join(format!("{conv_id}.db"));
-    let mut db_bytes = fs::metadata(&db_base).map_or(0, |m| m.len());
-    for ext in ["-wal", "-shm"] {
-        let p = PathBuf::from(format!("{}{ext}", db_base.display()));
-        db_bytes = db_bytes.saturating_add(fs::metadata(&p).map_or(0, |m| m.len()));
-    }
+    let db_bytes = conv_db_bytes(&agy_dir, &conv_id);
     let brain_dir = agy_dir.join("brain").join(&conv_id);
     let sysgen_bytes = dir_size_bytes(&brain_dir.join(".system_generated"));
     let (checkpoint_bytes, checkpoint_meta) = latest_checkpoint_bytes(&brain_dir);
+    let step_count = latest_step_count(&brain_dir);
+    let rotation_gate = evaluate_rotation_gate(
+        db_bytes,
+        step_count,
+        opts.max_rotation_db_bytes,
+        opts.max_rotation_steps,
+    );
 
     let (git_head, git_dirty) = collect_git_state(&opts.pure_repo);
+    let active_files = collect_active_files(&opts.pure_repo, MAX_ACTIVE_FILES);
+    let dead_ends = read_dead_ends(&opts.dead_ends_path, MAX_DEAD_ENDS);
     let health = collect_health_summary(&opts.health_path);
     let messages = read_last_owner_messages(&opts.inbox_path, OWNER_MSG_LIMIT);
     let (open_tasks_count, blocked_tasks_count, open_tasks) = read_open_tasks(&opts.tasks_path);
@@ -613,9 +1049,12 @@ pub fn build_rotate_snapshot(opts: &RotateOptions) -> RotateReport {
         sysgen_bytes,
         checkpoint_bytes,
         checkpoint_meta.as_deref(),
+        &rotation_gate,
         &git_head,
         git_dirty,
         &health,
+        &active_files,
+        &dead_ends,
         &messages,
         open_tasks_count,
         blocked_tasks_count,
@@ -629,8 +1068,12 @@ pub fn build_rotate_snapshot(opts: &RotateOptions) -> RotateReport {
     RotateReport {
         conv_id,
         db_bytes,
+        step_count,
         sysgen_bytes,
         checkpoint_bytes,
+        active_files,
+        dead_ends,
+        rotation_gate,
         snapshot_bytes,
         snapshot,
         written_path: None,
@@ -641,6 +1084,7 @@ pub fn build_rotate_snapshot(opts: &RotateOptions) -> RotateReport {
 /// Refreshes `opts.out_path` atomically (`0600`) without re-running `chief-context-backup`.
 /// Callers MUST ensure mandatory safety backup already succeeded (e.g. inside `execute_auto_compact`).
 pub fn write_snapshot_only(opts: &RotateOptions) -> Result<RotateReport, String> {
+    ensure_not_symlink(&opts.out_path)?;
     let mut report = build_rotate_snapshot(opts);
     write_atomic_private(&opts.out_path, report.snapshot.as_bytes())
         .map_err(|e| format!("atomic write {} failed: {e:?}", opts.out_path.display()))?;
@@ -653,6 +1097,8 @@ pub fn execute_rotate(opts: &RotateOptions) -> Result<RotateReport, String> {
     if !opts.apply {
         return Ok(report);
     }
+
+    ensure_not_symlink(&opts.out_path)?;
 
     // --apply MUST run chief-context-backup FIRST and abort on failure.
     if !opts.backup_bin.is_file() {
@@ -707,8 +1153,12 @@ pub fn format_rotate_output(report: &RotateReport, apply: bool) -> String {
     let mut out = String::new();
     out.push_str(&format!("ROTATE [{mode}]\n"));
     out.push_str(&format!(
-        "  active_checkpoint_bytes: {}\n  snapshot_bytes: {}\n  delta: {pct_line}\n",
-        report.checkpoint_bytes, report.snapshot_bytes
+        "  active_checkpoint_bytes: {}\n  step_count: {}\n  rotation_needed: {} ({})\n  snapshot_bytes: {}\n  delta: {pct_line}\n",
+        report.checkpoint_bytes,
+        report.step_count,
+        report.rotation_gate.rotation_needed,
+        report.rotation_gate.reason,
+        report.snapshot_bytes
     ));
     if apply {
         out.push_str(&format!("  backup_ran: {}\n", report.backup_ran));
@@ -801,10 +1251,13 @@ mod tests {
             inbox_path: inbox,
             health_path: health,
             tasks_path: root.join("missing-tasks.jsonl"),
+            dead_ends_path: root.join("missing-dead-ends.md"),
             conv_id_file: conv_file,
             backup_bin: root.join("missing-backup"),
             out_path: out_path.clone(),
             docs_dir,
+            max_rotation_db_bytes: DEFAULT_MAX_ROTATION_DB_BYTES,
+            max_rotation_steps: DEFAULT_MAX_ROTATION_STEPS,
             apply: false,
             run_systemctl: false,
             now_s: 1_798_000_000.0,
@@ -858,10 +1311,13 @@ mod tests {
             inbox_path: root.join("missing-inbox.jsonl"),
             health_path: root.join("missing-health.json"),
             tasks_path: root.join("missing-tasks.jsonl"),
+            dead_ends_path: root.join("missing-dead-ends.md"),
             conv_id_file: conv_file.clone(),
             backup_bin,
             out_path: out_path.clone(),
             docs_dir: root.join("missing-docs"),
+            max_rotation_db_bytes: DEFAULT_MAX_ROTATION_DB_BYTES,
+            max_rotation_steps: DEFAULT_MAX_ROTATION_STEPS,
             apply: true,
             run_systemctl: false,
             now_s: 1_798_000_000.0,
@@ -910,10 +1366,13 @@ mod tests {
             inbox_path: root.join("missing-inbox.jsonl"),
             health_path: root.join("missing-health.json"),
             tasks_path: tasks,
+            dead_ends_path: root.join("missing-dead-ends.md"),
             conv_id_file: conv_file,
             backup_bin: root.join("missing-backup"),
             out_path: out_path.clone(),
             docs_dir: root.join("missing-docs"),
+            max_rotation_db_bytes: DEFAULT_MAX_ROTATION_DB_BYTES,
+            max_rotation_steps: DEFAULT_MAX_ROTATION_STEPS,
             apply: false,
             run_systemctl: false,
             now_s: 1_798_000_000.0,
