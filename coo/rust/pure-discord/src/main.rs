@@ -28,10 +28,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 #[cfg(test)]
 fn strict_reply_lint_enabled_from(raw: Option<&str>) -> bool {
-    match raw.map(|v| v.trim().to_ascii_lowercase()) {
-        Some(ref v) if matches!(v.as_str(), "0" | "false" | "no") => false,
-        _ => true,
-    }
+    !matches!(
+        raw.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("0" | "false" | "no")
+    )
 }
 
 #[cfg(test)]
