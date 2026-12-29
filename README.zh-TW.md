@@ -22,7 +22,7 @@ Markdown 寫的是你*希望* Agent 記住的事；`pure` 把每一條可機械�
 | [**`pure-reply-lint`**](coo/rust/pure-reply-lint/) | 偵測簡體漏字、反引號 URL、Markdown 表格、奉承與絕對語氣，並輸出 ` \| fix=` 修正提示 | `reply-lint --selftest` + `ops-eval.py` |
 | [**`pure-discord` strict-lint**](coo/rust/pure-discord/) | 送出前預設開啟 fail-closed `reply-lint`（`PURE_DISCORD_STRICT_LINT` 預設 ON） | Rust 單元測試（違規或缺 linter 皆擋） |
 | [**`agy-pre-tool-guard`**](coo/gemini/plugins/syuan-core/scripts/pre-tool-guard.py) | `PreToolUse` hook：寫入／編輯擋金鑰、字面 `pure-discord send` 跑 `reply-lint`，並支援選配 `~/.config/pure/protected-paths.json`（擋異動、`cp`/`mv`/`rm`/`tee`/`sed -i`/`>`/`chmod`、`systemctl disable\|stop\|mask\|edit\|revert`、`nft delete\|flush`；放行唯讀查詢） | `pre-tool-guard.py --selftest` + `ops-eval.py`（`agy-pre-tool-guard`） |
-| [**`ops-eval.py`**](coo/scripts/ops-eval.py) | 22 項內建回歸檢查（**<500 ms**），另可載入 git 外選配的 `~/.config/pure/eval-targets.json`（`json_equals`、`file_not_regex`、`symptom_map_valid`、`systemd_enabled`） | Blocking `pre-push` + CI（`--ci`） |
+| [**`ops-eval.py`**](coo/scripts/ops-eval.py) | 24 項內建回歸檢查（**<500 ms**），另可載入 git 外選配的 `~/.config/pure/eval-targets.json`（`json_equals`、`file_not_regex`、`symptom_map_valid`、`systemd_enabled`、`file_mode_max`） | Blocking `pre-push` + CI（`--ci`） |
 | [**`check-test-ratchet.py`**](coo/scripts/check-test-ratchet.py) | 測試先行提交棘輪：要求測試先於實作（或 Rust 內嵌 `#[cfg(test)]`），禁止刪弱鎖定斷言 | Blocking `pre-push`（無 `--warn`） |
 | [**`SYMPTOM-MAP.md`**](coo/gemini/plugins/syuan-core/docs/SYMPTOM-MAP.md) | 通用「症狀 → 根因 → 一行檢查 → 修復 → 守關」範本（主機專屬對照表留於私有倉庫） | `ops-eval.py`（`symptom-map-template-clean`） |
 | [**`ENFORCEMENT.md`**](coo/gemini/plugins/syuan-core/docs/ENFORCEMENT.md) | 誠實狀態表，清楚標示 `HARD-CHECKED`、`HELPER-READY` 與 `POLICY-ONLY` 邊界 | 每次修改守關同步稽核 |
@@ -111,8 +111,8 @@ flowchart TD
 | 元件 | 職責 |
 |---|---|
 | [`chief-discord.py`](coo/debian/chief-discord.py) | 以 `ssl`/`socket`/`urllib` 實作的 Discord Gateway + REST v10 客戶端。支援雙向文字、圖片、文件與語音訊息（Gemini / Edge TTS）、原生按鈕、下拉選單與動態 Modal、原地更新的置底即時進度卡、零 LLM 診斷，以及日誌／錯誤／除錯 Embed 的 Token 與 API Key 自動遮蔽。 |
-| [`tmux-ai-engine.py`](coo/debian/tmux-ai-engine.py) | 零背景常駐 Agent 引擎：逐 pane 偵測 `waiting / working / done / idle` 狀態，提供 Chief、worker 與 Discord 之間基於游標的 JSONL 事件匯流排，內建 `dispatch` / `verify` / `report` / `fleet` / `usage` 子指令與 systemd timer 巡檢。 |
-| [`tmux-mcp.py`](coo/debian/tmux-mcp.py) | 零相依 MCP stdio 伺服器，對外提供 tmux 控制能力（capture、send、dispatch、verify、fleet），並具備受保護 pane 防呆機制。 |
+| [`pure-engine`](coo/rust/pure-engine/) | 零背景常駐 Rust Agent 引擎（取代已退役的 `tmux-ai-engine.py`）：逐 pane 偵測 `waiting / working / done / idle` 狀態，提供 Chief、worker 與 Discord 之間基於游標的 JSONL 事件匯流排，內建 `dispatch` / `verify` / `report` / `fleet` / `usage` 子指令（巡檢與喚醒拆分為 `pure-patrol` 與 `pure-watch`）。 |
+| [`pure-tmux-mcp`](coo/rust/pure-tmux-mcp/) | 零相依 Rust MCP stdio 伺服器（取代已退役的 `tmux-mcp.py`），對外提供 tmux 控制能力（capture、send、dispatch、verify、fleet），並具備受保護 pane 防呆機制。 |
 | [`tmux-hub`](coo/debian/tmux-hub) | 即時 `fzf --listen` 專案／視窗導覽器，以及 `--doctor --check` 健康稽核（同步飄移、規則 SSOT、外掛、備份）。 |
 | [`chief-guard`](coo/debian/chief-guard) | 單實例守護行程，在異常退出後自動接續 Chief 對話。 |
 | [`sync-agent-rules.sh`](coo/debian/sync-agent-rules.sh) | 將單一權威 `AGENTS.md` symlink 至各家 CLI harness，並以 `--check` 證明零飄移。 |

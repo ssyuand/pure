@@ -446,35 +446,173 @@ def check_secrets(path_str: str, texts: list[str]) -> str | None:
     return None
 
 
-def extract_pure_discord_send_text(cmd: str) -> str | None:
-    if "pure-discord" not in cmd or "send" not in cmd:
-        return None
-    # Strip single-quoted literal content before checking bash chaining/substitution operators,
-    # so single-quoted markdown backticks (e.g. `https://...`) can still be linted safely.
-    unquoted = re.sub(r"'[^']*'", "", cmd)
-    for tok in ("--dry-run", "--help", "-h", "$(", "`", "&&", "||", ";", "|"):
-        if tok in unquoted:
-            return None
-    try:
-        tokens = shlex.split(cmd)
-    except ValueError:
-        return None
-    if not tokens:
-        return None
-    bin_base = pathlib.Path(tokens[0]).name
-    if bin_base != "pure-discord":
-        return None
-    if len(tokens) < 3 or tokens[1] != "send":
-        return None
+def _split_line_stmts_with_ops(line: str) -> list[tuple[str, str]]:
+    """Split a single shell line into (statement, trailing_op) pairs, respecting quotes/comments."""
+    stmts: list[tuple[str, str]] = []
+    cur: list[str] = []
+    in_sq = False
+    in_dq = False
+    i = 0
+    n = len(line)
+    while i < n:
+        ch = line[i]
+        if in_sq:
+            cur.append(ch)
+            if ch == "'":
+                in_sq = False
+            i += 1
+            continue
+        if in_dq:
+            cur.append(ch)
+            if ch == "\\" and i + 1 < n:
+                cur.append(line[i + 1])
+                i += 2
+                continue
+            if ch == '"':
+                in_dq = False
+            i += 1
+            continue
+        if ch == "\\" and i + 1 < n:
+            cur.append(ch)
+            cur.append(line[i + 1])
+            i += 2
+            continue
+        if ch == "#":
+            # Shell comment only starts at beginning of a word.
+            if not cur or cur[-1].isspace() or cur[-1] in (";", "&", "|"):
+                break
+        if ch == "'":
+            in_sq = True
+            cur.append(ch)
+            i += 1
+            continue
+        if ch == '"':
+            in_dq = True
+            cur.append(ch)
+            i += 1
+            continue
+        if ch == ";":
+            seg = "".join(cur).strip()
+            if seg:
+                stmts.append((seg, ";"))
+            cur = []
+            i += 1
+            continue
+        if ch in ("&", "|"):
+            op = ch * 2 if (i + 1 < n and line[i + 1] == ch) else ch
+            seg = "".join(cur).strip()
+            if seg:
+                stmts.append((seg, op))
+            cur = []
+            i += len(op)
+            continue
+        cur.append(ch)
+        i += 1
+    tail = "".join(cur).strip()
+    if tail:
+        stmts.append((tail, ""))
+    return stmts
 
-    # Gather unambiguous positional message argument(s).
+
+_HEREDOC_TOKEN_RE = re.compile(r"<<(-?)[ \t]*(?:'([^']+)'|\"([^\"]+)\"|([A-Za-z0-9_.-]+))")
+
+
+def _scan_heredocs_and_strip(stmt: str) -> tuple[list[tuple[str, bool]], str]:
+    """Extract unquoted heredoc redirects (delim, strip_tabs) and return stmt without them."""
+    heredocs: list[tuple[str, bool]] = []
+    out: list[str] = []
+    in_sq = False
+    in_dq = False
+    i = 0
+    n = len(stmt)
+    while i < n:
+        ch = stmt[i]
+        if in_sq:
+            out.append(ch)
+            if ch == "'":
+                in_sq = False
+            i += 1
+            continue
+        if in_dq:
+            out.append(ch)
+            if ch == "\\" and i + 1 < n:
+                out.append(stmt[i + 1])
+                i += 2
+                continue
+            if ch == '"':
+                in_dq = False
+            i += 1
+            continue
+        if ch == "\\" and i + 1 < n:
+            out.append(ch)
+            out.append(stmt[i + 1])
+            i += 2
+            continue
+        if ch == "'":
+            in_sq = True
+            out.append(ch)
+            i += 1
+            continue
+        if ch == '"':
+            in_dq = True
+            out.append(ch)
+            i += 1
+            continue
+        if ch == "<" and i + 1 < n and stmt[i + 1] == "<":
+            # Ignore here-strings (`<<<`) or chained `<`.
+            if i + 2 < n and stmt[i + 2] == "<":
+                out.append("<<<")
+                i += 3
+                continue
+            m = _HEREDOC_TOKEN_RE.match(stmt, i)
+            if m:
+                strip_tabs = m.group(1) == "-"
+                delim = m.group(2) or m.group(3) or m.group(4) or ""
+                if delim:
+                    heredocs.append((delim, strip_tabs))
+                    out.append(" ")
+                    i = m.end()
+                    continue
+        out.append(ch)
+        i += 1
+    return heredocs, "".join(out)
+
+
+def _parse_pure_discord_send_stmt(stmt: str) -> tuple[bool, bool, str | None]:
+    """Parse one shell statement.
+
+    Returns (is_send_stdin, is_cat, positional_msg_or_none).
+    """
+    try:
+        raw_tokens = shlex.split(stmt)
+    except ValueError:
+        return False, False, None
+    tokens = _strip_cmd_wrappers(raw_tokens)
+    if not tokens:
+        return False, False, None
+    bin_base = pathlib.Path(tokens[0]).name
+    if bin_base == "cat":
+        return False, True, None
+    if bin_base != "pure-discord":
+        return False, False, None
+    if len(tokens) < 2 or tokens[1] != "send":
+        return False, False, None
+
+    # Parse flags and positional message arguments.
     i = 2
+    has_stdin = False
     positionals: list[str] = []
     while i < len(tokens):
         t = tokens[i]
         if t == "--":
             positionals.extend(tokens[i + 1 :])
             break
+        if t in ("--dry-run", "--help", "-h"):
+            return False, False, None
+        if t == "--stdin":
+            has_stdin = True
+            i += 1
+            continue
         if t in VALUE_FLAGS:
             i += 2
             continue
@@ -486,31 +624,101 @@ def extract_pure_discord_send_text(cmd: str) -> str | None:
             continue
         positionals.append(t)
         i += 1
+
+    if has_stdin:
+        return True, False, None
     if not positionals:
-        return None
-    return " ".join(positionals)
+        return False, False, None
+    # Skip dynamic positional substitutions (single-quoted markdown backticks remain linted).
+    unquoted = re.sub(r"'[^']*'", "", stmt)
+    if "$(" in unquoted or "`" in unquoted:
+        return False, False, None
+    return False, False, " ".join(positionals)
+
+
+def extract_pure_discord_send_texts(cmd: str) -> list[str]:
+    """Extract all lintable `pure-discord send` payloads from a single or multi-statement command.
+
+    Handles:
+      - `pure-discord send ... --stdin <<'TAG' ... TAG` (including chained with \\n, ;, &&, ||, or other heredocs)
+      - `<<-TAG` tab-stripped heredocs, `<<"TAG"`, and unquoted `<<TAG`
+      - `cat <<'TAG' | pure-discord send ... --stdin`
+      - literal positional `pure-discord send ... '...'` segments
+    Skips heredoc bodies owned by other commands (e.g. `python3 - <<'PY'`), `--dry-run`, and `$(...)`.
+    """
+    if "pure-discord" not in cmd or "send" not in cmd:
+        return []
+    messages: list[str] = []
+    lines = cmd.splitlines()
+    idx = 0
+    while idx < len(lines):
+        line = lines[idx]
+        idx += 1
+        stmts = _split_line_stmts_with_ops(line)
+        if not stmts:
+            continue
+        parsed_stmts: list[tuple[str, str, list[tuple[str, bool]], bool, bool, str | None]] = []
+        for stmt_raw, op in stmts:
+            hds, stripped_stmt = _scan_heredocs_and_strip(stmt_raw)
+            is_stdin, is_cat, pos_msg = _parse_pure_discord_send_stmt(stripped_stmt)
+            parsed_stmts.append((stmt_raw, op, hds, is_stdin, is_cat, pos_msg))
+
+        pending: list[tuple[str, bool, bool]] = []
+        for s_idx, (_raw, op, hds, is_stdin, is_cat, pos_msg) in enumerate(parsed_stmts):
+            pipe_to_send = (
+                is_cat
+                and op == "|"
+                and s_idx + 1 < len(parsed_stmts)
+                and parsed_stmts[s_idx + 1][3]
+            )
+            capture_hd = is_stdin or pipe_to_send
+            for delim, strip_tabs in hds:
+                pending.append((delim, strip_tabs, capture_hd))
+            if pos_msg:
+                messages.append(pos_msg)
+
+        for delim, strip_tabs, capture_hd in pending:
+            body_lines: list[str] = []
+            while idx < len(lines):
+                bl = lines[idx]
+                idx += 1
+                cmp_line = bl.lstrip("\t") if strip_tabs else bl
+                if cmp_line == delim:
+                    break
+                body_lines.append(cmp_line if strip_tabs else bl)
+            if capture_hd:
+                body = "\n".join(body_lines)
+                if body.strip():
+                    messages.append(body)
+    return messages
+
+
+def extract_pure_discord_send_text(cmd: str) -> str | None:
+    texts = extract_pure_discord_send_texts(cmd)
+    return texts[0] if texts else None
 
 
 def check_pure_discord_send(cmd: str, reply_lint_bin: pathlib.Path | None = None) -> str | None:
-    msg = extract_pure_discord_send_text(cmd)
-    if not msg:
+    messages = extract_pure_discord_send_texts(cmd)
+    if not messages:
         return None
     rl = reply_lint_bin or REPLY_LINT_BIN
     if not (rl.is_file() and os.access(rl, os.X_OK)):
         return None
-    try:
-        r = subprocess.run(
-            [str(rl), "-"],
-            input=msg + "\n",
-            text=True,
-            capture_output=True,
-            timeout=2.0,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return None
-    if r.returncode == 1 and r.stdout.strip():
-        first_line = r.stdout.strip().splitlines()[0][:240]
-        return f"reply-lint blocked pure-discord send: {first_line}"
+    for msg in messages:
+        try:
+            r = subprocess.run(
+                [str(rl), "-"],
+                input=msg + "\n",
+                text=True,
+                capture_output=True,
+                timeout=2.0,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return None
+        if r.returncode == 1 and r.stdout.strip():
+            first_line = r.stdout.strip().splitlines()[0][:240]
+            return f"reply-lint blocked pure-discord send: {first_line}"
     return None
 
 
@@ -606,20 +814,52 @@ def run_selftest() -> int:
             print(f"SELFTEST_FAIL secret {kind_label}: {dec} {rsn}", file=sys.stderr)
             return 1
 
-    # 3. Negative pure-discord send reply-lint cases (if reply-lint installed)
+    # 3. Negative + positive pure-discord send reply-lint cases (incl. chained heredocs)
     rl_found = REPLY_LINT_BIN.is_file() and os.access(REPLY_LINT_BIN, os.X_OK)
+    rl_deny_count = 0
+    rl_allow_count = 0
     if rl_found:
+        for ok_cmd in [
+            "~/.local/bin/pure-discord send --reply-to 123 --no-react --stdin <<'EOF'\nRoot cause verified via unit tests.\nEOF\npython3 - <<'PY'\nprint('100% inside python')\nPY\n",
+            "pure-discord send --dry-run --stdin <<'EOF'\n100% dry-run skipped\nEOF\n",
+            "python3 - <<'PY'\ns = \"pure-discord send --stdin <<'EOF'\\n100%\\nEOF\"\nPY\n",
+        ]:
+            dec, rsn = evaluate_payload(
+                {"toolCall": {"name": "run_command", "args": {"CommandLine": ok_cmd}}},
+                protected_paths_file=no_prot,
+            )
+            if dec != "allow":
+                print(f"SELFTEST_FAIL reply-lint expected allow {ok_cmd.splitlines()[0]}: {dec} {rsn}", file=sys.stderr)
+                return 1
+            rl_allow_count += 1
+
         for bad_cmd in [
             "pure-discord send --no-settle '其实這個很棒'",
             "pure-discord send 'See `https://example.com`'",
+            "~/.local/bin/pure-discord send --reply-to 123 --no-react --stdin <<'EOF'\n進度 100% 完成。\nEOF\npython3 - <<'PY'\nprint('ok')\nPY\n",
+            "pure-discord send --stdin <<'EOF'\n已經徹底修好。\nEOF\n",
+            "echo ok; pure-discord send --stdin <<'MSG'\n100% done\nMSG\n",
+            "echo ok && pure-discord send --stdin <<-MSG\n\t徹底完成\n\tMSG\n",
+            "pure-discord send --stdin <<'EOF'\nClean line.\nEOF\npure-discord send --stdin <<'MSG'\nSecond 100% line.\nMSG\n",
+            "cat <<'EOF' | ~/.local/bin/pure-discord send --reply-to 1 --stdin\n100% piped\nEOF\n",
         ]:
             dec, rsn = evaluate_payload(
                 {"toolCall": {"name": "run_command", "args": {"CommandLine": bad_cmd}}},
                 protected_paths_file=no_prot,
             )
             if dec != "deny" or "fix=" not in rsn:
-                print(f"SELFTEST_FAIL reply-lint {bad_cmd}: {dec} {rsn}", file=sys.stderr)
+                print(f"SELFTEST_FAIL reply-lint {bad_cmd.splitlines()[0]}: {dec} {rsn}", file=sys.stderr)
                 return 1
+            rl_deny_count += 1
+
+        # Mutation check: removing '100%' from chained heredoc flips deny -> allow; restoring flips allow -> deny.
+        mut_tmpl = "~/.local/bin/pure-discord send --reply-to 1 --stdin <<'EOF'\n{body}\nEOF\npython3 - <<'PY'\npass\nPY\n"
+        if evaluate_payload({"toolCall": {"name": "run_command", "args": {"CommandLine": mut_tmpl.format(body="100% done")}}}, protected_paths_file=no_prot)[0] != "deny":
+            print("SELFTEST_FAIL reply-lint mutation baseline did not deny", file=sys.stderr)
+            return 1
+        if evaluate_payload({"toolCall": {"name": "run_command", "args": {"CommandLine": mut_tmpl.format(body="Verified via tests.")}}}, protected_paths_file=no_prot)[0] != "allow":
+            print("SELFTEST_FAIL reply-lint mutation clean did not allow", file=sys.stderr)
+            return 1
 
     # 4. Malformed / empty input fail-open check
     for raw in ("", "{not-json", "[]", "{}"):
@@ -734,8 +974,9 @@ def run_selftest() -> int:
             return 1
 
     print(
-        f"PRE_TOOL_GUARD_SELFTEST_OK allow=7 secret_deny=3 reply_lint_deny={2 if rl_found else 0} "
-        f"malformed_failopen=4 protected_allow={prot_allow_count} protected_deny={prot_deny_count} protected_mut=1"
+        f"PRE_TOOL_GUARD_SELFTEST_OK allow=7 secret_deny=3 reply_lint_allow={rl_allow_count} "
+        f"reply_lint_deny={rl_deny_count} malformed_failopen=4 protected_allow={prot_allow_count} "
+        f"protected_deny={prot_deny_count} protected_mut=1"
     )
     return 0
 
