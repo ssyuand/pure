@@ -43,7 +43,8 @@ ASSERT_RE = re.compile(
 TAUTOLOGY_ASSERT_RE = re.compile(
     r"(?:^|[;{:](?!\s*[\"']))\s*(?:assert\s+True\b(?:\s*[,:#]|$)|assert\s*\(\s*True\s*\)(?:\s*[,:#]|$)|assert!\s*\(\s*true\s*\)(?:\s*[,;)]|$))"
 )
-RUST_CFG_TEST_RE = re.compile(r"^\s*#\[cfg\([^)]*\btest\b[^)]*\)\]")
+# Why: match up to `]` so nested attrs like `#[cfg(all(test, unix))]` do not stop at inner `)`.
+RUST_CFG_TEST_RE = re.compile(r"^\s*#\[cfg\([^\]]*\btest\b[^\]]*\)\]")
 RUST_TEST_ATTR_RE = re.compile(r"^\s*#\[(?:[\w:]+::)?test\b")
 RATCHET_SKIP_RE = re.compile(r"^Ratchet-Skip:\s*(\S.{11,})$", re.MULTILINE)
 HUNK_RE = re.compile(r"^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@")
