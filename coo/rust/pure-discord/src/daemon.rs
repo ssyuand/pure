@@ -3831,7 +3831,7 @@ pub fn run_periodic_tick_with_presence_override<T, F>(
     now_ts: f64,
     tick_state: &mut PeriodicTickState,
     presence_override: Option<&PresenceState>,
-    mut send_presence_op3: F,
+    send_presence_op3: F,
     health: &mut HealthTelemetry,
 ) -> Result<PeriodicTickReport, DaemonError>
 where
@@ -3886,16 +3886,12 @@ where
     report.topic_synced = topic_out.synced;
 
     // 4. OP 3 Presence Update on change (respect active deaf/stalled override).
-    let base_pres = read_presence_or_default(&cfg.presence_file);
-    let pres = presence_override.unwrap_or(&base_pres);
-    let sig = (pres.discord_status.clone(), pres.text.clone());
-    if tick_state.last_presence_sig.as_ref() != Some(&sig) {
-        let op3_payload = build_presence_payload(pres);
-        send_presence_op3(&op3_payload)
-            .map_err(|e| DaemonError::Gateway(redact_secrets(&e.to_string())))?;
-        tick_state.last_presence_sig = Some(sig);
-        report.presence_op3_sent = true;
-    }
+    report.presence_op3_sent = sync_presence_op3_if_changed(
+        cfg,
+        presence_override,
+        &mut tick_state.last_presence_sig,
+        send_presence_op3,
+    )?;
 
     // 5. Atomic health.json telemetry write (0600).
     health.updated_ts = safe_ts(now_ts);
@@ -3903,6 +3899,30 @@ where
     report.health_written = true;
 
     Ok(report)
+}
+
+/// Sends a Discord Gateway `OP 3` presence update immediately if the effective
+/// presence signature changed (respecting any active `deaf`/`stalled` override).
+pub fn sync_presence_op3_if_changed<F>(
+    cfg: &Config,
+    presence_override: Option<&PresenceState>,
+    last_presence_sig: &mut Option<(String, String)>,
+    mut send_presence_op3: F,
+) -> Result<bool, DaemonError>
+where
+    F: FnMut(&str) -> Result<(), GatewayError>,
+{
+    let base_pres = read_presence_or_default(&cfg.presence_file);
+    let pres = presence_override.unwrap_or(&base_pres);
+    let sig = (pres.discord_status.clone(), pres.text.clone());
+    if last_presence_sig.as_ref() == Some(&sig) {
+        return Ok(false);
+    }
+    let op3_payload = build_presence_payload(pres);
+    send_presence_op3(&op3_payload)
+        .map_err(|e| DaemonError::Gateway(redact_secrets(&e.to_string())))?;
+    *last_presence_sig = Some(sig);
+    Ok(true)
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -4111,14 +4131,14 @@ pub fn run_daemon_loop<T: HttpTransport>(
         let mut next_hb_mono: Option<f64> = None;
         let mut next_tick_mono: Option<f64> = None;
         let mut next_liveness_mono: Option<f64> = None;
-        let mut last_eff_presence: Option<PresenceState> = None;
+        let mut deaf_override: Option<PresenceState> = None;
         let mut tick_state = PeriodicTickState::default();
         let mut fatal_exit = false;
 
         while !stop_flag.load(Ordering::SeqCst) && !ws.is_closed() {
             let now_m = mono_secs(origin);
 
-            // Lightweight 5s liveness check (listener alive + unread age -> OP 3 + out-of-band alert).
+            // Lightweight 5s liveness check (listener alive + unread age -> FSM RECEIVED->WORKING + OP 3 + out-of-band alert).
             if health.state == "READY"
                 && deaf_alert_enabled
                 && next_liveness_mono.is_none_or(|due| now_m >= due)
@@ -4133,6 +4153,13 @@ pub fn run_daemon_loop<T: HttpTransport>(
                 }
                 let cursor_path = resolve_inbox_cursor_path(cfg);
                 let inbox = get_inbox_stats(&cfg.inbox_file, &cursor_path, now_ts);
+                if let Err(err) =
+                    crate::store::promote_received_to_working_at(cfg, inbox.unread_count, now_ts)
+                {
+                    health.set_error(&format!("fsm work transition failed: {err}"));
+                    health.sync_from_runtime(&session, &hb, now_ts);
+                    let _ = write_health_telemetry(&cfg.health_file, &health);
+                }
                 let listener_alive = is_wait_event_running(Path::new("/proc"));
                 let base_pres = read_presence_or_default(&cfg.presence_file);
                 let prev_alert_snap = liveness_state.alert_snapshot();
@@ -4149,19 +4176,20 @@ pub fn run_daemon_loop<T: HttpTransport>(
                 health.listener_alive = liveness_state.listener_alive;
                 health.listener_missing_s = liveness_state.listener_missing_s;
                 health.deaf = liveness_state.deaf;
-                let sig = (
-                    decision.effective_presence.discord_status.clone(),
-                    decision.effective_presence.text.clone(),
-                );
-                if tick_state.last_presence_sig.as_ref() != Some(&sig) {
-                    let op3_payload = build_presence_payload(&decision.effective_presence);
-                    if let Err(err) = ws.send_text(&op3_payload) {
-                        health.set_error(&err.to_string());
-                        break;
-                    }
-                    tick_state.last_presence_sig = Some(sig);
+                deaf_override = if decision.effective_presence != base_pres {
+                    Some(decision.effective_presence.clone())
+                } else {
+                    None
+                };
+                if let Err(err) = sync_presence_op3_if_changed(
+                    cfg,
+                    deaf_override.as_ref(),
+                    &mut tick_state.last_presence_sig,
+                    |op3| ws.send_text(op3),
+                ) {
+                    health.set_error(&err.to_string());
+                    break;
                 }
-                last_eff_presence = Some(decision.effective_presence);
                 if let Some(alert_msg) = decision.alert_message {
                     spawn_deaf_alert(
                         cfg,
@@ -4194,7 +4222,7 @@ pub fn run_daemon_loop<T: HttpTransport>(
                     transport,
                     now_unix_secs(),
                     &mut tick_state,
-                    last_eff_presence.as_ref(),
+                    deaf_override.as_ref(),
                     |op3| ws.send_text(op3),
                     &mut health,
                 ) {
@@ -4400,6 +4428,28 @@ pub fn run_daemon_loop<T: HttpTransport>(
                                                 .fetch_add(1, Ordering::SeqCst)
                                                 .saturating_add(1);
                                             let arrival_ts = now_unix_secs();
+                                            let mut ws_broken = false;
+                                            match crate::store::mark_message_received_at(
+                                                cfg, &rec.id, arrival_ts,
+                                            ) {
+                                                Ok(true) => {
+                                                    if let Err(err) = sync_presence_op3_if_changed(
+                                                        cfg,
+                                                        deaf_override.as_ref(),
+                                                        &mut tick_state.last_presence_sig,
+                                                        |op3| ws.send_text(op3),
+                                                    ) {
+                                                        health.set_error(&err.to_string());
+                                                        ws_broken = true;
+                                                    }
+                                                }
+                                                Ok(false) => {}
+                                                Err(err) => {
+                                                    health.set_error(&format!(
+                                                        "fsm recv transition failed: {err}"
+                                                    ));
+                                                }
+                                            }
                                             spawn_instant_auto_react(
                                                 cfg,
                                                 token,
@@ -4442,6 +4492,9 @@ pub fn run_daemon_loop<T: HttpTransport>(
                                             health.sync_from_runtime(&session, &hb, ts);
                                             let _ =
                                                 write_health_telemetry(&cfg.health_file, &health);
+                                            if ws_broken {
+                                                break;
+                                            }
                                         }
                                         Ok(MessageAction::IgnoredBot) => {
                                             let ref_id = extract_message_reference_id(&data);
@@ -4452,6 +4505,33 @@ pub fn run_daemon_loop<T: HttpTransport>(
                                             ) && !ref_id.is_some_and(
                                                 crate::quick_cmd::take_quick_cmd_echo,
                                             ) && !is_no_settle_active(&cfg.data_dir, ts) {
+                                                let mut ws_broken = false;
+                                                match crate::store::settle_state_on_send_at(cfg, ts) {
+                                                    Ok(true) => {
+                                                        if let Err(err) =
+                                                            sync_presence_op3_if_changed(
+                                                                cfg,
+                                                                deaf_override.as_ref(),
+                                                                &mut tick_state.last_presence_sig,
+                                                                |op3| ws.send_text(op3),
+                                                            )
+                                                        {
+                                                            health.set_error(&err.to_string());
+                                                            ws_broken = true;
+                                                        }
+                                                    }
+                                                    Ok(false) => {}
+                                                    Err(err) => {
+                                                        health.set_error(&format!(
+                                                            "fsm settle transition failed: {err}"
+                                                        ));
+                                                        health.sync_from_runtime(&session, &hb, ts);
+                                                        let _ = write_health_telemetry(
+                                                            &cfg.health_file,
+                                                            &health,
+                                                        );
+                                                    }
+                                                }
                                                 if let Some(lag) = consume_reply_lag(
                                                     &mut pending_user_msgs,
                                                     ref_id,
@@ -4483,6 +4563,14 @@ pub fn run_daemon_loop<T: HttpTransport>(
                                                         );
                                                     },
                                                 );
+                                                if ws_broken {
+                                                    health.sync_from_runtime(&session, &hb, ts);
+                                                    let _ = write_health_telemetry(
+                                                        &cfg.health_file,
+                                                        &health,
+                                                    );
+                                                    break;
+                                                }
                                             }
                                         }
                                         Ok(_) => {}
@@ -5053,8 +5141,20 @@ mod tests {
             }
             stop_server.store(true, Ordering::SeqCst);
 
-            // 7. Expect client graceful CLOSE(1000) frame.
-            let close_frame = server_recv_frame(&mut stream, &mut sbuf);
+            // 7. Drain any immediate OP 3 presence update pushed on RECEIVED, then expect graceful CLOSE(1000).
+            let mut close_frame = server_recv_frame(&mut stream, &mut sbuf);
+            while close_frame.opcode == WsOpcode::Text {
+                let frame_json = json::parse(close_frame.as_text().unwrap()).unwrap();
+                assert_eq!(
+                    frame_json
+                        .as_object()
+                        .unwrap()
+                        .get("op")
+                        .and_then(JsonValue::as_u64_exact),
+                    Some(3)
+                );
+                close_frame = server_recv_frame(&mut stream, &mut sbuf);
+            }
             assert_eq!(close_frame.opcode, WsOpcode::Close);
             let parsed_close = close_frame.parse_close().unwrap().unwrap();
             assert_eq!(parsed_close.code, 1000);

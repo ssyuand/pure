@@ -680,6 +680,94 @@ pub fn reconcile_presence(
     })
 }
 
+/// Records an incoming human message (`IDLE`/`DONE` -> `RECEIVED`) under `FileLock`.
+/// Never overwrites `WORKING`, `NEED_INPUT`, `WARN`, or `RECEIVED`.
+/// Uses idempotent `event_id = "msg:<id>:recv"`, `message_id = rec.id`, `reason = "inbox"`.
+pub fn mark_message_received_at(
+    cfg: &Config,
+    message_id: &str,
+    now_ts: f64,
+) -> Result<bool, FsmError> {
+    let mid = sanitize_message_id(message_id);
+    if mid.is_empty() {
+        return Ok(false);
+    }
+    let clean_ts = safe_ts(now_ts);
+    let event_id = format!("msg:{mid}:recv");
+    {
+        let _snap_lock = FileLock::acquire(&cfg.state_snapshot_file)?;
+        let snap = read_snapshot_or_default(&cfg.state_snapshot_file);
+        if !matches!(snap.state, ChatState::Idle | ChatState::Done) {
+            return Ok(false);
+        }
+        let (next_snap, evt, changed) = compute_transition(
+            &snap,
+            ChatState::Received,
+            "inbox",
+            clean_ts,
+            Some(&mid),
+            &event_id,
+        )?;
+        if !changed {
+            return Ok(false);
+        }
+        write_snapshot_atomic(&cfg.state_snapshot_file, &next_snap)?;
+        if let Some(e) = evt {
+            append_event_jsonl(&cfg.state_events_file, &e)?;
+        }
+    }
+
+    let presence = PresenceState::from_chat_state(ChatState::Received, clean_ts);
+    write_presence_atomic(&cfg.presence_file, &presence)?;
+    Ok(true)
+}
+
+/// Promotes `RECEIVED -> WORKING` once `inbox` unread count reaches `0`
+/// (meaning `pure-watch` has consumed the message).
+/// Uses idempotent `event_id = "msg:<snap.message_id>:work"`, `reason = "processing"`.
+pub fn promote_received_to_working_at(
+    cfg: &Config,
+    unread_count: u64,
+    now_ts: f64,
+) -> Result<bool, FsmError> {
+    if unread_count != 0 {
+        return Ok(false);
+    }
+    let clean_ts = safe_ts(now_ts);
+    {
+        let _snap_lock = FileLock::acquire(&cfg.state_snapshot_file)?;
+        let snap = read_snapshot_or_default(&cfg.state_snapshot_file);
+        if snap.state != ChatState::Received {
+            return Ok(false);
+        }
+        let mid = sanitize_message_id(&snap.message_id);
+        let event_id = if mid.is_empty() {
+            String::new()
+        } else {
+            format!("msg:{mid}:work")
+        };
+        let (next_snap, evt, changed) = compute_transition(
+            &snap,
+            ChatState::Working,
+            "processing",
+            clean_ts,
+            None,
+            &event_id,
+        )?;
+        if !changed {
+            return Ok(false);
+        }
+        write_snapshot_atomic(&cfg.state_snapshot_file, &next_snap)?;
+        if let Some(e) = evt {
+            append_event_jsonl(&cfg.state_events_file, &e)?;
+        }
+    }
+
+    let presence = PresenceState::from_chat_state(ChatState::Working, clean_ts);
+    write_presence_atomic(&cfg.presence_file, &presence)?;
+    Ok(true)
+}
+
 /// Auto-settles `WORKING` or `RECEIVED` back to `IDLE` after an outbound Discord send,
 /// ONLY when `active_tasks` is empty. Preserves `WARN`, `NEED_INPUT`, `IDLE`, and active tasks.
 pub fn settle_state_on_send(cfg: &Config) -> Result<bool, FsmError> {
