@@ -20,9 +20,22 @@ use std::time::{Duration, Instant};
 pub struct AlertWaiver {
     pub key: String,
     pub source: Option<String>,
+    pub levels: Option<Vec<String>>,
     pub reason: String,
-    pub expires_at: Option<String>,
-    expires_days: Option<i64>,
+    pub expires_at: String,
+    expires_days: i64,
+}
+
+const DEFAULT_WAIVER_LEVEL: &str = "warn";
+
+impl AlertWaiver {
+    fn matches_level(&self, level: &str) -> bool {
+        let lvl = level.trim().to_ascii_lowercase();
+        match &self.levels {
+            Some(list) => list.iter().any(|allowed| allowed == &lvl),
+            None => lvl == DEFAULT_WAIVER_LEVEL,
+        }
+    }
 }
 
 pub fn resolve_alert_waivers_path() -> Option<PathBuf> {
@@ -41,9 +54,10 @@ pub fn today_utc_days() -> i64 {
     (now_ts().floor() as i64).div_euclid(86_400)
 }
 
-/// Parses a JSON array of `{"key","source"?,"reason","expires_at"?}` waivers.
-/// Invalid top-level JSON returns `Err` (fail-open). Individual entries missing `key`
-/// or non-empty `reason`, or having an invalid `expires_at`, are skipped with warnings.
+/// Parses a JSON array of `{"key","source"?,"levels"?,"reason","expires_at"}` waivers.
+/// Invalid top-level JSON returns `Err` (fail-open). Individual entries missing `key`,
+/// non-empty `reason`, or valid ISO `expires_at` (`YYYY-MM-DD`) are skipped with warnings.
+/// When `levels` is omitted, only `"warn"` alerts are waived (never `critical`/`bad`/`error`).
 pub fn parse_alert_waivers_json(raw: &str, warnings: &mut Vec<String>) -> Result<Vec<AlertWaiver>, String> {
     let val = json::parse(raw).map_err(|e| format!("invalid JSON: {}", e.message))?;
     let Some(arr) = val.as_array() else {
@@ -88,20 +102,61 @@ pub fn parse_alert_waivers_json(raw: &str, warnings: &mut Vec<String>) -> Result
                 continue;
             }
         };
+        let levels = match obj.get("levels") {
+            None | Some(JsonValue::Null) => None,
+            Some(JsonValue::Array(arr)) => {
+                if arr.is_empty() {
+                    warnings.push(format!(
+                        "waiver[{idx}] for key='{key}' skipped: 'levels' array must not be empty"
+                    ));
+                    continue;
+                }
+                let mut parsed = Vec::with_capacity(arr.len());
+                let mut bad_level = false;
+                for item in arr {
+                    let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                        warnings.push(format!(
+                            "waiver[{idx}] for key='{key}' skipped: 'levels' entries must be non-empty strings"
+                        ));
+                        bad_level = true;
+                        break;
+                    };
+                    parsed.push(s.to_ascii_lowercase());
+                }
+                if bad_level {
+                    continue;
+                }
+                Some(parsed)
+            }
+            Some(_) => {
+                warnings.push(format!(
+                    "waiver[{idx}] for key='{key}' skipped: 'levels' must be an array of strings"
+                ));
+                continue;
+            }
+        };
         let (expires_at, expires_days) = match obj.get("expires_at") {
-            None | Some(JsonValue::Null) => (None, None),
             Some(JsonValue::String(s)) => {
                 let t = s.trim();
                 if t.is_empty() {
-                    (None, None)
+                    warnings.push(format!(
+                        "waiver[{idx}] for key='{key}' skipped: required 'expires_at' is empty (permanent waivers rejected)"
+                    ));
+                    continue;
                 } else if let Some(days) = parse_iso_date_days(t) {
-                    (Some(t.to_string()), Some(days))
+                    (t.to_string(), days)
                 } else {
                     warnings.push(format!(
                         "waiver[{idx}] for key='{key}' skipped: invalid expires_at '{t}' (expected YYYY-MM-DD)"
                     ));
                     continue;
                 }
+            }
+            None | Some(JsonValue::Null) => {
+                warnings.push(format!(
+                    "waiver[{idx}] for key='{key}' skipped: missing required 'expires_at' (permanent waivers rejected)"
+                ));
+                continue;
             }
             Some(_) => {
                 warnings.push(format!(
@@ -113,6 +168,7 @@ pub fn parse_alert_waivers_json(raw: &str, warnings: &mut Vec<String>) -> Result
         out.push(AlertWaiver {
             key: key.to_string(),
             source,
+            levels,
             reason: reason.to_string(),
             expires_at,
             expires_days,
@@ -164,11 +220,11 @@ pub fn apply_alert_waivers(
     let mut warnings = Vec::new();
     let mut active = Vec::with_capacity(waivers.len());
     for w in waivers {
-        if w.expires_days.is_some_and(|d| d < today_days) {
+        if w.expires_days < today_days {
             warnings.push(format!(
                 "waiver expired for key='{}' (expires_at={}, reason={}) - alert NOT waived",
                 w.key,
-                w.expires_at.as_deref().unwrap_or(""),
+                w.expires_at,
                 w.reason
             ));
             continue;
@@ -180,7 +236,9 @@ pub fn apply_alert_waivers(
     let mut waived = Vec::new();
     for a in alerts {
         if let Some(w) = active.iter().find(|w| {
-            w.key == a.key && w.source.as_deref().is_none_or(|src| src == a.source)
+            w.key == a.key
+                && w.source.as_deref().is_none_or(|src| src == a.source)
+                && w.matches_level(&a.level)
         }) {
             waived.push((a, w.reason.clone()));
         } else {
@@ -615,7 +673,7 @@ mod tests {
         let waivers = parse_alert_waivers_json(
             r#"[
   {"key":"temp:cpu","source":"node-a","reason":"Known cooling limit","expires_at":"2027-03-29"},
-  {"key":"global:noisy","reason":"Noisy upstream heartbeat"}
+  {"key":"global:noisy","reason":"Noisy upstream heartbeat","expires_at":"2027-03-29"}
 ]"#,
             &mut warns,
         )
@@ -710,5 +768,73 @@ mod tests {
         assert_eq!(parsed[0].key, "temp:cpu");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn alert_waivers_level_scoping_and_required_expiry() {
+        let mk = |id, key: &str, level: &str, detail: &str, source: &str| AlertRow {
+            id,
+            key: key.to_string(),
+            level: level.to_string(),
+            title: key.to_string(),
+            detail: detail.to_string(),
+            ts: 1000,
+            source: source.to_string(),
+        };
+        let today = parse_iso_date_days("2026-12-29").unwrap();
+
+        // 1. Omitted `levels` defaults strictly to ["warn"]: critical/bad/error MUST pass through.
+        let mut w1 = Vec::new();
+        let default_warn = parse_alert_waivers_json(
+            r#"[{"key":"recorder:cpu_temp","source":"livepilot","reason":"Cooling limit","expires_at":"2027-03-29"}]"#,
+            &mut w1,
+        )
+        .unwrap();
+        assert!(w1.is_empty(), "unexpected warnings: {w1:?}");
+        let alerts = vec![
+            mk(1, "recorder:cpu_temp", "warn", "82.0C", "livepilot"),
+            mk(2, "recorder:cpu_temp", "critical", "105.0C", "livepilot"),
+            mk(3, "recorder:cpu_temp", "bad", "100.0C", "livepilot"),
+            mk(4, "recorder:cpu_temp", "error", "sensor fail", "livepilot"),
+        ];
+        let (kept, waived, _) = apply_alert_waivers(alerts, &default_warn, today);
+        assert_eq!(waived.iter().map(|(a, _)| a.id).collect::<Vec<_>>(), vec![1]);
+        assert_eq!(kept.iter().map(|a| a.id).collect::<Vec<_>>(), vec![2, 3, 4]);
+
+        // 2. Explicit `levels` allows only listed levels (case-insensitive).
+        let mut w2 = Vec::new();
+        let explicit = parse_alert_waivers_json(
+            r#"[{"key":"recorder:cpu_temp","source":"livepilot","levels":["WARN","bad"],"reason":"Scoped","expires_at":"2027-03-29"}]"#,
+            &mut w2,
+        )
+        .unwrap();
+        assert!(w2.is_empty());
+        let (kept_e, waived_e, _) = apply_alert_waivers(
+            vec![
+                mk(1, "recorder:cpu_temp", "warn", "82.0C", "livepilot"),
+                mk(2, "recorder:cpu_temp", "bad", "90.0C", "livepilot"),
+                mk(3, "recorder:cpu_temp", "critical", "105.0C", "livepilot"),
+            ],
+            &explicit,
+            today,
+        );
+        assert_eq!(waived_e.iter().map(|(a, _)| a.id).collect::<Vec<_>>(), vec![1, 2]);
+        assert_eq!(kept_e.iter().map(|a| a.id).collect::<Vec<_>>(), vec![3]);
+
+        // 3. Permanent waivers (missing, null, empty expires_at) MUST be rejected with warnings.
+        let mut wp = Vec::new();
+        let perm = parse_alert_waivers_json(
+            r#"[
+  {"key":"a","reason":"no expiry field"},
+  {"key":"b","reason":"null expiry","expires_at":null},
+  {"key":"c","reason":"blank expiry","expires_at":"   "},
+  {"key":"d","reason":"invalid levels","levels":[],"expires_at":"2027-03-29"}
+]"#,
+            &mut wp,
+        )
+        .unwrap();
+        assert!(perm.is_empty(), "permanent/invalid waivers must be rejected: {perm:?}");
+        assert_eq!(wp.len(), 4);
+        assert!(wp.iter().any(|w| w.contains("permanent waivers rejected")));
     }
 }
