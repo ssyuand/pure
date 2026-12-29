@@ -1577,7 +1577,6 @@ def main() -> int:
                         "blocked_bash_regexes": [
                             r"\bforbidden-cmd\b",
                             r"\bdocker\s+stop\b.*\bdemo-ctr\b",
-                            "[invalid-regex",
                         ],
                         "reason": "bash footgun lock",
                     },
@@ -1628,7 +1627,7 @@ def main() -> int:
                 if dec != "deny" or "ro subtree lock" not in rsn:
                     return "FAIL", f"block_reads not denied for {bad_ro}: {dec} {rsn}"
 
-            # blocked_bash_regexes for agy + Claude Code (invalid regex skipped cleanly)
+            # blocked_bash_regexes for agy + Claude Code (malformed regex verified fail-closed below)
             for bad_rx in [
                 {"toolCall": {"name": "run_command", "args": {"CommandLine": "forbidden-cmd --now"}}},
                 {"toolCall": {"name": "run_command", "args": {"CommandLine": "echo hi && docker stop demo-ctr"}}},
@@ -1655,7 +1654,18 @@ def main() -> int:
             )
             if dec_mut != "allow":
                 return "FAIL", "mutation (empty rules) still denied"
-        return "PASS", "path_prefixes + block_reads + blocked_bash_regexes ok (agy + claude + mut)"
+            # Malformed regex fails closed on run_command.
+            cfg.write_text(
+                json.dumps({"version": 1, "rules": [{"blocked_bash_regexes": ["[invalid-regex"], "reason": "bad rx"}]}),
+                encoding="utf-8",
+            )
+            dec_bad_rx, rsn_bad_rx = mod.evaluate_payload(
+                {"toolCall": {"name": "run_command", "args": {"CommandLine": "echo safe"}}},
+                protected_paths_file=cfg,
+            )
+            if dec_bad_rx != "deny" or "fix=" not in rsn_bad_rx:
+                return "FAIL", f"malformed regex failed open: {dec_bad_rx} {rsn_bad_rx}"
+        return "PASS", "path_prefixes + block_reads + blocked_bash_regexes ok (agy + claude + mut + failclosed-rx)"
 
     # 27. pre-tool-guard Codex PreToolUse parity (exec_command/shell/shell_command/apply_patch)
     def c_pre_tool_guard_codex_parity():
