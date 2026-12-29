@@ -137,3 +137,117 @@ fn setup_preserves_distinct_backups_within_same_second_and_leaves_no_tmp() {
     assert!(leftovers.is_empty(), "leftover staging files: {leftovers:?}");
     let _ = fs::remove_dir_all(&root);
 }
+
+#[cfg(unix)]
+#[test]
+fn setup_refuses_bashrc_symlink_without_clobbering_target() {
+    let root = temp_root("bashrc-sym");
+    let repo = root.join("repo");
+    let home = root.join("home");
+    seed_repo(&repo, "# tmux\n");
+    seed_core_bins(&home);
+
+    let sentinel = root.join("bashrc.sentinel");
+    fs::write(&sentinel, "# keep bashrc\n").unwrap();
+    std::os::unix::fs::symlink(&sentinel, home.join(".bashrc")).unwrap();
+
+    let opts = SetupOptions {
+        check: false,
+        dry_run: false,
+        repo_dir: repo,
+        home_dir: home.clone(),
+        path_env: Some("/nonexistent/bin".to_string()),
+    };
+    let res = run_setup(&opts);
+    assert!(res.is_err(), "setup must refuse symlink ~/.bashrc");
+    assert_eq!(fs::read_to_string(&sentinel).unwrap(), "# keep bashrc\n");
+    assert!(
+        fs::symlink_metadata(home.join(".bashrc"))
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn setup_refuses_invalid_utf8_bashrc_without_wiping() {
+    let root = temp_root("bashrc-utf8");
+    let repo = root.join("repo");
+    let home = root.join("home");
+    seed_repo(&repo, "# tmux\n");
+    seed_core_bins(&home);
+
+    let bad_bytes = vec![0xff, 0xfe, 0x00, b'h', b'i'];
+    fs::write(home.join(".bashrc"), &bad_bytes).unwrap();
+
+    let opts = SetupOptions {
+        check: false,
+        dry_run: false,
+        repo_dir: repo,
+        home_dir: home.clone(),
+        path_env: Some("/nonexistent/bin".to_string()),
+    };
+    let res = run_setup(&opts);
+    assert!(res.is_err(), "setup must fail on unreadable/invalid UTF-8 ~/.bashrc");
+    assert_eq!(fs::read(home.join(".bashrc")).unwrap(), bad_bytes);
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[cfg(unix)]
+#[test]
+fn setup_refuses_dangling_symlink_destination() {
+    let root = temp_root("dangling");
+    let repo = root.join("repo");
+    let home = root.join("home");
+    seed_repo(&repo, "# tmux\n");
+    seed_core_bins(&home);
+
+    let missing = root.join("missing.conf");
+    let deb = home.join(".config/debian");
+    fs::create_dir_all(&deb).unwrap();
+    std::os::unix::fs::symlink(&missing, deb.join("tmux.conf")).unwrap();
+
+    let opts = SetupOptions {
+        check: false,
+        dry_run: false,
+        repo_dir: repo,
+        home_dir: home.clone(),
+        path_env: Some("/nonexistent/bin".to_string()),
+    };
+    let res = run_setup(&opts);
+    assert!(res.is_err(), "setup must refuse dangling symlink destination");
+    assert!(
+        fs::symlink_metadata(deb.join("tmux.conf"))
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert!(!missing.exists());
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn setup_propagates_non_not_found_metadata_error() {
+    let root = temp_root("enotdir");
+    let repo = root.join("repo");
+    let home = root.join("home");
+    seed_repo(&repo, "# tmux\n");
+    seed_core_bins(&home);
+
+    // Place a regular file where ~/.config/debian directory is expected so metadata returns ENOTDIR.
+    let cfg_dir = home.join(".config");
+    fs::create_dir_all(&cfg_dir).unwrap();
+    fs::write(cfg_dir.join("debian"), "not-a-dir\n").unwrap();
+
+    let opts = SetupOptions {
+        check: false,
+        dry_run: false,
+        repo_dir: repo,
+        home_dir: home,
+        path_env: Some("/nonexistent/bin".to_string()),
+    };
+    let res = run_setup(&opts);
+    assert!(res.is_err(), "setup must propagate non-NotFound symlink_metadata errors");
+    let _ = fs::remove_dir_all(&root);
+}

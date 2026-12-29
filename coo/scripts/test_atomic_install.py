@@ -173,6 +173,7 @@ class AtomicInstallHelperTests(unittest.TestCase):
         self.assertIn("timeout", res.stderr.lower())
 
         time.sleep(0.1)
+        self.assertTrue(pid_file.is_file(), "expected hanging health check to write grandchild.pid")
         if pid_file.is_file():
             gpid = int(pid_file.read_text(encoding="utf-8").strip())
             with self.assertRaises(ProcessLookupError, msg="grandchild must be killed with process group"):
@@ -253,6 +254,127 @@ class AtomicInstallHelperTests(unittest.TestCase):
         # Assert our verification catches the bug: disabled rollback leaves BAD_V2 behind.
         self.assertNotEqual(dst.read_bytes(), b"GOOD_V1\n", "mutation check failed: test did not catch disabled rollback")
 
+    def _load_atomic_install_mod(self):
+        loader = importlib.machinery.SourceFileLoader("atomic_install_mod", str(ATOMIC_INSTALL))
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        assert spec is not None
+        mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(mod)
+        return mod
+
+    def test_non_finite_timeout_rejected(self) -> None:
+        old_bytes = b"untouched\n"
+        src = self._write_file("src/ok", b"new\n", 0o644)
+        dst = self._write_file("dst/live", old_bytes, 0o640)
+        for bad in ("nan", "inf", "-inf", "NaN", "INF"):
+            with self.subTest(timeout=bad):
+                res = _run_atomic_install("--src", str(src), "--dst", str(dst), "--timeout", bad)
+                self.assertNotEqual(res.returncode, 0)
+                self.assertEqual(dst.read_bytes(), old_bytes)
+
+    def test_fifo_source_fails_without_hanging(self) -> None:
+        fifo = self.root / "src.fifo"
+        os.mkfifo(fifo)
+        dst = self._write_file("dst/live", b"keep\n", 0o644)
+
+        start = time.monotonic()
+        res = _run_atomic_install("--src", str(fifo), "--dst", str(dst), timeout=3.0)
+        self.assertLess(time.monotonic() - start, 2.5)
+        self.assertNotEqual(res.returncode, 0)
+        self.assertEqual(dst.read_bytes(), b"keep\n")
+
+    def test_dangling_symlink_destination_refused(self) -> None:
+        src = self._write_file("src/new", b"payload\n", 0o644)
+        missing_target = self.root / "real" / "does-not-exist"
+        link = self.root / "dst" / "dangling"
+        link.parent.mkdir(parents=True, exist_ok=True)
+        os.symlink(missing_target, link)
+
+        res = _run_atomic_install("--src", str(src), "--dst", str(link))
+        self.assertNotEqual(res.returncode, 0)
+        self.assertTrue(link.is_symlink())
+        self.assertFalse(missing_target.exists())
+        self.assertIn("symlink", res.stderr.lower())
+
+    def test_post_commit_fsync_dir_failure_does_not_rollback_installed_file(self) -> None:
+        mod = self._load_atomic_install_mod()
+        # First-time install: swap dir fsync succeeds (call 1), post-commit cleanup fsync fails (call 2).
+        src = self._write_file("src/new", b"v2-good\n", 0o644)
+        dst = self.root / "dst" / "brandnew"
+        src2 = self._write_file("src/new2", b"v2-existing\n", 0o644)
+        dst2 = self._write_file("dst/existing", b"v1-old\n", 0o644)
+
+        real_fsync = mod._fsync_dir
+        calls = {"n": 0}
+
+        def fail_on_nth(n: int):
+            calls["n"] = 0
+            def _inner(d: Path) -> None:
+                calls["n"] += 1
+                if calls["n"] == n:
+                    raise OSError("simulated post-commit dir fsync error")
+                real_fsync(d)
+            return _inner
+
+        with mock.patch.object(mod, "_fsync_dir", side_effect=fail_on_nth(2)):
+            rc = mod.atomic_install(src, dst, check_cmd="exit 0")
+        self.assertEqual(rc, 0, "first-time install must stay committed if post-commit dir fsync fails")
+        self.assertTrue(dst.is_file(), "committed first-time file must NOT be unlinked")
+        self.assertEqual(dst.read_bytes(), b"v2-good\n")
+
+        # Existing target: bak fsync (1), swap fsync (2), post-commit cleanup fsync (3).
+        with mock.patch.object(mod, "_fsync_dir", side_effect=fail_on_nth(3)):
+            rc2 = mod.atomic_install(src2, dst2, check_cmd="exit 0")
+        self.assertEqual(rc2, 0, "existing install must stay committed if post-commit dir fsync fails")
+        self.assertEqual(dst2.read_bytes(), b"v2-existing\n")
+
+    def test_rollback_failure_exits_3_with_critical_and_preserves_backup(self) -> None:
+        import io
+        from contextlib import redirect_stderr
+
+        mod = self._load_atomic_install_mod()
+        src = self._write_file("src/bad", b"v2-bad\n", 0o644)
+        dst = self._write_file("dst/live", b"v1-good\n", 0o644)
+        real_replace = os.replace
+        calls = {"n": 0}
+
+        def fail_rollback_replace(a, b):
+            calls["n"] += 1
+            if calls["n"] == 2:
+                raise OSError("simulated rollback rename failure")
+            return real_replace(a, b)
+
+        err = io.StringIO()
+        with mock.patch.object(mod.os, "replace", side_effect=fail_rollback_replace), redirect_stderr(err):
+            rc = mod.atomic_install(src, dst, check_cmd="exit 1")
+        self.assertEqual(rc, 3, f"expected exit 3 on rollback failure, got {rc} stderr={err.getvalue()!r}")
+        self.assertIn("CRITICAL", err.getvalue())
+        leftovers = [p for p in dst.parent.iterdir() if ".rollback" in p.name]
+        self.assertEqual(len(leftovers), 1, "rollback backup must be preserved on rollback failure")
+        self.assertEqual(leftovers[0].read_bytes(), b"v1-good\n")
+
+    def test_step5_first_time_install_race_refused(self) -> None:
+        mod = self._load_atomic_install_mod()
+        src = self._write_file("src/new", b"v2\n", 0o644)
+        dst = self.root / "dst" / "raced"
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        real_lstat = os.lstat
+        seen = {"dst_calls": 0}
+
+        def racing_lstat(p):
+            if Path(p) == dst:
+                seen["dst_calls"] += 1
+                if seen["dst_calls"] == 1:
+                    raise FileNotFoundError(str(p))
+                # Materialize a concurrent file before step-5 re-check.
+                dst.write_bytes(b"concurrent-owner\n")
+            return real_lstat(p)
+
+        with mock.patch.object(mod.os, "lstat", side_effect=racing_lstat):
+            rc = mod.atomic_install(src, dst)
+        self.assertNotEqual(rc, 0, "first-time install must refuse newly appeared target before swap")
+        self.assertEqual(dst.read_bytes(), b"concurrent-owner\n")
+
 
 class LaunchShInstallDotfileTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -320,6 +442,39 @@ install_dotfile {shlex.quote(str(src))} {shlex.quote(str(dst))} {shlex.quote(mod
         self.assertEqual(r_same.returncode, 0, r_same.stderr)
         self.assertTrue(same_link.is_symlink())
         self.assertEqual(os.readlink(same_link), str(src))
+
+    def test_install_dotfile_missing_helper_leaves_no_backup(self) -> None:
+        src = self.root / "src.conf"
+        src.write_text("v2\n", encoding="utf-8")
+        dst = self.home / ".config" / "debian" / "nohelper.conf"
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        dst.write_text("v1\n", encoding="utf-8")
+
+        empty_repo = self.root / "empty-repo"
+        empty_repo.mkdir()
+        script = f"""
+set -euo pipefail
+PURE_DIR={shlex.quote(str(empty_repo))}
+eval "$(sed -n '/^install_dotfile()/,/^}}/p' {shlex.quote(str(LAUNCH_SH))})"
+install_dotfile {shlex.quote(str(src))} {shlex.quote(str(dst))} 644
+"""
+        env = os.environ.copy()
+        env["HOME"] = str(self.home)
+        res = subprocess.run(["bash", "-c", script], capture_output=True, text=True, env=env, timeout=10.0)
+        self.assertNotEqual(res.returncode, 0)
+        self.assertEqual(dst.read_text(encoding="utf-8"), "v1\n")
+        bak_dir = self.home / ".config" / "debian" / ".backups"
+        self.assertFalse(bak_dir.exists() and any(bak_dir.iterdir()), "must not create backup when helper is missing")
+
+    def test_install_dotfile_refuses_dangling_symlink_matching_missing_src(self) -> None:
+        missing_src = self.root / "missing.conf"
+        link = self.home / ".config" / "debian" / "missing.conf"
+        link.parent.mkdir(parents=True, exist_ok=True)
+        os.symlink(missing_src, link)
+
+        res = self._call_install_dotfile(missing_src, link, "644")
+        self.assertNotEqual(res.returncode, 0, "dangling symlink matching missing src must fail loudly")
+        self.assertTrue(link.is_symlink())
 
 
 class SyncAgentRulesImportRollbackTests(unittest.TestCase):
@@ -421,6 +576,117 @@ class ContextBackupRestoreRollbackTests(unittest.TestCase):
 
         self.assertTrue(dst_db.exists(), "dst_db must exist after rollback")
         self.assertEqual(dst_db.read_bytes(), orig_bytes, "dst_db must be rolled back to live bytes")
+
+    def test_restore_file_atomic_second_replace_failure_rolls_back(self) -> None:
+        mod = _load_context_backup_module()
+        src = self.root / "src.db"
+        dst = self.root / "dst.db"
+        src.write_bytes(b"new-db")
+        dst.write_bytes(b"live-db")
+        backups: list[str] = []
+
+        real_replace = os.replace
+
+        def fail_dst_swap(a, b):
+            if Path(b) == dst:
+                raise OSError("simulated swap failure")
+            return real_replace(a, b)
+
+        with mock.patch.object(mod.os, "replace", side_effect=fail_dst_swap):
+            with self.assertRaises(OSError):
+                mod.restore_file_atomic(src, dst, "20261230-000000", backups)
+
+        self.assertTrue(dst.exists())
+        self.assertEqual(dst.read_bytes(), b"live-db")
+        self.assertEqual(backups, [])
+
+    def test_run_restore_multi_db_failure_rolls_back_all_prior_dbs_and_sidecars(self) -> None:
+        mod = _load_context_backup_module()
+        conv_id = "11111111-2222-3333-4444-555555555555"
+        dest_dir = self.root / "backups"
+        snap_dir = dest_dir / "snapshots" / "20261230-000000"
+        (snap_dir / "db").mkdir(parents=True)
+        _make_sqlite_db(snap_dir / "db" / f"{conv_id}.db", "snap-conv")
+        _make_sqlite_db(snap_dir / "db" / "conversation_summaries.db", "snap-sum")
+        (snap_dir / "manifest.json").write_text(f'{{"conv_id": "{conv_id}"}}', encoding="utf-8")
+
+        target_root = self.root / "target-home"
+        ag = target_root / ".gemini" / "antigravity-cli"
+        conv_db = ag / "conversations" / f"{conv_id}.db"
+        sum_db = ag / "conversation_summaries.db"
+        conv_db.parent.mkdir(parents=True)
+        _make_sqlite_db(conv_db, "live-conv")
+        _make_sqlite_db(sum_db, "live-sum")
+        conv_wal = Path(f"{conv_db}-wal")
+        conv_shm = Path(f"{conv_db}-shm")
+        conv_wal.write_bytes(b"live-wal")
+        conv_shm.write_bytes(b"live-shm")
+
+        orig_conv = conv_db.read_bytes()
+        orig_sum = sum_db.read_bytes()
+
+        real_check = mod.check_sqlite_integrity
+        calls = {"n": 0}
+
+        def fail_on_second_post_restore_check(path: Path) -> str:
+            calls["n"] += 1
+            # Calls 1 & 2 verify snapshot DBs; call 3 verifies DB #1 restored; call 4 fails DB #2.
+            if calls["n"] == 4:
+                raise mod.BackupError("simulated DB #2 post-restore integrity failure")
+            return real_check(path)
+
+        with mock.patch.object(mod, "check_sqlite_integrity", side_effect=fail_on_second_post_restore_check):
+            with self.assertRaises(mod.BackupError):
+                mod.run_restore(
+                    snapshot_ref="20261230-000000",
+                    dest_dir=dest_dir,
+                    target_root=target_root,
+                    dry_run=False,
+                )
+
+        self.assertEqual(conv_db.read_bytes(), orig_conv, "DB #1 must be rolled back on DB #2 failure")
+        self.assertEqual(sum_db.read_bytes(), orig_sum, "DB #2 must be rolled back on DB #2 failure")
+        self.assertEqual(conv_wal.read_bytes(), b"live-wal", "DB #1 -wal sidecar must be rolled back")
+        self.assertEqual(conv_shm.read_bytes(), b"live-shm", "DB #1 -shm sidecar must be rolled back")
+
+    def test_run_restore_partial_sidecar_move_failure_rolls_back_sidecars_and_db(self) -> None:
+        mod = _load_context_backup_module()
+        conv_id = "11111111-2222-3333-4444-555555555555"
+        dest_dir = self.root / "backups"
+        snap_dir = dest_dir / "snapshots" / "20261230-000000"
+        (snap_dir / "db").mkdir(parents=True)
+        _make_sqlite_db(snap_dir / "db" / f"{conv_id}.db", "snap-conv")
+        (snap_dir / "manifest.json").write_text(f'{{"conv_id": "{conv_id}"}}', encoding="utf-8")
+
+        target_root = self.root / "target-home"
+        dst_db = target_root / ".gemini" / "antigravity-cli" / "conversations" / f"{conv_id}.db"
+        dst_db.parent.mkdir(parents=True)
+        _make_sqlite_db(dst_db, "live-conv")
+        wal = Path(f"{dst_db}-wal")
+        shm = Path(f"{dst_db}-shm")
+        wal.write_bytes(b"wal-bytes")
+        shm.write_bytes(b"shm-bytes")
+        orig_db = dst_db.read_bytes()
+
+        real_replace = os.replace
+
+        def fail_on_shm_move(a, b):
+            if Path(a) == shm:
+                raise OSError("simulated shm move failure")
+            return real_replace(a, b)
+
+        with mock.patch.object(mod.os, "replace", side_effect=fail_on_shm_move):
+            with self.assertRaises(OSError):
+                mod.run_restore(
+                    snapshot_ref="20261230-000000",
+                    dest_dir=dest_dir,
+                    target_root=target_root,
+                    dry_run=False,
+                )
+
+        self.assertEqual(dst_db.read_bytes(), orig_db)
+        self.assertEqual(wal.read_bytes(), b"wal-bytes")
+        self.assertEqual(shm.read_bytes(), b"shm-bytes")
 
 
 if __name__ == "__main__":
