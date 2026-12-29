@@ -306,6 +306,7 @@ fn python_fallback_matches_retention_defaults_and_rejects_invalid_overrides() {
     let py_script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../bin/chief-context-backup");
     let help = Command::new("python3")
+        .arg("-B")
         .arg(&py_script)
         .arg("--help")
         .output()
@@ -339,6 +340,7 @@ with tempfile.TemporaryDirectory() as td:
     assert len(removed) == 20, f'removed={len(removed)}'
 "#;
     let check = Command::new("python3")
+        .arg("-B")
         .arg("-c")
         .arg(py_code)
         .arg(&py_script)
@@ -352,9 +354,211 @@ with tempfile.TemporaryDirectory() as td:
     );
 
     let bad = Command::new("python3")
+        .arg("-B")
         .arg(&py_script)
         .args(["--retain-recent", "0"])
         .output()
         .unwrap();
     assert!(!bad.status.success());
+}
+
+#[test]
+fn rust_cli_supports_equals_flags_and_strict_exit_2_on_invalid_values() {
+    let bin = env!("CARGO_BIN_EXE_chief-context-backup");
+    let root = temp_dir("equals-flags");
+    let conv_id = "test-conv-eq";
+    setup_fake_home(&root, conv_id);
+    let dest = root.join("backups");
+    let snaps = dest.join("snapshots");
+
+    for mm in 0..6 {
+        fs::create_dir_all(snaps.join(format!("20250110-12{mm:02}00"))).unwrap();
+    }
+
+    // Positive: --retain-recent=2 --retain-days=0 keeps 2 snapshots (new + 1 newest).
+    let out_ok = Command::new(bin)
+        .env("HOME", &root)
+        .env_remove("CHIEF_BACKUP_RETAIN_RECENT")
+        .env_remove("CHIEF_BACKUP_RETAIN_DAYS")
+        .args([
+            "--conv-id",
+            conv_id,
+            "--dest",
+            dest.to_str().unwrap(),
+            "--no-remote",
+            "--retain-recent=2",
+            "--retain-days=0",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out_ok.status.success(),
+        "--retain-recent=2 --retain-days=0 failed: {}",
+        String::from_utf8_lossy(&out_ok.stderr)
+    );
+    assert_eq!(list_snapshot_dirs(&dest).len(), 2);
+
+    // Positive: huge valid retain_days (i64::MAX) does not overflow or panic.
+    let out_max = Command::new(bin)
+        .env("HOME", &root)
+        .env_remove("CHIEF_BACKUP_RETAIN_RECENT")
+        .env_remove("CHIEF_BACKUP_RETAIN_DAYS")
+        .args([
+            "--conv-id",
+            conv_id,
+            "--dest",
+            dest.to_str().unwrap(),
+            "--no-remote",
+            "--retain-recent=1",
+            "--retain-days=9223372036854775807",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out_max.status.success(),
+        "i64::MAX retain_days failed: {}",
+        String::from_utf8_lossy(&out_max.stderr)
+    );
+
+    // Negative: exact exit code 2 and stderr flag name on invalid =val and space-separated forms.
+    for (arg, needle) in [
+        ("--retain-recent=", "--retain-recent"),
+        ("--retain-recent=0", "--retain-recent"),
+        ("--retain-recent=-1", "--retain-recent"),
+        ("--retain-recent=abc", "--retain-recent"),
+        ("--retain-days=", "--retain-days"),
+        ("--retain-days=-1", "--retain-days"),
+        ("--retain-days=abc", "--retain-days"),
+        ("--retain-days=9223372036854775808", "--retain-days"),
+    ] {
+        let out = Command::new(bin)
+            .env("HOME", &root)
+            .env_remove("CHIEF_BACKUP_RETAIN_RECENT")
+            .env_remove("CHIEF_BACKUP_RETAIN_DAYS")
+            .args([
+                "--conv-id",
+                conv_id,
+                "--dest",
+                dest.to_str().unwrap(),
+                "--no-remote",
+                arg,
+            ])
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(2), "arg={arg} stderr={stderr}");
+        assert!(stderr.contains(needle), "arg={arg} missing {needle} in stderr={stderr}");
+    }
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn python_fallback_handles_overflow_negative_recent_and_exit_2() {
+    let py_script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../bin/chief-context-backup");
+    let root = temp_dir("py-overflow");
+    let conv_id = "test-conv-py-bad";
+    setup_fake_home(&root, conv_id);
+    let dest = root.join("backups");
+
+    for (args, needle) in [
+        (vec!["--retain-recent", "0"], "--retain-recent"),
+        (vec!["--retain-recent="], "--retain-recent"),
+        (vec!["--retain-recent", "-1"], "--retain-recent"),
+        (vec!["--retain-days", "-1"], "--retain-days"),
+        (vec!["--retain-days="], "--retain-days"),
+        (vec!["--retain-days=9223372036854775808"], "--retain-days"),
+        (
+            vec!["--retain-days", "99999999999999999999"],
+            "--retain-days",
+        ),
+    ] {
+        let out = Command::new("python3")
+            .arg("-B")
+            .arg(&py_script)
+            .env("HOME", &root)
+            .env_remove("CHIEF_BACKUP_RETAIN_RECENT")
+            .env_remove("CHIEF_BACKUP_RETAIN_DAYS")
+            .args([
+                "--conv-id",
+                conv_id,
+                "--dest",
+                dest.to_str().unwrap(),
+                "--no-remote",
+            ])
+            .args(&args)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(2), "args={args:?} stderr={stderr}");
+        assert!(
+            stderr.contains(needle),
+            "args={args:?} missing {needle} in stderr={stderr}"
+        );
+    }
+
+    let py_huge_digits = "9".repeat(5000);
+    let out_huge = Command::new("python3")
+        .arg("-B")
+        .arg(&py_script)
+        .env("HOME", &root)
+        .env_remove("CHIEF_BACKUP_RETAIN_RECENT")
+        .env_remove("CHIEF_BACKUP_RETAIN_DAYS")
+        .args([
+            "--conv-id",
+            conv_id,
+            "--dest",
+            dest.to_str().unwrap(),
+            "--no-remote",
+        ])
+        .arg(format!("--retain-days={py_huge_digits}"))
+        .output()
+        .unwrap();
+    let stderr_huge = String::from_utf8_lossy(&out_huge.stderr);
+    assert_eq!(out_huge.status.code(), Some(2), "huge stderr={stderr_huge}");
+    assert!(stderr_huge.contains("--retain-days"));
+    let _ = fs::remove_dir_all(&root);
+
+    let py_edge = r#"
+import importlib.machinery, importlib.util, sys, tempfile
+from pathlib import Path
+p = sys.argv[1]
+loader = importlib.machinery.SourceFileLoader('ccb_edge', p)
+spec = importlib.util.spec_from_loader('ccb_edge', loader)
+mod = importlib.util.module_from_spec(spec)
+loader.exec_module(mod)
+
+# retain_days = i64::MAX must clamp to date.min without OverflowError.
+with tempfile.TemporaryDirectory() as td:
+    rd = Path(td)
+    (rd / '20261229-100000').mkdir()
+    (rd / '20261228-100000').mkdir()
+    removed = mod.apply_retention(rd, retain_recent=1, retain_days=(1 << 63) - 1)
+    assert removed == [], f'unexpected removed={removed}'
+
+# retain_recent <= 0 must keep 0 recent snapshots (not slice from end).
+with tempfile.TemporaryDirectory() as td:
+    rd = Path(td)
+    (rd / '20261229-100000').mkdir()
+    (rd / '20261229-090000').mkdir()
+    (rd / '20261228-100000').mkdir()
+    removed = mod.apply_retention(rd, protected_name='20261228-100000', retain_recent=-1, retain_days=0)
+    kept = sorted(x.name for x in rd.iterdir() if x.is_dir())
+    assert kept == ['20261228-100000'], f'kept={kept}'
+    assert len(removed) == 2, f'removed={removed}'
+"#;
+    let check_edge = Command::new("python3")
+        .arg("-B")
+        .arg("-c")
+        .arg(py_edge)
+        .arg(&py_script)
+        .output()
+        .unwrap();
+    assert!(
+        check_edge.status.success(),
+        "python edge check failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&check_edge.stdout),
+        String::from_utf8_lossy(&check_edge.stderr)
+    );
 }
