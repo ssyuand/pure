@@ -75,8 +75,14 @@ impl FlockGuard {
         {
             let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
             let op = if blocking { LOCK_EX } else { LOCK_EX | LOCK_NB };
-            if unsafe { flock(file.as_raw_fd(), op) } != 0 {
+            loop {
+                if unsafe { flock(file.as_raw_fd(), op) } == 0 {
+                    break;
+                }
                 let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
                 if !blocking && err.kind() == std::io::ErrorKind::WouldBlock {
                     return Ok(Self { file: Some(file), acquired: false });
                 }

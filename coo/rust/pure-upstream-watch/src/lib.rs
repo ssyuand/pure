@@ -4,31 +4,15 @@
 pub use pure_common::json;
 
 use json::{JsonValue, push_json_str};
+use pure_common::events::{CHIEF_EVENTS_DEFAULT_REL, append_chief_event, fnv1a_short};
 use pure_fsm::write_atomic_private;
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-
-#[cfg(unix)]
-use std::ffi::c_int;
-#[cfg(unix)]
-use std::os::unix::fs::OpenOptionsExt;
-#[cfg(unix)]
-use std::os::unix::io::AsRawFd;
-
-#[cfg(unix)]
-const LOCK_EX: c_int = 2;
-#[cfg(unix)]
-const LOCK_UN: c_int = 8;
-
-#[cfg(unix)]
-unsafe extern "C" {
-    fn flock(fd: c_int, operation: c_int) -> c_int;
-}
 
 const GH_TIMEOUT_S: f64 = 20.0;
 const EVENT_ID_MAX_LEN: usize = 80;
@@ -57,7 +41,7 @@ pub fn default_state_path() -> PathBuf {
 }
 
 pub fn default_events_path() -> PathBuf {
-    home_dir().join(".local/state/tmux-ai/chief-events.jsonl")
+    home_dir().join(CHIEF_EVENTS_DEFAULT_REL)
 }
 
 fn civil_from_days(days: i64) -> (i64, i64, i64) {
@@ -124,15 +108,6 @@ pub fn is_valid_sha(sha: &str) -> bool {
     (7..=64).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-fn fnv1a_short(input: &str) -> String {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for b in input.bytes() {
-        h ^= u64::from(b);
-        h = h.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    format!("{h:016x}")
-}
-
 pub fn make_event_id(repo: &str, new_sha: &str) -> String {
     let short = &new_sha[..new_sha.len().min(12)];
     let cand = format!("upstream-watch:{repo}:{short}");
@@ -141,54 +116,6 @@ pub fn make_event_id(repo: &str, new_sha: &str) -> String {
     } else {
         format!("upstream-watch:{}:{short}", fnv1a_short(&format!("{repo}|{new_sha}")))
     }
-}
-
-fn append_event_0600(events_path: &Path, event_line: &str) -> io::Result<()> {
-    if let Some(parent) = events_path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let lock_path = events_path.with_file_name(format!(
-        "{}.lock",
-        events_path.file_name().and_then(|n| n.to_str()).unwrap_or("events")
-    ));
-    let mut lopts = OpenOptions::new();
-    lopts.create(true).read(true).write(true);
-    #[cfg(unix)]
-    lopts.mode(0o600);
-    let lock_f: File = lopts.open(&lock_path)?;
-
-    #[cfg(unix)]
-    {
-        let fd = lock_f.as_raw_fd();
-        loop {
-            let rc = unsafe { flock(fd, LOCK_EX) };
-            if rc == 0 {
-                break;
-            }
-            let err = io::Error::last_os_error();
-            if err.kind() == io::ErrorKind::Interrupted {
-                continue;
-            }
-            return Err(err);
-        }
-    }
-
-    let mut eopts = OpenOptions::new();
-    eopts.create(true).append(true).write(true);
-    #[cfg(unix)]
-    eopts.mode(0o600);
-    let res = (|| -> io::Result<()> {
-        let mut ef = eopts.open(events_path)?;
-        ef.write_all(event_line.as_bytes())?;
-        ef.sync_all()?;
-        Ok(())
-    })();
-
-    #[cfg(unix)]
-    unsafe {
-        let _ = flock(lock_f.as_raw_fd(), LOCK_UN);
-    }
-    res
 }
 
 #[derive(Debug, Clone)]
@@ -311,7 +238,7 @@ fn state_to_json(state: &BTreeMap<String, RepoState>) -> String {
     out
 }
 
-fn build_alert_json_line(repo: &str, old_sha: &str, commit: &CommitInfo, now_ts: f64) -> String {
+fn build_alert_event(repo: &str, old_sha: &str, commit: &CommitInfo, now_ts: f64) -> JsonValue {
     let old_short = &old_sha[..old_sha.len().min(7)];
     let new_short = &commit.sha[..commit.sha.len().min(7)];
     let title = if commit.title.is_empty() {
@@ -330,20 +257,18 @@ fn build_alert_json_line(repo: &str, old_sha: &str, commit: &CommitInfo, now_ts:
     let eid = make_event_id(repo, &commit.sha);
     let ts_iso = utc_iso_secs(now_ts);
 
-    let mut out = String::from("{\"detail\":");
-    push_json_str(&mut out, &detail);
-    out.push_str(&format!(",\"epoch\":{},\"event\":\"SYSTEM_ALERT\",\"event_id\":", now_ts as i64));
-    push_json_str(&mut out, &eid);
-    out.push_str(",\"key\":");
-    push_json_str(&mut out, &format!("upstream:{repo}"));
-    out.push_str(",\"level\":\"info\",\"source\":\"upstream-watch\",\"summary\":");
-    push_json_str(&mut out, &summary);
-    out.push_str(",\"title\":");
-    push_json_str(&mut out, &alert_title);
-    out.push_str(",\"ts\":");
-    push_json_str(&mut out, &ts_iso);
-    out.push_str("}\n");
-    out
+    let mut ev = BTreeMap::new();
+    ev.insert("detail".to_string(), JsonValue::String(detail));
+    ev.insert("epoch".to_string(), JsonValue::Number((now_ts as i64) as f64));
+    ev.insert("event".to_string(), JsonValue::String("SYSTEM_ALERT".to_string()));
+    ev.insert("event_id".to_string(), JsonValue::String(eid));
+    ev.insert("key".to_string(), JsonValue::String(format!("upstream:{repo}")));
+    ev.insert("level".to_string(), JsonValue::String("info".to_string()));
+    ev.insert("source".to_string(), JsonValue::String("upstream-watch".to_string()));
+    ev.insert("summary".to_string(), JsonValue::String(summary));
+    ev.insert("title".to_string(), JsonValue::String(alert_title));
+    ev.insert("ts".to_string(), JsonValue::String(ts_iso));
+    JsonValue::Object(ev)
 }
 
 pub fn fetch_latest_commit_gh(repo: &str) -> Result<CommitInfo, String> {
@@ -502,8 +427,8 @@ where
                 stats.unchanged += 1;
                 continue;
             }
-            let line = build_alert_json_line(&repo, &prev.sha, &normalized, ts);
-            append_event_0600(events_path, &line)
+            let ev = build_alert_event(&repo, &prev.sha, &normalized, ts);
+            append_chief_event(events_path, &ev)
                 .map_err(|e| format!("failed appending alert to {}: {e}", events_path.display()))?;
             state.insert(
                 repo,

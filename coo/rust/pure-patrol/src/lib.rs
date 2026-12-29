@@ -4,18 +4,15 @@ pub use pure_common::json;
 pub use pure_common::sha1;
 
 use json::{JsonValue, to_json_compact, to_json_pretty};
+use pure_common::events::{CHIEF_EVENTS_CURSOR_REL, CHIEF_EVENTS_DEFAULT_REL, append_chief_event};
 use pure_fsm::write_atomic_private;
 use sha1::sha1_hex;
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
-
-#[cfg(unix)]
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
 pub const PATROL_ERROR_MAX_AGE_SEC: f64 = 1800.0;
 pub const UNRESOLVED_REPORT_MAX_AGE_SEC: f64 = 3600.0;
@@ -85,12 +82,12 @@ pub fn default_log_dir() -> PathBuf {
 pub fn default_events_file() -> PathBuf {
     env::var("CHIEF_EVENTS_FILE")
         .map(|s| expand_tilde(&s))
-        .unwrap_or_else(|_| default_log_dir().join("chief-events.jsonl"))
+        .unwrap_or_else(|_| home_dir().join(CHIEF_EVENTS_DEFAULT_REL))
 }
 pub fn default_events_cursor() -> PathBuf {
     env::var("CHIEF_EVENTS_CURSOR")
         .map(|s| expand_tilde(&s))
-        .unwrap_or_else(|_| default_log_dir().join("chief-events.cursor"))
+        .unwrap_or_else(|_| home_dir().join(CHIEF_EVENTS_CURSOR_REL))
 }
 pub fn default_patrol_state() -> PathBuf {
     env::var("CHIEF_PATROL_STATE")
@@ -252,27 +249,6 @@ fn round1(v: f64) -> f64 {
 // ---------------------------------------------------------------------------
 // File & subprocess helpers
 // ---------------------------------------------------------------------------
-
-fn append_jsonl_0600(path: &Path, val: &JsonValue) -> Result<(), String> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent).map_err(|e| format!("mkdir failed: {e}"))?;
-        #[cfg(unix)]
-        let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
-    }
-    let line = format!("{}\n", to_json_compact(val));
-    let mut opts = OpenOptions::new();
-    opts.create(true).write(true).append(true);
-    #[cfg(unix)]
-    opts.mode(0o600);
-    let mut f = opts.open(path).map_err(|e| format!("open {} failed: {e}", path.display()))?;
-    #[cfg(unix)]
-    let _ = f.set_permissions(fs::Permissions::from_mode(0o600));
-    f.write_all(line.as_bytes()).map_err(|e| format!("write failed: {e}"))?;
-    f.sync_all().map_err(|e| format!("fsync failed: {e}"))?;
-    Ok(())
-}
 
 fn run_cmd(prog: &str, args: &[&str]) -> (i32, String) {
     let mut cmd = Command::new(prog);
@@ -1165,7 +1141,12 @@ pub fn run_patrol_check(opts: &PatrolOptions) -> (i32, JsonValue) {
         ev.insert("epoch".to_string(), JsonValue::Number(epoch_i64 as f64));
         ev.insert("fingerprint".to_string(), JsonValue::String(sig.clone()));
         ev.insert("issues".to_string(), JsonValue::Array(issues.clone()));
-        let _ = append_jsonl_0600(&opts.events_file, &JsonValue::Object(ev));
+        if let Err(err) = append_chief_event(&opts.events_file, &JsonValue::Object(ev)) {
+            eprintln!(
+                "pure-patrol: failed appending PATROL_ALERT to {}: {err}",
+                opts.events_file.display()
+            );
+        }
         let mut st = BTreeMap::new();
         st.insert("sig".to_string(), JsonValue::String(sig));
         st.insert("ts".to_string(), JsonValue::Number(now));
@@ -1318,8 +1299,11 @@ pub fn evaluate_proactive_pulse(
     }
 
     let reason = if force { "forced" } else { "eligible" };
+    let epoch_i64 = now as i64;
     let mut ev = BTreeMap::new();
     ev.insert("event".to_string(), JsonValue::String("PROACTIVE_PULSE".to_string()));
+    ev.insert("event_id".to_string(), JsonValue::String(format!("pulse:{epoch_i64}")));
+    ev.insert("epoch".to_string(), JsonValue::Number(epoch_i64 as f64));
     ev.insert("ts".to_string(), JsonValue::String(ts_iso));
     ev.insert("hour_tpe".to_string(), JsonValue::Number(hour_tpe as f64));
     ev.insert("mins_since_human".to_string(), mins_h.map(JsonValue::Number).unwrap_or(JsonValue::Null));
@@ -1383,7 +1367,12 @@ pub fn run_proactive_pulse(opts: &PulseOptions) -> JsonValue {
     let eo = ev_or_meta.as_object().unwrap();
     let ts_iso = eo.get("ts").and_then(JsonValue::as_str).unwrap_or("").to_string();
     if !opts.no_write {
-        let _ = append_jsonl_0600(&opts.events_file, &ev_or_meta);
+        if let Err(err) = append_chief_event(&opts.events_file, &ev_or_meta) {
+            eprintln!(
+                "pure-patrol: failed appending PROACTIVE_PULSE to {}: {err}",
+                opts.events_file.display()
+            );
+        }
         let mut st = BTreeMap::new();
         st.insert("last_pulse_ts".to_string(), JsonValue::Number(now));
         st.insert("ts".to_string(), JsonValue::String(ts_iso.clone()));

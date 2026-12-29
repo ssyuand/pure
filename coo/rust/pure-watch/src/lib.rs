@@ -5,6 +5,10 @@
 pub use pure_common::json;
 
 use json::{JsonValue, push_json_str, push_json_value};
+use pure_common::events::{
+    CHIEF_EVENTS_CURSOR_REL, CHIEF_EVENTS_DEFAULT_REL, patrol_issues_fnv1a,
+    resolve_patrol_fingerprint,
+};
 use pure_fsm::write_atomic_private;
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
@@ -74,8 +78,8 @@ impl WatchConfig {
             discord_cursor: env_path("CHIEF_DISCORD_INBOX_CURSOR", discord_dir.join("inbox.cursor")),
             report_inbox: env_path("CHIEF_REPORT_INBOX", log_dir.join("inbox.jsonl")),
             report_cursor: env_path("CHIEF_REPORT_INBOX_CURSOR", log_dir.join("inbox.cursor")),
-            events_file: env_path("CHIEF_EVENTS_FILE", log_dir.join("chief-events.jsonl")),
-            events_cursor: env_path("CHIEF_EVENTS_CURSOR", log_dir.join("chief-events.cursor")),
+            events_file: env_path("CHIEF_EVENTS_FILE", h.join(CHIEF_EVENTS_DEFAULT_REL)),
+            events_cursor: env_path("CHIEF_EVENTS_CURSOR", h.join(CHIEF_EVENTS_CURSOR_REL)),
             mail_dir: env_path("PROJECT_MAIL_DIR", h.join(".local/share/chief/mail")),
             mail_cursor: env_path("CHIEF_MAIL_CURSOR", log_dir.join("project-mail.cursor")),
             no_mail: false,
@@ -368,44 +372,9 @@ pub fn read_persistent_jsonl_unread(
     out
 }
 
-/// Computes a deterministic SHA-like FNV-1a hex fingerprint for a `PATROL_ALERT` issues array.
+/// Computes a deterministic 16-char FNV-1a hex fingerprint for a `PATROL_ALERT` issues array.
 pub fn compute_patrol_fingerprint(issues: Option<&JsonValue>) -> String {
-    let Some(arr) = issues.and_then(JsonValue::as_array) else {
-        return String::new();
-    };
-    if arr.is_empty() {
-        return String::new();
-    }
-    let mut parts: Vec<String> = arr.iter().map(canonical_json_key).collect();
-    parts.sort();
-    let joined = parts.join("|");
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for b in joined.bytes() {
-        h ^= u64::from(b);
-        h = h.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    format!("{h:016x}")
-}
-
-fn canonical_json_key(val: &JsonValue) -> String {
-    match val {
-        JsonValue::Null => "null".to_string(),
-        JsonValue::Bool(b) => b.to_string(),
-        JsonValue::Number(n) => format!("{n}"),
-        JsonValue::String(s) => s.clone(),
-        JsonValue::Array(items) => {
-            let inner: Vec<String> = items.iter().map(canonical_json_key).collect();
-            format!("[{}]", inner.join(","))
-        }
-        JsonValue::Object(map) => {
-            let mut entries: Vec<String> = map
-                .iter()
-                .map(|(k, v)| format!("{k}={}", canonical_json_key(v)))
-                .collect();
-            entries.sort();
-            format!("{{{}}}", entries.join(","))
-        }
-    }
+    patrol_issues_fnv1a(issues)
 }
 
 /// Loads `seen_ids` from `project-mail.cursor` (`0600`) preserving insertion/recency order.
@@ -752,7 +721,10 @@ pub fn wait_for_event(cfg: &WatchConfig) -> Option<String> {
                     .and_then(JsonValue::as_str)
                     .unwrap_or("");
                 if ev_name == "PATROL_ALERT" {
-                    let fp = compute_patrol_fingerprint(val.as_object().and_then(|o| o.get("issues")));
+                    let fp = val
+                        .as_object()
+                        .map(resolve_patrol_fingerprint)
+                        .unwrap_or_default();
                     let mut cur = JsonlCursor::load(&cfg.events_cursor);
                     if !fp.is_empty() && fp == cur.last_patrol_fp {
                         continue;

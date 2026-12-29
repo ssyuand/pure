@@ -3,17 +3,16 @@
 
 pub use pure_common::json;
 
-use json::{JsonValue, push_json_f64, push_json_str};
+use json::{JsonValue, push_json_f64, push_json_str, safe_ts};
+use pure_common::events::{append_chief_event, fnv1a_short};
+use pure_common::fs::append_jsonl_0600;
 use pure_fsm::{redact_secrets, write_atomic_private};
 use std::collections::BTreeMap;
-use std::fs::{self, OpenOptions};
-use std::io::{self, Read, Write};
+use std::fs;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-
-#[cfg(unix)]
-use std::os::unix::fs::OpenOptionsExt;
 
 const BRIDGE_SEEN_IDS_MAX: usize = 200;
 const ALERT_TEXT_MAX_LEN: usize = 400;
@@ -113,15 +112,6 @@ pub fn run_cmd_timeout(
     }
     let rc = status.and_then(|s| s.code()).unwrap_or(-1);
     (rc, out_s, err_s)
-}
-
-fn fnv1a_short(input: &str) -> String {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for b in input.bytes() {
-        h ^= u64::from(b);
-        h = h.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    format!("{h:016x}")
 }
 
 fn trunc_chars(s: &str, max_chars: usize) -> String {
@@ -265,7 +255,7 @@ fn utc_iso_rfc3339(epoch_s: f64) -> String {
     format!("{y:04}-{m:02}-{d:02}T{hour:02}:{min:02}:{sec:02}.{micros:06}+00:00")
 }
 
-/// Appends one redacted `repeat_failure` JSONL line to `learn-signals.jsonl` (`0600`).
+/// Appends one redacted `repeat_failure` JSONL line to `learn-signals.jsonl` (`0600`, locked).
 pub fn emit_learn_signal(
     learn_signals_path: Option<&Path>,
     target_name: &str,
@@ -277,9 +267,6 @@ pub fn emit_learn_signal(
     let Some(path) = learn_signals_path else {
         return false;
     };
-    if let Some(parent) = path.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
     let clean_target = trunc_chars(
         &redact_secrets(&target_name.trim().replace(['\r', '\n'], " ")),
         120,
@@ -301,34 +288,31 @@ pub fn emit_learn_signal(
     let event_id = fnv1a_short(&format!("repeat_failure|{evidence_ref}|{summary}"));
     let ts_iso = utc_iso_rfc3339(now_ts);
 
-    let mut line = String::with_capacity(384);
-    line.push_str("{\"epoch\":");
-    line.push_str(&(now_ts as i64).to_string());
-    line.push_str(",\"event_id\":");
-    push_json_str(&mut line, &event_id);
-    line.push_str(",\"evidence_ref\":");
-    push_json_str(&mut line, &evidence_ref);
-    line.push_str(",\"kind\":\"repeat_failure\",\"one_line_rule\":");
-    push_json_str(&mut line, &one_line_rule);
-    line.push_str(",\"root_cause\":");
-    push_json_str(&mut line, &safe_reason);
-    line.push_str(",\"source\":\"pure-watchdog\",\"summary\":");
-    push_json_str(&mut line, &summary);
-    line.push_str(",\"target\":\"insights\",\"ts\":");
-    push_json_str(&mut line, &ts_iso);
-    line.push_str("}\n");
+    let mut rec = BTreeMap::new();
+    rec.insert("epoch".to_string(), JsonValue::Number((now_ts as i64) as f64));
+    rec.insert("event_id".to_string(), JsonValue::String(event_id));
+    rec.insert("evidence_ref".to_string(), JsonValue::String(evidence_ref));
+    rec.insert("kind".to_string(), JsonValue::String("repeat_failure".to_string()));
+    rec.insert("one_line_rule".to_string(), JsonValue::String(one_line_rule));
+    rec.insert("root_cause".to_string(), JsonValue::String(safe_reason));
+    rec.insert("source".to_string(), JsonValue::String("pure-watchdog".to_string()));
+    rec.insert("summary".to_string(), JsonValue::String(summary));
+    rec.insert("target".to_string(), JsonValue::String("insights".to_string()));
+    rec.insert("ts".to_string(), JsonValue::String(ts_iso));
 
-    let mut opts = OpenOptions::new();
-    opts.create(true).append(true).write(true);
-    #[cfg(unix)]
-    opts.mode(0o600);
-    match opts.open(path) {
-        Ok(mut f) => f.write_all(line.as_bytes()).is_ok() && f.flush().is_ok(),
-        Err(_) => false,
+    match append_jsonl_0600(path, &JsonValue::Object(rec)) {
+        Ok(()) => true,
+        Err(err) => {
+            eprintln!(
+                "pure-watchdog: failed appending learn signal to {}: {err}",
+                path.display()
+            );
+            false
+        }
     }
 }
 
-/// Appends one redacted `SYSTEM_ALERT` JSONL line to `chief-events.jsonl` (`0600`).
+/// Appends one redacted `SYSTEM_ALERT` JSONL line to `chief-events.jsonl` (`0600`, symlink-locked).
 /// Append-only (never replaces inode) so `pure-watch` cursor stays valid.
 #[allow(clippy::too_many_arguments)]
 pub fn emit_chief_alert(
@@ -344,9 +328,6 @@ pub fn emit_chief_alert(
     let Some(path) = chief_events_path else {
         return;
     };
-    if let Some(parent) = path.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
     let clean_src = trunc_chars(&redact_secrets(source.trim()), 64);
     let clean_key = trunc_chars(&redact_secrets(key.trim()), 120);
     let clean_lvl = trunc_chars(&level.trim().to_ascii_lowercase(), 16);
@@ -360,32 +341,25 @@ pub fn emit_chief_alert(
         _ => fnv1a_short(&format!("{clean_src}|{clean_key}|{clean_lvl}|{}|{clean_title}", now_ts as i64)),
     };
 
-    let mut line = String::with_capacity(256);
-    line.push_str("{\"detail\":");
-    push_json_str(&mut line, &clean_detail);
-    line.push_str(",\"epoch\":");
-    line.push_str(&(now_ts as i64).to_string());
-    line.push_str(",\"event\":\"SYSTEM_ALERT\",\"event_id\":");
-    push_json_str(&mut line, &eid);
-    line.push_str(",\"key\":");
-    push_json_str(&mut line, &clean_key);
-    line.push_str(",\"level\":");
-    push_json_str(&mut line, if clean_lvl.is_empty() { "warn" } else { &clean_lvl });
-    line.push_str(",\"source\":");
-    push_json_str(&mut line, &clean_src);
-    line.push_str(",\"title\":");
-    push_json_str(&mut line, &clean_title);
-    line.push_str(",\"ts\":");
-    push_json_f64(&mut line, (now_ts * 1000.0).round() / 1000.0);
-    line.push_str("}\n");
+    let mut ev = BTreeMap::new();
+    ev.insert("detail".to_string(), JsonValue::String(clean_detail));
+    ev.insert("epoch".to_string(), JsonValue::Number((now_ts as i64) as f64));
+    ev.insert("event".to_string(), JsonValue::String("SYSTEM_ALERT".to_string()));
+    ev.insert("event_id".to_string(), JsonValue::String(eid));
+    ev.insert("key".to_string(), JsonValue::String(clean_key));
+    ev.insert(
+        "level".to_string(),
+        JsonValue::String(if clean_lvl.is_empty() { "warn".to_string() } else { clean_lvl }),
+    );
+    ev.insert("source".to_string(), JsonValue::String(clean_src));
+    ev.insert("title".to_string(), JsonValue::String(clean_title));
+    ev.insert("ts".to_string(), JsonValue::Number(safe_ts(now_ts)));
 
-    let mut opts = OpenOptions::new();
-    opts.create(true).append(true).write(true);
-    #[cfg(unix)]
-    opts.mode(0o600);
-    if let Ok(mut f) = opts.open(path) {
-        let _ = f.write_all(line.as_bytes());
-        let _ = f.flush();
+    if let Err(err) = append_chief_event(path, &JsonValue::Object(ev)) {
+        eprintln!(
+            "pure-watchdog: failed appending chief event to {}: {err}",
+            path.display()
+        );
     }
 }
 
