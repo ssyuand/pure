@@ -446,6 +446,44 @@ fn check_native_or_py_timer(
     }
 }
 
+fn check_running_exe_deleted(proc_dir: &Path, targets: &[&str]) -> (Level, String) {
+    let Ok(entries) = fs::read_dir(proc_dir) else {
+        return (Level::Warn, format!("unreadable ({})", proc_dir.display()));
+    };
+    let mut stale = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(pid) = name.to_str() else {
+            continue;
+        };
+        if !pid.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let Ok(target) = fs::read_link(entry.path().join("exe")) else {
+            continue;
+        };
+        let t_str = target.to_string_lossy();
+        if !t_str.ends_with(" (deleted)") {
+            continue;
+        }
+        let stripped = t_str.strip_suffix(" (deleted)").unwrap_or(&t_str);
+        if let Some(base) = Path::new(stripped).file_name().and_then(|s| s.to_str())
+            && targets.contains(&base)
+        {
+            stale.push(format!("{base}(pid={pid})"));
+        }
+    }
+    stale.sort();
+    if stale.is_empty() {
+        (Level::Pass, "no running deleted binaries".to_string())
+    } else {
+        (
+            Level::Warn,
+            format!("restart needed (deleted exe): {}", stale.join(", ")),
+        )
+    }
+}
+
 pub fn doctor_run(is_check: bool) -> i32 {
     let home = home_dir();
     let self_path = self_exe_path();
@@ -930,6 +968,23 @@ pub fn doctor_run(is_check: bool) -> i32 {
         "chief-auto-compact.timer",
     );
 
+    if !is_macos {
+        let (exe_lvl, exe_det) = check_running_exe_deleted(
+            Path::new("/proc"),
+            &[
+                "pure-discord",
+                "chief-core",
+                "pure-engine",
+                "pure-portal",
+                "pure-guards",
+                "pure-hub",
+                "pure-alert-poller",
+                "reply-lint",
+            ],
+        );
+        push(&mut results, "Pure", exe_lvl, "running exe fresh", exe_det);
+    }
+
     let fails = results.iter().filter(|r| r.level == Level::Fail).count();
     let warns = results.iter().filter(|r| r.level == Level::Warn).count();
     let passes = results.iter().filter(|r| r.level == Level::Pass).count();
@@ -1106,5 +1161,31 @@ mod tests {
         assert_eq!(resolve_pure_sync_dest("chief-watchdog.system.timer", deb, usr), None);
         assert_eq!(resolve_pure_sync_dest("chief-watchdog", deb, usr), None);
         assert_eq!(resolve_pure_sync_dest("chief_discord_selftest.py", deb, usr), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn running_exe_deleted_check_flags_stale_only() {
+        let dir = std::env::temp_dir().join(format!("pure-hub-deleted-exe-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("100")).unwrap();
+        fs::create_dir_all(dir.join("101")).unwrap();
+        std::os::unix::fs::symlink(
+            "/home/syuan/.local/bin/pure-discord (deleted)",
+            dir.join("100/exe"),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink("/home/syuan/.local/bin/chief-core", dir.join("101/exe"))
+            .unwrap();
+
+        let (lvl, det) = check_running_exe_deleted(&dir, &["pure-discord", "chief-core"]);
+        assert_eq!(lvl as u8, Level::Warn as u8);
+        assert!(det.contains("pure-discord(pid=100)"), "got {det}");
+        assert!(!det.contains("101"), "got {det}");
+
+        fs::remove_file(dir.join("100/exe")).unwrap();
+        let (lvl_ok, _) = check_running_exe_deleted(&dir, &["pure-discord", "chief-core"]);
+        assert_eq!(lvl_ok as u8, Level::Pass as u8);
+        let _ = fs::remove_dir_all(&dir);
     }
 }
