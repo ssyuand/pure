@@ -243,21 +243,28 @@ fn backup_and_install(
     mutate: bool,
 ) -> Result<&'static str, String> {
     let src_bytes = fs::read(src).map_err(|e| format!("read {} failed: {e}", src.display()))?;
-    let mut existed = false;
-    if let Ok(meta) = fs::symlink_metadata(dst) {
-        if meta.file_type().is_symlink() {
-            return Err(format!("refusing symlink destination: {}", dst.display()));
+    let existing: Option<(Vec<u8>, u32)> = match fs::symlink_metadata(dst) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(format!("refusing symlink destination: {}", dst.display()));
+            }
+            if !meta.file_type().is_file() {
+                return Err(format!("refusing non-regular destination: {}", dst.display()));
+            }
+            let dst_bytes = fs::read(dst)
+                .map_err(|e| format!("read {} failed: {e}", dst.display()))?;
+            if dst_bytes == src_bytes {
+                return Ok("OK");
+            }
+            #[cfg(unix)]
+            let old_mode = meta.permissions().mode() & 0o7777;
+            #[cfg(not(unix))]
+            let old_mode = mode;
+            Some((dst_bytes, old_mode))
         }
-        if !meta.file_type().is_file() {
-            return Err(format!("refusing non-regular destination: {}", dst.display()));
-        }
-        existed = true;
-        if let Ok(dst_bytes) = fs::read(dst)
-            && dst_bytes == src_bytes
-        {
-            return Ok("OK");
-        }
-    }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(format!("metadata {} failed: {e}", dst.display())),
+    };
     if !mutate {
         return Ok("DRIFT");
     }
@@ -267,7 +274,7 @@ fn backup_and_install(
         fs::create_dir_all(parent)
             .map_err(|e| format!("mkdir {} failed: {e}", parent.display()))?;
     }
-    if existed {
+    if let Some((old_bytes, bak_mode)) = existing {
         fs::create_dir_all(backup_dir)
             .map_err(|e| format!("mkdir {} failed: {e}", backup_dir.display()))?;
         let name = dst
@@ -275,13 +282,6 @@ fn backup_and_install(
             .and_then(|n| n.to_str())
             .unwrap_or("dotfile");
         let bak = next_backup_path(backup_dir, name);
-        let old_bytes = fs::read(dst).map_err(|e| format!("read {} for backup failed: {e}", dst.display()))?;
-        #[cfg(unix)]
-        let bak_mode = fs::symlink_metadata(dst)
-            .map(|m| m.permissions().mode() & 0o7777)
-            .unwrap_or(mode);
-        #[cfg(not(unix))]
-        let bak_mode = mode;
         write_atomic_file(&bak, &old_bytes, bak_mode)?;
     }
     write_atomic_file(dst, &src_bytes, mode)?;
@@ -495,7 +495,31 @@ pub fn run_setup(opts: &SetupOptions) -> Result<(Vec<SetupItem>, i32), String> {
     // ~/.bashrc sourcing line
     let bashrc = opts.home_dir.join(".bashrc");
     let source_line = "[[ -r \"$HOME/.config/debian/bashrc\" ]] && source \"$HOME/.config/debian/bashrc\"";
-    let bashrc_txt = fs::read_to_string(&bashrc).unwrap_or_default();
+    let bashrc_mode = match fs::symlink_metadata(&bashrc) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(format!("refusing symlink destination: {}", bashrc.display()));
+            }
+            if !meta.file_type().is_file() {
+                return Err(format!("refusing non-regular destination: {}", bashrc.display()));
+            }
+            #[cfg(unix)]
+            {
+                meta.permissions().mode() & 0o7777
+            }
+            #[cfg(not(unix))]
+            {
+                0o644
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0o644,
+        Err(e) => return Err(format!("metadata {} failed: {e}", bashrc.display())),
+    };
+    let bashrc_txt = match fs::read_to_string(&bashrc) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(format!("read {} failed: {e}", bashrc.display())),
+    };
     if bashrc_txt.contains(".config/debian/bashrc") {
         items.push(SetupItem {
             category: "shell",
@@ -510,13 +534,7 @@ pub fn run_setup(opts: &SetupOptions) -> Result<(Vec<SetupItem>, i32), String> {
         next.push('\n');
         next.push_str(source_line);
         next.push('\n');
-        #[cfg(unix)]
-        let mode = fs::metadata(&bashrc)
-            .map(|m| m.permissions().mode() & 0o7777)
-            .unwrap_or(0o644);
-        #[cfg(not(unix))]
-        let mode = 0o644;
-        write_atomic_file(&bashrc, next.as_bytes(), mode)?;
+        write_atomic_file(&bashrc, next.as_bytes(), bashrc_mode)?;
         items.push(SetupItem {
             category: "shell",
             status: "SYNC",

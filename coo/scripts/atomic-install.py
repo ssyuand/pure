@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import math
 import os
 import signal
 import stat
@@ -115,8 +116,8 @@ def _parse_timeout(raw: str) -> float:
         val = float(raw)
     except ValueError as exc:
         raise ValueError(f"invalid timeout: {raw!r}") from exc
-    if val <= 0:
-        raise ValueError(f"timeout must be > 0, got {raw!r}")
+    if not math.isfinite(val) or val <= 0:
+        raise ValueError(f"timeout must be finite and > 0, got {raw!r}")
     return val
 
 
@@ -148,6 +149,11 @@ def _run_health_check(cmd: str, dst: Path, timeout_s: float) -> tuple[bool, str]
             proc.wait(timeout=2.0)
         except subprocess.TimeoutExpired:
             print(f"WARN: timed-out check pid {proc.pid} did not reap within 2s", file=sys.stderr)
+        finally:
+            if proc.stdout is not None:
+                proc.stdout.close()
+            if proc.stderr is not None:
+                proc.stderr.close()
         return False, f"health check timeout after {timeout_s:g}s"
     if proc.returncode == 0:
         return True, "ok"
@@ -215,9 +221,9 @@ def atomic_install(
     check_cmd: str | None = None,
     timeout_s: float = 30.0,
 ) -> int:
-    # 1. Validate source (regular, readable file).
+    # 1. Validate source (regular, readable file; O_NONBLOCK prevents hanging on FIFOs).
     try:
-        src_fd = os.open(str(src), os.O_RDONLY)
+        src_fd = os.open(str(src), os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
     except OSError as exc:
         print(f"ERROR: cannot open source {src}: {exc}", file=sys.stderr)
         return 1
@@ -291,7 +297,7 @@ def atomic_install(
                 os.close(old_fd)
             _fsync_dir(dst_parent)
 
-        # 5. Re-check destination is not a symlink immediately before rename.
+        # 5. Re-check destination state immediately before rename.
         try:
             pre_st = os.lstat(dst)
             if stat.S_ISLNK(pre_st.st_mode):
@@ -299,6 +305,9 @@ def atomic_install(
                 return 1
             if not stat.S_ISREG(pre_st.st_mode):
                 print(f"ERROR: destination became non-regular before swap: {dst}", file=sys.stderr)
+                return 1
+            if not existed:
+                print(f"ERROR: destination appeared concurrently before first-time install: {dst}", file=sys.stderr)
                 return 1
         except FileNotFoundError:
             pass
@@ -322,11 +331,15 @@ def atomic_install(
                 return 3
             check_status = "ok"
 
-        # 8. Success: remove rollback backup and fsync directory.
+        # 8. Commit point: health check passed (or none requested). Never roll back past here.
+        swapped = False
         if bak_path is not None:
             _safe_unlink(bak_path)
             bak_path = None
-            _fsync_dir(dst_parent)
+            try:
+                _fsync_dir(dst_parent)
+            except OSError as exc:
+                print(f"WARN: post-commit dir fsync failed for {dst_parent}: {exc}", file=sys.stderr)
 
         print(
             f"ATOMIC_INSTALL_OK dst={dst} mode={target_mode:04o} "

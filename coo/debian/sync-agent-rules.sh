@@ -89,15 +89,22 @@ finally:
 
 atomic_symlink() {
   python3 -c '
-import os, sys, tempfile
+import os, secrets, sys
 target, dst = sys.argv[1], sys.argv[2]
 parent = os.path.dirname(dst) or "."
 base = os.path.basename(dst)
-fd, tmp = tempfile.mkstemp(dir=parent, prefix=f".{base}.", suffix=".sym")
-os.close(fd)
-os.unlink(tmp)
+tmp = None
+for _ in range(32):
+    cand = os.path.join(parent, f".{base}.{secrets.token_hex(6)}.sym")
+    try:
+        os.symlink(target, cand)
+        tmp = cand
+        break
+    except FileExistsError:
+        continue
+if tmp is None:
+    raise RuntimeError(f"failed to allocate temp symlink for {dst}")
 try:
-    os.symlink(target, tmp)
     os.replace(tmp, dst)
     dfd = os.open(parent, os.O_RDONLY)
     try:
@@ -111,6 +118,17 @@ except Exception:
         pass
     raise
 ' "$1" "$2"
+}
+
+next_backup_path() {
+  local base="$1.bak.$(date +%Y%m%d-%H%M%S)"
+  local cand="$base"
+  local seq=1
+  while [[ -e "$cand" || -L "$cand" ]]; do
+    cand="${base}-${seq}"
+    seq=$((seq + 1))
+  done
+  printf '%s\n' "$cand"
 }
 
 MASTER="${AGENT_RULES_MASTER:-$HOME/pure/coo/gemini/plugins/syuan-core/rules/AGENTS.md}"
@@ -202,12 +220,10 @@ if [[ "$MODE" == "import" ]]; then
     exit 1
   fi
   master_dir="$(dirname "$MASTER_REAL")"
-  bak="${MASTER_REAL}.bak.$(date +%Y%m%d-%H%M%S)"
-  if [[ -e "$bak" || -L "$bak" ]]; then
-    bak="${bak}.$$"
-  fi
+  bak="$(next_backup_path "$MASTER_REAL")"
   cp -p "$MASTER_REAL" "$bak"
   fsync_path "$bak"
+  fsync_path "$master_dir"
   echo "[BACKUP] $MASTER_REAL -> $bak"
   tmp_import="$(mktemp "$master_dir/.agents-import.XXXXXX")"
   trap 'rm -f "$tmp_import"' EXIT
@@ -222,11 +238,13 @@ if [[ "$MODE" == "import" ]]; then
     exit 0
   else
     rc=$?
-    tmp_rb="$(mktemp "$master_dir/.agents-rollback.XXXXXX")"
-    if cp -p "$bak" "$tmp_rb" && fsync_path "$tmp_rb" && mv -f "$tmp_rb" "$MASTER_REAL" && fsync_path "$master_dir"; then
+    tmp_rb=""
+    if tmp_rb="$(mktemp "$master_dir/.agents-rollback.XXXXXX")" && cp -p "$bak" "$tmp_rb" && fsync_path "$tmp_rb" && mv -f "$tmp_rb" "$MASTER_REAL" && fsync_path "$master_dir"; then
       echo "[ROLLBACK] post-import --check failed (exit $rc); rollback restored $MASTER_REAL from $bak" >&2
     else
-      rm -f "$tmp_rb"
+      if [[ -n "${tmp_rb:-}" ]]; then
+        rm -f "$tmp_rb" || true
+      fi
       echo "[CRITICAL] post-import --check failed (exit $rc) AND rollback failed; backup preserved at $bak" >&2
     fi
     exit "$rc"
@@ -312,12 +330,10 @@ for t in "${TARGETS[@]}"; do
     continue
   fi
   if [[ -e "$t" && ! -L "$t" ]]; then
-    bak="$t.bak.$(date +%Y%m%d-%H%M%S)"
-    if [[ -e "$bak" || -L "$bak" ]]; then
-      bak="${bak}.$$"
-    fi
+    bak="$(next_backup_path "$t")"
     cp -p "$t" "$bak"
     fsync_path "$bak"
+    fsync_path "$(dirname "$bak")"
     echo "[BACKUP] $t -> $bak"
   fi
   atomic_symlink "$MASTER_REAL" "$t"
@@ -336,12 +352,10 @@ if [[ -d "$SKILLS_SRC" ]]; then
     fi
     if [[ -e "$skill_dst" && ! -L "$skill_dst" ]]; then
       if ! cmp -s "$skill_real" "$skill_dst"; then
-        bak="$skill_dst.bak.$(date +%Y%m%d-%H%M%S)"
-        if [[ -e "$bak" || -L "$bak" ]]; then
-          bak="${bak}.$$"
-        fi
+        bak="$(next_backup_path "$skill_dst")"
         cp -p "$skill_dst" "$bak"
         fsync_path "$bak"
+        fsync_path "$(dirname "$bak")"
         echo "[BACKUP] $skill_dst -> $bak"
       fi
     fi
