@@ -17,6 +17,14 @@ use std::os::unix::fs::OpenOptionsExt;
 
 const BRIDGE_SEEN_IDS_MAX: usize = 200;
 const ALERT_TEXT_MAX_LEN: usize = 400;
+const FORBIDDEN_DIRECT_CHAT_PATTERNS: &[&str] = &[
+    "pure-discord",
+    "chief-discord",
+    "discord.com/api/webhooks",
+    "discordapp.com/api/webhooks",
+    "discord_webhook",
+    "chief-discord-webhook",
+];
 
 pub fn now_unix_secs() -> f64 {
     SystemTime::now()
@@ -198,8 +206,27 @@ pub fn split_shell_words(input: &str) -> Vec<String> {
     words
 }
 
+/// Returns `true` if `cmd` attempts to post raw alerts directly to owner chat
+/// (Discord CLI or webhook) instead of routing through `chief_events_path`.
+pub fn is_forbidden_direct_chat_alert_cmd(cmd: &str) -> bool {
+    let raw = cmd.to_ascii_lowercase();
+    let normalized = split_shell_words(cmd).join(" ").to_ascii_lowercase();
+    FORBIDDEN_DIRECT_CHAT_PATTERNS
+        .iter()
+        .any(|pat| raw.contains(pat) || normalized.contains(pat))
+}
+
 /// Executes `alert_cmd` directly (`shell=False`) with `msg` appended as the final argument.
+/// Fails closed if `alert_cmd` targets direct owner chat (Discord CLI or webhook).
 pub fn run_alert_cmd(alert_cmd: &str, msg: &str) -> (i32, String, String) {
+    if is_forbidden_direct_chat_alert_cmd(alert_cmd) {
+        let err = "blocked forbidden direct-chat alert_cmd".to_string();
+        eprintln!(
+            "pure-watchdog: {err}: {}",
+            trunc_chars(&redact_secrets(alert_cmd), 160)
+        );
+        return (126, String::new(), err);
+    }
     let argv = split_shell_words(alert_cmd);
     let Some((prog, rest)) = argv.split_first() else {
         return (127, String::new(), "empty alert_cmd".to_string());
@@ -1066,8 +1093,14 @@ pub fn run_check(config_path: &Path, state_path: &Path, dry_run: bool) -> Result
                 summary.alerted += 1;
                 let safe_reason = trunc_chars(&redact_secrets(&last_reason), ALERT_TEXT_MAX_LEN);
                 if !alert_cmd.is_empty() {
-                    let msg = format!("[pure-watchdog] {name} ALERTING: {safe_reason}");
-                    let _ = run_alert_cmd(alert_cmd, &msg);
+                    if is_forbidden_direct_chat_alert_cmd(alert_cmd) {
+                        eprintln!(
+                            "pure-watchdog: blocked forbidden direct-chat alert_cmd for target {name}"
+                        );
+                    } else {
+                        let msg = format!("[pure-watchdog] {name} ALERTING: {safe_reason}");
+                        let _ = run_alert_cmd(alert_cmd, &msg);
+                    }
                 }
                 emit_chief_alert(
                     chief_events_path.as_deref(),
@@ -1260,15 +1293,21 @@ pub fn run_check(config_path: &Path, state_path: &Path, dry_run: bool) -> Result
                             Some(&format!("bridge:{bname}:{id}")),
                         );
                         if !bridge_alert_cmd.is_empty() {
-                            let safe_src = trunc_chars(&redact_secrets(source), 64);
-                            let safe_title = trunc_chars(&redact_secrets(title), 200);
-                            let safe_detail = trunc_chars(&redact_secrets(detail), ALERT_TEXT_MAX_LEN);
-                            let msg = if safe_detail.is_empty() {
-                                format!("[{safe_src}] ({level}) {safe_title}")
+                            if is_forbidden_direct_chat_alert_cmd(bridge_alert_cmd) {
+                                eprintln!(
+                                    "pure-watchdog: blocked forbidden direct-chat alert_cmd for bridge {bname}"
+                                );
                             } else {
-                                format!("[{safe_src}] ({level}) {safe_title}: {safe_detail}")
-                            };
-                            let _ = run_alert_cmd(bridge_alert_cmd, &msg);
+                                let safe_src = trunc_chars(&redact_secrets(source), 64);
+                                let safe_title = trunc_chars(&redact_secrets(title), 200);
+                                let safe_detail = trunc_chars(&redact_secrets(detail), ALERT_TEXT_MAX_LEN);
+                                let msg = if safe_detail.is_empty() {
+                                    format!("[{safe_src}] ({level}) {safe_title}")
+                                } else {
+                                    format!("[{safe_src}] ({level}) {safe_title}: {safe_detail}")
+                                };
+                                let _ = run_alert_cmd(bridge_alert_cmd, &msg);
+                            }
                         }
                     }
                 }
@@ -1536,6 +1575,147 @@ mod tests {
         let s4 = run_check(&cfg_p, &st_p, false).unwrap();
         assert_eq!((s4.checked, s4.unhealthy), (1, 1));
         assert_eq!(fs::read_to_string(&counter).unwrap().lines().count(), 3);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn forbidden_direct_chat_alert_cmd_detection() {
+        assert!(is_forbidden_direct_chat_alert_cmd("pure-discord send --channel ops"));
+        assert!(is_forbidden_direct_chat_alert_cmd("/usr/local/bin/PURE-DISCORD send"));
+        assert!(is_forbidden_direct_chat_alert_cmd(r"pure-\discord send"));
+        assert!(is_forbidden_direct_chat_alert_cmd("chief-discord alert"));
+        let wh_url = ["https://discord.com/api/", "webhooks/000/placeholder"].concat();
+        let wh_app_url = ["https://discordapp.com/api/", "webhooks/000/placeholder"].concat();
+        assert!(is_forbidden_direct_chat_alert_cmd(&format!("curl -s {wh_url}")));
+        assert!(is_forbidden_direct_chat_alert_cmd(&format!("curl -s {wh_app_url}")));
+        assert!(is_forbidden_direct_chat_alert_cmd("/opt/hooks/discord_webhook.sh"));
+        assert!(is_forbidden_direct_chat_alert_cmd("/opt/hooks/chief-discord-webhook"));
+
+        assert!(!is_forbidden_direct_chat_alert_cmd(""));
+        assert!(!is_forbidden_direct_chat_alert_cmd("/tmp/fake_send.sh --no-settle"));
+        assert!(!is_forbidden_direct_chat_alert_cmd("/tmp/discord-test/record.sh"));
+
+        let (rc, _out, err) = run_alert_cmd("pure-discord send", "hello");
+        assert_eq!(rc, 126, "expected fail-closed rc=126, got {rc} ({err})");
+        assert!(err.contains("blocked forbidden direct-chat alert_cmd"), "got {err}");
+    }
+
+    #[test]
+    fn quiet_alerts_empty_and_blocked_direct_chat_emit_chief_events_only() {
+        let dir = std::env::temp_dir().join(format!("pure-wd-quiet-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let marker = dir.join("forbidden.ran");
+        let events_log = dir.join("events.jsonl");
+        let bridge_script = dir.join("bridge.sh");
+        let cfg_p = dir.join("wd.json");
+        let st_p = dir.join("st.json");
+
+        let fake_pure = dir.join("pure-discord");
+        let fake_chief = dir.join("chief-discord");
+        let fake_hook_runner = dir.join("record.sh");
+        let script_body = format!("#!/bin/sh\nprintf 'ran:%s\\n' \"$0\" >> \"{}\"\n", marker.display());
+        for p in [&fake_pure, &fake_chief, &fake_hook_runner] {
+            fs::write(p, &script_body).unwrap();
+        }
+        fs::write(
+            &bridge_script,
+            "#!/bin/sh\nprintf '{\"cursor\":\"1\",\"alerts\":[{\"id\":\"1\",\"key\":\"sys:init\",\"level\":\"warn\",\"title\":\"init\"}]}'\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for p in [&fake_pure, &fake_chief, &fake_hook_runner, &bridge_script] {
+                fs::set_permissions(p, fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        }
+
+        let wh_url = ["https://discord.com/api/", "webhooks/000/placeholder"].concat();
+        let cfg_json = format!(
+            r#"{{
+                "defaults": {{
+                    "debounce": 1,
+                    "alert_cmd": "",
+                    "chief_events_path": "{}"
+                }},
+                "targets": [
+                    {{
+                        "name": "empty-cmd",
+                        "enabled": true,
+                        "checks": [{{"type": "probe", "cmd": "exit 1"}}]
+                    }},
+                    {{
+                        "name": "block-pure",
+                        "enabled": true,
+                        "alert_cmd": "{} send",
+                        "checks": [{{"type": "probe", "cmd": "exit 1"}}]
+                    }},
+                    {{
+                        "name": "block-chief",
+                        "enabled": true,
+                        "alert_cmd": "{}",
+                        "checks": [{{"type": "probe", "cmd": "exit 1"}}]
+                    }},
+                    {{
+                        "name": "block-webhook",
+                        "enabled": true,
+                        "alert_cmd": "{} {}",
+                        "checks": [{{"type": "probe", "cmd": "exit 1"}}]
+                    }}
+                ],
+                "alert_bridges": [
+                    {{
+                        "name": "quiet-bridge",
+                        "enabled": true,
+                        "cmd": "{}",
+                        "notify_alert_cmd": true,
+                        "alert_cmd": "{} send",
+                        "allowed_levels": ["warn"]
+                    }}
+                ]
+            }}"#,
+            events_log.display(),
+            fake_pure.display(),
+            fake_chief.display(),
+            fake_hook_runner.display(),
+            wh_url,
+            bridge_script.display(),
+            fake_pure.display(),
+        );
+        fs::write(&cfg_p, cfg_json).unwrap();
+
+        // Run #1: targets fire (1 empty + 3 forbidden); bridge bootstraps cursor=1.
+        let sum1 = run_check(&cfg_p, &st_p, false).unwrap();
+        assert_eq!(sum1.alerted, 4);
+        assert_eq!(sum1.bridge_emitted, 0);
+        assert!(!marker.exists(), "forbidden direct-chat alert_cmd executed!");
+
+        let events1 = fs::read_to_string(&events_log).unwrap();
+        for tgt in ["empty-cmd", "block-pure", "block-chief", "block-webhook"] {
+            assert!(
+                events1.contains(&format!("\"key\":\"{tgt}\"")),
+                "missing chief event for {tgt}: {events1}"
+            );
+        }
+
+        // Run #2: bridge emits id=2 with notify_alert_cmd=true and forbidden alert_cmd.
+        fs::write(
+            &bridge_script,
+            "#!/bin/sh\nprintf '{\"cursor\":\"2\",\"alerts\":[{\"id\":\"2\",\"key\":\"sys:b2\",\"level\":\"warn\",\"title\":\"bridge alert\"}]}'\n",
+        )
+        .unwrap();
+        let sum2 = run_check(&cfg_p, &st_p, false).unwrap();
+        assert_eq!(sum2.bridge_emitted, 1);
+        assert!(!marker.exists(), "bridge forbidden direct-chat alert_cmd executed!");
+
+        let events2 = fs::read_to_string(&events_log).unwrap();
+        assert!(
+            events2.contains("\"key\":\"sys:b2\""),
+            "missing bridge chief event: {events2}"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
