@@ -30,8 +30,8 @@ DEFAULT_DEST_DIR = HOME_DIR / "backups" / "chief-context"
 DEFAULT_REMOTE_CONFIG_PATH = HOME_DIR / ".config" / "pure" / "backup-remote"
 DEFAULT_REMOTE_DIR = "backups/chief-context/latest"
 
-RETAIN_RECENT_COUNT = 32
-RETAIN_DAILY_DAYS = 14
+RETAIN_RECENT_COUNT = 8
+RETAIN_DAILY_DAYS = 7
 REMOTE_TIMEOUT_SEC = 30
 SNAPSHOT_RE = re.compile(r"^(\d{8})-(\d{6})(?:-(\d+))?$")
 SAFE_CONV_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
@@ -261,6 +261,41 @@ def next_snapshot_name(snapshots_dir: Path, now: dt.datetime | None = None) -> s
     return f"{base}-{seq}"
 
 
+def _parse_retain_value(raw: str, source: str, *, min_value: int) -> int:
+    s = raw.strip()
+    if not s or not s.isascii() or not s.isdigit():
+        raise BackupError(f"Invalid {source} value {raw!r}: expected integer >= {min_value}")
+    val = int(s)
+    if val < min_value:
+        raise BackupError(f"Invalid {source} value {raw!r}: expected integer >= {min_value}")
+    return val
+
+
+def resolve_retention(
+    cli_recent: str | None = None,
+    cli_days: str | None = None,
+) -> tuple[int, int]:
+    if cli_recent is not None:
+        recent = _parse_retain_value(cli_recent, "--retain-recent", min_value=1)
+    else:
+        env_recent = os.environ.get("CHIEF_BACKUP_RETAIN_RECENT", "").strip()
+        recent = (
+            _parse_retain_value(env_recent, "CHIEF_BACKUP_RETAIN_RECENT", min_value=1)
+            if env_recent
+            else RETAIN_RECENT_COUNT
+        )
+    if cli_days is not None:
+        days = _parse_retain_value(cli_days, "--retain-days", min_value=0)
+    else:
+        env_days = os.environ.get("CHIEF_BACKUP_RETAIN_DAYS", "").strip()
+        days = (
+            _parse_retain_value(env_days, "CHIEF_BACKUP_RETAIN_DAYS", min_value=0)
+            if env_days
+            else RETAIN_DAILY_DAYS
+        )
+    return recent, days
+
+
 def apply_retention(
     snapshots_dir: Path,
     protected_name: str | None = None,
@@ -286,14 +321,15 @@ def apply_retention(
     for _, name in entries[:retain_recent]:
         keep.add(name)
 
-    newest_date = entries[0][0].date()
-    cutoff_date = newest_date - dt.timedelta(days=retain_days - 1)
-    seen_days: set[dt.date] = set()
-    for snap_dt, name in entries:
-        day = snap_dt.date()
-        if day >= cutoff_date and day not in seen_days:
-            keep.add(name)
-            seen_days.add(day)
+    if retain_days > 0:
+        newest_date = entries[0][0].date()
+        cutoff_date = newest_date - dt.timedelta(days=retain_days - 1)
+        seen_days: set[dt.date] = set()
+        for snap_dt, name in entries:
+            day = snap_dt.date()
+            if day >= cutoff_date and day not in seen_days:
+                keep.add(name)
+                seen_days.add(day)
 
     removed: list[str] = []
     for _, name in entries:
@@ -379,6 +415,8 @@ def run_backup(
     enable_remote: bool = True,
     cli_remote: str | None = None,
     remote_config_path: Path = DEFAULT_REMOTE_CONFIG_PATH,
+    retain_recent: int = RETAIN_RECENT_COUNT,
+    retain_days: int = RETAIN_DAILY_DAYS,
 ) -> dict[str, Any]:
     os.umask(0o077)
     conv_id = validate_conv_id(conv_id)
@@ -468,7 +506,12 @@ def run_backup(
                 shutil.rmtree(staging_dir, ignore_errors=True)
             raise
 
-        pruned = apply_retention(snapshots_dir, protected_name=snap_name)
+        pruned = apply_retention(
+            snapshots_dir,
+            protected_name=snap_name,
+            retain_recent=retain_recent,
+            retain_days=retain_days,
+        )
 
         if not enable_remote:
             remote_result: dict[str, Any] = {"ok": True, "status": "skipped_no_remote"}
@@ -956,7 +999,7 @@ def run_selftest() -> int:
             assert [r[0] for r in rc_rows] == ["hello chief", "wal frame active"], rc_rows
             assert (restore_root / ".local" / "state" / "assistant" / "MEMORY.md").is_file()
 
-            # Positive 6: retention keeps latest 32 + 1/day for 14 days, prunes older
+            # Positive 6: explicit retention (32 recent + 14 daily) still works
             ret_dir = root / "retention-test"
             ret_dir.mkdir()
             base_day = dt.date(2026, 12, 20)
@@ -971,6 +1014,30 @@ def run_selftest() -> int:
             remaining = sorted(p.name for p in ret_dir.iterdir() if p.is_dir())
             assert len(remaining) == 45, f"Expected 45 kept, got {len(remaining)}"
             assert len(removed) == 9, f"Expected 9 removed, got {len(removed)}"
+
+            # Positive 7: default retention (8 recent + 7 daily) + retain_days=0 + invalid overrides
+            def_dir = root / "retention-default"
+            def_dir.mkdir()
+            for idx in range(20):
+                hh = idx // 4
+                mm = (idx % 4) * 15
+                (def_dir / f"{base_day.strftime('%Y%m%d')}-{hh:02d}{mm:02d}00").mkdir()
+            for offset in range(1, 15):
+                d = base_day - dt.timedelta(days=offset)
+                (def_dir / f"{d.strftime('%Y%m%d')}-120000").mkdir()
+            assert RETAIN_RECENT_COUNT == 8 and RETAIN_DAILY_DAYS == 7
+            removed_def = apply_retention(def_dir)
+            remaining_def = [p for p in def_dir.iterdir() if p.is_dir()]
+            assert len(remaining_def) == 14, f"Expected 14 kept, got {len(remaining_def)}"
+            assert len(removed_def) == 20, f"Expected 20 removed, got {len(removed_def)}"
+            assert resolve_retention("3", "0") == (3, 0)
+            for bad_r, bad_d in (("0", None), ("-1", None), ("abc", None), (None, "-1"), (None, "xyz")):
+                rejected = False
+                try:
+                    resolve_retention(bad_r, bad_d)
+                except BackupError:
+                    rejected = True
+                assert rejected, f"Invalid retention {(bad_r, bad_d)!r} must be rejected"
 
             # Negative 1: 0640 backup-remote config refused
             bad_mode_cfg = root / "bad-mode-remote"
@@ -1129,6 +1196,16 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         help="Skip best-effort rsync mirror to remote host.",
     )
     parser.add_argument(
+        "--retain-recent",
+        metavar="N",
+        help=f"Recent snapshots to keep (>= 1; overrides CHIEF_BACKUP_RETAIN_RECENT; default: {RETAIN_RECENT_COUNT}).",
+    )
+    parser.add_argument(
+        "--retain-days",
+        metavar="N",
+        help=f"Daily snapshot retention window in days (>= 0; overrides CHIEF_BACKUP_RETAIN_DAYS; default: {RETAIN_DAILY_DAYS}).",
+    )
+    parser.add_argument(
         "--restore",
         metavar="SNAPSHOT",
         help="Restore snapshot ID or 'latest' after PRAGMA integrity_check verification.",
@@ -1172,12 +1249,20 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(report, indent=2))
         return 0
 
+    try:
+        eff_recent, eff_days = resolve_retention(args.retain_recent, args.retain_days)
+    except BackupError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
+
     conv_id = resolve_conv_id(args.conv_id)
     result = run_backup(
         conv_id=conv_id,
         dest_dir=args.dest,
         enable_remote=not args.no_remote,
         cli_remote=args.remote,
+        retain_recent=eff_recent,
+        retain_days=eff_days,
     )
     m = result["manifest"]
     r = result["remote"]

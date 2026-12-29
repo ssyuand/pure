@@ -35,8 +35,8 @@ unsafe extern "C" {
 }
 
 pub const DEFAULT_REMOTE_DIR: &str = "backups/chief-context/latest";
-pub const RETAIN_RECENT_COUNT: usize = 32;
-pub const RETAIN_DAILY_DAYS: i64 = 14;
+pub const RETAIN_RECENT_COUNT: usize = 8;
+pub const RETAIN_DAILY_DAYS: i64 = 7;
 const REMOTE_TIMEOUT_S: f64 = 30.0;
 
 pub fn home_dir() -> PathBuf {
@@ -481,6 +481,49 @@ fn next_snapshot_name(snapshots_dir: &Path) -> String {
     }
 }
 
+fn parse_retain_value<T>(raw: &str, source: &str, min_value: u64) -> Result<T, String>
+where
+    T: std::str::FromStr,
+{
+    let s = raw.trim();
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!("Invalid {source} value '{raw}': expected integer >= {min_value}"));
+    }
+    let as_u64 = s
+        .parse::<u64>()
+        .map_err(|_| format!("Invalid {source} value '{raw}': out of range"))?;
+    if as_u64 < min_value {
+        return Err(format!("Invalid {source} value '{raw}': expected integer >= {min_value}"));
+    }
+    s.parse::<T>()
+        .map_err(|_| format!("Invalid {source} value '{raw}': out of range"))
+}
+
+pub fn resolve_retention(
+    cli_recent: Option<&str>,
+    cli_days: Option<&str>,
+) -> Result<(usize, i64), String> {
+    let recent = if let Some(v) = cli_recent {
+        parse_retain_value::<usize>(v, "--retain-recent", 1)?
+    } else if let Ok(v) = env::var("CHIEF_BACKUP_RETAIN_RECENT")
+        && !v.trim().is_empty()
+    {
+        parse_retain_value::<usize>(&v, "CHIEF_BACKUP_RETAIN_RECENT", 1)?
+    } else {
+        RETAIN_RECENT_COUNT
+    };
+    let days = if let Some(v) = cli_days {
+        parse_retain_value::<i64>(v, "--retain-days", 0)?
+    } else if let Ok(v) = env::var("CHIEF_BACKUP_RETAIN_DAYS")
+        && !v.trim().is_empty()
+    {
+        parse_retain_value::<i64>(&v, "CHIEF_BACKUP_RETAIN_DAYS", 0)?
+    } else {
+        RETAIN_DAILY_DAYS
+    };
+    Ok((recent, days))
+}
+
 pub fn apply_retention(
     snapshots_dir: &Path,
     protected: Option<&str>,
@@ -512,11 +555,13 @@ pub fn apply_retention(
     for (_, _, name) in entries.iter().take(retain_recent) {
         keep.insert(name.clone());
     }
-    let cutoff_day = newest_day - (retain_days - 1);
-    let mut seen_days = BTreeSet::new();
-    for (_, day, name) in &entries {
-        if *day >= cutoff_day && seen_days.insert(*day) {
-            keep.insert(name.clone());
+    if retain_days > 0 {
+        let cutoff_day = newest_day.saturating_sub(retain_days - 1);
+        let mut seen_days = BTreeSet::new();
+        for (_, day, name) in &entries {
+            if *day >= cutoff_day && seen_days.insert(*day) {
+                keep.insert(name.clone());
+            }
         }
     }
 
@@ -678,6 +723,31 @@ pub fn run_backup(
     cli_remote: Option<&str>,
     remote_config_path: &Path,
 ) -> Result<BackupSummary, String> {
+    run_backup_with_retention(
+        conv_id,
+        dest_dir,
+        antigravity_dir,
+        assistant_dir,
+        enable_remote,
+        cli_remote,
+        remote_config_path,
+        RETAIN_RECENT_COUNT,
+        RETAIN_DAILY_DAYS,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_backup_with_retention(
+    conv_id: &str,
+    dest_dir: &Path,
+    antigravity_dir: &Path,
+    assistant_dir: &Path,
+    enable_remote: bool,
+    cli_remote: Option<&str>,
+    remote_config_path: &Path,
+    retain_recent: usize,
+    retain_days: i64,
+) -> Result<BackupSummary, String> {
     let conv_id = validate_conv_id(conv_id)?;
     let remote_spec = resolve_remote_target(cli_remote, remote_config_path, enable_remote)?;
     let sq = SqliteApi::load()?;
@@ -783,7 +853,7 @@ pub fn run_backup(
         }
     };
 
-    let pruned = apply_retention(&snapshots_dir, Some(&snap_name), RETAIN_RECENT_COUNT, RETAIN_DAILY_DAYS);
+    let pruned = apply_retention(&snapshots_dir, Some(&snap_name), retain_recent, retain_days);
 
     let (remote_json, remote_status, remote_ok) = if !enable_remote {
         ("{\"ok\":true,\"status\":\"skipped_no_remote\"}".to_string(), "skipped_no_remote".to_string(), true)

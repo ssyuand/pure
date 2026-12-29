@@ -1,7 +1,7 @@
 use pure_backup::{
     default_antigravity_dir, default_assistant_dir, default_dest_dir, default_pinned_conv_path,
-    default_remote_config_path, log, resolve_conv_id, run_backup, run_restore, run_selftest,
-    show_status_json,
+    default_remote_config_path, log, resolve_conv_id, resolve_retention,
+    run_backup_with_retention, run_restore, run_selftest, show_status_json,
 };
 use std::env;
 use std::path::PathBuf;
@@ -23,6 +23,8 @@ fn main() -> ExitCode {
     let mut dest = default_dest_dir();
     let mut remote: Option<String> = None;
     let mut no_remote = false;
+    let mut retain_recent: Option<String> = None;
+    let mut retain_days: Option<String> = None;
     let mut restore: Option<String> = None;
     let mut target_root: Option<PathBuf> = None;
     let mut dry_run = false;
@@ -63,6 +65,24 @@ fn main() -> ExitCode {
                     return ExitCode::from(2);
                 }
             }
+            "--retain-recent" => {
+                if let Some(v) = args.get(i + 1) {
+                    retain_recent = Some(v.clone());
+                    i += 1;
+                } else {
+                    eprintln!("ERROR: --retain-recent requires an integer >= 1");
+                    return ExitCode::from(2);
+                }
+            }
+            "--retain-days" => {
+                if let Some(v) = args.get(i + 1) {
+                    retain_days = Some(v.clone());
+                    i += 1;
+                } else {
+                    eprintln!("ERROR: --retain-days requires an integer >= 0");
+                    return ExitCode::from(2);
+                }
+            }
             "--restore" => {
                 if let Some(v) = args.get(i + 1) {
                     restore = Some(v.clone());
@@ -83,7 +103,7 @@ fn main() -> ExitCode {
             }
             "-h" | "--help" => {
                 println!(
-                    "usage: chief-context-backup [--conv-id ID] [--dest DIR] [--remote SPEC] [--no-remote] [--restore SNAPSHOT] [--target-root DIR] [--dry-run] [--status] [--selftest]"
+                    "usage: chief-context-backup [--conv-id ID] [--dest DIR] [--remote SPEC] [--no-remote] [--retain-recent N] [--retain-days N] [--restore SNAPSHOT] [--target-root DIR] [--dry-run] [--status] [--selftest]"
                 );
                 return ExitCode::SUCCESS;
             }
@@ -115,6 +135,14 @@ fn main() -> ExitCode {
         };
     }
 
+    let (eff_retain_recent, eff_retain_days) =
+        match resolve_retention(retain_recent.as_deref(), retain_days.as_deref()) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("ERROR: {e}");
+                return ExitCode::from(2);
+            }
+        };
     let resolved_id = match resolve_conv_id(conv_id.as_deref(), &default_pinned_conv_path()) {
         Ok(id) => id,
         Err(e) => {
@@ -122,7 +150,7 @@ fn main() -> ExitCode {
             return ExitCode::from(1);
         }
     };
-    match run_backup(
+    match run_backup_with_retention(
         &resolved_id,
         &dest,
         &default_antigravity_dir(),
@@ -130,6 +158,8 @@ fn main() -> ExitCode {
         !no_remote,
         remote.as_deref(),
         &default_remote_config_path(),
+        eff_retain_recent,
+        eff_retain_days,
     ) {
         Ok(res) => {
             let cid_short = &res.conv_id[..res.conv_id.len().min(12)];
