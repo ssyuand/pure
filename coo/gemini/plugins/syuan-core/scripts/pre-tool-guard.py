@@ -1,15 +1,16 @@
 #!/usr/bin/env python3
-"""PreToolUse hook (agy + Claude Code): fast, fail-open secret/path guard + reply-lint.
+"""PreToolUse hook (agy + Claude Code + Codex CLI): fast, fail-open secret/path guard + reply-lint.
 
 Supported contracts:
   - agy (`agy-customizations/docs/hooks.md`):
     Reads camelCase `toolCall: {name, args}` on stdin; exits 0 with
     `{"decision": "allow"}` or `{"decision": "deny", "reason": "..."}`.
-  - Claude Code (`PreToolUse`):
-    Reads snake_case `tool_name` (`Bash|Write|Edit|MultiEdit`) + `tool_input` on stdin;
-    on deny exits 0 with `{"hookSpecificOutput": {"hookEventName": "PreToolUse",
-    "permissionDecision": "deny", "permissionDecisionReason": "..."}}`;
-    on allow exits 0 with empty stdout (preserves normal permission prompts).
+  - Claude Code & Codex CLI `0.171.0` (`PreToolUse`):
+    Reads snake_case `tool_name` (`Bash|exec_command|shell|shell_command|apply_patch|Read|Write|Edit|MultiEdit`)
+    + `tool_input` (object or string for `apply_patch`) on stdin; on deny exits 0 with
+    `{"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
+    "permissionDecisionReason": "..."}}`; on allow exits 0 with empty stdout (preserves normal
+    permission prompts and avoids Codex rejecting `permissionDecision: "allow"`).
   - Fails open on malformed input, unexpected errors, or missing optional tools so
     a hook issue never bricks an active session.
 """
@@ -150,9 +151,62 @@ VALUE_FLAGS = {
 def detect_schema(payload: dict) -> str:
     if isinstance(payload.get("toolCall"), dict):
         return "agy"
-    if isinstance(payload.get("tool_name"), str) and isinstance(payload.get("tool_input"), dict):
+    if isinstance(payload.get("tool_name"), str) and isinstance(payload.get("tool_input"), (dict, str)):
         return "claude"
     return "agy"
+
+
+def _command_value_to_str(val: object) -> str:
+    if isinstance(val, str):
+        return val
+    if isinstance(val, list) and all(isinstance(x, str) for x in val) and val:
+        base = pathlib.Path(val[0]).name
+        if base in ("sh", "bash", "dash", "zsh"):
+            for idx, tok in enumerate(val[1:], 1):
+                if tok in ("-c", "-lc") and idx + 1 < len(val):
+                    return val[idx + 1]
+        return shlex.join(val)
+    return ""
+
+
+def parse_apply_patch_sections(patch_text: str) -> list[tuple[str, list[str]]]:
+    """Extract (target_path, added_lines) tuples from Codex `apply_patch` text."""
+    sections: list[tuple[str, list[str]]] = []
+    cur_path = ""
+    cur_added: list[str] = []
+
+    def flush() -> None:
+        if cur_path:
+            sections.append((cur_path, cur_added))
+
+    for line in patch_text.splitlines():
+        if line.startswith("*** Add File: "):
+            flush()
+            cur_path = line[len("*** Add File: ") :].strip()
+            cur_added = []
+        elif line.startswith("*** Update File: "):
+            flush()
+            cur_path = line[len("*** Update File: ") :].strip()
+            cur_added = []
+        elif line.startswith("*** Delete File: "):
+            flush()
+            del_path = line[len("*** Delete File: ") :].strip()
+            if del_path:
+                sections.append((del_path, []))
+            cur_path = ""
+            cur_added = []
+        elif line.startswith("*** Move to: "):
+            mv_path = line[len("*** Move to: ") :].strip()
+            if mv_path:
+                sections.append((mv_path, []))
+        elif line.startswith("*** End Patch"):
+            flush()
+            cur_path = ""
+            cur_added = []
+        elif cur_path and line.startswith("+") and not line.startswith("+++"):
+            cur_added.append(line[1:])
+    flush()
+    return sections
 
 
 def normalize_tool_call(payload: dict) -> tuple[str, dict] | None:
@@ -164,9 +218,19 @@ def normalize_tool_call(payload: dict) -> tuple[str, dict] | None:
 
     tool_name = payload.get("tool_name")
     tool_input = payload.get("tool_input")
+    if isinstance(tool_name, str) and isinstance(tool_input, str):
+        if tool_name == "apply_patch":
+            return "apply_patch", {"Patch": tool_input}
+        return None
     if isinstance(tool_name, str) and isinstance(tool_input, dict):
         if tool_name == "Bash":
-            return "run_command", {"CommandLine": str(tool_input.get("command") or "")}
+            return "run_command", {"CommandLine": _command_value_to_str(tool_input.get("command"))}
+        if tool_name in ("exec_command", "shell", "shell_command"):
+            cmd = tool_input.get("cmd") if "cmd" in tool_input else tool_input.get("command")
+            return "run_command", {"CommandLine": _command_value_to_str(cmd)}
+        if tool_name == "apply_patch":
+            raw_patch = tool_input.get("input") or tool_input.get("patch") or ""
+            return "apply_patch", {"Patch": raw_patch if isinstance(raw_patch, str) else ""}
         if tool_name == "Read":
             return "read_file", {"Path": str(tool_input.get("file_path") or "")}
         if tool_name == "Write":
@@ -1023,6 +1087,21 @@ def evaluate_payload(
         reason = check_secrets(path_str, texts)
         if reason:
             return "deny", reason
+        return "allow", ""
+
+    if name == "apply_patch":
+        patch_text = str(args.get("Patch") or "")
+        if not patch_text.strip():
+            return "allow", ""
+        for target_path, added_lines in parse_apply_patch_sections(patch_text):
+            if rules:
+                hit = _match_protected_path(target_path, rules, allow_parent_dir=False)
+                if hit:
+                    return "deny", f"blocked apply_patch on protected path {hit[0]}: {hit[1]}"
+            if added_lines:
+                reason = check_secrets(target_path, ["\n".join(added_lines)])
+                if reason:
+                    return "deny", reason
         return "allow", ""
 
     if name == "run_command":
