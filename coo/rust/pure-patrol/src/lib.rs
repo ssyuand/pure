@@ -484,11 +484,16 @@ fn check_repo_status(name: &str, path: &Path) -> Option<RepoStatus> {
         .lines()
         .map(str::trim)
         .filter(|ln| {
-            !ln.is_empty()
-                && !(ln.starts_with("?? ") && {
-                    let tail = ln[3..].trim_end_matches('/');
-                    tail == "__pycache__" || tail.ends_with("/__pycache__")
-                })
+            if ln.is_empty() {
+                return false;
+            }
+            if let Some(rest) = ln.strip_prefix("?? ") {
+                let tail = rest.trim_end_matches('/');
+                if tail == "__pycache__" || tail.ends_with("/__pycache__") {
+                    return false;
+                }
+            }
+            true
         })
         .count();
     let (rc_u, out_u) = run_cmd("git", &["-C", &ps, "rev-list", "--count", "@{u}..HEAD"]);
