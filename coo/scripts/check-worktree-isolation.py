@@ -24,7 +24,10 @@ import tempfile
 LIVE_PATTERNS: list[tuple[str, re.Pattern[str], str]] = [
     (
         "live_chief_discord_dir",
-        re.compile(r"(?:~|\$HOME|/home/[^/\s'\"]+)/\.local/share/chief-discord"),
+        re.compile(
+            r"(?:~|\$HOME|/home/[^/\s'\"]+)/\.local/share/chief-discord"
+            r"|Path\.home\(\)\s*/\s*['\"]\.local/share/chief-discord"
+        ),
         "fix=use PURE_TEST_DATA_DIR or tempfile instead of live chief-discord dir",
     ),
     (
@@ -44,7 +47,7 @@ LIVE_PATTERNS: list[tuple[str, re.Pattern[str], str]] = [
     ),
     (
         "live_prod_port",
-        re.compile(r"(?:localhost|127\.0\.0\.1):(?:8445|8447)\b"),
+        re.compile(r"(?:(?:localhost|127\.0\.0\.1|0\.0\.0\.0):(?:8445|8447|8446|8428|36591)\b|(?<!\w):(?:36591|8446|8428)\b)"),
         "fix=use PURE_TEST_PORT or ephemeral port 0 instead of hardcoded live port",
     ),
     (
@@ -115,7 +118,8 @@ def is_candidate_test_file(rel: pathlib.PurePosixPath) -> bool:
     return name.startswith("test_") or name.endswith(("_test.py", "_test.rs", ".test.js", ".test.ts", ".spec.js", ".spec.ts"))
 
 
-RUST_CFG_TEST_RE = re.compile(r"^\s*#\[cfg\([^)]*\btest\b[^)]*\)\]")
+# Use [^\]]* so nested cfg predicates like #[cfg(all(test, unix))] match properly.
+RUST_CFG_TEST_RE = re.compile(r"^\s*#\[cfg\([^\]]*\btest\b[^\]]*\)\]")
 RUST_TEST_ATTR_RE = re.compile(r"^\s*#\[(?:[\w:]+::)?test\b")
 
 
@@ -263,7 +267,9 @@ def discover_test_files(repo: pathlib.Path) -> list[pathlib.Path]:
             out.append(p)
         elif rel.suffix.lower() == ".rs" and p.is_file():
             try:
-                if "#[cfg(test)]" in p.read_text(encoding="utf-8", errors="ignore"):
+                # Why: match cfg(all(test, ...)) and standalone #[test] attrs, not just literal "#[cfg(test)]".
+                txt = p.read_text(encoding="utf-8", errors="ignore")
+                if any(RUST_CFG_TEST_RE.match(line) or RUST_TEST_ATTR_RE.match(line) for line in txt.splitlines()):
                     out.append(p)
             except OSError:
                 continue
@@ -361,7 +367,37 @@ def run_selftest() -> int:
             print(f"SELFTEST_FAIL inline rust scan mismatch: {rs_hits}", file=sys.stderr)
             return 1
 
-    print("WORKTREE_ISOLATION_SELFTEST_OK positive=3 negative=2 mutation=1")
+        # 6. Extended discovery (#[cfg(all(test, unix))]) + Path.home() / bind-all live ports
+        rs_unix = wt_a / "unix_mod.rs"
+        rs_unix.write_text(
+            '#[cfg(all(test, unix))]\n'
+            'mod tests {\n'
+            '    const U: &str = "http://0.0.0.0:8445/x";\n'
+            '    const P: &str = "http://127.0.0.1:36591/y";\n'
+            '}\n',
+            encoding="utf-8",
+        )
+        _git(wt_a, "add", "unix_mod.rs")
+        discovered = {p.name for p in discover_test_files(wt_a)}
+        if "unix_mod.rs" not in discovered:
+            print(f"SELFTEST_FAIL discover missed cfg(all(test, unix)): {discovered}", file=sys.stderr)
+            return 1
+        ext_py = tdir / "test_ext_refs.py"
+        ext_py.write_text(
+            'from pathlib import Path\n'
+            'D = Path.home() / ".local/share/chief-discord"\n'
+            'A = "http://0.0.0.0:8445"\n'
+            'B = "http://127.0.0.1:8446"\n'
+            'C = "http://127.0.0.1:8428"\n',
+            encoding="utf-8",
+        )
+        ext_hits = scan_files([rs_unix, ext_py], wt_a)
+        ext_rules = {h["rule"] for h in ext_hits}
+        if len(ext_hits) != 6 or ext_rules != {"live_chief_discord_dir", "live_prod_port"}:
+            print(f"SELFTEST_FAIL extended live pattern mismatch: {ext_hits}", file=sys.stderr)
+            return 1
+
+    print("WORKTREE_ISOLATION_SELFTEST_OK positive=3 negative=4 mutation=1")
     return 0
 
 
