@@ -92,7 +92,8 @@ pub fn default_archive_path() -> PathBuf {
     default_state_dir().join("insights-archive.jsonl")
 }
 pub fn default_insights_path() -> PathBuf {
-    home_dir().join(".gemini/config/plugins/syuan-core/rules/INSIGHTS.local.md")
+    // Why: keep field reflections on-demand in docs/ instead of bloating always-loaded rules/.
+    home_dir().join(".gemini/config/plugins/syuan-core/docs/INSIGHTS.local.md")
 }
 pub fn default_agents_path() -> PathBuf {
     home_dir().join(".gemini/config/plugins/syuan-core/rules/AGENTS.md")
@@ -2984,5 +2985,13 @@ mod tests {
         let out = strip_orphan_date_headings(&lines);
         assert!(!out.contains("2026-11-01"));
         assert!(out.contains("2026-12-01"));
+    }
+
+    #[test]
+    fn default_insights_path_targets_docs_not_rules() {
+        let p = default_insights_path();
+        let s = p.to_string_lossy();
+        assert!(s.ends_with("/docs/INSIGHTS.local.md"), "got {s}");
+        assert!(!s.contains("/rules/"), "must not write to always-loaded rules/: {s}");
     }
 }

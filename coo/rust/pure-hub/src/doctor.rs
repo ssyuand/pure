@@ -446,9 +446,17 @@ fn check_native_or_py_timer(
     }
 }
 
-fn check_running_exe_deleted(proc_dir: &Path, targets: &[&str]) -> (Level, String) {
+/// Scans all `/proc/<pid>/exe` symlinks under `bin_dir` (e.g. `~/.local/bin/`) for unlinked binaries.
+/// Why: a fixed allowlist missed live deleted binaries such as `agy` or `pure-watch`.
+fn check_running_exe_deleted(proc_dir: &Path, bin_dir: &Path) -> (Level, String) {
     let Ok(entries) = fs::read_dir(proc_dir) else {
         return (Level::Warn, format!("unreadable ({})", proc_dir.display()));
+    };
+    let prefix = bin_dir.to_string_lossy();
+    let prefix_slash = if prefix.ends_with('/') {
+        prefix.into_owned()
+    } else {
+        format!("{prefix}/")
     };
     let mut stale = Vec::new();
     for entry in entries.flatten() {
@@ -463,12 +471,11 @@ fn check_running_exe_deleted(proc_dir: &Path, targets: &[&str]) -> (Level, Strin
             continue;
         };
         let t_str = target.to_string_lossy();
-        if !t_str.ends_with(" (deleted)") {
+        let Some(stripped) = t_str.strip_suffix(" (deleted)") else {
             continue;
-        }
-        let stripped = t_str.strip_suffix(" (deleted)").unwrap_or(&t_str);
-        if let Some(base) = Path::new(stripped).file_name().and_then(|s| s.to_str())
-            && targets.contains(&base)
+        };
+        if stripped.starts_with(&prefix_slash)
+            && let Some(base) = Path::new(stripped).file_name().and_then(|s| s.to_str())
         {
             stale.push(format!("{base}(pid={pid})"));
         }
@@ -971,16 +978,7 @@ pub fn doctor_run(is_check: bool) -> i32 {
     if !is_macos {
         let (exe_lvl, exe_det) = check_running_exe_deleted(
             Path::new("/proc"),
-            &[
-                "pure-discord",
-                "chief-core",
-                "pure-engine",
-                "pure-portal",
-                "pure-guards",
-                "pure-hub",
-                "pure-alert-poller",
-                "reply-lint",
-            ],
+            &home.join(".local/bin"),
         );
         push(&mut results, "Pure", exe_lvl, "running exe fresh", exe_det);
     }
@@ -1170,21 +1168,33 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join("100")).unwrap();
         fs::create_dir_all(dir.join("101")).unwrap();
+        fs::create_dir_all(dir.join("102")).unwrap();
+        fs::create_dir_all(dir.join("103")).unwrap();
+        let bin_dir = Path::new("/home/demo/.local/bin");
         std::os::unix::fs::symlink(
-            "/home/syuan/.local/bin/pure-discord (deleted)",
+            "/home/demo/.local/bin/pure-discord (deleted)",
             dir.join("100/exe"),
         )
         .unwrap();
-        std::os::unix::fs::symlink("/home/syuan/.local/bin/chief-core", dir.join("101/exe"))
+        std::os::unix::fs::symlink("/home/demo/.local/bin/chief-core", dir.join("101/exe"))
             .unwrap();
+        std::os::unix::fs::symlink(
+            "/home/demo/.local/bin/agy (deleted)",
+            dir.join("102/exe"),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink("/usr/bin/other (deleted)", dir.join("103/exe")).unwrap();
 
-        let (lvl, det) = check_running_exe_deleted(&dir, &["pure-discord", "chief-core"]);
+        let (lvl, det) = check_running_exe_deleted(&dir, bin_dir);
         assert_eq!(lvl as u8, Level::Warn as u8);
         assert!(det.contains("pure-discord(pid=100)"), "got {det}");
+        assert!(det.contains("agy(pid=102)"), "got {det}");
         assert!(!det.contains("101"), "got {det}");
+        assert!(!det.contains("103"), "got {det}");
 
         fs::remove_file(dir.join("100/exe")).unwrap();
-        let (lvl_ok, _) = check_running_exe_deleted(&dir, &["pure-discord", "chief-core"]);
+        fs::remove_file(dir.join("102/exe")).unwrap();
+        let (lvl_ok, _) = check_running_exe_deleted(&dir, bin_dir);
         assert_eq!(lvl_ok as u8, Level::Pass as u8);
         let _ = fs::remove_dir_all(&dir);
     }
