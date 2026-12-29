@@ -290,7 +290,7 @@ mark_auto_arm_ts() {
   dir="$(dirname "$ARM_COOLDOWN_FILE")"
   now="$(date +%s)"
   mkdir -p -m 700 "$dir" 2>/dev/null || true
-  tmp="${ARM_COOLDOWN_FILE}.tmp.$$"
+  tmp="$(mktemp "${ARM_COOLDOWN_FILE}.tmp.XXXXXX")" || return 0
   (
     umask 077
     printf '%s\n' "$now" > "$tmp"

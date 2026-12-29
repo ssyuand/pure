@@ -1711,8 +1711,8 @@ read_key_safe() {
 
 doctor_fix() {
   chmod +x "$HOME/.config/debian/tmux-hub" \
-    "$HOME/.config/debian/tmux-ai-engine.py" \
-    "$HOME/.config/debian/tmux-mcp.py" \
+    "$HOME/.local/bin/pure-engine" \
+    "$HOME/.local/bin/pure-tmux-mcp" \
     "$HOME/.config/debian/chief-core" \
     "$HOME/.config/debian/chief-portal" \
     "$HOME/.local/bin/chief" \
@@ -1827,7 +1827,7 @@ if rc_srv == 0:
 
     orange_hex = "#" + "fab387"
     orange_hits = []
-    for fname in ("tmux.conf", "chief-tmux.conf", "chief-portal", "tmux-ai-engine.py", "tmux-hub"):
+    for fname in ("tmux.conf", "chief-tmux.conf", "chief-portal", "tmux-hub"):
         fpath = os.path.join(home, ".config/debian", fname)
         try:
             with open(fpath, "r", encoding="utf-8", errors="ignore") as f:

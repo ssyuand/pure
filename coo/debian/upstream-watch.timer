@@ -1,0 +1,10 @@
+[Unit]
+Description=Run upstream-watch every 6 hours at :15
+
+[Timer]
+OnCalendar=*-*-* 00/6:15:00
+Persistent=true
+Unit=upstream-watch.service
+
+[Install]
+WantedBy=timers.target

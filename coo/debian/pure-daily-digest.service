@@ -1,0 +1,7 @@
+[Unit]
+Description=Pure zero-token daily doc digest sync (pure-learn --sync)
+
+[Service]
+Type=oneshot
+TimeoutStartSec=90s
+ExecStart=%h/.local/bin/pure-learn --sync

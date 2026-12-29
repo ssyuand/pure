@@ -15,13 +15,23 @@ STATE_DIR="${CHIEF_GUARD_STATE_DIR:-$HOME/.local/state/assistant}"
 LOCK_FILE="$STATE_DIR/chief-guard.lock"
 STOP_FILE="$STATE_DIR/chief-guard.stop"
 CHIEF_CONV_FILE="${CHIEF_GUARD_CONV_FILE:-$STATE_DIR/chief-conversation-id}"
-DEFAULT_BOOT_PROMPT="Read ~/.config/debian/assistant-brief.md, ~/.local/state/assistant/MEMORY.md, ~/.local/state/assistant/TASKS.md, ~/.local/state/assistant/HANDOFF.md, and ~/hermes/AGENTS.md, then run ~/.config/debian/tmux-ai-engine.py json. Greet me concisely in Traditional Chinese with 1-line status of each active worker/agent and top pending items from TASKS.md. Stay ready to orchestrate."
+DEFAULT_BOOT_PROMPT="Read ~/.config/debian/assistant-brief.md, ~/.local/state/assistant/MEMORY.md, ~/.local/state/assistant/TASKS.md, ~/.local/state/assistant/HANDOFF.md, and ~/hermes/AGENTS.md, then run ~/.local/bin/pure-engine json. Greet me concisely in Traditional Chinese with 1-line status of each active worker/agent and top pending items from TASKS.md. Stay ready to orchestrate."
 
 mkdir -p -m 700 "$STATE_DIR" 2>/dev/null || true
 
 # Strictly single-instance guard (never spawn duplicate guardians)
 if command -v flock >/dev/null 2>&1; then
-  exec 9>"$LOCK_FILE"
+  if [[ -L "$LOCK_FILE" ]]; then
+    printf '\n[chief-guard] Refusing symlink lock file (%s).\n' "$LOCK_FILE" >&2
+    if [[ "${CHIEF_GUARD_NO_SHELL:-0}" == "1" ]]; then
+      exit 1
+    fi
+    exec bash -l
+  fi
+  _old_umask="$(umask)"
+  umask 077
+  exec 9>>"$LOCK_FILE"
+  umask "$_old_umask"
   if ! flock -n 9; then
     printf '\n[chief-guard] Another Chief guardian is already active (%s).\n' "$LOCK_FILE"
     if [[ "${CHIEF_GUARD_NO_SHELL:-0}" == "1" ]]; then

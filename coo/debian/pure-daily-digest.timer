@@ -1,0 +1,10 @@
+[Unit]
+Description=Run Pure doc digest sync twice daily (12:00 and 00:00 Asia/Taipei)
+
+[Timer]
+OnCalendar=*-*-* 00:00:00 Asia/Taipei
+OnCalendar=*-*-* 12:00:00 Asia/Taipei
+Persistent=true
+
+[Install]
+WantedBy=timers.target

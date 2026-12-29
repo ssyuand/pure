@@ -1,0 +1,7 @@
+[Unit]
+Description=Daily read-only ops-eval and alert-map drift check (chief-events on failure only)
+
+[Service]
+Type=oneshot
+Nice=19
+ExecStart=%h/.local/bin/chief-ops-drift-check

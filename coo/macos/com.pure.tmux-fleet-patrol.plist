@@ -6,8 +6,7 @@
   <string>com.pure.tmux-fleet-patrol</string>
   <key>ProgramArguments</key>
   <array>
-    <string>__PYTHON3__</string>
-    <string>__HOME__/.config/debian/tmux-ai-engine.py</string>
+    <string>__HOME__/.local/bin/pure-patrol</string>
     <string>patrol-check</string>
   </array>
   <key>EnvironmentVariables</key>

@@ -956,8 +956,11 @@ def main():
                 skip_next = False
                 continue
             if a == "--settings":
-                pre_args.extend([a, sub_args[i + 1]])
-                skip_next = True
+                if i + 1 < len(sub_args):
+                    pre_args.extend([a, sub_args[i + 1]])
+                    skip_next = True
+                else:
+                    pre_args.append(a)
             elif a.startswith("--settings="):
                 pre_args.append(a)
             else:
@@ -965,7 +968,7 @@ def main():
         final_usage_args = pre_args + post_args
         want_json = "--json" in post_args
         if want_json:
-            r = subprocess.run([agy_bin] + final_usage_args, env=sub_env, capture_output=True, text=True)
+            r = subprocess.run([agy_bin] + final_usage_args, env=sub_env, capture_output=True, text=True, timeout=30)
             if r.stderr:
                 sys.stderr.write(r.stderr)
             if r.returncode == 0 and (r.stdout or "").strip():

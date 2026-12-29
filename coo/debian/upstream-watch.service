@@ -1,0 +1,11 @@
+[Unit]
+Description=Zero-token upstream GitHub repo commit watcher
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+TimeoutStartSec=90s
+ExecStart=%h/.local/bin/pure-upstream-watch
+StandardOutput=journal
+StandardError=journal

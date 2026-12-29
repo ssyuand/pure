@@ -41,6 +41,7 @@ DEFAULT_BACKUP_BIN = HOME_DIR / ".local" / "bin" / "chief-context-backup"
 IDLE_CHILD_PATTERNS = (
     "wait-event",
     "tmux-mcp.py",
+    "pure-tmux-mcp",
 )
 
 

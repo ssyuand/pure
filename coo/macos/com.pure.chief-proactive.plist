@@ -6,8 +6,7 @@
   <string>com.pure.chief-proactive</string>
   <key>ProgramArguments</key>
   <array>
-    <string>__PYTHON3__</string>
-    <string>__HOME__/.config/debian/tmux-ai-engine.py</string>
+    <string>__HOME__/.local/bin/pure-patrol</string>
     <string>proactive-pulse</string>
   </array>
   <key>EnvironmentVariables</key>

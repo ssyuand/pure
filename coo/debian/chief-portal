@@ -112,7 +112,9 @@ while true; do
     continue
   fi
 
-  (env -u TMUX "$HOME/.config/debian/tmux-ai-engine.py" chief-read >/dev/null 2>&1 &) || true
+  if [[ -x "$HOME/.local/bin/pure-engine" ]]; then
+    (env -u TMUX "$HOME/.local/bin/pure-engine" chief-read >/dev/null 2>&1 &) || true
+  fi
   rc=0
   env -u TMUX -u TMUX_PANE TMUX_TMPDIR=/tmp tmux -L "$SOCK" attach-session -t "=$SESS" || rc=$?
 

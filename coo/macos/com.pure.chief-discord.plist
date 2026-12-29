@@ -6,8 +6,7 @@
   <string>com.pure.chief-discord</string>
   <key>ProgramArguments</key>
   <array>
-    <string>__PYTHON3__</string>
-    <string>__HOME__/.config/debian/chief-discord.py</string>
+    <string>__HOME__/.local/bin/pure-discord</string>
     <string>daemon</string>
   </array>
   <key>EnvironmentVariables</key>

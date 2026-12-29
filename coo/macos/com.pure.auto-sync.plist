@@ -6,8 +6,7 @@
   <string>com.pure.auto-sync</string>
   <key>ProgramArguments</key>
   <array>
-    <string>/bin/bash</string>
-    <string>__HOME__/pure/coo/bin/pure-sync</string>
+    <string>__HOME__/.local/bin/pure-sync</string>
   </array>
   <key>EnvironmentVariables</key>
   <dict>

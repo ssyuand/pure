@@ -423,7 +423,7 @@ PY
           )"; then
             wd_dir="$(dirname "$ARM_COOLDOWN_FILE")"
             run_as_user mkdir -p -m 700 "$wd_dir" 2>/dev/null || true
-            run_as_user sh -c 'umask 077; tmp="$1.tmp.$$"; printf "%s\n" "$2" > "$tmp" && chmod 600 "$tmp" && mv -f -- "$tmp" "$1"' _ "$ARM_COOLDOWN_FILE" "$wd_now" 2>/dev/null || true
+            run_as_user sh -c 'umask 077; tmp="$(mktemp "$1.tmp.XXXXXX")" || exit 1; if printf "%s\n" "$2" > "$tmp" && chmod 600 "$tmp" && mv -f -- "$tmp" "$1"; then :; else rm -f -- "$tmp"; exit 1; fi' _ "$ARM_COOLDOWN_FILE" "$wd_now" 2>/dev/null || true
             if run_as_user tmux -L "$SOCK" send-keys -t "$wd_pane_id" -l -- "$ARM_PROMPT" 2>/dev/null; then
               sleep 0.2
               run_as_user tmux -L "$SOCK" send-keys -t "$wd_pane_id" Enter 2>/dev/null || true

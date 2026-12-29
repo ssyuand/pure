@@ -131,7 +131,18 @@ next_backup_path() {
   printf '%s\n' "$cand"
 }
 
-MASTER="${AGENT_RULES_MASTER:-$HOME/pure/coo/gemini/plugins/syuan-core/rules/AGENTS.md}"
+if [[ -n "${AGENT_RULES_MASTER:-}" ]]; then
+  MASTER="$AGENT_RULES_MASTER"
+else
+  SCRIPT_REAL="$(realpath_f "${BASH_SOURCE[0]:-$0}")"
+  SCRIPT_DIR="$(dirname "$SCRIPT_REAL")"
+  CANDIDATE_MASTER="$(dirname "$SCRIPT_DIR")/gemini/plugins/syuan-core/rules/AGENTS.md"
+  if [[ -f "$CANDIDATE_MASTER" ]]; then
+    MASTER="$CANDIDATE_MASTER"
+  else
+    MASTER="$HOME/pure/coo/gemini/plugins/syuan-core/rules/AGENTS.md"
+  fi
+fi
 if [[ ! -f "$MASTER" ]]; then
   echo "[FAIL] master rules file missing: $MASTER" >&2
   exit 1

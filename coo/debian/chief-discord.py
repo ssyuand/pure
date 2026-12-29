@@ -5936,7 +5936,12 @@ def _query_service_state(service_name=DEFAULT_SERVICE_NAME, user=True):
 
 def _find_chief_watch_pids():
     try:
-        r = subprocess.run(["pgrep", "-f", "tmux-ai-engine.py wait-event"], capture_output=True, text=True, timeout=1.5)
+        r = subprocess.run(
+            ["pgrep", "-f", "(pure-watch|tmux-ai-engine\\.py) wait-event"],
+            capture_output=True,
+            text=True,
+            timeout=1.5,
+        )
         if r.returncode != 0:
             return []
         return [int(x) for x in r.stdout.split() if x.isdigit()]

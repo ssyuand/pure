@@ -255,7 +255,8 @@ def discover_test_files(repo: pathlib.Path) -> list[pathlib.Path]:
         timeout=10,
     )
     if r.returncode != 0:
-        return []
+        detail = (r.stderr or r.stdout or "").strip() or f"exit {r.returncode}"
+        raise RuntimeError(f"git ls-files failed for {repo}: {detail}")
     out: list[pathlib.Path] = []
     for ln in r.stdout.splitlines():
         s = ln.strip()
@@ -444,7 +445,11 @@ def main() -> int:
     if args.cmd == "scan" or args.cmd is None:
         repo = pathlib.Path(getattr(args, "repo", ".")).resolve()
         explicit = getattr(args, "paths", None)
-        files = [pathlib.Path(p) for p in explicit] if explicit else discover_test_files(repo)
+        try:
+            files = [pathlib.Path(p) for p in explicit] if explicit else discover_test_files(repo)
+        except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
+            print(f"WORKTREE_ISOLATION ERROR {exc}", file=sys.stderr)
+            return 2
         findings = scan_files(files, repo)
         if getattr(args, "json", False):
             print(json.dumps({"ok": len(findings) == 0, "scanned": len(files), "findings": findings}))

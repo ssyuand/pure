@@ -1,0 +1,7 @@
+[Unit]
+Description=Pure zero-token 3-layer FSM watchdog check
+
+[Service]
+Type=oneshot
+TimeoutStartSec=90s
+ExecStart=%h/.local/bin/pure-watchdog --check
