@@ -29,7 +29,7 @@ LIVE_PATTERNS: list[tuple[str, re.Pattern[str], str]] = [
     ),
     (
         "live_chief_dir",
-        re.compile(r"(?:~|\$HOME|/home/[^/\s'\"]+)/\.local/share/chief(?!/discord|\w)"),
+        re.compile(r"(?:~|\$HOME|/home/[^/\s'\"]+)/\.local/share/chief(?!(?:-discord|/discord|\w))"),
         "fix=use PURE_TEST_STATE_DIR or tempfile instead of live chief dir",
     ),
     (
@@ -115,6 +115,98 @@ def is_candidate_test_file(rel: pathlib.PurePosixPath) -> bool:
     return name.startswith("test_") or name.endswith(("_test.py", "_test.rs", ".test.js", ".test.ts", ".spec.js", ".spec.ts"))
 
 
+RUST_CFG_TEST_RE = re.compile(r"^\s*#\[cfg\([^)]*\btest\b[^)]*\)\]")
+RUST_TEST_ATTR_RE = re.compile(r"^\s*#\[(?:[\w:]+::)?test\b")
+
+
+def _strip_rust_comments_and_strings(line: str, in_block_comment: bool) -> tuple[str, bool]:
+    out: list[str] = []
+    i = 0
+    n = len(line)
+    in_str = False
+    while i < n:
+        ch = line[i]
+        nxt = line[i + 1] if i + 1 < n else ""
+        if in_block_comment:
+            if ch == "*" and nxt == "/":
+                in_block_comment = False
+                i += 2
+                continue
+            i += 1
+            continue
+        if in_str:
+            if ch == "\\":
+                i += 2
+                continue
+            if ch == '"':
+                in_str = False
+            i += 1
+            continue
+        if ch == "/" and nxt == "/":
+            break
+        if ch == "/" and nxt == "*":
+            in_block_comment = True
+            i += 2
+            continue
+        if ch == '"':
+            in_str = True
+            i += 1
+            continue
+        if ch == "'":
+            if i + 2 < n and line[i + 2] == "'" and nxt != "\\":
+                i += 3
+                continue
+            if i + 3 < n and nxt == "\\" and line[i + 3] == "'":
+                i += 4
+                continue
+        out.append(ch)
+        i += 1
+    return "".join(out), in_block_comment
+
+
+def rust_test_line_numbers(source: str) -> set[int]:
+    """Return 1-indexed line numbers inside `#[cfg(...test...)]` or `#[test]` items."""
+    test_lines: set[int] = set()
+    in_block_comment = False
+    pending_attr = False
+    in_block = False
+    depth = 0
+    for lineno, raw in enumerate(source.splitlines(), start=1):
+        code, in_block_comment = _strip_rust_comments_and_strings(raw, in_block_comment)
+        stripped = code.strip()
+        if not in_block and not pending_attr:
+            if RUST_CFG_TEST_RE.match(raw) or RUST_TEST_ATTR_RE.match(raw):
+                if stripped.startswith("#["):
+                    pending_attr = True
+                    test_lines.add(lineno)
+                    opens = code.count("{")
+                    closes = code.count("}")
+                    if opens > 0:
+                        depth = opens - closes
+                        pending_attr = False
+                        in_block = depth > 0
+                    elif ";" in code:
+                        pending_attr = False
+            continue
+        if pending_attr:
+            test_lines.add(lineno)
+            opens = code.count("{")
+            closes = code.count("}")
+            if opens > 0:
+                depth = opens - closes
+                pending_attr = False
+                in_block = depth > 0
+            elif ";" in code and not stripped.startswith("#["):
+                pending_attr = False
+            continue
+        test_lines.add(lineno)
+        depth += code.count("{") - code.count("}")
+        if depth <= 0:
+            in_block = False
+            depth = 0
+    return test_lines
+
+
 def scan_files(files: list[pathlib.Path], root: pathlib.Path) -> list[dict]:
     findings: list[dict] = []
     for f in files:
@@ -128,7 +220,16 @@ def scan_files(files: list[pathlib.Path], root: pathlib.Path) -> list[dict]:
             disp = str(f.resolve().relative_to(root.resolve()))
         except ValueError:
             disp = str(f)
+        # For inline Rust tests (outside dedicated test files), scan only #[cfg(test)] / #[test] lines.
+        rel_posix = pathlib.PurePosixPath(disp)
+        only_lines: set[int] | None = None
+        if f.suffix.lower() == ".rs" and not is_candidate_test_file(rel_posix):
+            only_lines = rust_test_line_numbers(txt)
+            if not only_lines:
+                continue
         for lineno, line in enumerate(txt.splitlines(), 1):
+            if only_lines is not None and lineno not in only_lines:
+                continue
             if "isolation-ok" in line:
                 continue
             for rule, rx, fix in LIVE_PATTERNS:
@@ -157,8 +258,15 @@ def discover_test_files(repo: pathlib.Path) -> list[pathlib.Path]:
         if not s:
             continue
         rel = pathlib.PurePosixPath(s)
+        p = repo / s
         if is_candidate_test_file(rel):
-            out.append(repo / s)
+            out.append(p)
+        elif rel.suffix.lower() == ".rs" and p.is_file():
+            try:
+                if "#[cfg(test)]" in p.read_text(encoding="utf-8", errors="ignore"):
+                    out.append(p)
+            except OSError:
+                continue
     return out
 
 
@@ -238,7 +346,22 @@ def run_selftest() -> int:
             print("SELFTEST_FAIL removing isolation-ok did not trigger", file=sys.stderr)
             return 1
 
-    print("WORKTREE_ISOLATION_SELFTEST_OK positive=3 negative=1 mutation=1")
+        # 5. Inline Rust #[cfg(test)] scan: non-test line ignored, test line caught
+        rs_f = wt_a / "lib.rs"
+        rs_f.write_text(
+            'const PROD_URL: &str = "http://localhost:8445/ok";\n'
+            '#[cfg(test)]\n'
+            'mod tests {\n'
+            '    const BAD: &str = "~/.local/share/chief-discord/inbox.jsonl";\n'
+            '}\n',
+            encoding="utf-8",
+        )
+        rs_hits = scan_files([rs_f], wt_a)
+        if len(rs_hits) != 1 or rs_hits[0]["rule"] != "live_chief_discord_dir" or rs_hits[0]["line"] != 4:
+            print(f"SELFTEST_FAIL inline rust scan mismatch: {rs_hits}", file=sys.stderr)
+            return 1
+
+    print("WORKTREE_ISOLATION_SELFTEST_OK positive=3 negative=2 mutation=1")
     return 0
 
 
