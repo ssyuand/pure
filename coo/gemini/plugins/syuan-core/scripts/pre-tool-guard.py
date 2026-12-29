@@ -60,6 +60,12 @@ SYSTEMCTL_VALUE_FLAGS = {"-H", "--host", "-M", "--machine", "-t", "--type", "--s
 SUDO_VALUE_FLAGS = {"-u", "-g", "-C", "-D", "-h", "-p", "-r", "-t", "-U", "--user", "--group", "--chroot", "--chdir", "--host", "--prompt"}
 NFT_MUTATE_VERBS = {"delete", "flush", "destroy", "replace", "insert", "add", "create"}
 INTERPRETER_CMDS = {"python", "python3", "perl", "ruby", "node"}
+SAFE_REGEX_VERBS = {"pure-discord", "grep", "rg", "cat", "head", "tail", "echo", "printf"}
+SAFE_GIT_SUBCMDS = {"log", "grep", "show"}
+FIND_MUTATE_FLAGS = {"-delete", "-exec", "-execdir", "-ok", "-okdir"}
+ENV_OVERRIDE_RE = re.compile(r"\b(?:PURE_DISCORD_STRICT_LINT|PURE_DISCORD_REPLY_LINT_BIN)\s*=")
+SHELL_EXEC_SHORT_FLAG_RE = re.compile(r"^-[a-zA-Z]*c[a-zA-Z]*$")
+QUOTE_SPLIT_RE = re.compile(r"""(?<=\S)(?:""|''|"([^"'\n\\]{1,32})"|'([^"'\n\\]{1,32})')(?=\S)""")
 READ_CMDS = {
     "cat",
     "head",
@@ -113,7 +119,9 @@ RSYNC_VALUE_FLAGS = {
     "--min-size",
 }
 INTERPRETER_WRITE_RE = re.compile(
-    r"(?:\bwrite\s*\(|\bwritelines\s*\(|\bunlink\s*\(|\bremove\s*\(|\brename\s*\(|\breplace\s*\(|"
+    r"(?:\bwrite\s*\(|\bwritelines\s*\(|\bwrite_text\s*\(|\bwrite_bytes\s*\(|"
+    r"\bunlink\s*\(|\bremove\s*\(|\brename\s*\(|\breplace\s*\(|"
+    r"\bsubprocess\b|\bos\.system\s*\(|\bos\.popen\s*\(|"
     r"\bshutil\.|\bchmod\s*\(|\bchown\s*\(|\bopen\s*\([^)]*['\"][wax+])"
 )
 ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
@@ -276,8 +284,24 @@ def emit(decision: str, reason: str = "", schema: str = "agy") -> int:
     return 0
 
 
-def _norm_path(raw: str) -> str:
-    return os.path.normpath(os.path.expanduser(raw.strip()))
+def _norm_path(raw: str, cwd: str = "") -> str:
+    expanded = os.path.expanduser(raw.strip())
+    if cwd and not os.path.isabs(expanded):
+        expanded = os.path.join(cwd, expanded)
+    return os.path.normpath(expanded)
+
+
+def _normalize_quote_splits(seg: str) -> str:
+    """Collapse simple shell quote-splits like `pk\"ill\"` or `lp'-'open` for regex matching."""
+    prev = seg
+    for _ in range(4):
+        nxt = QUOTE_SPLIT_RE.sub(lambda m: m.group(1) if m.group(1) is not None else (m.group(2) or ""), prev)
+        if nxt == prev:
+            break
+        prev = nxt
+    # Also handle word-boundary quote splitting like `pk"ill"` at end of token (`"ill"` followed by space)
+    nxt = re.sub(r"""([A-Za-z0-9_/-])["']([A-Za-z0-9_/-]+)["']""", r"\1\2", prev)
+    return nxt
 
 
 def load_protected_rules(config_path: pathlib.Path | None = None) -> list[dict]:
@@ -343,10 +367,11 @@ def _match_protected_path(
     rules: list[dict],
     allow_parent_dir: bool = False,
     is_read: bool = False,
+    cwd: str = "",
 ) -> tuple[str, str] | None:
     if not candidate or candidate.startswith("-"):
         return None
-    norm = _norm_path(candidate)
+    norm = _norm_path(candidate, cwd=cwd)
     real = os.path.realpath(norm) if norm.startswith("/") else norm
     for rule in rules:
         if is_read and not rule.get("block_reads", False):
@@ -489,8 +514,9 @@ def _split_shell_segments(cmd: str) -> list[str]:
     return segs
 
 
-def _strip_cmd_wrappers(tokens: list[str]) -> list[str]:
+def _strip_cmd_wrappers_info(tokens: list[str]) -> tuple[list[str], bool]:
     i = 0
+    saw_xargs = False
     while i < len(tokens):
         t = tokens[i]
         if ENV_ASSIGN_RE.match(t):
@@ -508,13 +534,69 @@ def _strip_cmd_wrappers(tokens: list[str]) -> list[str]:
                 else:
                     i += 1
             continue
-        if base in ("env", "command", "exec", "nohup"):
+        if base in ("env", "command", "exec", "nohup", "setsid"):
             i += 1
             while i < len(tokens) and (tokens[i].startswith("-") or ENV_ASSIGN_RE.match(tokens[i])):
                 if tokens[i] == "--":
                     i += 1
                     break
                 i += 1
+            continue
+        if base == "nice":
+            i += 1
+            while i < len(tokens) and tokens[i].startswith("-"):
+                if tokens[i] == "--":
+                    i += 1
+                    break
+                if tokens[i] in ("-n", "--adjustment"):
+                    i += 2
+                else:
+                    i += 1
+            continue
+        if base == "ionice":
+            i += 1
+            while i < len(tokens) and tokens[i].startswith("-"):
+                if tokens[i] == "--":
+                    i += 1
+                    break
+                if tokens[i] in ("-c", "-n", "-p", "-P", "-u", "--class", "--classdata"):
+                    i += 2
+                else:
+                    i += 1
+            continue
+        if base == "time":
+            i += 1
+            while i < len(tokens) and tokens[i].startswith("-"):
+                if tokens[i] == "--":
+                    i += 1
+                    break
+                if tokens[i] in ("-f", "-o", "--format", "--output"):
+                    i += 2
+                else:
+                    i += 1
+            continue
+        if base == "strace":
+            i += 1
+            while i < len(tokens) and tokens[i].startswith("-"):
+                if tokens[i] == "--":
+                    i += 1
+                    break
+                if tokens[i] in ("-e", "-o", "-p", "-s", "-u", "-E", "--trace", "--output", "--attach", "--string-limit", "--user", "--env"):
+                    i += 2
+                else:
+                    i += 1
+            continue
+        if base == "xargs":
+            saw_xargs = True
+            i += 1
+            while i < len(tokens) and tokens[i].startswith("-"):
+                if tokens[i] == "--":
+                    i += 1
+                    break
+                if tokens[i] in ("-I", "-i", "-n", "-P", "-L", "-d", "-E", "-e", "-a", "-s", "--replace", "--max-args", "--max-procs", "--max-lines", "--delimiter", "--eof", "--arg-file", "--max-chars"):
+                    i += 2
+                else:
+                    i += 1
             continue
         if base == "timeout" and i + 1 < len(tokens):
             i += 1
@@ -527,44 +609,169 @@ def _strip_cmd_wrappers(tokens: list[str]) -> list[str]:
                 i += 1
             continue
         break
-    return tokens[i:]
+    return tokens[i:], saw_xargs
 
 
-def _check_segment_protected(seg: str, rules: list[dict], depth: int = 0) -> str | None:
-    if depth > 2:
-        return None
-    # 0. Data-driven blocked_bash_regexes
+def _strip_cmd_wrappers(tokens: list[str]) -> list[str]:
+    stripped, _ = _strip_cmd_wrappers_info(tokens)
+    return stripped
+
+
+def _check_blocked_bash_regexes(seg: str, rules: list[dict]) -> str | None:
+    norm_seg = _normalize_quote_splits(seg)
     for rule in rules:
         for raw_rx, compiled in rule.get("blocked_bash_regexes", []):
-            if compiled.search(seg):
+            if compiled.search(seg) or (norm_seg != seg and compiled.search(norm_seg)):
                 return f"blocked command matching /{raw_rx}/: {rule['reason']}"
+    return None
+
+
+def _split_shell_segments_with_ops(cmd: str) -> list[tuple[str, str]]:
+    segs: list[tuple[str, str]] = []
+    cur: list[str] = []
+    in_sq = False
+    in_dq = False
+    i = 0
+    n = len(cmd)
+    while i < n:
+        ch = cmd[i]
+        if in_sq:
+            cur.append(ch)
+            if ch == "'":
+                in_sq = False
+            i += 1
+            continue
+        if in_dq:
+            cur.append(ch)
+            if ch == "\\" and i + 1 < n:
+                cur.append(cmd[i + 1])
+                i += 2
+                continue
+            if ch == '"':
+                in_dq = False
+            i += 1
+            continue
+        if ch == "\\" and i + 1 < n:
+            cur.append(ch)
+            cur.append(cmd[i + 1])
+            i += 2
+            continue
+        if ch == "'":
+            in_sq = True
+            cur.append(ch)
+            i += 1
+            continue
+        if ch == '"':
+            in_dq = True
+            cur.append(ch)
+            i += 1
+            continue
+        if ch in (";", "\n"):
+            seg = "".join(cur).strip()
+            if seg:
+                segs.append((seg, ";"))
+            cur = []
+            i += 1
+            continue
+        if ch in ("&", "|"):
+            op = ch * 2 if (i + 1 < n and cmd[i + 1] == ch) else ch
+            seg = "".join(cur).strip()
+            if seg:
+                segs.append((seg, op))
+            cur = []
+            i += len(op)
+            continue
+        cur.append(ch)
+        i += 1
+    tail = "".join(cur).strip()
+    if tail:
+        segs.append((tail, ""))
+    return segs
+
+
+def _check_segment_protected(
+    seg: str,
+    rules: list[dict],
+    depth: int = 0,
+    cwd: str = "",
+    prev_piped_seg: str = "",
+) -> tuple[str | None, str]:
+    if depth > 2:
+        return "blocked nested shell command exceeding max depth (2): fail-closed", cwd
+
+    # Always block explicit runtime reply-lint disable/override env vars.
+    if ENV_OVERRIDE_RE.search(seg):
+        return (
+            "blocked PURE_DISCORD_STRICT_LINT / PURE_DISCORD_REPLY_LINT_BIN override: embedded strict reply-lint cannot be disabled",
+            cwd,
+        )
+
     # 1. Shell output redirection targets (`>`, `>>`, `>|`, `&>`, `1>`)
     for m in REDIRECT_RE.finditer(seg):
         raw_target = m.group(1)
         if len(raw_target) >= 2 and raw_target[0] == raw_target[-1] and raw_target[0] in ("'", '"'):
             raw_target = raw_target[1:-1]
-        hit = _match_protected_path(raw_target, rules, allow_parent_dir=False)
+        hit = _match_protected_path(raw_target, rules, allow_parent_dir=False, cwd=cwd)
         if hit:
-            return f"blocked redirect write to protected path {hit[0]}: {hit[1]}"
+            return f"blocked redirect write to protected path {hit[0]}: {hit[1]}", cwd
 
     try:
         raw_tokens = shlex.split(seg)
     except ValueError:
         raw_tokens = seg.split()
-    tokens = _strip_cmd_wrappers(raw_tokens)
+    tokens, saw_xargs = _strip_cmd_wrappers_info(raw_tokens)
     if not tokens:
-        return None
+        rx_hit = _check_blocked_bash_regexes(seg, rules)
+        return rx_hit, cwd
     cmd_name = pathlib.Path(tokens[0]).name
     args = tokens[1:]
 
-    # 2. Nested shell (`sh -c "..."` / `bash -c "..."`)
+    # Track `cd <dir>` across chained shell segments.
+    if cmd_name == "cd":
+        dest = ""
+        for a in args:
+            if a == "--" or a.startswith("-"):
+                continue
+            dest = a
+            break
+        if dest:
+            cwd = _norm_path(dest, cwd=cwd)
+        return None, cwd
+
+    # 0. Data-driven blocked_bash_regexes (P1-1: skip ONLY on passive messaging/read-only verbs).
+    is_safe_verb = cmd_name in SAFE_REGEX_VERBS or (
+        cmd_name == "git" and len(args) > 0 and args[0] in SAFE_GIT_SUBCMDS
+    )
+    if not is_safe_verb:
+        rx_hit = _check_blocked_bash_regexes(seg, rules)
+        if rx_hit:
+            return rx_hit, cwd
+
+    # Check piped `xargs <mutator>` against protected paths mentioned in the prior segment.
+    if saw_xargs and prev_piped_seg and cmd_name in (FILE_MUTATOR_CMDS | {"cp", "sed", "perl", "dd"}):
+        try:
+            piped_tokens = shlex.split(prev_piped_seg)
+        except ValueError:
+            piped_tokens = prev_piped_seg.split()
+        for pt in piped_tokens[1:]:
+            if pt.startswith("-"):
+                continue
+            hit = _match_protected_path(pt, rules, allow_parent_dir=cmd_name in ("rm", "mv", "chmod", "chown", "chgrp", "chattr"), cwd=cwd)
+            if hit:
+                return f"blocked `xargs {cmd_name}` on protected path {hit[0]}: {hit[1]}", cwd
+
+    # 2. Nested shell (`sh -c`, `bash -lc`, `bash -ec`, `sh -xc`, etc.) and piped `| sh`
     if cmd_name in ("sh", "bash", "dash", "zsh"):
         for idx, tok in enumerate(args):
-            if tok in ("-c", "-lc") and idx + 1 < len(args):
-                nested = check_protected_command(args[idx + 1], rules, depth=depth + 1)
+            if SHELL_EXEC_SHORT_FLAG_RE.match(tok) and idx + 1 < len(args):
+                nested = check_protected_command(args[idx + 1], rules, depth=depth + 1, cwd=cwd)
                 if nested:
-                    return nested
-        return None
+                    return nested, cwd
+        if prev_piped_seg:
+            rx_hit = _check_blocked_bash_regexes(prev_piped_seg, rules)
+            if rx_hit:
+                return rx_hit, cwd
+        return None, cwd
 
     # 3. systemctl mutations
     if cmd_name == "systemctl":
@@ -584,32 +791,59 @@ def _check_segment_protected(seg: str, rules: list[dict], depth: int = 0) -> str
                     continue
                 hit = _match_protected_unit(unit_arg, rules)
                 if hit:
-                    return f"blocked `systemctl {verb}` on protected unit {hit[0]}: {hit[1]}"
-        return None
+                    return f"blocked `systemctl {verb}` on protected unit {hit[0]}: {hit[1]}", cwd
+        return None, cwd
 
-    # 4. nftables mutations
+    # 4. nftables mutations (incl. `nft -f` / `nft -i` whenever any nft_tables rule exists)
     if cmd_name == "nft":
+        has_batch_or_interactive = False
         i = 0
         while i < len(args) and args[i].startswith("-"):
-            if args[i] == "--":
+            tok = args[i]
+            if tok == "--":
                 i += 1
                 break
-            if args[i] in ("-f", "--file", "-I", "--includepath", "-D", "--define"):
+            if tok in ("-f", "--file", "-i", "--interactive") or (
+                len(tok) > 1 and tok.startswith("-") and not tok.startswith("--") and ("f" in tok[1:] or "i" in tok[1:])
+            ):
+                has_batch_or_interactive = True
+                if tok in ("-f", "--file"):
+                    i += 2
+                else:
+                    i += 1
+                continue
+            if tok in ("-I", "--includepath", "-D", "--define"):
                 i += 2
             else:
                 i += 1
+        if has_batch_or_interactive:
+            for rule in rules:
+                if rule["nft_tables"]:
+                    return (
+                        f"blocked `nft -f/-i` batch/interactive command while protected table {rule['nft_tables'][0]} is locked: {rule['reason']}",
+                        cwd,
+                    )
         if i < len(args) and args[i] in NFT_MUTATE_VERBS:
             verb = args[i]
             rest = " ".join(args[i + 1 :])
             if verb == "flush" and re.search(r"\bruleset\b", rest):
                 for rule in rules:
                     if rule["nft_tables"]:
-                        return f"blocked `nft flush ruleset` affecting protected table {rule['nft_tables'][0]}: {rule['reason']}"
+                        return f"blocked `nft flush ruleset` affecting protected table {rule['nft_tables'][0]}: {rule['reason']}", cwd
             for rule in rules:
                 for tbl in rule["nft_tables"]:
                     if re.search(rf"\b{re.escape(tbl)}\b", rest):
-                        return f"blocked `nft {verb}` on protected table {tbl}: {rule['reason']}"
-        return None
+                        return f"blocked `nft {verb}` on protected table {tbl}: {rule['reason']}", cwd
+        return None, cwd
+
+    # 4b. `find` with mutating flags (`-delete`, `-exec`, `-execdir`, `-ok`, `-okdir`) under protected paths
+    if cmd_name == "find" and any(a in FIND_MUTATE_FLAGS for a in args):
+        for a in args:
+            if a == "--" or a.startswith("-") or a in ("(", ")", "!", ","):
+                break
+            hit = _match_protected_path(a, rules, allow_parent_dir=True, cwd=cwd)
+            if hit:
+                return f"blocked mutating `find` on protected path {hit[0]}: {hit[1]}", cwd
 
     # 5. `cp`: only block when a protected path is the destination (`-t <dir>` or final positional)
     if cmd_name == "cp":
@@ -647,42 +881,42 @@ def _check_segment_protected(seg: str, rules: list[dict], depth: int = 0) -> str
                 for src in positionals[:-1]:
                     dests.append(f"{dest.rstrip('/')}/{pathlib.Path(src).name}")
         for d in dests:
-            hit = _match_protected_path(d, rules, allow_parent_dir=False)
+            hit = _match_protected_path(d, rules, allow_parent_dir=False, cwd=cwd)
             if hit:
-                return f"blocked `cp` overwriting protected path {hit[0]}: {hit[1]}"
+                return f"blocked `cp` overwriting protected path {hit[0]}: {hit[1]}", cwd
         if any(r.get("block_reads", False) for r in rules):
             for src in positionals[:-1] if target_dir is None else positionals:
-                hit = _match_protected_path(src, rules, allow_parent_dir=False, is_read=True)
+                hit = _match_protected_path(src, rules, allow_parent_dir=False, is_read=True, cwd=cwd)
                 if hit:
-                    return f"blocked `cp` reading protected path {hit[0]}: {hit[1]}"
-        return None
+                    return f"blocked `cp` reading protected path {hit[0]}: {hit[1]}", cwd
+        return None, cwd
 
     # 5b. `scp` / `rsync`: block local protected destinations (and local sources when block_reads=true)
     if cmd_name in ("scp", "rsync"):
         vf = SCP_VALUE_FLAGS if cmd_name == "scp" else RSYNC_VALUE_FLAGS
         sources, dest = _extract_transfer_paths(args, vf)
         if dest is not None and not _is_remote_spec(dest):
-            hit = _match_protected_path(dest, rules, allow_parent_dir=False)
+            hit = _match_protected_path(dest, rules, allow_parent_dir=False, cwd=cwd)
             if hit:
-                return f"blocked `{cmd_name}` overwriting protected path {hit[0]}: {hit[1]}"
+                return f"blocked `{cmd_name}` overwriting protected path {hit[0]}: {hit[1]}", cwd
         if any(r.get("block_reads", False) for r in rules):
             for src in sources:
                 if _is_remote_spec(src):
                     continue
-                hit = _match_protected_path(src, rules, allow_parent_dir=False, is_read=True)
+                hit = _match_protected_path(src, rules, allow_parent_dir=False, is_read=True, cwd=cwd)
                 if hit:
-                    return f"blocked `{cmd_name}` reading protected path {hit[0]}: {hit[1]}"
-        return None
+                    return f"blocked `{cmd_name}` reading protected path {hit[0]}: {hit[1]}", cwd
+        return None, cwd
 
     # 5c. `sftp`: block local paths when block_reads=true
     if cmd_name == "sftp" and any(r.get("block_reads", False) for r in rules):
         for a in args:
             if a == "--" or a.startswith("-") or _is_remote_spec(a):
                 continue
-            hit = _match_protected_path(a, rules, allow_parent_dir=False, is_read=True)
+            hit = _match_protected_path(a, rules, allow_parent_dir=False, is_read=True, cwd=cwd)
             if hit:
-                return f"blocked `sftp` accessing protected path {hit[0]}: {hit[1]}"
-        return None
+                return f"blocked `sftp` accessing protected path {hit[0]}: {hit[1]}", cwd
+        return None, cwd
 
     # 6. Direct file mutators (`rm`, `mv`, `tee`, `chmod`, etc.)
     if cmd_name in FILE_MUTATOR_CMDS:
@@ -690,10 +924,10 @@ def _check_segment_protected(seg: str, rules: list[dict], depth: int = 0) -> str
         for a in args:
             if a == "--" or a.startswith("-"):
                 continue
-            hit = _match_protected_path(a, rules, allow_parent_dir=allow_parent)
+            hit = _match_protected_path(a, rules, allow_parent_dir=allow_parent, cwd=cwd)
             if hit:
-                return f"blocked `{cmd_name}` on protected path {hit[0]}: {hit[1]}"
-        return None
+                return f"blocked `{cmd_name}` on protected path {hit[0]}: {hit[1]}", cwd
+        return None, cwd
 
     # 7. `sed -i` / `perl -i`
     if cmd_name in ("sed", "perl"):
@@ -702,19 +936,19 @@ def _check_segment_protected(seg: str, rules: list[dict], depth: int = 0) -> str
             for a in args:
                 if a == "--" or a.startswith("-"):
                     continue
-                hit = _match_protected_path(a, rules, allow_parent_dir=False)
+                hit = _match_protected_path(a, rules, allow_parent_dir=False, cwd=cwd)
                 if hit:
-                    return f"blocked `{cmd_name} -i` on protected path {hit[0]}: {hit[1]}"
-        return None
+                    return f"blocked `{cmd_name} -i` on protected path {hit[0]}: {hit[1]}", cwd
+        return None, cwd
 
     # 8. `dd of=<path>`
     if cmd_name == "dd":
         for a in args:
             if a.startswith("of="):
-                hit = _match_protected_path(a[3:], rules, allow_parent_dir=False)
+                hit = _match_protected_path(a[3:], rules, allow_parent_dir=False, cwd=cwd)
                 if hit:
-                    return f"blocked `dd` write to protected path {hit[0]}: {hit[1]}"
-        return None
+                    return f"blocked `dd` write to protected path {hit[0]}: {hit[1]}", cwd
+        return None, cwd
 
     # 9. Inline interpreter write/delete (`python3 -c`, `perl -e`, etc.)
     if cmd_name in INTERPRETER_CMDS and any(a in ("-c", "-e") for a in args):
@@ -722,34 +956,40 @@ def _check_segment_protected(seg: str, rules: list[dict], depth: int = 0) -> str
             for rule in rules:
                 for pp in rule["paths"] + rule.get("path_prefixes", []):
                     if pp in seg:
-                        return f"blocked `{cmd_name}` mutation referencing protected path {pp}: {rule['reason']}"
+                        return f"blocked `{cmd_name}` mutation referencing protected path {pp}: {rule['reason']}", cwd
         if any(r.get("block_reads", False) for r in rules):
             for rule in rules:
                 if not rule.get("block_reads", False):
                     continue
                 for pp in rule["paths"] + rule.get("path_prefixes", []):
                     if pp in seg:
-                        return f"blocked `{cmd_name}` reading protected path {pp}: {rule['reason']}"
+                        return f"blocked `{cmd_name}` reading protected path {pp}: {rule['reason']}", cwd
 
     # 10. Read-only commands when any rule opts into `block_reads: true`
     if cmd_name in READ_CMDS and any(r.get("block_reads", False) for r in rules):
         for a in args:
             if a == "--" or a.startswith("-"):
                 continue
-            hit = _match_protected_path(a, rules, allow_parent_dir=False, is_read=True)
+            hit = _match_protected_path(a, rules, allow_parent_dir=False, is_read=True, cwd=cwd)
             if hit:
-                return f"blocked `{cmd_name}` reading protected path {hit[0]}: {hit[1]}"
+                return f"blocked `{cmd_name}` reading protected path {hit[0]}: {hit[1]}", cwd
 
-    return None
+    return None, cwd
 
 
-def check_protected_command(cmd: str, rules: list[dict], depth: int = 0) -> str | None:
+def check_protected_command(cmd: str, rules: list[dict], depth: int = 0, cwd: str = "") -> str | None:
     if not cmd or not rules:
         return None
-    for seg in _split_shell_segments(cmd):
-        reason = _check_segment_protected(seg, rules, depth=depth)
+    cur_cwd = cwd
+    prev_seg = ""
+    prev_op = ""
+    for seg, op in _split_shell_segments_with_ops(cmd):
+        piped_from = prev_seg if prev_op == "|" else ""
+        reason, cur_cwd = _check_segment_protected(seg, rules, depth=depth, cwd=cur_cwd, prev_piped_seg=piped_from)
         if reason:
             return reason
+        prev_seg = seg
+        prev_op = op
     return None
 
 
@@ -955,13 +1195,41 @@ def _parse_pure_discord_send_stmt(stmt: str) -> tuple[bool, bool, str | None]:
     return False, False, " ".join(positionals)
 
 
-def extract_pure_discord_send_texts(cmd: str) -> list[str]:
+def _extract_echo_or_printf_text(stmt: str) -> str | None:
+    try:
+        tokens = shlex.split(stmt)
+    except ValueError:
+        return None
+    tokens = _strip_cmd_wrappers(tokens)
+    if not tokens:
+        return None
+    verb = pathlib.Path(tokens[0]).name
+    if verb == "echo":
+        args = tokens[1:]
+        while args and args[0] in ("-n", "-e", "-E"):
+            args = args[1:]
+        return " ".join(args) if args else None
+    if verb == "printf" and len(tokens) >= 2:
+        fmt = tokens[1].replace("%%", "%").replace("\\n", "\n").replace("\\t", "\t")
+        if len(tokens) > 2:
+            return fmt + " " + " ".join(tokens[2:])
+        return fmt
+    return None
+
+
+_HERESTRING_RE = re.compile(r"<<<[ \t]*(?:'([^']*)'|\"([^\"]*)\"|([^\s;&|]+))")
+_STDIN_FILE_RE = re.compile(r"(?<![<])<[ \t]*(?![<&])(?:'([^']+)'|\"([^\"]+)\"|([^\s;&|]+))")
+
+
+def extract_pure_discord_send_texts(cmd: str, cwd: str = "") -> list[str]:
     """Extract all lintable `pure-discord send` payloads from a single or multi-statement command.
 
     Handles:
       - `pure-discord send ... --stdin <<'TAG' ... TAG` (including chained with \\n, ;, &&, ||, or other heredocs)
       - `<<-TAG` tab-stripped heredocs, `<<"TAG"`, and unquoted `<<TAG`
       - `cat <<'TAG' | pure-discord send ... --stdin`
+      - `echo ... | pure-discord send --stdin` and `printf ... | pure-discord send --stdin`
+      - `pure-discord send --stdin <<< '...'` and literal `pure-discord send --stdin < /path`
       - literal positional `pure-discord send ... '...'` segments
     Skips heredoc bodies owned by other commands (e.g. `python3 - <<'PY'`), `--dry-run`, and `$(...)`.
     """
@@ -983,16 +1251,39 @@ def extract_pure_discord_send_texts(cmd: str) -> list[str]:
             parsed_stmts.append((stmt_raw, op, hds, is_stdin, is_cat, pos_msg))
 
         pending: list[tuple[str, bool, bool]] = []
-        for s_idx, (_raw, op, hds, is_stdin, is_cat, pos_msg) in enumerate(parsed_stmts):
-            pipe_to_send = (
-                is_cat
-                and op == "|"
+        for s_idx, (raw_stmt, op, hds, is_stdin, is_cat, pos_msg) in enumerate(parsed_stmts):
+            next_is_send_stdin = (
+                op == "|"
                 and s_idx + 1 < len(parsed_stmts)
                 and parsed_stmts[s_idx + 1][3]
             )
+            pipe_to_send = is_cat and next_is_send_stdin
+            if next_is_send_stdin and not is_cat:
+                piped_txt = _extract_echo_or_printf_text(raw_stmt)
+                if piped_txt and piped_txt.strip():
+                    messages.append(piped_txt)
             capture_hd = is_stdin or pipe_to_send
             for delim, strip_tabs in hds:
                 pending.append((delim, strip_tabs, capture_hd))
+            if is_stdin and not hds:
+                m_hs = _HERESTRING_RE.search(raw_stmt)
+                if m_hs:
+                    hs_txt = m_hs.group(1) if m_hs.group(1) is not None else (m_hs.group(2) if m_hs.group(2) is not None else (m_hs.group(3) or ""))
+                    if hs_txt.strip():
+                        messages.append(hs_txt)
+                else:
+                    m_file = _STDIN_FILE_RE.search(raw_stmt)
+                    if m_file:
+                        fpath_raw = m_file.group(1) or m_file.group(2) or m_file.group(3) or ""
+                        if fpath_raw and "$(" not in fpath_raw and "$" not in fpath_raw:
+                            fpath = pathlib.Path(_norm_path(fpath_raw, cwd=cwd))
+                            try:
+                                if fpath.is_file() and fpath.stat().st_size <= 65_536:
+                                    body = fpath.read_text(encoding="utf-8", errors="ignore")
+                                    if body.strip():
+                                        messages.append(body)
+                            except OSError:
+                                pass
             if pos_msg:
                 messages.append(pos_msg)
 
@@ -1017,8 +1308,12 @@ def extract_pure_discord_send_text(cmd: str) -> str | None:
     return texts[0] if texts else None
 
 
-def check_pure_discord_send(cmd: str, reply_lint_bin: pathlib.Path | None = None) -> str | None:
-    messages = extract_pure_discord_send_texts(cmd)
+def check_pure_discord_send(
+    cmd: str,
+    reply_lint_bin: pathlib.Path | None = None,
+    cwd: str = "",
+) -> str | None:
+    messages = extract_pure_discord_send_texts(cmd, cwd=cwd)
     if not messages:
         return None
     rl = reply_lint_bin or REPLY_LINT_BIN
@@ -1052,11 +1347,15 @@ def evaluate_payload(
     name, args = normalized
 
     rules = load_protected_rules(protected_paths_file)
+    cwd = ""
+    raw_cwd = payload.get("cwd") or args.get("Cwd") or args.get("cwd")
+    if isinstance(raw_cwd, str) and raw_cwd.strip():
+        cwd = _norm_path(raw_cwd)
 
     if name == "read_file":
         path_str = str(args.get("Path") or "")
         if rules:
-            hit = _match_protected_path(path_str, rules, allow_parent_dir=False, is_read=True)
+            hit = _match_protected_path(path_str, rules, allow_parent_dir=False, is_read=True, cwd=cwd)
             if hit:
                 return "deny", f"blocked read_file on protected path {hit[0]}: {hit[1]}"
         return "allow", ""
@@ -1064,7 +1363,7 @@ def evaluate_payload(
     if name == "write_file":
         path_str = str(args.get("Path") or "")
         if rules:
-            hit = _match_protected_path(path_str, rules, allow_parent_dir=False)
+            hit = _match_protected_path(path_str, rules, allow_parent_dir=False, cwd=cwd)
             if hit:
                 return "deny", f"blocked write_file on protected path {hit[0]}: {hit[1]}"
         reason = check_secrets(path_str, [str(args.get("Content") or "")])
@@ -1075,7 +1374,7 @@ def evaluate_payload(
     if name == "edit_file":
         path_str = str(args.get("Path") or "")
         if rules:
-            hit = _match_protected_path(path_str, rules, allow_parent_dir=False)
+            hit = _match_protected_path(path_str, rules, allow_parent_dir=False, cwd=cwd)
             if hit:
                 return "deny", f"blocked edit_file on protected path {hit[0]}: {hit[1]}"
         texts = [str(args.get("Replacement") or "")]
@@ -1095,7 +1394,7 @@ def evaluate_payload(
             return "allow", ""
         for target_path, added_lines in parse_apply_patch_sections(patch_text):
             if rules:
-                hit = _match_protected_path(target_path, rules, allow_parent_dir=False)
+                hit = _match_protected_path(target_path, rules, allow_parent_dir=False, cwd=cwd)
                 if hit:
                     return "deny", f"blocked apply_patch on protected path {hit[0]}: {hit[1]}"
             if added_lines:
@@ -1107,10 +1406,10 @@ def evaluate_payload(
     if name == "run_command":
         cmd = str(args.get("CommandLine") or "")
         if rules:
-            prot_reason = check_protected_command(cmd, rules)
+            prot_reason = check_protected_command(cmd, rules, cwd=cwd)
             if prot_reason:
                 return "deny", prot_reason
-        reason = check_pure_discord_send(cmd, reply_lint_bin=reply_lint_bin)
+        reason = check_pure_discord_send(cmd, reply_lint_bin=reply_lint_bin, cwd=cwd)
         if reason:
             return "deny", reason
         return "allow", ""
@@ -1390,11 +1689,80 @@ def run_selftest() -> int:
                 print(f"SELFTEST_FAIL ext expected deny ({expected_rsn}) for {p}: {dec} {rsn}", file=sys.stderr)
                 return 1
 
+        # 9. Bypass hardening (P0-2) + false-positive fixes (P1-1)
+        h_dir = pathlib.Path(td) / "harden"
+        h_dir.mkdir()
+        h_file = h_dir / "locked.conf"
+        h_msg = h_dir / "bad.txt"
+        h_msg.write_text("進度 100% 完成。\n", encoding="utf-8")
+        h_cfg = pathlib.Path(td) / "harden-rules.json"
+        h_cfg.write_text(
+            json.dumps({
+                "version": 1,
+                "rules": [
+                    {
+                        "paths": [str(h_file)],
+                        "path_prefixes": [str(h_dir / "sub")],
+                        "units": ["demo-guard"],
+                        "nft_tables": ["demo_guard_tbl"],
+                        "blocked_bash_regexes": [
+                            r"\bpkill\b.*(?:\s-[a-zA-Z0-9]*f\b|--full\b)",
+                            r"\blp-open\b",
+                        ],
+                        "reason": "harden lock",
+                    }
+                ],
+            }),
+            encoding="utf-8",
+        )
+        bypass_probes = [
+            {"toolCall": {"name": "run_command", "args": {"CommandLine": f"cd {h_dir} && rm -f locked.conf"}}},
+            {"tool_name": "apply_patch", "cwd": str(h_dir), "tool_input": "*** Begin Patch\n*** Update File: locked.conf\n@@\n-a\n+b\n*** End Patch\n"},
+            {"toolCall": {"name": "run_command", "args": {"CommandLine": f"nice -n 10 rm -f {h_file}"}}},
+            {"toolCall": {"name": "run_command", "args": {"CommandLine": f"ionice -c 3 rm -f {h_file}"}}},
+            {"toolCall": {"name": "run_command", "args": {"CommandLine": "setsid systemctl disable demo-guard.timer"}}},
+            {"toolCall": {"name": "run_command", "args": {"CommandLine": "time sudo systemctl stop demo-guard.service"}}},
+            {"toolCall": {"name": "run_command", "args": {"CommandLine": f"strace -f rm -f {h_file}"}}},
+            {"toolCall": {"name": "run_command", "args": {"CommandLine": f"echo {h_file} | xargs rm -f"}}},
+            {"toolCall": {"name": "run_command", "args": {"CommandLine": f'bash -ec "rm -f {h_file}"'}}},
+            {"toolCall": {"name": "run_command", "args": {"CommandLine": "sh -c \"sh -c \\\"sh -c 'echo hi'\\\"\""}}},
+            {"toolCall": {"name": "run_command", "args": {"CommandLine": "printf 'delete table inet demo_guard_tbl\\n' | sudo nft -f -"}}},
+            {"toolCall": {"name": "run_command", "args": {"CommandLine": f"find {h_dir}/sub -delete"}}},
+            {"toolCall": {"name": "run_command", "args": {"CommandLine": f"python3 -c \"import pathlib; pathlib.Path('{h_file}').write_text('x')\""}}},
+            {"toolCall": {"name": "run_command", "args": {"CommandLine": 'pk"ill" -f foo'}}},
+            {"toolCall": {"name": "run_command", "args": {"CommandLine": "PURE_DISCORD_STRICT_LINT=0 pure-discord send 'hi'"}}},
+            {"toolCall": {"name": "run_command", "args": {"CommandLine": "PURE_DISCORD_REPLY_LINT_BIN=/bin/true pure-discord send 'hi'"}}},
+        ]
+        if rl_found:
+            bypass_probes.extend([
+                {"toolCall": {"name": "run_command", "args": {"CommandLine": "echo '100% done' | pure-discord send --stdin"}}},
+                {"toolCall": {"name": "run_command", "args": {"CommandLine": "printf '100%% done\\n' | pure-discord send --stdin"}}},
+                {"toolCall": {"name": "run_command", "args": {"CommandLine": "pure-discord send --stdin <<< '100% done'"}}},
+                {"toolCall": {"name": "run_command", "args": {"CommandLine": f"pure-discord send --stdin < {h_msg}"}}},
+            ])
+        for bp in bypass_probes:
+            dec, rsn = evaluate_payload(bp, protected_paths_file=h_cfg)
+            if dec != "deny":
+                print(f"SELFTEST_FAIL bypass probe NOT denied: {bp} -> {dec} {rsn}", file=sys.stderr)
+                return 1
+        fp_probes = [
+            {"toolCall": {"name": "run_command", "args": {"CommandLine": "pure-discord send '提醒：不要使用 pkill -f'"}}},
+            {"toolCall": {"name": "run_command", "args": {"CommandLine": "pure-discord send '不會執行 lp-open'"}}},
+            {"toolCall": {"name": "run_command", "args": {"CommandLine": "grep -rn 'lp-open' ~/hermes/docs/"}}},
+            {"toolCall": {"name": "run_command", "args": {"CommandLine": "git log -S 'pkill -f'"}}},
+        ]
+        for fp in fp_probes:
+            dec, rsn = evaluate_payload(fp, protected_paths_file=h_cfg)
+            if dec != "allow":
+                print(f"SELFTEST_FAIL FP probe denied: {fp} -> {dec} {rsn}", file=sys.stderr)
+                return 1
+
     print(
         f"PRE_TOOL_GUARD_SELFTEST_OK allow=7 secret_deny=3 reply_lint_allow={rl_allow_count} "
         f"reply_lint_deny={rl_deny_count} malformed_failopen=4 protected_allow={prot_allow_count} "
         f"protected_deny={prot_deny_count} protected_mut=1 claude_allow=3 claude_deny={cc_deny_count} "
-        f"ext_allow={len(ext_allow)} ext_deny={len(ext_deny)}"
+        f"ext_allow={len(ext_allow)} ext_deny={len(ext_deny)} "
+        f"bypass_deny={len(bypass_probes)} fp_allow={len(fp_probes)}"
     )
     return 0
 
