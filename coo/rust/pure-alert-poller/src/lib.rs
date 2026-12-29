@@ -485,6 +485,8 @@ pub fn build_ssh_args(ssh_target: &str, remote_cmd: &str) -> Vec<String> {
     ]
 }
 
+pub const MAX_TIMEOUT_S: f64 = 86_400.0;
+
 pub fn run_ssh_poll(
     ssh_target: &str,
     lima_vm: Option<&str>,
@@ -496,9 +498,17 @@ pub fn run_ssh_poll(
     if ssh_target.is_empty() || ssh_target.starts_with('-') {
         return Err((2, format!("invalid ssh target: '{ssh_target}'")));
     }
-    if !timeout_s.is_finite() || timeout_s <= 0.0 {
+    if lima_vm.map(str::trim).is_some_and(|v| v.starts_with('-')) {
+        return Err((2, format!("invalid lima vm: '{}'", lima_vm.unwrap_or(""))));
+    }
+    if !timeout_s.is_finite() || timeout_s <= 0.0 || timeout_s > MAX_TIMEOUT_S {
         return Err((2, format!("invalid timeout: {timeout_s}")));
     }
+    let timeout_dur = Duration::try_from_secs_f64(timeout_s.max(1.0))
+        .map_err(|_| (2, format!("invalid timeout: {timeout_s}")))?;
+    let deadline = Instant::now()
+        .checked_add(timeout_dur)
+        .ok_or_else(|| (2, format!("invalid timeout: {timeout_s}")))?;
     if !cursor.is_empty() && !cursor.bytes().all(|b| b.is_ascii_digit()) {
         return Err((2, format!("invalid cursor: '{cursor}'")));
     }
@@ -527,7 +537,6 @@ pub fn run_ssh_poll(
         })
     });
 
-    let deadline = Instant::now() + Duration::from_secs_f64(timeout_s.max(1.0));
     let mut timed_out = false;
     let status = loop {
         match child.try_wait() {

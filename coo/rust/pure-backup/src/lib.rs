@@ -416,6 +416,16 @@ fn rsync_tree(src_dir: &Path, dst_dir: &Path, link_dest: Option<&Path>) -> Resul
     Ok(())
 }
 
+fn days_in_month(y: i64, m: i64) -> i64 {
+    let leap = (y % 4 == 0 && y % 100 != 0) || (y % 400 == 0);
+    match m {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => if leap { 29 } else { 28 },
+        _ => 0,
+    }
+}
+
 pub fn parse_snapshot_days_secs(name: &str) -> Option<(i64, i64)> {
     let b = name.as_bytes();
     if b.len() < 15 || !b[..15].is_ascii() || b[8] != b'-' {
@@ -437,6 +447,14 @@ pub fn parse_snapshot_days_secs(name: &str) -> Option<(i64, i64)> {
     let hh = digits(&b[9..11])?;
     let mm = digits(&b[11..13])?;
     let ss = digits(&b[13..15])?;
+    if !(1..=12).contains(&m)
+        || !(1..=days_in_month(y, m)).contains(&d)
+        || !(0..=23).contains(&hh)
+        || !(0..=59).contains(&mm)
+        || !(0..=59).contains(&ss)
+    {
+        return None;
+    }
     if b.len() > 15 {
         let tail = &b[15..];
         if tail[0] != b'-' || tail.len() < 2 || !tail[1..].iter().all(u8::is_ascii_digit) {

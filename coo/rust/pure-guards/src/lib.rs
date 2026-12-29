@@ -117,33 +117,34 @@ pub fn normalize_dest(tgt: &GuardTarget, dest: &str) -> String {
     dest.to_string()
 }
 
-fn is_ssh_value_flag(a: &str) -> bool {
+fn is_ssh_value_char(c: char) -> bool {
     matches!(
-        a,
-        "-B" | "-b"
-            | "-c"
-            | "-D"
-            | "-E"
-            | "-e"
-            | "-F"
-            | "-I"
-            | "-i"
-            | "-J"
-            | "-L"
-            | "-l"
-            | "-m"
-            | "-O"
-            | "-p"
-            | "-Q"
-            | "-R"
-            | "-S"
-            | "-W"
-            | "-w"
+        c,
+        'B' | 'b'
+            | 'c'
+            | 'D'
+            | 'E'
+            | 'e'
+            | 'F'
+            | 'I'
+            | 'i'
+            | 'J'
+            | 'L'
+            | 'l'
+            | 'm'
+            | 'O'
+            | 'o'
+            | 'p'
+            | 'Q'
+            | 'R'
+            | 'S'
+            | 'W'
+            | 'w'
     )
 }
 
-fn is_scp_value_flag(a: &str) -> bool {
-    matches!(a, "-c" | "-D" | "-F" | "-i" | "-J" | "-l" | "-P" | "-S" | "-X")
+fn is_scp_value_char(c: char) -> bool {
+    matches!(c, 'c' | 'D' | 'F' | 'i' | 'J' | 'l' | 'o' | 'P' | 'S' | 'X')
 }
 
 pub fn rewrite_ssh_args(tgt: &GuardTarget, args: &[String]) -> Result<Vec<String>, (String, String)> {
@@ -159,45 +160,36 @@ pub fn rewrite_ssh_args(tgt: &GuardTarget, args: &[String]) -> Result<Vec<String
             }
             break;
         }
-        if a == "-o" {
-            if i + 1 < out.len() {
-                if check_blocked_opt(&out[i + 1]) {
-                    blocked = Some(out[i + 1].clone());
+        if let Some(flags) = a.strip_prefix('-')
+            && !flags.is_empty()
+        {
+            let mut consumed_next = false;
+            for (pos, ch) in flags.char_indices() {
+                if is_ssh_value_char(ch) {
+                    let tail = &flags[pos + ch.len_utf8()..];
+                    let val = if !tail.is_empty() {
+                        Some(tail)
+                    } else if i + 1 < out.len() {
+                        consumed_next = true;
+                        Some(out[i + 1].as_str())
+                    } else {
+                        None
+                    };
+                    if let Some(v) = val {
+                        if ch == 'o' && check_blocked_opt(v) {
+                            blocked = Some(v.to_string());
+                        } else if ch == 'S' && v.trim().eq_ignore_ascii_case("none") {
+                            blocked = Some(format!("-S {v}"));
+                        }
+                    }
+                    break;
                 }
-                i += 2;
-                continue;
             }
-        } else if let Some(rest) = a.strip_prefix("-o") {
-            if check_blocked_opt(rest) {
-                blocked = Some(rest.to_string());
-            }
-            i += 1;
+            i += if consumed_next { 2 } else { 1 };
             continue;
-        } else if a == "-S" {
-            if i + 1 < out.len() {
-                if out[i + 1].trim().eq_ignore_ascii_case("none") {
-                    blocked = Some(format!("-S {}", out[i + 1]));
-                }
-                i += 2;
-                continue;
-            }
-        } else if let Some(rest) = a.strip_prefix("-S") {
-            if rest.trim().eq_ignore_ascii_case("none") {
-                blocked = Some(a.to_string());
-            }
-            i += 1;
-            continue;
-        } else if is_ssh_value_flag(a) {
-            i += 2;
-            continue;
-        } else if a.starts_with('-') {
-            i += 1;
-            continue;
-        } else {
-            dest_idx = Some(i);
-            break;
         }
-        i += 1;
+        dest_idx = Some(i);
+        break;
     }
     if let Some(idx) = dest_idx {
         let dest = out[idx].clone();
@@ -225,31 +217,34 @@ pub fn rewrite_scp_args(tgt: &GuardTarget, args: &[String]) -> Result<Vec<String
             }
             break;
         }
-        if a == "-o" {
-            if i + 1 < out.len() {
-                if check_blocked_opt(&out[i + 1]) {
-                    blocked = Some(out[i + 1].clone());
+        if let Some(flags) = a.strip_prefix('-')
+            && !flags.is_empty()
+        {
+            let mut consumed_next = false;
+            for (pos, ch) in flags.char_indices() {
+                if is_scp_value_char(ch) {
+                    let tail = &flags[pos + ch.len_utf8()..];
+                    let val = if !tail.is_empty() {
+                        Some(tail)
+                    } else if i + 1 < out.len() {
+                        consumed_next = true;
+                        Some(out[i + 1].as_str())
+                    } else {
+                        None
+                    };
+                    if let Some(v) = val
+                        && ch == 'o'
+                        && check_blocked_opt(v)
+                    {
+                        blocked = Some(v.to_string());
+                    }
+                    break;
                 }
-                i += 2;
-                continue;
             }
-        } else if let Some(rest) = a.strip_prefix("-o") {
-            if check_blocked_opt(rest) {
-                blocked = Some(rest.to_string());
-            }
-            i += 1;
-            continue;
-        } else if is_scp_value_flag(a) {
-            i += 2;
-            continue;
-        } else if a.starts_with('-') {
-            i += 1;
-            continue;
-        } else {
-            op_idxs.push(i);
-            i += 1;
+            i += if consumed_next { 2 } else { 1 };
             continue;
         }
+        op_idxs.push(i);
         i += 1;
     }
 

@@ -1,6 +1,6 @@
 use pure_alert_poller::{
-    AlertRow, apply_alert_waivers, json::push_json_str, load_alert_waivers, parse_poll_payload,
-    run_selftest, run_ssh_poll, today_utc_days,
+    AlertRow, MAX_TIMEOUT_S, apply_alert_waivers, json::push_json_str, load_alert_waivers,
+    parse_poll_payload, run_selftest, run_ssh_poll, today_utc_days,
 };
 use std::env;
 use std::io::{self, Read};
@@ -123,7 +123,11 @@ fn main() -> ExitCode {
                     eprintln!("invalid --timeout '{v}'");
                     return ExitCode::from(2);
                 };
-                if !n.is_finite() || n <= 0.0 {
+                if !n.is_finite()
+                    || n <= 0.0
+                    || n > MAX_TIMEOUT_S
+                    || std::time::Duration::try_from_secs_f64(n.max(1.0)).is_err()
+                {
                     eprintln!("invalid --timeout '{v}'");
                     return ExitCode::from(2);
                 }
