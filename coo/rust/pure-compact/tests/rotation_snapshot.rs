@@ -479,3 +479,132 @@ fn rotate_output_and_compact_status_expose_rotation_telemetry() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn dead_ends_and_active_files_replace_control_chars_with_space_before_redaction() {
+    let root = temp_dir("ctrl-redact");
+    let fake_sk = ["sk-", "ant-", "api03-", "CTRL1234567890abcdef1234567890"].concat();
+    let fake_aq = ["AQ.", "CtrlAbCdEfGhIjKlMnOpQrStUvWxYz012345"].concat();
+    let fake_jwt = [
+        "eyJhbGciOiJIUzI1NiJ9",
+        "eyJzdWIiOiJjdHJsIn0",
+        "c2lnbmF0dXJlMTIzNDU2Nzg5MA",
+    ]
+    .join(".");
+    let fake_bot = [
+        "MTIzNDU2Nzg5MDEyMzQ1Njc4",
+        "GhIjKl",
+        "MnOpQrStUvWxYz0123456789abcdef",
+    ]
+    .join(".");
+
+    let dead = root.join("dead-ends.md");
+    let content = format!(
+        "- foo\tbar\n\
+         - key\t{fake_sk}\n\
+         - Bearer\t{fake_jwt}\n\
+         - Bot\t{fake_bot}\n\
+         - tok\t{fake_aq}\n"
+    );
+    fs::write(&dead, content).unwrap();
+
+    let entries = read_dead_ends(&dead, MAX_DEAD_ENDS);
+    assert!(
+        entries.iter().any(|e| e == "foo bar"),
+        "control char must become space, got: {entries:?}"
+    );
+    for (label, secret) in [
+        ("sk-", fake_sk.as_str()),
+        ("AQ.", fake_aq.as_str()),
+        ("Bearer", "eyJhbGciOiJIUzI1NiJ9"),
+        ("Bot", "MTIzNDU2Nzg5MDEyMzQ1Njc4"),
+    ] {
+        assert!(
+            entries.iter().all(|e| !e.contains(secret)),
+            "{label} leaked through control-char stripping: {entries:?}"
+        );
+    }
+    assert!(entries.iter().any(|e| e.contains("[REDACTED_API_KEY]")));
+    assert!(entries.iter().any(|e| e.contains("Bearer [REDACTED]")));
+    assert!(entries.iter().any(|e| e.contains("Bot [REDACTED]")));
+    assert!(entries.iter().any(|e| e.contains("[REDACTED_TOKEN]")));
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn active_files_porcelain_z_handles_rename_with_arrow_spaces_and_quotes() {
+    let root = temp_dir("porcelain-z");
+    let repo = root.join("repo");
+    init_git_repo(&repo);
+
+    let orig = "old name \"a\".txt";
+    let dest = "new -> name \"b\".txt";
+    fs::write(repo.join(orig), "content\n").unwrap();
+    git(&repo, &["add", orig]);
+    git(&repo, &["commit", "-m", "add orig"]);
+    git(&repo, &["mv", orig, dest]);
+
+    let active = collect_active_files(&repo, MAX_ACTIVE_FILES);
+    assert!(active.available);
+    assert!(
+        active.files.contains(&dest.to_string()),
+        "expected renamed dest {:?} in {:?}",
+        dest,
+        active.files
+    );
+    assert!(
+        active.files.contains(&orig.to_string()),
+        "expected HEAD orig {:?} in {:?}",
+        orig,
+        active.files
+    );
+    assert_eq!(
+        active.files.len(),
+        2,
+        "must not leak stray source/quote tokens: {:?}",
+        active.files
+    );
+
+    // Commit the rename and verify diff-tree -z returns exact unquoted paths (both old and new touched by rename)
+    git(&repo, &["commit", "-m", "rename with arrow"]);
+    let after = collect_active_files(&repo, MAX_ACTIVE_FILES);
+    assert!(after.available);
+    assert_eq!(after.files, vec![dest.to_string(), orig.to_string()]);
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn execute_rotate_apply_rejects_symlink_output_path_before_backup() {
+    let root = temp_dir("apply-symlink-out");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let decoy = root.join("decoy.txt");
+        fs::write(&decoy, "untouched\n").unwrap();
+        let link = root.join("handoff-snapshot.md");
+        std::os::unix::fs::symlink(&decoy, &link).unwrap();
+
+        let marker = root.join("backup-ran");
+        let backup = root.join("backup.sh");
+        fs::write(&backup, format!("#!/bin/sh\ntouch '{}'\nexit 0\n", marker.display())).unwrap();
+        fs::set_permissions(&backup, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut opts = base_opts(
+            &root,
+            &root.join("no-repo"),
+            &root.join("missing-dead-ends.md"),
+            &link,
+        );
+        opts.backup_bin = backup;
+        opts.apply = true;
+
+        let err = pure_compact::rotate::execute_rotate(&opts)
+            .expect_err("execute_rotate --apply must reject symlink output path");
+        assert!(err.contains("symlink"), "unexpected error: {err}");
+        assert!(!marker.exists(), "backup must not run when output path is a symlink");
+        assert_eq!(fs::read_to_string(&decoy).unwrap(), "untouched\n");
+    }
+    let _ = fs::remove_dir_all(&root);
+}
