@@ -279,5 +279,93 @@ class TestLiveRepoWorkflows(unittest.TestCase):
         self.assertIn("CI_PINS PASS", res.stdout)
 
 
+class TestCiPinsReviewRegressions(unittest.TestCase):
+    def test_quoted_single_line_run_missing_locked(self) -> None:
+        mod = _load_checker()
+        cases = [
+            '- run: "cargo test --offline --workspace"\n',
+            "- run: 'cargo test --offline --workspace'\n",
+        ]
+        for step in cases:
+            with self.subTest(step=step.strip()):
+                wf = f"jobs:\n  j:\n    runs-on: ubuntu-26.04\n    steps:\n      {step}"
+                violations = mod.check_workflow_text(wf, "bad.yml")
+                self.assertIn("missing-cargo-locked", _rules(violations), msg=str(violations))
+
+    def test_step_key_indent_on_dash_line(self) -> None:
+        mod = _load_checker()
+        cases = [
+            '      - with:\n          toolchain: "1.93.1"\n        uses: dtolnay/rust-toolchain@stable\n',
+            '      -  with:\n           toolchain: "1.93.1"\n         uses: dtolnay/rust-toolchain@stable\n',
+            '      - run: |\n          cargo test --offline --locked --workspace\n        uses: dtolnay/rust-toolchain@stable\n',
+        ]
+        for step in cases:
+            with self.subTest(step=step.strip().splitlines()[0]):
+                wf = f"jobs:\n  j:\n    runs-on: ubuntu-26.04\n    steps:\n{step}"
+                violations = mod.check_workflow_text(wf, "bad.yml")
+                self.assertIn("unpinned-action", _rules(violations), msg=str(violations))
+
+    def test_zero_indent_runs_on_sequence(self) -> None:
+        mod = _load_checker()
+        wf = "jobs:\n  j:\n    runs-on:\n    - ubuntu-latest\n    steps:\n      - run: echo ok\n"
+        violations = mod.check_workflow_text(wf, "bad.yml")
+        self.assertIn("mutable-runner", _rules(violations), msg=str(violations))
+
+    def test_folded_and_indented_block_scalars(self) -> None:
+        mod = _load_checker()
+        bad_cases = [
+            "run: >\n          cargo\n          test --offline --workspace\n",
+            "run: >-\n          cargo\n          test --offline --workspace\n",
+            "run: |2\n          cargo test --offline --workspace\n",
+            "run: |-2\n          cargo clippy --offline --workspace\n",
+            "run: >2\n          cargo\n          build --offline --release\n",
+        ]
+        for snippet in bad_cases:
+            with self.subTest(snippet=snippet.splitlines()[0]):
+                wf = f"jobs:\n  j:\n    runs-on: ubuntu-26.04\n    steps:\n      - {snippet}"
+                violations = mod.check_workflow_text(wf, "bad.yml")
+                self.assertIn("missing-cargo-locked", _rules(violations), msg=str(violations))
+
+        good_folded = (
+            "jobs:\n  j:\n    runs-on: ubuntu-26.04\n    steps:\n"
+            "      - run: >\n"
+            "          cargo test\n"
+            "          --offline --locked --workspace\n"
+        )
+        self.assertEqual(mod.check_workflow_text(good_folded, "ok.yml"), [])
+
+    def test_shell_compound_syntax_and_cargo_global_locked(self) -> None:
+        mod = _load_checker()
+        bad_runs = [
+            "run: if true; then cargo test --offline --workspace; fi",
+            "run: \"{ cargo test --offline --workspace; }\"",
+            "run: (cargo test --offline --workspace)",
+            "run: |\n          if true; then\n            cargo test --offline --workspace\n          fi",
+            "run: |\n          { cargo build --offline --release; }",
+            "run: |\n          (cargo clippy --offline --workspace -- -D warnings)",
+            "run: cargo -Z unstable-options test --offline --workspace",
+        ]
+        for snippet in bad_runs:
+            with self.subTest(snippet=snippet):
+                wf = f"jobs:\n  j:\n    runs-on: ubuntu-26.04\n    steps:\n      - {snippet}\n"
+                violations = mod.check_workflow_text(wf, "bad.yml")
+                self.assertIn("missing-cargo-locked", _rules(violations), msg=str(violations))
+
+        good_global_locked = (
+            "jobs:\n  j:\n    runs-on: ubuntu-26.04\n    steps:\n"
+            "      - run: cargo --locked test --offline --workspace\n"
+            "      - run: cargo -Z unstable-options --locked build --offline\n"
+        )
+        self.assertEqual(mod.check_workflow_text(good_global_locked, "ok.yml"), [])
+
+    def test_existing_empty_workflows_dir_fails_closed(self) -> None:
+        mod = _load_checker()
+        with tempfile.TemporaryDirectory() as tmp:
+            wf_dir = pathlib.Path(tmp) / ".github" / "workflows"
+            wf_dir.mkdir(parents=True)
+            violations = mod.check_repo(pathlib.Path(tmp))
+            self.assertIn("no-workflows", _rules(violations))
+
+
 if __name__ == "__main__":
     unittest.main()
