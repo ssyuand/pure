@@ -1,7 +1,9 @@
 use pure_supervisor::{
-    evaluate_discord_health_warnings, now_unix_i64, pane_safe_for_auto_arm, pane_tree_matches_any,
-    read_cooldown_ts, run_cmd_timeout, run_shared_selftest, should_chown_cooldown,
-    try_claim_auto_arm_cooldown, utc_now_iso, wait_event_running,
+    evaluate_discord_health_warnings, leaf_agent_conv_id, now_unix_i64, pane_safe_for_auto_arm,
+    pane_tree_matches_any, read_cooldown_ts, read_pinned_conv_id, run_cmd_timeout,
+    run_shared_selftest, short_conv_id, should_chown_cooldown,
+    should_skip_auto_arm_for_conv_mismatch, try_claim_auto_arm_cooldown, utc_now_iso,
+    wait_event_running,
 };
 use std::env;
 use std::path::{Path, PathBuf};
@@ -149,6 +151,7 @@ fn main() -> ExitCode {
 
     let target_eq = format!("={sess}");
     let mut revived = false;
+    let mut active_pane_pid: Option<u32> = None;
     let (rc_act, _, _) = run_cmd_timeout("systemctl", &["is-active", "--quiet", &service], 5.0);
     if rc_act != 0 {
         log(&format!("service {service} is inactive; reviving via systemctl start"));
@@ -190,6 +193,8 @@ fn main() -> ExitCode {
             } else if !pane_tree_matches_any(Path::new("/proc"), pane_pid, &["chief-guard", "agy-safe", "agy"]) {
                 log(&format!("degraded pane detected (pane_pid={pane_pid}); restarting {service}"));
                 run_systemctl_sys(&["restart", &service], dry_run);
+            } else {
+                active_pane_pid = Some(pane_pid);
             }
         }
     }
@@ -228,42 +233,85 @@ fn main() -> ExitCode {
             if dry_run {
                 log(&format!("[dry-run] would evaluate/auto-arm missing wait-event on Chief pane (socket={sock} session={sess})"));
             } else {
-                let cd_sec: i64 = env::var("CHIEF_WATCHDOG_ARM_COOLDOWN_SEC").ok().and_then(|s| s.parse().ok()).unwrap_or(45);
-                let cd_file = PathBuf::from(&user_home).join(".local/state/tmux-ai/last-auto-arm.ts");
-                let now = now_unix_i64();
-                let last = read_cooldown_ts(&cd_file);
-                if last <= now && now.saturating_sub(last) < cd_sec {
-                    log(&format!("SKIPPED_HEAL: cooldown elapsed={}s<{cd_sec}s", now.saturating_sub(last)));
-                } else {
-                    let (_, pid_out, _) = run_as_user(&user_name, &user_home, user_uid, &["tmux", "-L", &sock, "list-panes", "-t", &target_eq, "-F", "#{pane_id}"], 5.0);
-                    let pane_id = pid_out.lines().next().unwrap_or("").trim();
-                    if !pane_id.is_empty() {
-                        let (_, cap, _) = run_as_user(&user_name, &user_home, user_uid, &["tmux", "-L", &sock, "capture-pane", "-p", "-t", pane_id], 5.0);
-                        match pane_safe_for_auto_arm("for shortcuts", &cap) {
-                            Ok(()) => {
-                                let owner = if should_chown_cooldown(pure_common::fs::current_euid(), user_uid) {
-                                    Some((user_uid, user_gid))
-                                } else {
-                                    None
-                                };
-                                match try_claim_auto_arm_cooldown(&cd_file, now, cd_sec, owner) {
-                                    Ok(false) => {
-                                        log(&format!("SKIPPED_HEAL: cooldown active for {}", cd_file.display()));
-                                    }
-                                    Err(e) => {
-                                        log(&format!("WARNING: failed updating cooldown {}: {e}", cd_file.display()));
-                                    }
-                                    Ok(true) => {
-                                        let prompt = env::var("CHIEF_WATCHDOG_ARM_PROMPT").unwrap_or_else(|_| DEFAULT_ARM_PROMPT.into());
-                                        if run_as_user(&user_name, &user_home, user_uid, &["tmux", "-L", &sock, "send-keys", "-t", pane_id, "-l", "--", &prompt], 5.0).0 == 0 {
-                                            std::thread::sleep(Duration::from_millis(200));
-                                            let _ = run_as_user(&user_name, &user_home, user_uid, &["tmux", "-L", &sock, "send-keys", "-t", pane_id, "Enter"], 5.0);
-                                            log(&format!("HEALED: auto-armed missing wait-event on Chief pane (socket={sock} pane={pane_id})"));
+                let conv_file = env::var("CHIEF_GUARD_CONV_FILE")
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|_| {
+                        let state_dir = env::var("CHIEF_GUARD_STATE_DIR")
+                            .map(PathBuf::from)
+                            .unwrap_or_else(|_| PathBuf::from(&user_home).join(".local/state/assistant"));
+                        state_dir.join("chief-conversation-id")
+                    });
+                let pinned = read_pinned_conv_id(&conv_file);
+                let mut conv_checked = false;
+                let mut conv_mismatched = false;
+                if let Some(pid) = active_pane_pid {
+                    let active = leaf_agent_conv_id(Path::new("/proc"), pid);
+                    conv_checked = true;
+                    if should_skip_auto_arm_for_conv_mismatch(pinned.as_deref(), active.as_deref()) {
+                        if let (Some(p), Some(a)) = (pinned.as_deref(), active.as_deref()) {
+                            log(&format!(
+                                "SKIP auto-arm: conv_mismatch pinned={} active={}",
+                                short_conv_id(p),
+                                short_conv_id(a)
+                            ));
+                        }
+                        conv_mismatched = true;
+                    }
+                }
+                if !conv_mismatched {
+                    let cd_sec: i64 = env::var("CHIEF_WATCHDOG_ARM_COOLDOWN_SEC").ok().and_then(|s| s.parse().ok()).unwrap_or(45);
+                    let cd_file = PathBuf::from(&user_home).join(".local/state/tmux-ai/last-auto-arm.ts");
+                    let now = now_unix_i64();
+                    let last = read_cooldown_ts(&cd_file);
+                    if last <= now && now.saturating_sub(last) < cd_sec {
+                        log(&format!("SKIPPED_HEAL: cooldown elapsed={}s<{cd_sec}s", now.saturating_sub(last)));
+                    } else {
+                        let (_, pid_out, _) = run_as_user(&user_name, &user_home, user_uid, &["tmux", "-L", &sock, "list-panes", "-t", &target_eq, "-F", "#{pane_id}|#{pane_pid}"], 5.0);
+                        let first = pid_out.lines().next().unwrap_or("").trim();
+                        let (pane_id, pane_pid_s) = first.split_once('|').unwrap_or((first, ""));
+                        if !conv_checked
+                            && let Ok(pid) = pane_pid_s.parse::<u32>()
+                        {
+                            let active = leaf_agent_conv_id(Path::new("/proc"), pid);
+                            if should_skip_auto_arm_for_conv_mismatch(pinned.as_deref(), active.as_deref()) {
+                                if let (Some(p), Some(a)) = (pinned.as_deref(), active.as_deref()) {
+                                    log(&format!(
+                                        "SKIP auto-arm: conv_mismatch pinned={} active={}",
+                                        short_conv_id(p),
+                                        short_conv_id(a)
+                                    ));
+                                }
+                                conv_mismatched = true;
+                            }
+                        }
+                        if !conv_mismatched && !pane_id.is_empty() {
+                            let (_, cap, _) = run_as_user(&user_name, &user_home, user_uid, &["tmux", "-L", &sock, "capture-pane", "-p", "-t", pane_id], 5.0);
+                            match pane_safe_for_auto_arm("for shortcuts", &cap) {
+                                Ok(()) => {
+                                    let owner = if should_chown_cooldown(pure_common::fs::current_euid(), user_uid) {
+                                        Some((user_uid, user_gid))
+                                    } else {
+                                        None
+                                    };
+                                    match try_claim_auto_arm_cooldown(&cd_file, now, cd_sec, owner) {
+                                        Ok(false) => {
+                                            log(&format!("SKIPPED_HEAL: cooldown active for {}", cd_file.display()));
+                                        }
+                                        Err(e) => {
+                                            log(&format!("WARNING: failed updating cooldown {}: {e}", cd_file.display()));
+                                        }
+                                        Ok(true) => {
+                                            let prompt = env::var("CHIEF_WATCHDOG_ARM_PROMPT").unwrap_or_else(|_| DEFAULT_ARM_PROMPT.into());
+                                            if run_as_user(&user_name, &user_home, user_uid, &["tmux", "-L", &sock, "send-keys", "-t", pane_id, "-l", "--", &prompt], 5.0).0 == 0 {
+                                                std::thread::sleep(Duration::from_millis(200));
+                                                let _ = run_as_user(&user_name, &user_home, user_uid, &["tmux", "-L", &sock, "send-keys", "-t", pane_id, "Enter"], 5.0);
+                                                log(&format!("HEALED: auto-armed missing wait-event on Chief pane (socket={sock} pane={pane_id})"));
+                                            }
                                         }
                                     }
                                 }
+                                Err(reason) => log(&format!("SKIPPED_HEAL: pane not safe (reason={reason})")),
                             }
-                            Err(reason) => log(&format!("SKIPPED_HEAL: pane not safe (reason={reason})")),
                         }
                     }
                 }

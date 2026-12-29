@@ -4,7 +4,7 @@ pub use pure_common::fs::{FlockGuard, ensure_private_dir_owned, resolve_lock_pat
 pub use pure_common::json;
 
 use json::JsonValue;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 use std::fs;
 use std::io::Read;
 use std::path::Path;
@@ -321,6 +321,116 @@ pub fn find_leaf_agent_pid(proc_root: &Path, root_pid: u32, target_name: &str) -
     }
     matches.sort();
     matches.last().map(|(_, p)| *p)
+}
+
+/// Validates a pinned/active conversation ID (mirrors `pure-guard::is_valid_conv_id`).
+fn is_valid_conv_id(cid: &str) -> bool {
+    let s = cid.trim();
+    (8..=128).contains(&s.len())
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+/// Reads and validates the first line of the pinned `chief-conversation-id` file.
+pub fn read_pinned_conv_id(path: &Path) -> Option<String> {
+    let raw = fs::read_to_string(path).ok()?;
+    let first = raw.lines().next()?.trim();
+    is_valid_conv_id(first).then(|| first.to_string())
+}
+
+/// Returns a UTF-8-safe short prefix (at most 8 chars) for logging conversation IDs.
+pub fn short_conv_id(cid: &str) -> &str {
+    let end = cid.char_indices().nth(8).map_or(cid.len(), |(i, _)| i);
+    &cid[..end]
+}
+
+/// Parses NUL-separated `/proc/<pid>/cmdline` bytes for `--conversation <id>` or `--conversation=<id>`.
+pub fn parse_conv_id_from_cmdline(raw: &[u8]) -> Option<String> {
+    let argv: Vec<&[u8]> = raw.split(|&b| b == 0).collect();
+    let mut i = 0;
+    while i < argv.len() {
+        let arg = argv[i];
+        if arg == b"--" {
+            break;
+        }
+        if arg == b"--conversation" {
+            let val = argv.get(i + 1)?;
+            let s = std::str::from_utf8(val).ok()?.trim();
+            return is_valid_conv_id(s).then(|| s.to_string());
+        }
+        if let Some(rest) = arg.strip_prefix(b"--conversation=") {
+            let s = std::str::from_utf8(rest).ok()?.trim();
+            return is_valid_conv_id(s).then(|| s.to_string());
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Returns `Some(true)` for `agy`, `Some(false)` for `agy-safe`, or `None` for non-agent/shell wrappers.
+fn agy_argv_kind(argv: &[String]) -> Option<bool> {
+    let a0 = argv.first()?;
+    let base0 = Path::new(a0).file_name().and_then(|n| n.to_str()).unwrap_or("");
+    if matches!(base0, "bash" | "sh" | "zsh") && argv.iter().any(|a| a == "-c") {
+        return None;
+    }
+    if base0 == "agy" {
+        return Some(true);
+    }
+    if base0 == "agy-safe" {
+        return Some(false);
+    }
+    if let Some(a1) = argv.get(1) {
+        let base1 = Path::new(a1).file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if base1 == "agy" {
+            return Some(true);
+        }
+        if base1 == "agy-safe" {
+            return Some(false);
+        }
+    }
+    None
+}
+
+/// Walks descendants of `pane_pid` under `proc_root` to find the leaf `agy`/`agy-safe`
+/// process carrying a valid `--conversation` ID. Guards against cyclic child links.
+pub fn leaf_agent_conv_id(proc_root: &Path, pane_pid: u32) -> Option<String> {
+    let mut queue = VecDeque::from([(pane_pid, 0usize)]);
+    let mut seen = BTreeSet::new();
+    let mut matches: Vec<((usize, u64, bool, u32), String)> = Vec::new();
+    while let Some((pid, depth)) = queue.pop_front() {
+        if !seen.insert(pid) {
+            continue;
+        }
+        if let Ok(raw) = fs::read(proc_root.join(pid.to_string()).join("cmdline")) {
+            let argv: Vec<String> = raw
+                .split(|&b| b == 0)
+                .filter(|s| !s.is_empty())
+                .map(|s| String::from_utf8_lossy(s).into_owned())
+                .collect();
+            if let Some(is_agy) = agy_argv_kind(&argv)
+                && let Some(cid) = parse_conv_id_from_cmdline(&raw)
+            {
+                let start = read_stat_starttime(proc_root, pid);
+                matches.push(((depth, start, is_agy, pid), cid));
+            }
+        }
+        for child in read_child_pids(proc_root, pid) {
+            if !seen.contains(&child) {
+                queue.push_back((child, depth + 1));
+            }
+        }
+    }
+    matches.sort_by_key(|a| a.0);
+    matches.pop().map(|(_, cid)| cid)
+}
+
+/// Returns `true` only when both pinned and active conversation IDs are present and differ.
+pub fn should_skip_auto_arm_for_conv_mismatch(
+    pinned: Option<&str>,
+    active: Option<&str>,
+) -> bool {
+    matches!((pinned, active), (Some(p), Some(a)) if p != a)
 }
 
 /// Checks whether a `wait-event` process is running (optionally filtered by UID).

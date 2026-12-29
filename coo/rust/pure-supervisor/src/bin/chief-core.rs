@@ -1,7 +1,8 @@
 use pure_supervisor::{
-    find_leaf_agent_pid, now_unix_i64, pane_safe_for_auto_arm, read_cooldown_ts, run_cmd_timeout,
-    run_cmd_timeout_detached, run_shared_selftest, try_claim_auto_arm_cooldown, utc_now_iso,
-    wait_event_running,
+    find_leaf_agent_pid, leaf_agent_conv_id, now_unix_i64, pane_safe_for_auto_arm,
+    read_cooldown_ts, read_pinned_conv_id, run_cmd_timeout, run_cmd_timeout_detached,
+    run_shared_selftest, short_conv_id, should_skip_auto_arm_for_conv_mismatch,
+    try_claim_auto_arm_cooldown, utc_now_iso, wait_event_running,
 };
 use std::env;
 use std::fs::{self, OpenOptions};
@@ -103,9 +104,34 @@ fn build_launch_cmd(custom_cmd: &str) -> Result<String, String> {
     Err("chief-guard not found in ~/.local/bin or ~/.config/debian".to_string())
 }
 
-fn inject_arm_prompt(sock: &str, sess: &str, ready_rx: &str, cd_file: &Path, cd_sec: i64, prompt: &str) -> Option<&'static str> {
+#[allow(clippy::too_many_arguments)]
+fn inject_arm_prompt(
+    sock: &str,
+    sess: &str,
+    pane_pid: u32,
+    conv_file: &Path,
+    ready_rx: &str,
+    cd_file: &Path,
+    cd_sec: i64,
+    prompt: &str,
+    log_mismatch: bool,
+) -> Option<&'static str> {
     if wait_event_running(Path::new("/proc"), None, &["pure-watch wait-event", "tmux-ai-engine.py wait-event"]) {
         return None;
+    }
+    let pinned = read_pinned_conv_id(conv_file);
+    let active = leaf_agent_conv_id(Path::new("/proc"), pane_pid);
+    if should_skip_auto_arm_for_conv_mismatch(pinned.as_deref(), active.as_deref()) {
+        if log_mismatch
+            && let (Some(p), Some(a)) = (pinned.as_deref(), active.as_deref())
+        {
+            log_info(&format!(
+                "SKIP auto-arm: conv_mismatch pinned={} active={}",
+                short_conv_id(p),
+                short_conv_id(a)
+            ));
+        }
+        return Some("conv_mismatch");
     }
     let now = now_unix_i64();
     let last = read_cooldown_ts(cd_file);
@@ -160,6 +186,14 @@ fn main() -> ExitCode {
     let cd_file = env::var("CHIEF_CORE_ARM_COOLDOWN_FILE")
         .map(PathBuf::from)
         .unwrap_or_else(|_| home.join(".local/state/tmux-ai/last-auto-arm.ts"));
+    let conv_file = env::var("CHIEF_GUARD_CONV_FILE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| {
+            let state_dir = env::var("CHIEF_GUARD_STATE_DIR")
+                .map(PathBuf::from)
+                .unwrap_or_else(|_| home.join(".local/state/assistant"));
+            state_dir.join("chief-conversation-id")
+        });
     let arm_prompt = env::var("CHIEF_CORE_ARM_PROMPT").unwrap_or_else(|_| DEFAULT_ARM_PROMPT.into());
 
     let mut i = 0;
@@ -274,7 +308,17 @@ fn main() -> ExitCode {
                 {
                     log_info(&format!("respawn detected (prev_pid={prev} new_pid={cur_pid}); triggering auto-arm"));
                     missing_since = None;
-                    let _ = inject_arm_prompt(&sock, &sess, &ready_rx, &cd_file, arm_cooldown, &arm_prompt);
+                    let _ = inject_arm_prompt(
+                        &sock,
+                        &sess,
+                        pane_pid,
+                        &conv_file,
+                        &ready_rx,
+                        &cd_file,
+                        arm_cooldown,
+                        &arm_prompt,
+                        true,
+                    );
                 }
                 last_agent_pid = Some(cur_pid);
             }
@@ -285,9 +329,23 @@ fn main() -> ExitCode {
                 match missing_since {
                     None => missing_since = Some(now),
                     Some(ms) if now - ms >= missing_grace => {
-                        match inject_arm_prompt(&sock, &sess, &ready_rx, &cd_file, arm_cooldown, &arm_prompt) {
+                        let should_log = now - last_skip_log >= arm_cooldown;
+                        match inject_arm_prompt(
+                            &sock,
+                            &sess,
+                            pane_pid,
+                            &conv_file,
+                            &ready_rx,
+                            &cd_file,
+                            arm_cooldown,
+                            &arm_prompt,
+                            should_log,
+                        ) {
                             None => missing_since = None,
-                            Some(reason) if now - last_skip_log >= arm_cooldown => {
+                            Some("conv_mismatch") if should_log => {
+                                last_skip_log = now;
+                            }
+                            Some(reason) if should_log => {
                                 log_info(&format!("auto-heal deferred (reason={reason})"));
                                 last_skip_log = now;
                             }
