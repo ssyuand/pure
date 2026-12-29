@@ -4,23 +4,30 @@
 
 [![CI](https://img.shields.io/github/actions/workflow/status/ssyuand/pure/ci.yml?branch=main&style=flat-square&label=CI&labelColor=1e1e2e&color=94e2d5)](https://github.com/ssyuand/pure/actions/workflows/ci.yml) ![Runtime deps: zero (stdlib)](https://img.shields.io/badge/Runtime%20Deps-zero%20%C2%B7%20stdlib-89dceb?style=flat-square&labelColor=1e1e2e) ![Cross-CLI SSOT: 4/4 harnesses](https://img.shields.io/badge/Cross--CLI%20SSOT-4%2F4%20harnesses-89b4fa?style=flat-square&labelColor=1e1e2e) ![Python 3.12+](https://img.shields.io/badge/Python-3.12%2B-cba6f7?style=flat-square&labelColor=1e1e2e) ![Platform: Linux · macOS · tmux](https://img.shields.io/badge/Platform-Linux%20%C2%B7%20macOS%20%C2%B7%20tmux-b4befe?style=flat-square&labelColor=1e1e2e) [![License: MIT](https://img.shields.io/badge/License-MIT-b4befe?style=flat-square&labelColor=1e1e2e)](LICENSE)
 
-**極簡（Suckless）多 Agent 工程基礎設施** — 跨 CLI 規則單一真理來源（SSOT）、零相依 Rust（`pure-fsm` + `pure-discord`）與純 Python 標準庫 Discord 指揮中心，以及 tmux 原生執行環境，讓 Antigravity、Claude Code 與 Codex Agent 隨時隨地可觀測、可操控、可驗證。
+**不靠 AI 記憶或 Markdown 規範 — 把營運不變量寫進確定性的 Rust／Python 守關、PreToolUse hook、定時器與 fail-closed 測試。**
 
-不依賴 Agent 框架、不架設訊息佇列、不啟動資料庫伺服器：零外部 crate Rust（`pure-fsm` + `pure-discord`，已完成至 Slice 3 並通過 `daemon --dry-run` 驗證）、約 15.8k 行 Python 標準庫（目前線上流量仍由 `chief-discord.py` 服務，待正式切換）、Bash 與 Unix 原生元件（`tmux`、JSONL、`fcntl.flock`、systemd user units）。
+`pure` 是一套極簡（Suckless）多 Agent 工程基礎設施：一份跨 CLI 規則單一真理來源（`AGENTS.md`）、零外部相依 Rust（`pure-fsm` + `pure-discord` + `pure-cli`）與純 Python 標準庫控制平面，以及 tmux 原生執行環境，讓 Antigravity、Claude Code 與 Codex 可觀測、可操控、且受程式邊界約束。所有可機械判定的規則交給程式碼守關；人類保留真正需要判斷力的決策（花錢、真實身分對外發布、架構取捨）。
+
+不依賴 Agent 框架、不架設訊息佇列、不啟動資料庫伺服器：零外部 crate Rust、Python 標準庫、Bash 與 Unix 原生元件（`tmux`、JSONL、`fcntl.flock`、systemd timers）。
 
 ---
 
-## 除錯與回歸關卡
+## 守關核心（真正跑在程式裡的規則）
 
-排查異常或驗證修改時，從這幾個入口開始：
+Markdown 寫的是你*希望* Agent 記住的事；`pure` 把每一條可機械判定的規則移進確定性守關，搭配正例、反例與變異測試驗證，並在 [`ENFORCEMENT.md`](coo/gemini/plugins/syuan-core/docs/ENFORCEMENT.md) 誠實區分哪些已由程式硬擋、哪些屬於人類判斷：
 
-| 入口 | 用途 | 執行／查閱 |
+| 元件 | 守住的不變量 | 關卡／驗證 |
 |---|---|---|
-| [**`SYMPTOM-MAP.md`**](coo/gemini/plugins/syuan-core/docs/SYMPTOM-MAP.md) | 通用「症狀 → 根因 → 一行檢查 → 修復 → 守關」範本（私有主機對照表放私有倉庫／`*.local.md`） | 發生異常先查 |
-| [**`ops-eval.py`**](coo/scripts/ops-eval.py) | 歷史踩坑回歸評估套件（**<500 ms** 跑完；可選載入本機 `~/.config/pure/eval-targets.json` 私有不變量） | `python3 coo/scripts/ops-eval.py` |
-| [**`check-test-ratchet.py`**](coo/scripts/check-test-ratchet.py) | 測試先行提交棘輪：檢查測試檔是否先於實作提交、鎖定斷言是否被弱化 | `python3 coo/scripts/check-test-ratchet.py --base <ref> --head HEAD` |
-| [**`pure-reply-lint`**](coo/rust/pure-reply-lint/) | 輸出守關（附可執行 ` \| fix=` 修正提示，含風格、反引號 URL、表格與簡體漏字檢查） | `reply-lint --selftest` |
-| [**`ENFORCEMENT.md`**](coo/gemini/plugins/syuan-core/docs/ENFORCEMENT.md) | 誠實執行狀態表，明確區分 `HARD-CHECKED`（程式硬擋）與 `POLICY-ONLY`（紀律規範） | 宣稱守關前核對 |
+| [**`pure hygiene`**](coo/rust/pure-cli/src/hygiene.rs) | 攔截 17 類金鑰、webhook、API key（含 Resend）、私有／CGNAT IP、除錯標籤、PUA 字元與 symlink | Blocking `pre-push` + CI（`HYGIENE_OK files=N patterns=17`） |
+| [**`pure-reply-lint`**](coo/rust/pure-reply-lint/) | 偵測簡體漏字、反引號 URL、Markdown 表格、奉承與絕對語氣，並輸出 ` \| fix=` 修正提示 | `reply-lint --selftest` + `ops-eval.py` |
+| [**`pure-discord` strict-lint**](coo/rust/pure-discord/) | 送出前預設開啟 fail-closed `reply-lint`（`PURE_DISCORD_STRICT_LINT` 預設 ON） | Rust 單元測試（違規或缺 linter 皆擋） |
+| [**`agy-pre-tool-guard`**](coo/gemini/plugins/syuan-core/scripts/pre-tool-guard.py) | `PreToolUse` hook：寫入／編輯擋金鑰、字面 `pure-discord send` 跑 `reply-lint`，並支援選配 `~/.config/pure/protected-paths.json`（擋異動、`cp`/`mv`/`rm`/`tee`/`sed -i`/`>`/`chmod`、`systemctl disable\|stop\|mask\|edit\|revert`、`nft delete\|flush`；放行唯讀查詢） | `pre-tool-guard.py --selftest` + `ops-eval.py`（`agy-pre-tool-guard`） |
+| [**`ops-eval.py`**](coo/scripts/ops-eval.py) | 22 項內建回歸檢查（**<500 ms**），另可載入 git 外選配的 `~/.config/pure/eval-targets.json`（`json_equals`、`file_not_regex`、`symptom_map_valid`、`systemd_enabled`） | Blocking `pre-push` + CI（`--ci`） |
+| [**`check-test-ratchet.py`**](coo/scripts/check-test-ratchet.py) | 測試先行提交棘輪：要求測試先於實作（或 Rust 內嵌 `#[cfg(test)]`），禁止刪弱鎖定斷言 | Blocking `pre-push`（無 `--warn`） |
+| [**`SYMPTOM-MAP.md`**](coo/gemini/plugins/syuan-core/docs/SYMPTOM-MAP.md) | 通用「症狀 → 根因 → 一行檢查 → 修復 → 守關」範本（主機專屬對照表留於私有倉庫） | `ops-eval.py`（`symptom-map-template-clean`） |
+| [**`ENFORCEMENT.md`**](coo/gemini/plugins/syuan-core/docs/ENFORCEMENT.md) | 誠實狀態表，清楚標示 `HARD-CHECKED`、`HELPER-READY` 與 `POLICY-ONLY` 邊界 | 每次修改守關同步稽核 |
+
+主機專屬綁定（受保護路徑／unit／nft table、`systemd_enabled` 飄移檢查目標、私有症狀地圖）一律放在 git 外的 `~/.config/pure/`（`0600`），確保公開倉庫維持通用、零機密外洩。
 
 ---
 

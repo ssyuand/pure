@@ -4,35 +4,42 @@
 
 [![CI](https://img.shields.io/github/actions/workflow/status/ssyuand/pure/ci.yml?branch=main&style=flat-square&label=CI&labelColor=1e1e2e&color=94e2d5)](https://github.com/ssyuand/pure/actions/workflows/ci.yml) ![Runtime deps: zero (stdlib)](https://img.shields.io/badge/Runtime%20Deps-zero%20%C2%B7%20stdlib-89dceb?style=flat-square&labelColor=1e1e2e) ![Cross-CLI SSOT: 4/4 harnesses](https://img.shields.io/badge/Cross--CLI%20SSOT-4%2F4%20harnesses-89b4fa?style=flat-square&labelColor=1e1e2e) ![Python 3.12+](https://img.shields.io/badge/Python-3.12%2B-cba6f7?style=flat-square&labelColor=1e1e2e) ![Platform: Linux · macOS · tmux](https://img.shields.io/badge/Platform-Linux%20%C2%B7%20macOS%20%C2%B7%20tmux-b4befe?style=flat-square&labelColor=1e1e2e) [![License: MIT](https://img.shields.io/badge/License-MIT-b4befe?style=flat-square&labelColor=1e1e2e)](LICENSE)
 
-**Suckless AI agent harness for multi-agent engineering** — a cross-CLI rules single source of truth, a zero-dependency Rust (`pure-fsm` + `pure-discord`) & Python stdlib Discord command center, and a tmux-native runtime that keeps Antigravity, Claude Code and Codex agents observable, steerable and verifiable from anywhere.
+**Don't rely on AI memory or markdown rules — enforce operational invariants in deterministic Rust/Python guards, pre-tool hooks, timers, and fail-closed tests.**
 
-No agent framework, no message broker, no database server: zero-crate Rust (`pure-fsm` + `pure-discord`, verified through `daemon --dry-run`), ~15.8k lines of Python standard library (`chief-discord.py` currently serves live traffic pending cutover), Bash and Unix primitives (`tmux`, JSONL, `fcntl.flock`, systemd user units).
+`pure` is a suckless AI agent harness for multi-agent engineering: one cross-CLI rules SSOT (`AGENTS.md`), zero-dependency Rust (`pure-fsm` + `pure-discord` + `pure-cli`) and Python stdlib control-plane primitives, and a tmux-native runtime that keeps Antigravity, Claude Code, and Codex observable, steerable, and mechanically bounded. Code enforces everything that is mechanically decidable; humans keep judgment calls (spending money, external identity posting, architectural trade-offs).
+
+No agent framework, no message broker, no database server: zero-crate Rust, Python stdlib, Bash, and Unix primitives (`tmux`, JSONL, `fcntl.flock`, systemd timers).
 
 > 繁體中文摘要在文末 → [中文摘要](#中文摘要)
 
 ---
 
+## Enforcement Core (What Runs in Code)
+
+Markdown tells an agent what you *hope* it remembers. `pure` moves every mechanically decidable rule into deterministic guards with positive, negative, and mutation tests — and tracks what remains human-only in [`ENFORCEMENT.md`](coo/gemini/plugins/syuan-core/docs/ENFORCEMENT.md):
+
+| Primitive | Enforces | Gate / Proof |
+|---|---|---|
+| [**`pure hygiene`**](coo/rust/pure-cli/src/hygiene.rs) | Blocks 17 secret, webhook, API-key (incl. Resend), private/CGNAT IP, debug-tag, PUA-glyph, and symlink patterns | Blocking `pre-push` + CI (`HYGIENE_OK files=N patterns=17`) |
+| [**`pure-reply-lint`**](coo/rust/pure-reply-lint/) | Catches Simplified Chinese leaks, backticked URLs, pipe tables, sycophancy, and absolute claims with actionable ` \| fix=` hints | `reply-lint --selftest` + `ops-eval.py` |
+| [**`pure-discord` strict-lint**](coo/rust/pure-discord/) | Fail-closed outbound `reply-lint` check before send (`PURE_DISCORD_STRICT_LINT` defaults ON) | Rust unit tests (blocks violations and missing linter) |
+| [**`agy-pre-tool-guard`**](coo/gemini/plugins/syuan-core/scripts/pre-tool-guard.py) | `PreToolUse` hook: blocks secret literals on write/edit, lints literal `pure-discord send`, and enforces optional `~/.config/pure/protected-paths.json` (blocks mutating writes, `cp`/`mv`/`rm`/`tee`/`sed -i`/`>`/`chmod`, `systemctl disable\|stop\|mask\|edit\|revert`, `nft delete\|flush`; allows read-only inspection) | `pre-tool-guard.py --selftest` + `ops-eval.py` (`agy-pre-tool-guard`) |
+| [**`ops-eval.py`**](coo/scripts/ops-eval.py) | 22 built-in regression checks in **<500 ms**, plus optional out-of-git `~/.config/pure/eval-targets.json` (`json_equals`, `file_not_regex`, `symptom_map_valid`, `systemd_enabled`) | Blocking `pre-push` + CI (`--ci`) |
+| [**`check-test-ratchet.py`**](coo/scripts/check-test-ratchet.py) | Test-first commit ratchet: requires tests before impl (or inline Rust `#[cfg(test)]`) and blocks assertion removal | Blocking `pre-push` (no `--warn`) |
+| [**`SYMPTOM-MAP.md`**](coo/gemini/plugins/syuan-core/docs/SYMPTOM-MAP.md) | Generic symptom -> root cause -> 1-line check -> fix -> guard template (host-specific maps stay out of public git) | `ops-eval.py` (`symptom-map-template-clean`) |
+| [**`ENFORCEMENT.md`**](coo/gemini/plugins/syuan-core/docs/ENFORCEMENT.md) | Honest status matrix distinguishing `HARD-CHECKED`, `HELPER-READY`, and `POLICY-ONLY` rules plus the code-vs-human boundary | Audited on every guard change |
+
+Host-specific bindings (protected paths/units/tables, `systemd_enabled` drift targets, private symptom maps) live strictly out-of-git in `~/.config/pure/` (`0600`) so the public repository stays generic and zero-leak.
+
+---
+
 ## Pure v1.0.0 Highlights
 
-- **Unified 25-crate zero-dependency Rust workspace**: single `Cargo.lock` and `target/` with shared `pure-common` — no external crates at runtime or build time.
+- **Unified zero-dependency Rust workspace**: single `Cargo.lock` and `target/` with shared `pure-common` — no external crates at runtime or build time.
 - **`pure-discord` low-latency bridge**: persistent keep-alive HTTPS (`3.4x–3.8x` faster than cold `curl`), 7s self-healing typing refresh, semantic intake reactions, rolling 5-emoji recency buffer with persistent per-mood anti-repeat, smart 12s real-state silence-guard (60s cooldown), dynamic `X-RateLimit-Bucket` / `Reset-After` tracking, and Cloudflare HTML `429`/`1015` protection.
 - **Fast default listener tuning**: `pure-watch wait-event --interval 0.05 --coalesce 0.35 --coalesce-max 1.0` paired with a concise, conversational `#chief` rhythm.
 - **Native Rust control plane**: `pure-hub` (`--status` `18ms -> 7ms`), `pure hygiene`, `pure setup`, `pure-engine`, `pure-portal`, `pure-guards`, `pure-patrol`, `pure-agy-safe`, `pure-reflect`, `pure-watch`, `pure-watchdog`, and `pure-supervisor`.
 - **Verified gates**: pure Rust CI (`.github/workflows/ci.yml`), `pure test --fast --ci` **22/22 PASS** (0 skip, 0 fail), and `pure doctor` **4/4 PASS**.
-
----
-
-## Debugging & Regression Gates
-
-Start here when diagnosing an incident or verifying a harness change:
-
-| Entry Point | Purpose | Run / Read |
-|---|---|---|
-| [**`SYMPTOM-MAP.md`**](coo/gemini/plugins/syuan-core/docs/SYMPTOM-MAP.md) | Generic symptom -> root cause -> 1-line check -> fix -> guard template (keep private host maps in private repos / `*.local.md`) | Read first on any failure |
-| [**`ops-eval.py`**](coo/scripts/ops-eval.py) | Historical pitfalls regression eval suite (runs in **<500 ms**; loads optional local `~/.config/pure/eval-targets.json` for private invariants) | `python3 coo/scripts/ops-eval.py` |
-| [**`check-test-ratchet.py`**](coo/scripts/check-test-ratchet.py) | Test-first commit ratchet verifying tests precede impl commits and locked assertions are not weakened | `python3 coo/scripts/check-test-ratchet.py --base <ref> --head HEAD` |
-| [**`pure-reply-lint`**](coo/rust/pure-reply-lint/) | Output linter emitting actionable ` \| fix=` hints across style, backticked URLs, pipe tables, and Simplified Chinese leaks | `reply-lint --selftest` |
-| [**`ENFORCEMENT.md`**](coo/gemini/plugins/syuan-core/docs/ENFORCEMENT.md) | Honest status matrix distinguishing `HARD-CHECKED` code guards from `POLICY-ONLY` rules | Audit before claiming enforcement |
 
 ---
 
@@ -384,11 +391,11 @@ The SSH target is validated (rejects option-injection and TOML-breaking characte
 
 ## 中文摘要
 
-`pure` 是一套極簡 AI Agent 基礎設施：
+`pure` 的核心主張：**不靠 AI 記憶或 Markdown 規範，而是把可機械判定的營運不變量下沉到確定性的 Rust／Python 守關、PreToolUse hook、定時器與 fail-closed 測試**；把真正需要判斷力的決策（花錢、真實身分對外發布、架構取捨）留給人類。
 
-- **跨 CLI 規則單一真理來源**：一份 `AGENTS.md` 同時餵給 Antigravity、Claude Code、Codex，`sync-agent-rules.sh --check` 驗證 4/4 零飄移；個人化設定走不進 git 的本機 `*.local.md` 疊加層
-- **零相依 Rust（`pure-fsm` + `pure-discord`）與純 Python 標準庫 Discord 指揮中心**：自寫 RFC 6455 WebSocket，雙向文字／圖片／語音、原生按鈕／選單／Modal、即時置底進度卡（1.5 秒輪詢、2 秒節流、零 LLM 成本）、FSM v2 狀態機（原子快照、冪等事件重放、防卡死 watchdog、窮舉模型檢查器與 30 秒自我修復 Reconciler）。Rust `pure-fsm`（`20/20` 單元 + `1/1` `compile_fail`、`797 KB`）與 `pure-discord`（零外部 crate、`41/41 PASS`、`0` clippy warnings、`1.3 MB` release、`daemon --dry-run` 驗證通過）已完成至 Slice 3；目前線上流量仍由 Python `chief-discord.py`（`40/40 PASS`）服務，待正式切換
+- **確定性守關核心**：`pure hygiene`（17 條規則，含 Resend API key、私有／CGNAT IP、webhook 與 symlink）、`pure-reply-lint`（附 `fix=` 修正提示）、`pure-discord` 預設開啟的 fail-closed strict-lint、`agy-pre-tool-guard`（支援選配 `~/.config/pure/protected-paths.json` 擋下異動但放行唯讀查詢）、`ops-eval.py`（22 項內建檢查＋選配 `eval-targets.json`，含 `systemd_enabled` 飄移檢查）、`check-test-ratchet.py`（blocking `pre-push` 測試先行棘輪），並於 `ENFORCEMENT.md` 誠實標示 `HARD-CHECKED`／`HELPER-READY`／`POLICY-ONLY` 邊界
+- **跨 CLI 規則單一真理來源**：一份 `AGENTS.md` 同時餵給 Antigravity、Claude Code、Codex，`sync-agent-rules.sh --check` 驗證 4/4 零飄移；個人化與主機專屬設定走不進 git 的 `~/.config/pure/`（`0600`）與 `*.local.md` 疊加層
+- **零相依 Rust（`pure-fsm` + `pure-discord` + `pure-cli`）與純 Python 標準庫 Discord 指揮中心**：自寫 RFC 6455 WebSocket，雙向文字／圖片／語音、原生按鈕／選單／Modal、即時置底進度卡（1.5 秒輪詢、2 秒節流、零 LLM 成本）、FSM v2 狀態機（原子快照、冪等事件重放、防卡死 watchdog、窮舉模型檢查器與 30 秒自我修復 Reconciler）
 - **併發與限流**：`fcntl.flock` 跨行程鎖、HTTP 429 `Retry-After` 退避、送出前重讀狀態的 no-clobber 防競態
 - **tmux 原生多 Agent 執行環境**：Chief 主控＋原生 subagent＋常駐跨模型 tmux worker，JSONL 事件匯流排以 `(inode, offset)` 游標保證不漏不重
-- **一鍵建置**：`./launch.sh` 建好 Ubuntu 工具鏈、系統調校與整套 Agent 工作台
-- **持續整合**：每次 push／PR 由 GitHub Actions 跑語法檢查、完整自測與公開倉庫衛生掃描（零私有 IP／零金鑰）
+- **一鍵建置與持續整合**：`./launch.sh` 建好 Ubuntu 工具鏈與 Agent 工作台；每次 push／PR 由 GitHub Actions 與本機 `pre-push` 跑語法檢查、回歸評估、測試棘輪與公開倉庫衛生掃描
