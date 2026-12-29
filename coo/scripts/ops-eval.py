@@ -1398,6 +1398,94 @@ def main() -> int:
                 return "FAIL", "mutation (empty rules) still denied"
         return "PASS", "path_prefixes + block_reads + blocked_bash_regexes ok (agy + claude + mut)"
 
+    # 27. pre-tool-guard Codex PreToolUse parity (exec_command/shell/shell_command/apply_patch)
+    def c_pre_tool_guard_codex_parity():
+        import importlib.util
+        script = PURE_REPO / "coo/gemini/plugins/syuan-core/scripts/pre-tool-guard.py"
+        if not script.is_file():
+            return "FAIL", f"missing {script}"
+        spec = importlib.util.spec_from_file_location("pre_tool_guard_codex", script)
+        if spec is None or spec.loader is None:
+            return "FAIL", f"cannot load {script}"
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        fake_gh = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6"
+        with tempfile.TemporaryDirectory(prefix="ops-eval-ptg-codex-") as td:
+            td_p = pathlib.Path(td)
+            prot_file = str(td_p / "locked.conf")
+            prot_dir = str(td_p / "locked-dir")
+            cfg = td_p / "protected-paths.json"
+            cfg.write_text(
+                json.dumps({
+                    "version": 1,
+                    "rules": [
+                        {"paths": [prot_file], "path_prefixes": [prot_dir], "reason": "codex selftest lock"},
+                    ],
+                }),
+                encoding="utf-8",
+            )
+            # Allow cases (must also emit empty stdout on CLI subprocess probe!)
+            allows = [
+                {"hook_event_name": "PreToolUse", "tool_name": "exec_command", "tool_input": {"cmd": "ls -la"}},
+                {"hook_event_name": "PreToolUse", "tool_name": "shell", "tool_input": {"command": ["bash", "-lc", "echo ok"]}},
+                {"hook_event_name": "PreToolUse", "tool_name": "shell_command", "tool_input": {"command": "pwd"}},
+                {
+                    "hook_event_name": "PreToolUse",
+                    "tool_name": "apply_patch",
+                    "tool_input": {
+                        "input": f"*** Begin Patch\n*** Update File: /tmp/safe.py\n@@\n-old = '{fake_gh}'\n+new = os.environ['GH_TOKEN']\n*** End Patch\n"
+                    },
+                },
+                {
+                    "hook_event_name": "PreToolUse",
+                    "tool_name": "apply_patch",
+                    "tool_input": "*** Begin Patch\n*** Add File: /tmp/clean.txt\n+hello\n*** End Patch\n",
+                },
+            ]
+            for p in allows:
+                if mod.detect_schema(p) != "claude":
+                    return "FAIL", f"codex payload not routed to claude/codex wire schema: {p['tool_name']}"
+                dec, rsn = mod.evaluate_payload(p, protected_paths_file=cfg)
+                if dec != "allow":
+                    return "FAIL", f"codex false deny for {p}: {dec} {rsn}"
+
+            # Deny cases: exec_command/shell/shell_command + apply_patch (Add/Update/Delete/Move + secret)
+            denies = [
+                ("exec_rm", {"tool_name": "exec_command", "tool_input": {"cmd": f"rm -f {prot_file}"}}, "codex selftest lock"),
+                ("shell_list_rm", {"tool_name": "shell", "tool_input": {"command": ["bash", "-lc", f"rm -rf {prot_dir}/sub"]}}, "codex selftest lock"),
+                ("shell_cmd_redir", {"tool_name": "shell_command", "tool_input": {"command": f"echo x > {prot_file}"}}, "codex selftest lock"),
+                ("patch_update_prot", {"tool_name": "apply_patch", "tool_input": {"input": f"*** Begin Patch\n*** Update File: {prot_file}\n@@\n-a\n+b\n*** End Patch\n"}}, "codex selftest lock"),
+                ("patch_add_prot", {"tool_name": "apply_patch", "tool_input": f"*** Begin Patch\n*** Add File: {prot_dir}/new.txt\n+x\n*** End Patch\n"}, "codex selftest lock"),
+                ("patch_delete_prot", {"tool_name": "apply_patch", "tool_input": {"patch": f"*** Begin Patch\n*** Delete File: {prot_file}\n*** End Patch\n"}}, "codex selftest lock"),
+                ("patch_move_prot", {"tool_name": "apply_patch", "tool_input": f"*** Begin Patch\n*** Update File: /tmp/a.txt\n*** Move to: {prot_file}\n@@\n+x\n*** End Patch\n"}, "codex selftest lock"),
+                ("patch_secret", {"tool_name": "apply_patch", "tool_input": {"input": f"*** Begin Patch\n*** Add File: /tmp/leak.py\n+TOKEN = '{fake_gh}'\n*** End Patch\n"}}, "github_token"),
+            ]
+            for label, p, want in denies:
+                dec, rsn = mod.evaluate_payload(p, protected_paths_file=cfg)
+                if dec != "deny" or want not in rsn or fake_gh in rsn:
+                    return "FAIL", f"codex deny failed ({label}): {dec} {rsn}"
+
+            # End-to-end wire format check (empty stdout on allow; deny JSON matches Codex 0.171.0 schema)
+            r_allow = subprocess.run(
+                [sys.executable, str(script)],
+                input=json.dumps({"hook_event_name": "PreToolUse", "tool_name": "exec_command", "tool_input": {"cmd": "echo hi"}}),
+                text=True, capture_output=True, timeout=5,
+            )
+            if r_allow.returncode != 0 or r_allow.stdout != "":
+                return "FAIL", f"codex allow must emit empty stdout: rc={r_allow.returncode} out={r_allow.stdout!r}"
+            r_deny = subprocess.run(
+                [sys.executable, str(script)],
+                input=json.dumps({"hook_event_name": "PreToolUse", "tool_name": "apply_patch", "tool_input": f"*** Begin Patch\n*** Add File: /tmp/leak.py\n+TOKEN='{fake_gh}'\n*** End Patch\n"}),
+                text=True, capture_output=True, timeout=5,
+            )
+            if r_deny.returncode != 0:
+                return "FAIL", f"codex deny rc={r_deny.returncode}"
+            out_obj = json.loads(r_deny.stdout)
+            hso = out_obj.get("hookSpecificOutput") or {}
+            if hso.get("hookEventName") != "PreToolUse" or hso.get("permissionDecision") != "deny" or not str(hso.get("permissionDecisionReason") or "").strip():
+                return "FAIL", f"codex deny wire format invalid: {out_obj}"
+        return "PASS", f"codex allow={len(allows)} deny={len(denies)} wire=empty-allow+deny-json"
+
     for name, fn in [
         ("reply-lint-selftest", c_reply_lint_selftest),
         ("reply-lint-sc-leak", c_reply_lint_sc),
@@ -1426,6 +1514,7 @@ def main() -> int:
         ("file-mode-max-eval", c_file_mode_max_eval),
         ("eval-local-reason", c_eval_local_reason),
         ("pre-tool-guard-extended-rules", c_pre_tool_guard_extended_rules),
+        ("pre-tool-guard-codex-parity", c_pre_tool_guard_codex_parity),
     ]:
         check(name, fn)
 
