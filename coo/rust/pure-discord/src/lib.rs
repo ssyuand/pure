@@ -16,5 +16,6 @@ pub mod discord;
 pub mod gateway;
 pub use pure_common::json;
 pub mod lock;
+pub mod quick_cmd;
 pub mod store;
 pub mod ws;

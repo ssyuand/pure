@@ -164,6 +164,7 @@ pub enum MessageAction {
     IgnoredWebhook,
     IgnoredUnallowedUser,
     IgnoredEmpty,
+    QuickCmd(crate::quick_cmd::QuickCmd, InboxRecord),
     Enqueued(InboxRecord),
 }
 
@@ -905,6 +906,13 @@ pub fn process_message_create(
         audio,
         files,
     };
+    if record.images.is_empty()
+        && record.audio.is_empty()
+        && record.files.is_empty()
+        && let Some(cmd) = crate::quick_cmd::parse_quick_cmd(&record.content)
+    {
+        return Ok(MessageAction::QuickCmd(cmd, record));
+    }
     append_inbox_record(&cfg.inbox_file, &record)?;
     Ok(MessageAction::Enqueued(record))
 }
@@ -4243,6 +4251,16 @@ pub fn run_daemon_loop<T: HttpTransport>(
                                 }
                                 "MESSAGE_CREATE" => {
                                     match process_message_create(cfg, &data, &session.bot_user_id) {
+                                        Ok(MessageAction::QuickCmd(cmd, rec)) => {
+                                            crate::quick_cmd::spawn_reply(
+                                                cfg,
+                                                token,
+                                                &hot_transport,
+                                                cmd,
+                                                &health,
+                                                &rec.id,
+                                            );
+                                        }
                                         Ok(MessageAction::Enqueued(rec)) => {
                                             let is_test_gw = opts.gateway_url_override.is_some();
                                             let msg_gen = ACTIVE_MESSAGE_GEN
