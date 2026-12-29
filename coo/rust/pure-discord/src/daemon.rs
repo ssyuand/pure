@@ -4259,6 +4259,7 @@ pub fn run_daemon_loop<T: HttpTransport>(
                                                 cmd,
                                                 &health,
                                                 &rec.id,
+                                                opts.gateway_url_override.is_some(),
                                             );
                                         }
                                         Ok(MessageAction::Enqueued(rec)) => {
@@ -4311,11 +4312,17 @@ pub fn run_daemon_loop<T: HttpTransport>(
                                                 write_health_telemetry(&cfg.health_file, &health);
                                         }
                                         Ok(MessageAction::IgnoredBot) => {
+                                            let echo_id = data
+                                                .as_object()
+                                                .and_then(|m| m.get("id"))
+                                                .and_then(JsonValue::as_str)
+                                                .unwrap_or("");
                                             if is_own_bot_channel_message(
                                                 cfg,
                                                 &data,
                                                 &session.bot_user_id,
-                                            ) && !is_no_settle_active(&cfg.data_dir, ts) {
+                                            ) && !crate::quick_cmd::take_quick_cmd_echo(echo_id)
+                                                && !is_no_settle_active(&cfg.data_dir, ts) {
                                                 let ref_id = extract_message_reference_id(&data);
                                                 if let Some(lag) = consume_reply_lag(
                                                     &mut pending_user_msgs,

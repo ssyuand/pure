@@ -7,16 +7,21 @@ use pure_common::fs::{expand_tilde, home_dir};
 use pure_common::json::{self, JsonValue};
 use pure_common::time::now_ts;
 use pure_fsm::redact_secrets;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs;
-use std::io;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 const DEFAULT_LEDGER_REL: &str = ".local/share/chief/tasks.jsonl";
+const MAX_LEDGER_BYTES: usize = 2 * 1024 * 1024;
 const MAX_REPLY_CHARS: usize = 1800;
 const MAX_BULLET_TITLE_CHARS: usize = 160;
+const MAX_REPO_CHARS: usize = 48;
 const MAX_ERR_CHARS: usize = 200;
+const MAX_ECHO_IDS: usize = 32;
+
+static QUICK_CMD_ECHO_IDS: Mutex<VecDeque<String>> = Mutex::new(VecDeque::new());
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QuickCmd {
@@ -60,17 +65,44 @@ pub fn resolve_tasks_ledger() -> PathBuf {
     home_dir().join(DEFAULT_LEDGER_REL)
 }
 
+pub fn record_quick_cmd_echo(msg_id: &str) {
+    let id = msg_id.trim();
+    if id.is_empty() {
+        return;
+    }
+    let mut guard = QUICK_CMD_ECHO_IDS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if guard.iter().any(|existing| existing == id) {
+        return;
+    }
+    while guard.len() >= MAX_ECHO_IDS {
+        guard.pop_front();
+    }
+    guard.push_back(id.to_string());
+}
+
+pub fn take_quick_cmd_echo(msg_id: &str) -> bool {
+    let id = msg_id.trim();
+    if id.is_empty() {
+        return false;
+    }
+    let mut guard = QUICK_CMD_ECHO_IDS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(pos) = guard.iter().position(|existing| existing == id) {
+        guard.remove(pos);
+        true
+    } else {
+        false
+    }
+}
+
 pub fn load_tasks_ledger(path: &Path) -> LedgerRead {
-    let raw = match fs::read_to_string(path) {
-        Ok(s) => s,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            return if fs::symlink_metadata(path).is_ok() {
-                LedgerRead::Error("無法讀取帳本：符號連結無效".to_string())
-            } else {
-                LedgerRead::Missing
-            };
-        }
-        Err(err) => return LedgerRead::Error(redact_secrets(&err.to_string())),
+    let raw = match read_ledger_bounded(path) {
+        Ok(Some(s)) => s,
+        Ok(None) => return LedgerRead::Missing,
+        Err(msg) => return LedgerRead::Error(msg),
     };
 
     let mut tasks: Vec<TaskItem> = Vec::new();
@@ -87,7 +119,7 @@ pub fn load_tasks_ledger(path: &Path) -> LedgerRead {
                 return LedgerRead::Error(format!(
                     "第 {} 行 JSON 格式錯誤：{}",
                     line_idx + 1,
-                    redact_secrets(&err.to_string())
+                    sanitize_text(&err.to_string())
                 ));
             }
         };
@@ -140,7 +172,7 @@ pub fn render_tasks(ledger_path: &Path) -> String {
     let tasks = match load_tasks_ledger(ledger_path) {
         LedgerRead::Missing => return "帳本尚未建立（無任務）。".to_string(),
         LedgerRead::Error(msg) => {
-            let safe = truncate_chars(&redact_secrets(&msg).replace(['\n', '\r'], " "), MAX_ERR_CHARS);
+            let safe = truncate_chars(&sanitize_text(&msg), MAX_ERR_CHARS);
             return format!("讀取 tasks.jsonl 失敗：{safe}");
         }
         LedgerRead::Ok(items) => items,
@@ -223,7 +255,7 @@ pub fn render_status(health: &HealthTelemetry, ledger_path: &Path) -> String {
     let task_line = match load_tasks_ledger(ledger_path) {
         LedgerRead::Missing => "任務：帳本尚未建立".to_string(),
         LedgerRead::Error(msg) => {
-            let safe = truncate_chars(&redact_secrets(&msg).replace(['\n', '\r'], " "), 80);
+            let safe = truncate_chars(&sanitize_text(&msg), 80);
             format!("任務：讀取失敗（{safe}）")
         }
         LedgerRead::Ok(items) => {
@@ -253,24 +285,73 @@ pub fn spawn_reply(
     cmd: QuickCmd,
     health: &HealthTelemetry,
     reply_to: &str,
-) {
-    let reply = render_quick_cmd(cmd, health, &resolve_tasks_ledger());
-    let (cfg_c, tok_c, tr_c, msg_id) = (
+    is_test_gw: bool,
+) -> bool {
+    if is_test_gw {
+        return false;
+    }
+    let (cfg_c, tok_c, tr_c, health_c, msg_id) = (
         cfg.clone(),
         token.clone(),
         Arc::clone(transport),
-        reply_to.to_string(),
+        health.clone(),
+        reply_to.trim().to_string(),
     );
-    let _ = std::thread::Builder::new()
+    match std::thread::Builder::new()
         .name("pure-quick-cmd".to_string())
         .spawn(move || {
+            let reply = render_quick_cmd(cmd, &health_c, &resolve_tasks_ledger());
             let rt = (!msg_id.is_empty()).then_some(msg_id.as_str());
-            if let Err(err) =
-                send_message_chunks_opts(&cfg_c, &tok_c, &tr_c, &reply, rt, now_ts(), false)
-            {
-                eprintln!("pure-discord quick_cmd reply failed: {err}");
+            match send_message_chunks_opts(&cfg_c, &tok_c, &tr_c, &reply, rt, now_ts(), false) {
+                Ok(res) => {
+                    for id in res.message_ids {
+                        record_quick_cmd_echo(&id);
+                    }
+                }
+                Err(err) => {
+                    eprintln!(
+                        "pure-discord quick_cmd reply failed: {}",
+                        sanitize_text(&err.to_string())
+                    );
+                }
             }
-        });
+        }) {
+        Ok(_) => true,
+        Err(err) => {
+            eprintln!(
+                "pure-discord quick_cmd spawn failed: {}",
+                sanitize_text(&err.to_string())
+            );
+            false
+        }
+    }
+}
+
+fn read_ledger_bounded(path: &Path) -> Result<Option<String>, String> {
+    let file = match fs::File::open(path) {
+        Ok(f) => f,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            return if fs::symlink_metadata(path).is_ok() {
+                Err("無法讀取帳本：符號連結無效".to_string())
+            } else {
+                Ok(None)
+            };
+        }
+        Err(err) => return Err(sanitize_text(&err.to_string())),
+    };
+    let mut buf = Vec::new();
+    file.take((MAX_LEDGER_BYTES + 1) as u64)
+        .read_to_end(&mut buf)
+        .map_err(|e| sanitize_text(&e.to_string()))?;
+    if buf.len() > MAX_LEDGER_BYTES {
+        return Err(format!(
+            "帳本檔案超過上限（{} MiB）",
+            MAX_LEDGER_BYTES / (1024 * 1024)
+        ));
+    }
+    String::from_utf8(buf)
+        .map(Some)
+        .map_err(|e| sanitize_text(&e.to_string()))
 }
 
 fn str_field<'a>(obj: &'a std::collections::BTreeMap<String, JsonValue>, key: &str) -> &'a str {
@@ -288,12 +369,20 @@ fn status_rank(status: &str) -> u8 {
     }
 }
 
+fn sanitize_text(raw: &str) -> String {
+    let no_ctrl: String = raw
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    redact_secrets(&no_ctrl)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 fn format_bullet(item: &TaskItem) -> String {
-    let clean_title = truncate_chars(
-        &redact_secrets(item.title.trim()).replace(['\n', '\r'], " "),
-        MAX_BULLET_TITLE_CHARS,
-    );
-    let clean_repo = redact_secrets(item.repo.trim()).replace(['\n', '\r'], " ");
+    let clean_title = truncate_chars(&sanitize_text(&item.title), MAX_BULLET_TITLE_CHARS);
+    let clean_repo = truncate_chars(&sanitize_text(&item.repo), MAX_REPO_CHARS);
     if clean_repo.is_empty() {
         format!("• {clean_title}")
     } else {
