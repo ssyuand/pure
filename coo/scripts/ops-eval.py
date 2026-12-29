@@ -17,6 +17,7 @@ import os
 import pathlib
 import re
 import shlex
+import stat
 import subprocess
 import sys
 import tempfile
@@ -88,6 +89,20 @@ def eval_local_target(spec: dict, runner=run) -> tuple[str, str]:
 
     raw_path = spec.get("path", "")
     p = pathlib.Path(raw_path).expanduser()
+
+    if kind == "file_mode_max":
+        raw_max = spec.get("max_mode", "")
+        if not isinstance(raw_max, str) or not re.fullmatch(r"0?[0-7]{3}", raw_max.strip()):
+            return "FAIL", f"invalid max_mode: {raw_max!r} (expected octal string like '0600')"
+        allowed = int(raw_max.strip(), 8)
+        if not raw_path or not p.is_file():
+            return "SKIP", f"file absent: {raw_path}"
+        actual = stat.S_IMODE(p.stat().st_mode)
+        extra = actual & ~allowed
+        if extra != 0:
+            return "FAIL", f"{raw_path}: mode {actual:04o} exceeds max_mode {allowed:04o} (extra={extra:04o})"
+        return "PASS", f"{raw_path}: mode {actual:04o} <= {allowed:04o}"
+
     if not raw_path or not p.is_file():
         return "SKIP", f"file absent: {raw_path}"
 
@@ -121,6 +136,67 @@ def eval_local_target(spec: dict, runner=run) -> tuple[str, str]:
         return "PASS", f"scopes ok, 0 private IPs ({len(txt.splitlines())} lines)"
 
     return "FAIL", f"unknown eval target type: {kind!r}"
+
+
+MD_LINK_RE = re.compile(r"\]\(([^)]+)\)")
+
+
+def _mask_fenced_blocks(txt: str) -> str:
+    """Replace contents of fenced code blocks with spaces while preserving line numbers."""
+    out: list[str] = []
+    in_fence = False
+    fence_char = ""
+    fence_len = 0
+    for line in txt.splitlines(keepends=True):
+        stripped = line.lstrip(" \t")
+        m = re.match(r"^(`{3,}|~{3,})", stripped)
+        if not in_fence:
+            if m:
+                in_fence = True
+                fence_char = m.group(1)[0]
+                fence_len = len(m.group(1))
+                out.append("\n" if line.endswith("\n") else "")
+                continue
+            out.append(line)
+        else:
+            if m and m.group(1)[0] == fence_char and len(m.group(1)) >= fence_len and stripped[len(m.group(1)):].strip() == "":
+                in_fence = False
+                fence_char = ""
+                fence_len = 0
+            out.append("\n" if line.endswith("\n") else "")
+    return "".join(out)
+
+
+def eval_readme_links(
+    root: pathlib.Path,
+    filenames: tuple[str, ...] = ("README.md", "README.zh-TW.md"),
+) -> tuple[str, str]:
+    """Validate that all relative markdown links in README files resolve to existing paths."""
+    broken: list[str] = []
+    checked = 0
+    for fn in filenames:
+        p = root / fn
+        if not p.is_file():
+            broken.append(f"{fn}:missing_file")
+            continue
+        masked = _mask_fenced_blocks(p.read_text(encoding="utf-8"))
+        for m in MD_LINK_RE.finditer(masked):
+            raw = m.group(1).strip()
+            if not raw:
+                continue
+            target_part = raw.split()[0].strip("<>")
+            if target_part.startswith(("http://", "https://", "mailto:", "#")):
+                continue
+            rel = target_part.split("#", 1)[0].split("?", 1)[0]
+            if not rel:
+                continue
+            checked += 1
+            if not (p.parent / rel).exists():
+                line_no = masked[: m.start()].count("\n") + 1
+                broken.append(f"{fn}:{line_no}->{rel}")
+    if broken:
+        return "FAIL", f"broken={len(broken)} ({', '.join(broken[:6])})"
+    return "PASS", f"files={len(filenames)} links={checked} broken=0"
 
 
 def parse_iso_expiry(raw: str) -> datetime.datetime | None:
@@ -710,13 +786,50 @@ def main() -> int:
             return "FAIL", f"tests: {(r_ut.stdout + r_ut.stderr).strip()[:160]}"
         return "PASS", f"{r_st.stdout.strip()} + {r_hh.stdout.strip()} + unit/mut ok"
 
-    # 17. agy PreToolUse hook guard (secret redaction + reply-lint on pure-discord send + fail-open)
+    # 17. agy PreToolUse hook guard (secret redaction + reply-lint incl. chained heredocs + fail-open)
     def c_agy_hook_guard():
+        import importlib.util
         script = PURE_REPO / "coo/gemini/plugins/syuan-core/scripts/pre-tool-guard.py"
         if not script.is_file():
             return "FAIL", f"missing {script}"
         r = run([sys.executable, str(script), "--selftest"], timeout=10)
-        return ("PASS", r.stdout.strip()) if r.returncode == 0 else ("FAIL", (r.stdout + r.stderr).strip()[:160])
+        if r.returncode != 0:
+            return "FAIL", (r.stdout + r.stderr).strip()[:160]
+        rl = find_bin("reply-lint", "pure-reply-lint")
+        if rl is not None:
+            spec = importlib.util.spec_from_file_location("pre_tool_guard_eval", script)
+            if spec is None or spec.loader is None:
+                return "FAIL", f"cannot load {script}"
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            no_prot = pathlib.Path("/nonexistent-protected-paths-ops-eval.json")
+            allow_cmds = [
+                "~/.local/bin/pure-discord send --reply-to 123 --no-react --stdin <<'EOF'\nRoot cause verified via unit tests.\nEOF\npython3 - <<'PY'\nprint('100% inside python')\nPY\n",
+                "python3 - <<'PY'\ncmd = \"pure-discord send --stdin <<'EOF'\\n100%\\nEOF\"\nPY\n",
+            ]
+            deny_cmds = [
+                "~/.local/bin/pure-discord send --reply-to 123 --no-react --stdin <<'EOF'\n進度 100% 完成。\nEOF\npython3 - <<'PY'\nprint('ok')\nPY\n",
+                "pure-discord send --stdin <<'EOF'\n已經徹底修好。\nEOF\n",
+                "echo start && pure-discord send --stdin <<'MSG'\n100% done\nMSG\n",
+                "pure-discord send --stdin <<'EOF'\nClean first line.\nEOF\npure-discord send --stdin <<'MSG'\nSecond 100% line.\nMSG\n",
+            ]
+            for cmd in allow_cmds:
+                dec, rsn = mod.evaluate_payload(
+                    {"toolCall": {"name": "run_command", "args": {"CommandLine": cmd}}},
+                    reply_lint_bin=rl,
+                    protected_paths_file=no_prot,
+                )
+                if dec != "allow":
+                    return "FAIL", f"chained heredoc false deny: {dec} {rsn}"
+            for cmd in deny_cmds:
+                dec, rsn = mod.evaluate_payload(
+                    {"toolCall": {"name": "run_command", "args": {"CommandLine": cmd}}},
+                    reply_lint_bin=rl,
+                    protected_paths_file=no_prot,
+                )
+                if dec != "deny" or "fix=" not in rsn:
+                    return "FAIL", f"chained heredoc bypass missed: {dec} {rsn} for {cmd.splitlines()[0]!r}"
+        return "PASS", r.stdout.strip() + " + heredoc_chain_ok"
 
     # 18. chief-core.system.service template parity with live /etc/systemd/system/chief-core.service
     def c_chief_core_template_parity():
@@ -1000,6 +1113,64 @@ def main() -> int:
 
         return "PASS", f"selftest ok (pos=2 neg={len(neg_cases)} mut=1 args=ok)"
 
+    # 23. README relative link integrity (synthetic pos+neg+fence exclusion + live repo READMEs)
+    def c_readme_links_valid():
+        with tempfile.TemporaryDirectory(prefix="ops-eval-readme-") as td:
+            root = pathlib.Path(td)
+            (root / "real.md").write_text("ok\n", encoding="utf-8")
+            (root / "README.md").write_text(
+                "See [real](real.md#sec), [ext](https://example.com), [anc](#top).\n"
+                "```markdown\n[ignored](does-not-exist.md)\n```\n",
+                encoding="utf-8",
+            )
+            (root / "README.zh-TW.md").write_text("參見 [real](real.md)。\n", encoding="utf-8")
+            st_pos, det_pos = eval_readme_links(root)
+            if st_pos != "PASS":
+                return "FAIL", f"synthetic positive failed: {det_pos}"
+            (root / "README.zh-TW.md").write_text("斷鏈 [bad](missing/file.md)。\n", encoding="utf-8")
+            st_neg, det_neg = eval_readme_links(root)
+            if st_neg != "FAIL" or "README.zh-TW.md:1->missing/file.md" not in det_neg:
+                return "FAIL", f"synthetic negative missed: {st_neg} {det_neg}"
+            (root / "README.zh-TW.md").write_text("參見 [real](real.md)。\n", encoding="utf-8")
+            if eval_readme_links(root)[0] != "PASS":
+                return "FAIL", "synthetic restore failed"
+        live_st, live_det = eval_readme_links(PURE_REPO)
+        if live_st != "PASS":
+            return "FAIL", f"live READMEs: {live_det}"
+        return "PASS", f"selftest ok (pos+neg+fence) + live {live_det}"
+
+    # 24. eval_local_target file_mode_max invariant (synthetic pos + neg + mutation)
+    def c_file_mode_max_eval():
+        with tempfile.TemporaryDirectory(prefix="ops-eval-mode-") as td:
+            f = pathlib.Path(td) / "secret.json"
+            f.write_text("{}\n", encoding="utf-8")
+            spec_600 = {"type": "file_mode_max", "path": str(f), "max_mode": "0600"}
+            f.chmod(0o600)
+            if eval_local_target(spec_600)[0] != "PASS":
+                return "FAIL", "0600 failed max_mode 0600"
+            f.chmod(0o400)
+            if eval_local_target(spec_600)[0] != "PASS":
+                return "FAIL", "0400 (stricter) failed max_mode 0600"
+            for bad_mode in (0o640, 0o644, 0o604, 0o700):
+                f.chmod(bad_mode)
+                st_n, det_n = eval_local_target(spec_600)
+                if st_n != "FAIL":
+                    return "FAIL", f"mode {bad_mode:04o} not rejected against 0600: {st_n} {det_n}"
+            # Mutation flip: back to 0600 must PASS again.
+            f.chmod(0o600)
+            if eval_local_target(spec_600)[0] != "PASS":
+                return "FAIL", "mutation restore to 0600 failed"
+            # Invalid max_mode values must FAIL (never silently pass).
+            for bad_cfg in ("", "0888", "7777", 600):
+                st_i, _ = eval_local_target({"type": "file_mode_max", "path": str(f), "max_mode": bad_cfg})
+                if st_i != "FAIL":
+                    return "FAIL", f"invalid max_mode {bad_cfg!r} not rejected"
+            # Absent file cleanly SKIPs when max_mode is valid.
+            st_sk, _ = eval_local_target({"type": "file_mode_max", "path": str(pathlib.Path(td) / "absent"), "max_mode": "0600"})
+            if st_sk != "SKIP":
+                return "FAIL", f"absent file expected SKIP, got {st_sk}"
+        return "PASS", "selftest ok (pos=2 neg=4 mut=1 bad_cfg=4 absent=SKIP)"
+
     for name, fn in [
         ("reply-lint-selftest", c_reply_lint_selftest),
         ("reply-lint-sc-leak", c_reply_lint_sc),
@@ -1023,6 +1194,8 @@ def main() -> int:
         ("watchdog-no-direct-discord", c_watchdog_no_direct_discord),
         ("watchdog-preventive-probes", c_watchdog_preventive_probes),
         ("systemd-enabled-eval", c_systemd_enabled_eval),
+        ("readme-links-valid", c_readme_links_valid),
+        ("file-mode-max-eval", c_file_mode_max_eval),
     ]:
         check(name, fn)
 
