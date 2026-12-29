@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import datetime
 import json
+import math
 import os
 import pathlib
 import re
@@ -211,6 +212,74 @@ def eval_watchdog_no_direct_discord(data: dict) -> tuple[str, str]:
     if violations:
         return "FAIL", "; ".join(violations)
     return "PASS", "defaults.alert_cmd empty, 0 forbidden cmds, 0 notify_alert_cmd=true"
+
+
+DESTRUCTIVE_HEAL_CMD_RE = re.compile(
+    r"\brm\s+(?:-[a-zA-Z]*r[a-zA-Z]*f[a-zA-Z]*|-[a-zA-Z]*f[a-zA-Z]*r[a-zA-Z]*"
+    r"|--recursive\s+--force|--force\s+--recursive)\s+"
+    r"(?:/(?:\s|$|\*)|~/?(?:\s|$|\*)|\$HOME/?(?:\s|$|\*))"
+    r"|\bmkfs(?:\.\w+)?\b"
+    r"|\bdd\b[^\n]*\bof=/dev/"
+    r"|\b(?:shutdown|reboot|poweroff|halt)\b",
+    re.IGNORECASE,
+)
+
+
+def _is_finite_pos_number(val: object, max_val: float | None = None) -> bool:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return False
+    if not math.isfinite(val) or val <= 0:
+        return False
+    if max_val is not None and val > max_val:
+        return False
+    return True
+
+
+def eval_watchdog_preventive_probes(data: dict) -> tuple[str, str]:
+    """Validate enabled watchdog targets: checks/cmd, finite interval_s/timeout_s, safe heal_cmd, alert_cmd."""
+    violations: list[str] = []
+    probe_count = 0
+    interval_count = 0
+    for target in data.get("targets", []):
+        if not isinstance(target, dict):
+            continue
+        if target.get("enabled", True) is False:
+            continue
+        name = str(target.get("name", "<unnamed>"))
+        if "interval_s" in target:
+            interval_count += 1
+            if not _is_finite_pos_number(target.get("interval_s")):
+                violations.append(f"{name}:invalid_interval_s")
+        checks = target.get("checks")
+        if not isinstance(checks, list) or not checks:
+            violations.append(f"{name}:empty_checks")
+        else:
+            for idx, chk in enumerate(checks):
+                if not isinstance(chk, dict):
+                    violations.append(f"{name}:check[{idx}]:non_dict")
+                    continue
+                if chk.get("type") == "probe":
+                    probe_count += 1
+                    cmd = chk.get("cmd")
+                    if not isinstance(cmd, str) or not cmd.strip():
+                        violations.append(f"{name}:probe[{idx}]:missing_cmd")
+                    if "timeout_s" in chk and not _is_finite_pos_number(chk.get("timeout_s"), max_val=60.0):
+                        violations.append(f"{name}:probe[{idx}]:invalid_timeout_s")
+        heal_cmd = target.get("heal_cmd")
+        if heal_cmd is not None:
+            if not isinstance(heal_cmd, str):
+                violations.append(f"{name}:heal_cmd_non_string")
+            elif heal_cmd.strip() and DESTRUCTIVE_HEAL_CMD_RE.search(heal_cmd):
+                violations.append(f"{name}:destructive_heal_cmd")
+        alert_cmd = target.get("alert_cmd")
+        if alert_cmd is not None:
+            if not isinstance(alert_cmd, str):
+                violations.append(f"{name}:alert_cmd_non_string")
+            elif alert_cmd.strip() and is_forbidden_direct_chat_alert_cmd(alert_cmd):
+                violations.append(f"{name}:forbidden_alert_cmd")
+    if violations:
+        return "FAIL", "; ".join(violations)
+    return "PASS", f"probes={probe_count} interval_targets={interval_count} valid"
 
 
 def main() -> int:
@@ -782,6 +851,77 @@ def main() -> int:
             return "FAIL", f"live watchdog.json: {live_det}"
         return "PASS", f"selftest ok (pos+5 neg+mut) + live {live_det}"
 
+    # 21. Watchdog preventive probe schema & safe heal_cmd guard
+    def c_watchdog_preventive_probes():
+        pos_cfg = {
+            "targets": [
+                {
+                    "name": "svc-ok",
+                    "enabled": True,
+                    "checks": [{"type": "systemd", "unit": "demo.service"}],
+                    "heal_cmd": "systemctl --user restart demo.service",
+                    "alert_cmd": "",
+                },
+                {
+                    "name": "probe-ok",
+                    "enabled": True,
+                    "interval_s": 300,
+                    "checks": [{"type": "probe", "cmd": "true", "timeout_s": 10}],
+                    "heal_cmd": "rm -rf /tmp/safe-cache-dir",
+                },
+                {
+                    "name": "disabled-ignored",
+                    "enabled": False,
+                    "checks": [],
+                    "interval_s": -1,
+                },
+            ]
+        }
+        st_pos, det_pos = eval_watchdog_preventive_probes(pos_cfg)
+        if st_pos != "PASS":
+            return "FAIL", f"positive case rejected: {det_pos}"
+
+        neg_cases = [
+            ("empty_checks", {"targets": [{"name": "a", "enabled": True, "checks": []}]}, "a:empty_checks"),
+            ("bad_interval_bool", {"targets": [{"name": "b", "interval_s": True, "checks": [{"type": "probe", "cmd": "true"}]}]}, "b:invalid_interval_s"),
+            ("bad_interval_neg", {"targets": [{"name": "c", "interval_s": -5, "checks": [{"type": "probe", "cmd": "true"}]}]}, "c:invalid_interval_s"),
+            ("missing_cmd", {"targets": [{"name": "d", "checks": [{"type": "probe", "cmd": "   "}]}]}, "d:probe[0]:missing_cmd"),
+            ("bad_timeout_zero", {"targets": [{"name": "e", "checks": [{"type": "probe", "cmd": "true", "timeout_s": 0}]}]}, "e:probe[0]:invalid_timeout_s"),
+            ("bad_timeout_high", {"targets": [{"name": "f", "checks": [{"type": "probe", "cmd": "true", "timeout_s": 120}]}]}, "f:probe[0]:invalid_timeout_s"),
+            ("bad_timeout_nan", {"targets": [{"name": "g", "checks": [{"type": "probe", "cmd": "true", "timeout_s": float("nan")}]}]}, "g:probe[0]:invalid_timeout_s"),
+            ("heal_rm_root", {"targets": [{"name": "h", "checks": [{"type": "probe", "cmd": "true"}], "heal_cmd": "rm -rf /"}]}, "h:destructive_heal_cmd"),
+            ("heal_reboot", {"targets": [{"name": "i", "checks": [{"type": "probe", "cmd": "true"}], "heal_cmd": "sudo reboot"}]}, "i:destructive_heal_cmd"),
+            ("alert_non_string", {"targets": [{"name": "j", "checks": [{"type": "probe", "cmd": "true"}], "alert_cmd": ["bad"]}]}, "j:alert_cmd_non_string"),
+            ("alert_forbidden", {"targets": [{"name": "k", "checks": [{"type": "probe", "cmd": "true"}], "alert_cmd": "pure-discord send"}]}, "k:forbidden_alert_cmd"),
+        ]
+        for label, cfg_case, expected in neg_cases:
+            st_neg, det_neg = eval_watchdog_preventive_probes(cfg_case)
+            if st_neg != "FAIL" or expected not in det_neg:
+                return "FAIL", f"negative case {label} missed: st={st_neg} det={det_neg}"
+
+        with tempfile.TemporaryDirectory(prefix="ops-eval-wd-probe-") as td:
+            wd_tmp = pathlib.Path(td) / "watchdog.json"
+            wd_tmp.write_text(json.dumps(pos_cfg), encoding="utf-8")
+            if eval_watchdog_preventive_probes(json.loads(wd_tmp.read_text(encoding="utf-8")))[0] != "PASS":
+                return "FAIL", "temp positive file failed"
+            mut = {
+                "targets": [
+                    {"name": "m", "interval_s": 300, "checks": [{"type": "probe", "cmd": "true", "timeout_s": -1}], "heal_cmd": "mkfs.ext4 /dev/sda1"}
+                ]
+            }
+            wd_tmp.write_text(json.dumps(mut), encoding="utf-8")
+            st_mut, det_mut = eval_watchdog_preventive_probes(json.loads(wd_tmp.read_text(encoding="utf-8")))
+            if st_mut != "FAIL" or "m:probe[0]:invalid_timeout_s" not in det_mut or "m:destructive_heal_cmd" not in det_mut:
+                return "FAIL", f"mutation test missed: st={st_mut} det={det_mut}"
+
+        wd = HOME / ".config/pure/watchdog.json"
+        if ci_mode or not wd.is_file():
+            return "PASS", f"selftest ok (pos+{len(neg_cases)} neg+mut); live watchdog.json skipped"
+        live_st, live_det = eval_watchdog_preventive_probes(json.loads(wd.read_text(encoding="utf-8")))
+        if live_st != "PASS":
+            return "FAIL", f"live watchdog.json: {live_det}"
+        return "PASS", f"selftest ok (pos+{len(neg_cases)} neg+mut) + live {live_det}"
+
     for name, fn in [
         ("reply-lint-selftest", c_reply_lint_selftest),
         ("reply-lint-sc-leak", c_reply_lint_sc),
@@ -803,6 +943,7 @@ def main() -> int:
         ("chief-core-template-parity", c_chief_core_template_parity),
         ("watchdog-disabled-expiry", c_watchdog_disabled_expiry),
         ("watchdog-no-direct-discord", c_watchdog_no_direct_discord),
+        ("watchdog-preventive-probes", c_watchdog_preventive_probes),
     ]:
         check(name, fn)
 
