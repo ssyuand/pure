@@ -3,16 +3,21 @@
 
 Checks a git commit range (`--base <ref> --head <ref>`) to verify that when
 implementation files change:
-  1. Test files were introduced/updated in an earlier commit than the impl commit
-     (`test_commit_before_impl`).
+  1. Separate test files were introduced/updated in an earlier commit than the
+     impl commit (`test_commit_before_impl`), OR a Rust `.rs` impl commit adds
+     inline `#[cfg(test)]` / `#[test]` unit tests or assertions inside a real
+     inline test block.
   2. Locked test files are NOT modified in the same commit as implementation
-     (`tests_modified_with_impl`) or weakened afterwards (`test_assertions_removed`).
-  3. If no test file is touched at all, fails with `no_test_first_commit` unless
-     `--allow-no-tests` is explicitly passed.
-
-Note: Rust inline `#[cfg(test)]` blocks inside implementation files are NOT
-parsed separately; separate test files (`tests/`, `test_*`, `*_test.*`,
-`*.spec.*`, `ops-eval.py`, `check-test-ratchet.py`) are tracked strictly.
+     (`tests_modified_with_impl`) or weakened afterwards
+     (`test_assertions_removed`, `test_modified_after_impl` when assertion lines
+     are removed). Inline Rust test blocks are checked for net assertion removal
+     (`test_assertions_removed`) too.
+  3. If an impl commit has neither a prior standalone test commit nor inline
+     Rust tests, fails with `no_test_first_commit` unless `--allow-no-tests` is
+     passed OR every such untested impl commit carries an explicit commit
+     trailer `Ratchet-Skip: <reason>` (minimum 3 chars). Note: `Ratchet-Skip`
+     can NEVER bypass `test_assertions_removed`, `tests_modified_with_impl`, or
+     `test_modified_after_impl`.
 """
 
 from __future__ import annotations
@@ -32,6 +37,10 @@ ASSERT_RE = re.compile(
     r"|\bself\.assert\w*\s*\("
     r"|\bexpect\s*\("
 )
+RUST_CFG_TEST_RE = re.compile(r"^\s*#\[cfg\([^)]*\btest\b[^)]*\)\]")
+RUST_TEST_ATTR_RE = re.compile(r"^\s*#\[(?:[\w:]+::)?test\b")
+RATCHET_SKIP_RE = re.compile(r"^Ratchet-Skip:\s*(\S.{2,})$", re.MULTILINE)
+HUNK_RE = re.compile(r"^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@")
 
 
 def is_test_file(rel_path: str) -> bool:
@@ -52,6 +61,142 @@ def is_impl_file(rel_path: str) -> bool:
         return False
     p = pathlib.PurePosixPath(rel_path.replace("\\", "/"))
     return p.suffix.lower() in IMPL_EXTS
+
+
+def _strip_rust_comments_and_strings(line: str, in_block_comment: bool) -> tuple[str, bool]:
+    """Return code-only characters for brace counting (ignores comments, strings, char literals)."""
+    out: list[str] = []
+    i = 0
+    n = len(line)
+    in_str = False
+    while i < n:
+        ch = line[i]
+        nxt = line[i + 1] if i + 1 < n else ""
+        if in_block_comment:
+            if ch == "*" and nxt == "/":
+                in_block_comment = False
+                i += 2
+                continue
+            i += 1
+            continue
+        if in_str:
+            if ch == "\\":
+                i += 2
+                continue
+            if ch == '"':
+                in_str = False
+            i += 1
+            continue
+        if ch == "/" and nxt == "/":
+            break
+        if ch == "/" and nxt == "*":
+            in_block_comment = True
+            i += 2
+            continue
+        if ch == '"':
+            in_str = True
+            i += 1
+            continue
+        if ch == "'":
+            # Skip single-char literals like '{', '}', '\'' without confusing lifetimes `'a`.
+            if i + 2 < n and line[i + 2] == "'" and nxt != "\\":
+                i += 3
+                continue
+            if i + 3 < n and nxt == "\\" and line[i + 3] == "'":
+                i += 4
+                continue
+        out.append(ch)
+        i += 1
+    return "".join(out), in_block_comment
+
+
+def rust_test_line_numbers(source: str) -> set[int]:
+    """Return 1-indexed line numbers belonging to `#[cfg(...test...)]` or `#[test]` items."""
+    test_lines: set[int] = set()
+    in_block_comment = False
+    pending_attr = False
+    in_block = False
+    depth = 0
+
+    for lineno, raw in enumerate(source.splitlines(), start=1):
+        code, in_block_comment = _strip_rust_comments_and_strings(raw, in_block_comment)
+        stripped = code.strip()
+        if not in_block and not pending_attr:
+            if RUST_CFG_TEST_RE.match(raw) or RUST_TEST_ATTR_RE.match(raw):
+                # Ignore lines that were only comments (e.g. `// #[test]`).
+                if stripped.startswith("#["):
+                    pending_attr = True
+                    test_lines.add(lineno)
+                    opens = code.count("{")
+                    closes = code.count("}")
+                    if opens > 0:
+                        depth = opens - closes
+                        pending_attr = False
+                        in_block = depth > 0
+                    elif ";" in code:
+                        pending_attr = False
+            continue
+
+        if pending_attr:
+            test_lines.add(lineno)
+            opens = code.count("{")
+            closes = code.count("}")
+            if opens > 0:
+                depth = opens - closes
+                pending_attr = False
+                in_block = depth > 0
+            elif ";" in code and not stripped.startswith("#["):
+                pending_attr = False
+            continue
+
+        # Inside an active test module / test fn block.
+        test_lines.add(lineno)
+        depth += code.count("{") - code.count("}")
+        if depth <= 0:
+            in_block = False
+            depth = 0
+
+    return test_lines
+
+
+def _parse_diff_lines(diff_text: str) -> tuple[list[tuple[int, str]], list[tuple[int, str]]]:
+    """Parse `git show --unified=0` output into (removed, added) `(lineno, body)` lists."""
+    removed: list[tuple[int, str]] = []
+    added: list[tuple[int, str]] = []
+    old_ln = 0
+    new_ln = 0
+    in_hunk = False
+    for dln in diff_text.splitlines():
+        m = HUNK_RE.match(dln)
+        if m:
+            old_ln = int(m.group(1))
+            new_ln = int(m.group(2))
+            in_hunk = True
+            continue
+        if not in_hunk:
+            continue
+        if dln.startswith("---") or dln.startswith("+++"):
+            continue
+        if dln.startswith("-"):
+            removed.append((old_ln, dln[1:]))
+            old_ln += 1
+        elif dln.startswith("+"):
+            added.append((new_ln, dln[1:]))
+            new_ln += 1
+        elif dln.startswith(" "):
+            old_ln += 1
+            new_ln += 1
+    return removed, added
+
+
+def _is_comment_line(body: str) -> bool:
+    s = body.lstrip()
+    return s.startswith(("#", "//", "*")) and not s.startswith("#[")
+
+
+def _extract_ratchet_skip(commit_body: str) -> str | None:
+    m = RATCHET_SKIP_RE.search(commit_body)
+    return m.group(1).strip() if m else None
 
 
 def git(repo: pathlib.Path, *args: str) -> subprocess.CompletedProcess[str]:
@@ -81,10 +226,13 @@ def evaluate_range(
 
     commits = [ln for ln in r_log.stdout.splitlines() if ln.strip()]
     violations: list[str] = []
-    first_test_idx: int | None = None
+    first_standalone_test_idx: int | None = None
     first_impl_idx: int | None = None
     test_files_seen: list[str] = []
     impl_files_seen: list[str] = []
+    inline_rust_test_files: list[str] = []
+    ratchet_skipped: list[str] = []
+    untested_impl_commits: list[str] = []
     assertions_removed_total = 0
 
     for idx, entry in enumerate(commits):
@@ -97,8 +245,8 @@ def evaluate_range(
         t_files = [f for f in files if is_test_file(f)]
         i_files = [f for f in files if is_impl_file(f)]
 
-        if t_files and first_test_idx is None:
-            first_test_idx = idx
+        if t_files and first_standalone_test_idx is None:
+            first_standalone_test_idx = idx
         if i_files and first_impl_idx is None:
             first_impl_idx = idx
         test_files_seen.extend(t_files)
@@ -107,41 +255,91 @@ def evaluate_range(
         if t_files and i_files:
             violations.append(f"tests_modified_with_impl:{sha[:7]}:{','.join(t_files)}")
 
-        # Count removed vs added assertions in touched test files.
+        # Track assertions removed/added in standalone test files.
+        commit_test_assertions_removed = 0
         for tf in t_files:
             r_diff = git(repo, "show", "--unified=0", "--format=", sha, "--", tf)
-            added = 0
-            removed = 0
-            for dln in r_diff.stdout.splitlines():
-                if dln.startswith("+++") or dln.startswith("---"):
-                    continue
-                if dln.startswith("+") or dln.startswith("-"):
-                    body = dln[1:]
-                    if body.lstrip().startswith(("#", "//", "*")):
-                        continue
-                    if ASSERT_RE.search(body):
-                        if dln.startswith("+"):
-                            added += 1
-                        else:
-                            removed += 1
+            removed_lines, added_lines = _parse_diff_lines(r_diff.stdout)
+            added = sum(1 for _, b in added_lines if not _is_comment_line(b) and ASSERT_RE.search(b))
+            removed = sum(1 for _, b in removed_lines if not _is_comment_line(b) and ASSERT_RE.search(b))
+            commit_test_assertions_removed += removed
             if removed > added:
                 diff_n = removed - added
                 assertions_removed_total += diff_n
                 violations.append(f"test_assertions_removed:{sha[:7]}:{tf}:-{diff_n}")
 
-        # Flag test modified strictly after an impl commit already landed.
-        if t_files and first_impl_idx is not None and idx > first_impl_idx and not i_files:
+        # Inspect Rust impl files for inline `#[cfg(test)]` / `#[test]` additions and assertion weakening.
+        commit_has_inline_rust_test = False
+        for rf in i_files:
+            if not rf.lower().endswith(".rs"):
+                continue
+            r_diff = git(repo, "show", "--unified=0", "--format=", sha, "--", rf)
+            removed_lines, added_lines = _parse_diff_lines(r_diff.stdout)
+            r_old = git(repo, "show", f"{sha}^:{rf}")
+            r_new = git(repo, "show", f"{sha}:{rf}")
+            old_test_lines = rust_test_line_numbers(r_old.stdout) if r_old.returncode == 0 else set()
+            new_test_lines = rust_test_line_numbers(r_new.stdout) if r_new.returncode == 0 else set()
+
+            old_asserts = sum(
+                1
+                for ln, body in removed_lines
+                if ln in old_test_lines and not _is_comment_line(body) and ASSERT_RE.search(body)
+            )
+            new_asserts = sum(
+                1
+                for ln, body in added_lines
+                if ln in new_test_lines and not _is_comment_line(body) and ASSERT_RE.search(body)
+            )
+            new_test_attrs = sum(
+                1
+                for ln, body in added_lines
+                if ln in new_test_lines
+                and (RUST_CFG_TEST_RE.match(body) or RUST_TEST_ATTR_RE.match(body))
+                and body.lstrip().startswith("#[")
+            )
+
+            if old_asserts > new_asserts:
+                diff_n = old_asserts - new_asserts
+                assertions_removed_total += diff_n
+                violations.append(f"test_assertions_removed:{sha[:7]}:{rf}:-{diff_n}")
+
+            if new_test_attrs > 0 or new_asserts > 0:
+                commit_has_inline_rust_test = True
+                inline_rust_test_files.append(rf)
+
+        # Flag standalone test file that removes/rewrites any assertion line after an impl commit.
+        # Purely additive test-only commits (0 assertions removed) in a multi-commit push are allowed.
+        if (
+            t_files
+            and first_impl_idx is not None
+            and idx > first_impl_idx
+            and not i_files
+            and commit_test_assertions_removed > 0
+        ):
             violations.append(f"test_modified_after_impl:{sha[:7]}:{','.join(t_files)}")
+
+        # Per-commit test coverage check for impl-only commits (without prior standalone test commit).
+        if i_files and not t_files and not commit_has_inline_rust_test:
+            has_prior_standalone_test = (
+                first_standalone_test_idx is not None and first_standalone_test_idx < idx
+            )
+            if not has_prior_standalone_test:
+                r_body = git(repo, "log", "-1", "--format=%B", sha)
+                skip_reason = _extract_ratchet_skip(r_body.stdout) if r_body.returncode == 0 else None
+                if skip_reason:
+                    ratchet_skipped.append(sha[:7])
+                else:
+                    untested_impl_commits.append(sha[:7])
 
     test_before_impl = False
     if first_impl_idx is not None:
-        if first_test_idx is None:
-            if not allow_no_tests:
-                violations.append("no_test_first_commit")
-        elif first_test_idx < first_impl_idx:
+        if first_standalone_test_idx is not None and first_standalone_test_idx < first_impl_idx:
             test_before_impl = True
-        elif first_test_idx > first_impl_idx:
-            violations.append("test_commit_after_impl")
+        elif untested_impl_commits and not allow_no_tests:
+            if first_standalone_test_idx is not None and first_standalone_test_idx > first_impl_idx:
+                violations.append("test_commit_after_impl")
+            else:
+                violations.append("no_test_first_commit")
 
     ok = len(violations) == 0
     return {
@@ -150,6 +348,9 @@ def evaluate_range(
         "test_commit_before_impl": test_before_impl,
         "test_files": sorted(set(test_files_seen)),
         "impl_files": sorted(set(impl_files_seen)),
+        "inline_rust_tests": sorted(set(inline_rust_test_files)),
+        "ratchet_skipped": ratchet_skipped,
+        "untested_impl_commits": untested_impl_commits,
         "assertions_removed": assertions_removed_total,
         "allow_no_tests": allow_no_tests,
         "violations": violations,
@@ -245,7 +446,177 @@ def run_selftest() -> int:
             print(f"SELFTEST_FAIL comment cleanup false positive: {res_cmt}", file=sys.stderr)
             return 1
 
-    print("SELFTEST_OK positive=2 negative=2 opt_out=1")
+    # Scenario 5 (Positive inline Rust #[cfg(test)]): impl + new #[test] in same .rs passes.
+    with tempfile.TemporaryDirectory(prefix="ratchet-rs-pos-") as td:
+        repo = pathlib.Path(td)
+        base = _init_repo(repo)
+        (repo / "src").mkdir()
+        (repo / "src/lib.rs").write_text(
+            "pub fn add(a: i32, b: i32) -> i32 {\n"
+            "    a + b\n"
+            "}\n\n"
+            "#[cfg(test)]\n"
+            "mod tests {\n"
+            "    use super::*;\n"
+            "    #[test]\n"
+            "    fn adds() {\n"
+            "        assert_eq!(add(1, 2), 3);\n"
+            "    }\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        git(repo, "add", "src/lib.rs")
+        git(repo, "commit", "-m", "feat: add with inline rust test")
+        res_rs = evaluate_range(repo, base, "HEAD")
+        if not res_rs["ok"] or "src/lib.rs" not in res_rs["inline_rust_tests"]:
+            print(f"SELFTEST_FAIL rs_pos: {res_rs}", file=sys.stderr)
+            return 1
+
+    # Scenario 6 (Negative inline Rust weakening): removing assert_eq! in #[cfg(test)] fails closed.
+    with tempfile.TemporaryDirectory(prefix="ratchet-rs-neg-") as td:
+        repo = pathlib.Path(td)
+        _init_repo(repo)
+        (repo / "src").mkdir()
+        (repo / "src/lib.rs").write_text(
+            "pub fn add(a: i32, b: i32) -> i32 { a + b }\n\n"
+            "#[cfg(test)]\n"
+            "mod tests {\n"
+            "    use super::*;\n"
+            "    #[test]\n"
+            "    fn adds() {\n"
+            "        assert_eq!(add(1, 2), 3);\n"
+            "        assert_eq!(add(2, 2), 4);\n"
+            "    }\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        git(repo, "add", "src/lib.rs")
+        git(repo, "commit", "-m", "feat: init rust lib")
+        base_rs = git(repo, "rev-parse", "HEAD").stdout.strip()
+        (repo / "src/lib.rs").write_text(
+            "pub fn add(a: i32, b: i32) -> i32 { a + b + 0 }\n\n"
+            "#[cfg(test)]\n"
+            "mod tests {\n"
+            "    use super::*;\n"
+            "    #[test]\n"
+            "    fn adds() {\n"
+            "        assert_eq!(add(1, 2), 3);\n"
+            "    }\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        git(repo, "add", "src/lib.rs")
+        git(repo, "commit", "-m", "refactor: drop rust assert\n\nRatchet-Skip: refactor attempt")
+        res_rs_neg = evaluate_range(repo, base_rs, "HEAD")
+        if res_rs_neg["ok"] or not any(v.startswith("test_assertions_removed:") for v in res_rs_neg["violations"]):
+            print(f"SELFTEST_FAIL rs_neg (must block even with Ratchet-Skip): {res_rs_neg}", file=sys.stderr)
+            return 1
+
+    # Scenario 7 (Mutation comment gaming): `// #[test]` + `// assert!(true)` must NOT count as inline test.
+    with tempfile.TemporaryDirectory(prefix="ratchet-rs-mut-") as td:
+        repo = pathlib.Path(td)
+        base = _init_repo(repo)
+        (repo / "src").mkdir()
+        (repo / "src/lib.rs").write_text(
+            "pub fn stub() -> i32 {\n"
+            "    // #[test]\n"
+            "    // assert!(true);\n"
+            "    42\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        git(repo, "add", "src/lib.rs")
+        git(repo, "commit", "-m", "feat: fake commented test")
+        res_rs_mut = evaluate_range(repo, base, "HEAD")
+        if res_rs_mut["ok"] or "no_test_first_commit" not in res_rs_mut["violations"]:
+            print(f"SELFTEST_FAIL rs_mut (comment gaming passed): {res_rs_mut}", file=sys.stderr)
+            return 1
+
+    # Scenario 8 (Positive docs/config-only commit): `.md` + `.yml` passes with zero tests.
+    with tempfile.TemporaryDirectory(prefix="ratchet-docs-") as td:
+        repo = pathlib.Path(td)
+        base = _init_repo(repo)
+        (repo / "ENFORCEMENT.md").write_text("# Enforcement\n", encoding="utf-8")
+        (repo / ".github/workflows").mkdir(parents=True)
+        (repo / ".github/workflows/ci.yml").write_text("name: ci\n", encoding="utf-8")
+        git(repo, "add", "ENFORCEMENT.md", ".github/workflows/ci.yml")
+        git(repo, "commit", "-m", "docs: update enforcement and ci")
+        res_docs = evaluate_range(repo, base, "HEAD")
+        if not res_docs["ok"]:
+            print(f"SELFTEST_FAIL docs: {res_docs}", file=sys.stderr)
+            return 1
+
+    # Scenario 9 (Explicit Ratchet-Skip trailer): waives no_test_first_commit only when reason >= 3 chars.
+    with tempfile.TemporaryDirectory(prefix="ratchet-skip-") as td:
+        repo = pathlib.Path(td)
+        base = _init_repo(repo)
+        (repo / "src").mkdir()
+        (repo / "src/clippy.rs").write_text("pub fn f() -> bool { true }\n", encoding="utf-8")
+        git(repo, "add", "src/clippy.rs")
+        git(repo, "commit", "-m", "chore: lint fix\n\nRatchet-Skip: x")
+        res_bad_skip = evaluate_range(repo, base, "HEAD")
+        if res_bad_skip["ok"] or "no_test_first_commit" not in res_bad_skip["violations"]:
+            print(f"SELFTEST_FAIL short Ratchet-Skip must fail: {res_bad_skip}", file=sys.stderr)
+            return 1
+        git(repo, "commit", "--amend", "-m", "chore: lint fix\n\nRatchet-Skip: clippy cleanup only")
+        res_good_skip = evaluate_range(repo, base, "HEAD")
+        if not res_good_skip["ok"] or not res_good_skip["ratchet_skipped"]:
+            print(f"SELFTEST_FAIL valid Ratchet-Skip failed: {res_good_skip}", file=sys.stderr)
+            return 1
+
+    # Scenario 10 (Mutation test-rewrite after impl): additive test passes; same-count rewrite fails.
+    with tempfile.TemporaryDirectory(prefix="ratchet-after-") as td:
+        repo = pathlib.Path(td)
+        base = _init_repo(repo)
+        (repo / "tests").mkdir()
+        (repo / "src").mkdir()
+        (repo / "tests/test_a.py").write_text("def test_1():\n    assert 1 == 1\n", encoding="utf-8")
+        git(repo, "add", "tests/test_a.py")
+        git(repo, "commit", "-m", "test: lock 1")
+        (repo / "src/a.py").write_text("X = 1\n", encoding="utf-8")
+        git(repo, "add", "src/a.py")
+        git(repo, "commit", "-m", "feat: impl a")
+        (repo / "tests/test_a.py").write_text(
+            "def test_1():\n    assert 1 == 1\n\ndef test_2():\n    assert 2 == 2\n",
+            encoding="utf-8",
+        )
+        git(repo, "add", "tests/test_a.py")
+        git(repo, "commit", "-m", "test: add test_2")
+        res_add = evaluate_range(repo, base, "HEAD")
+        if not res_add["ok"]:
+            print(f"SELFTEST_FAIL additive test after impl blocked: {res_add}", file=sys.stderr)
+            return 1
+        (repo / "tests/test_a.py").write_text(
+            "def test_1():\n    assert True\n\ndef test_2():\n    assert 2 == 2\n",
+            encoding="utf-8",
+        )
+        git(repo, "add", "tests/test_a.py")
+        git(repo, "commit", "-m", "test: silently weaken assert")
+        res_rw = evaluate_range(repo, base, "HEAD")
+        if res_rw["ok"] or not any(v.startswith("test_modified_after_impl:") for v in res_rw["violations"]):
+            print(f"SELFTEST_FAIL assertion rewrite after impl missed: {res_rw}", file=sys.stderr)
+            return 1
+
+    # Scenario 11 (Mutation mixed push): inline Rust test must NOT mask a later untested impl commit.
+    with tempfile.TemporaryDirectory(prefix="ratchet-mix-") as td:
+        repo = pathlib.Path(td)
+        base = _init_repo(repo)
+        (repo / "src").mkdir()
+        (repo / "src/a.rs").write_text(
+            "pub fn a() -> i32 { 1 }\n#[cfg(test)]\nmod tests { #[test] fn ok() { assert_eq!(1, 1); } }\n",
+            encoding="utf-8",
+        )
+        git(repo, "add", "src/a.rs")
+        git(repo, "commit", "-m", "feat: rust with inline test")
+        (repo / "src/b.py").write_text("def b(): return 2\n", encoding="utf-8")
+        git(repo, "add", "src/b.py")
+        git(repo, "commit", "-m", "feat: untested python impl")
+        res_mix = evaluate_range(repo, base, "HEAD")
+        if res_mix["ok"] or "no_test_first_commit" not in res_mix["violations"]:
+            print(f"SELFTEST_FAIL mixed push masked untested impl: {res_mix}", file=sys.stderr)
+            return 1
+
+    print("SELFTEST_OK positive=5 negative=3 mutation=3 opt_out=2")
     return 0
 
 

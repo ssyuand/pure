@@ -33,7 +33,7 @@ else
   python3 "$ROOT/coo/scripts/ops-eval.py"
 fi
 
-# 3. Test-First Commit Ratchet (warning-only so inline Rust #[cfg(test)] commits are not blocked)
+# 3. Test-First Commit Ratchet (fail-closed; supports inline Rust #[cfg(test)] and Ratchet-Skip: <reason>)
 ran_ratchet=0
 if [[ ! -t 0 ]]; then
   while read -r _local_ref local_sha _remote_ref remote_sha; do
@@ -49,7 +49,7 @@ if [[ ! -t 0 ]]; then
       fi
     fi
     [[ "$base" == "$local_sha" ]] && continue
-    python3 "$ROOT/coo/scripts/check-test-ratchet.py" --warn --repo "$ROOT" --base "$base" --head "$local_sha"
+    python3 "$ROOT/coo/scripts/check-test-ratchet.py" --repo "$ROOT" --base "$base" --head "$local_sha"
     ran_ratchet=1
   done
 fi
@@ -59,7 +59,7 @@ if [[ "$ran_ratchet" -eq 0 ]]; then
     upstream="$(git -C "$ROOT" rev-parse '@{u}')"
     head_sha="$(git -C "$ROOT" rev-parse HEAD)"
     if [[ "$upstream" != "$head_sha" ]]; then
-      python3 "$ROOT/coo/scripts/check-test-ratchet.py" --warn --repo "$ROOT" --base "$upstream" --head "$head_sha"
+      python3 "$ROOT/coo/scripts/check-test-ratchet.py" --repo "$ROOT" --base "$upstream" --head "$head_sha"
     fi
   fi
 fi
