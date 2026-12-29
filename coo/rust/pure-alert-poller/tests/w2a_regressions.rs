@@ -46,17 +46,23 @@ fn run_ssh_poll_rejects_leading_dash_target_and_bad_timeouts() {
         .expect_err("target starting with '-' must be rejected");
     assert_eq!(rc, 2, "unexpected rc={rc}: {msg}");
 
-    for bad_t in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 0.0, -3.5] {
+    for bad_t in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 0.0, -3.5, 1e18, 1e20, f64::MAX] {
         let (rc, msg) = run_ssh_poll("host-alias", None, "/tmp/a.db", "src", "1", bad_t)
-            .expect_err("non-finite or non-positive timeout must be rejected");
+            .expect_err("non-finite, non-positive, or oversized timeout must be rejected");
         assert_eq!(rc, 2, "bad timeout {bad_t} returned rc={rc}: {msg}");
+    }
+
+    for bad_vm in ["-flag", " -oProxy=id", "--shell=/bin/sh"] {
+        let (rc, msg) = run_ssh_poll("host-alias", Some(bad_vm), "/tmp/a.db", "src", "1", 5.0)
+            .expect_err("lima_vm starting with '-' must be rejected");
+        assert_eq!(rc, 2, "bad lima_vm {bad_vm:?} returned rc={rc}: {msg}");
     }
 }
 
 #[test]
 fn cli_rejects_non_finite_and_non_positive_timeout() {
     let bin = env!("CARGO_BIN_EXE_pure-alert-poller");
-    for bad in ["nan", "inf", "-inf", "0", "-1"] {
+    for bad in ["nan", "inf", "-inf", "0", "-1", "1e18", "1e20", "1e308"] {
         let out = Command::new(bin)
             .args(["--ssh-target", "dummy@host", "--timeout", bad])
             .output()
