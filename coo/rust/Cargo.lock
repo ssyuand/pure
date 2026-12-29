@@ -49,6 +49,7 @@ version = "0.1.0"
 dependencies = [
  "pure-common",
  "pure-fsm",
+ "pure-reply-lint",
 ]
 
 [[package]]

@@ -16,43 +16,17 @@ use pure_discord::store::{
 };
 use pure_fsm::{build_mermaid, redact_secrets, verify_model};
 use std::env;
-use std::fs;
-use std::io::{self, Read, Write};
-use std::path::{Path, PathBuf};
-use std::process::{Command as ProcCommand, ExitCode, Stdio};
+use std::io::{self, Read};
+#[cfg(test)]
+use std::io::Write;
+#[cfg(test)]
+use std::path::Path;
+use std::process::ExitCode;
+#[cfg(test)]
+use std::process::{Command as ProcCommand, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-fn is_executable_file(path: &Path) -> bool {
-    let Ok(meta) = fs::metadata(path) else {
-        return false;
-    };
-    if !meta.is_file() {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        meta.permissions().mode() & 0o111 != 0
-    }
-    #[cfg(not(unix))]
-    {
-        true
-    }
-}
-
-fn resolve_reply_lint_bin() -> Option<PathBuf> {
-    if let Ok(raw) = env::var("PURE_DISCORD_REPLY_LINT_BIN") {
-        let trimmed = raw.trim();
-        if !trimmed.is_empty() {
-            let p = PathBuf::from(trimmed);
-            return is_executable_file(&p).then_some(p);
-        }
-    }
-    let home = env::var("HOME").ok()?;
-    let cand = PathBuf::from(home).join(".local/bin/reply-lint");
-    is_executable_file(&cand).then_some(cand)
-}
-
+#[cfg(test)]
 fn strict_reply_lint_enabled_from(raw: Option<&str>) -> bool {
     match raw.map(|v| v.trim().to_ascii_lowercase()) {
         Some(ref v) if matches!(v.as_str(), "0" | "false" | "no") => false,
@@ -60,10 +34,7 @@ fn strict_reply_lint_enabled_from(raw: Option<&str>) -> bool {
     }
 }
 
-fn strict_reply_lint_enabled() -> bool {
-    strict_reply_lint_enabled_from(env::var("PURE_DISCORD_STRICT_LINT").ok().as_deref())
-}
-
+#[cfg(test)]
 fn evaluate_reply_lint(bin: Option<&Path>, text: &str, strict: bool) -> (Option<String>, bool) {
     let Some(path) = bin else {
         let msg = "reply-lint binary missing".to_string();
@@ -77,14 +48,14 @@ fn evaluate_reply_lint(bin: Option<&Path>, text: &str, strict: bool) -> (Option<
         .spawn()
     {
         Ok(c) => c,
-        Err(err) => return (Some(format!("reply-lint error: {err}")), false),
+        Err(err) => return (Some(format!("reply-lint error: {err}")), strict),
     };
     if let Some(mut stdin) = child.stdin.take() {
         let _ = stdin.write_all(text.as_bytes());
     }
     let out = match child.wait_with_output() {
         Ok(o) => o,
-        Err(err) => return (Some(format!("reply-lint error: {err}")), false),
+        Err(err) => return (Some(format!("reply-lint error: {err}")), strict),
     };
     if out.status.success() {
         return (None, false);
@@ -105,6 +76,29 @@ fn evaluate_reply_lint(bin: Option<&Path>, text: &str, strict: bool) -> (Option<
         combined.chars().take(400).collect()
     };
     (Some(format!("reply-lint: {detail}")), strict)
+}
+
+/// Embedded fail-closed reply-lint gate using `pure-reply-lint` directly (no subprocess or env override).
+fn evaluate_embedded_reply_lint_with_banned(
+    text: &str,
+    banned: Result<Vec<pure_reply_lint::BannedTerm>, String>,
+) -> (Option<String>, bool) {
+    let terms = match banned {
+        Ok(t) => t,
+        Err(err) => {
+            return (Some(format!("reply-lint config error: {err}")), true);
+        }
+    };
+    let hits = pure_reply_lint::lint_text_with_banned(text, "-", &terms);
+    if hits.is_empty() {
+        return (None, false);
+    }
+    let detail: String = hits.join(" ").chars().take(400).collect();
+    (Some(format!("reply-lint: {detail}")), true)
+}
+
+fn evaluate_embedded_reply_lint(text: &str) -> (Option<String>, bool) {
+    evaluate_embedded_reply_lint_with_banned(text, pure_reply_lint::load_banned_terms_checked())
 }
 
 fn resolve_send_react_tokens(
@@ -709,10 +703,14 @@ fn main() -> ExitCode {
                 text
             };
 
-            let strict_lint = strict_reply_lint_enabled();
-            let lint_bin = resolve_reply_lint_bin();
-            let (lint_warning, lint_block) =
-                evaluate_reply_lint(lint_bin.as_deref(), &message_text, strict_lint);
+            for ignored_var in ["PURE_DISCORD_STRICT_LINT", "PURE_DISCORD_REPLY_LINT_BIN"] {
+                if env::var_os(ignored_var).is_some() {
+                    eprintln!(
+                        "warning: ignoring {ignored_var} (embedded strict reply-lint is mandatory)"
+                    );
+                }
+            }
+            let (lint_warning, lint_block) = evaluate_embedded_reply_lint(&message_text);
             if let Some(ref w) = lint_warning {
                 eprintln!("warning: {w}");
             }
@@ -1237,6 +1235,7 @@ mod tests {
 
     #[test]
     fn reply_lint_hook_warns_and_blocks_in_strict_mode() {
+        use std::fs;
         let dir = env::temp_dir().join(format!("pure-discord-lint-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
@@ -1296,6 +1295,36 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reply_lint_spawn_err_and_embedded_gate_fail_closed() {
+        let missing_exe = Path::new("/nonexistent/pure-reply-lint-missing");
+        let (err_warn, err_blocked) = evaluate_reply_lint(Some(missing_exe), "clean", true);
+        assert!(err_blocked, "spawn error must fail closed in strict mode");
+        assert!(err_warn.unwrap_or_default().contains("reply-lint error:"));
+
+        let (err_warn_ns, err_blocked_ns) = evaluate_reply_lint(Some(missing_exe), "clean", false);
+        assert!(!err_blocked_ns);
+        assert!(err_warn_ns.is_some());
+
+        // Embedded gate blocks style/SC/fullwidth violations unconditionally.
+        let (w_bad, b_bad) =
+            evaluate_embedded_reply_lint_with_banned("進度１００％完成。\n", Ok(vec![]));
+        assert!(b_bad);
+        assert!(w_bad.unwrap_or_default().contains("absolute:100%"));
+
+        // Embedded gate blocks malformed banned-terms config (fail-closed).
+        let (w_cfg, b_cfg) =
+            evaluate_embedded_reply_lint_with_banned("clean message\n", Err("bad json".to_string()));
+        assert!(b_cfg);
+        assert!(w_cfg.unwrap_or_default().contains("reply-lint config error:"));
+
+        // Embedded gate allows clean message.
+        let (w_ok, b_ok) =
+            evaluate_embedded_reply_lint_with_banned("Root cause verified via tests.\n", Ok(vec![]));
+        assert!(!b_ok);
+        assert!(w_ok.is_none());
     }
 
     #[test]

@@ -8,3 +8,4 @@ license = "MIT"
 [dependencies]
 pure-common = { path = "../pure-common" }
 pure-fsm = { path = "../pure-fsm" }
+pure-reply-lint = { path = "../pure-reply-lint" }
