@@ -210,10 +210,30 @@ fn file_sig(path: &Path) -> Option<FileSig> {
     file_sig_from_meta(&meta)
 }
 
+/// Scans forward from the current position of `reader` in bounded 64 KiB chunks.
+/// Returns `Some(bytes_consumed_including_nl)` if a `\n` is found, or `None` at EOF / read error.
+fn skip_to_newline<R: io::Read>(reader: &mut R) -> Option<u64> {
+    let mut chunk = [0u8; 64 * 1024];
+    let mut skipped = 0u64;
+    loop {
+        match reader.read(&mut chunk) {
+            Ok(0) => return None,
+            Ok(n) => {
+                if let Some(nl_idx) = chunk[..n].iter().position(|b| *b == b'\n') {
+                    return Some(skipped + nl_idx as u64 + 1);
+                }
+                skipped += n as u64;
+            }
+            Err(_) => return None,
+        }
+    }
+}
+
 /// Reads complete `\n`-terminated unread JSON lines from `path`, deduplicating by `id_field`,
 /// handling inode rotation/truncation, seeking directly to the cursor offset in bounded chunks,
-/// logging corrupt JSON lines and cursor save failures to stderr, and advancing `cursor_path`
-/// atomically (`0600`). Returns `(raw_json_line, parsed_value)` pairs.
+/// skipping complete oversized (`> 1 MiB`) lines without stalling subsequent events, logging
+/// corrupt JSON lines and cursor save failures to stderr, and advancing `cursor_path` atomically
+/// (`0600`). Returns `(raw_json_line, parsed_value)` pairs.
 pub fn read_persistent_jsonl_unread(
     path: &Path,
     cursor_path: &Path,
@@ -248,74 +268,101 @@ pub fn read_persistent_jsonl_unread(
         return Vec::new();
     }
 
-    if start_offset > 0 && file.seek(SeekFrom::Start(start_offset)).is_err() {
-        return Vec::new();
-    }
-    let mut bytes = Vec::new();
-    if file
-        .take(MAX_TAIL_READ_BYTES as u64)
-        .read_to_end(&mut bytes)
-        .is_err()
-    {
-        return Vec::new();
-    }
-
     let mut out = Vec::new();
-    let mut rel_pos = 0usize;
     let mut dirty = !same_inode || truncated;
+    let mut cur_offset = start_offset;
+    let mut bytes = Vec::new();
 
-    while rel_pos < bytes.len() {
-        let Some(rel_nl) = bytes[rel_pos..].iter().position(|b| *b == b'\n') else {
-            // Incomplete trailing line: stop before advancing cursor.
-            if rel_pos == 0 && bytes.len() == MAX_TAIL_READ_BYTES {
-                eprintln!(
-                    "[pure-watch] line exceeds {MAX_TAIL_READ_BYTES} bytes without newline in {} at offset {start_offset}",
-                    path.display()
-                );
-            }
+    'read: loop {
+        bytes.clear();
+        if cur_offset > 0 && file.seek(SeekFrom::Start(cur_offset)).is_err() {
             break;
-        };
-        let line_start = start_offset + rel_pos as u64;
-        let end = rel_pos + rel_nl + 1;
-        let line_str = String::from_utf8_lossy(&bytes[rel_pos..rel_pos + rel_nl])
-            .trim()
-            .to_string();
-        rel_pos = end;
-        dirty = true;
-        if line_str.is_empty() {
-            continue;
         }
-        let val = match json::parse(&line_str) {
-            Ok(v) => v,
-            Err(err) => {
-                eprintln!(
-                    "[pure-watch] skipping corrupt JSONL line in {} at offset {line_start}: {err}",
-                    path.display()
-                );
+        if (&mut file)
+            .take(MAX_TAIL_READ_BYTES as u64)
+            .read_to_end(&mut bytes)
+            .is_err()
+        {
+            break;
+        }
+        if bytes.is_empty() {
+            break;
+        }
+
+        let mut rel_pos = 0usize;
+        let mut skipped_oversized = false;
+
+        while rel_pos < bytes.len() {
+            let Some(rel_nl) = bytes[rel_pos..].iter().position(|b| *b == b'\n') else {
+                // Incomplete trailing line: hold cursor unless a complete >1 MiB line exists.
+                if rel_pos == 0 && bytes.len() == MAX_TAIL_READ_BYTES {
+                    if let Some(extra) = skip_to_newline(&mut file) {
+                        let bytes_skipped = bytes.len() as u64 + extra;
+                        eprintln!(
+                            "[pure-watch] skipping oversized line ({bytes_skipped} bytes) in {} at offset {cur_offset}",
+                            path.display()
+                        );
+                        cur_offset += bytes_skipped;
+                        dirty = true;
+                        skipped_oversized = true;
+                    } else {
+                        eprintln!(
+                            "[pure-watch] line exceeds {MAX_TAIL_READ_BYTES} bytes without newline in {} at offset {cur_offset}",
+                            path.display()
+                        );
+                    }
+                }
+                break;
+            };
+            let line_start = cur_offset + rel_pos as u64;
+            let end = rel_pos + rel_nl + 1;
+            let line_str = String::from_utf8_lossy(&bytes[rel_pos..rel_pos + rel_nl])
+                .trim()
+                .to_string();
+            rel_pos = end;
+            dirty = true;
+            if line_str.is_empty() {
                 continue;
             }
-        };
-        let id = val
-            .as_object()
-            .and_then(|o| o.get(id_field))
-            .and_then(JsonValue::as_str)
-            .unwrap_or("")
-            .to_string();
-        if !id.is_empty() && cur.has_seen(&id) {
+            let val = match json::parse(&line_str) {
+                Ok(v) => v,
+                Err(err) => {
+                    eprintln!(
+                        "[pure-watch] skipping corrupt JSONL line in {} at offset {line_start}: {err}",
+                        path.display()
+                    );
+                    continue;
+                }
+            };
+            let id = val
+                .as_object()
+                .and_then(|o| o.get(id_field))
+                .and_then(JsonValue::as_str)
+                .unwrap_or("")
+                .to_string();
+            if !id.is_empty() && cur.has_seen(&id) {
+                continue;
+            }
+            if !id.is_empty() {
+                cur.mark_seen(&id);
+            }
+            out.push((line_str, val));
+            if max_records > 0 && out.len() >= max_records {
+                cur_offset += rel_pos as u64;
+                break 'read;
+            }
+        }
+
+        if skipped_oversized {
             continue;
         }
-        if !id.is_empty() {
-            cur.mark_seen(&id);
-        }
-        out.push((line_str, val));
-        if max_records > 0 && out.len() >= max_records {
-            break;
-        }
+        cur_offset += rel_pos as u64;
+        break;
     }
 
     if dirty {
         cur.inode = Some(sig.inode);
-        cur.offset = start_offset + rel_pos as u64;
+        cur.offset = cur_offset;
         save_cursor_logged(&cur, cursor_path);
     }
     out

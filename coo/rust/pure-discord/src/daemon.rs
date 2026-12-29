@@ -2872,6 +2872,8 @@ impl LivenessState {
 
 type AlertSendResultSlot = Arc<std::sync::Mutex<Option<(AlertRestoreSnapshot, Result<(), String>)>>>;
 
+// Intentionally bypasses `spawn_side_worker`: tick-driven, already gated by liveness
+// state and backoff, so MESSAGE_CREATE bursts must never starve critical deaf alerts.
 fn spawn_deaf_alert(
     cfg: &Config,
     token: &SecretToken,
