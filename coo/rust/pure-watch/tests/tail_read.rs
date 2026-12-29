@@ -195,3 +195,37 @@ fn tail_read_skips_corrupt_json_without_stalling() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn tail_read_skips_oversized_line_and_delivers_next_event() {
+    let dir = temp_dir("tail-oversized");
+    let log = dir.join("bigline.jsonl");
+    let cur = dir.join("bigline.cursor");
+
+    // 1 MiB + 128 B without newline must hold cursor at 0 until newline arrives.
+    let mut f = fs::File::create(&log).unwrap();
+    let payload = "a".repeat(1024 * 1024 + 128);
+    write!(f, r#"{{"id":"huge","pad":"{payload}"}}"#).unwrap();
+    f.flush().unwrap();
+
+    assert!(read_persistent_jsonl_unread(&log, &cur, "id", 0).is_empty());
+    assert_eq!(JsonlCursor::load(&cur).offset, 0);
+
+    // Once terminated by '\n' and followed by a valid line, skip huge line and deliver next event.
+    writeln!(f).unwrap();
+    writeln!(f, r#"{{"id":"after_huge","ok":true}}"#).unwrap();
+    f.flush().unwrap();
+
+    let got = read_persistent_jsonl_unread(&log, &cur, "id", 0);
+    let ids: Vec<&str> = got
+        .iter()
+        .filter_map(|(_, v)| v.as_object()?.get("id")?.as_str())
+        .collect();
+    assert_eq!(ids, vec!["after_huge"]);
+    assert_eq!(
+        JsonlCursor::load(&cur).offset,
+        fs::metadata(&log).unwrap().len()
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
