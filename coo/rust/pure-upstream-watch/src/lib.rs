@@ -613,4 +613,49 @@ mod tests {
     fn selftest_passes_all_checks() {
         assert_eq!(run_selftest(), 0);
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn fetch_latest_commit_gh_nulls_stdin() {
+        use std::os::unix::fs::PermissionsExt;
+        if env::var("PURE_W2C_CHILD").as_deref() == Ok("gh") {
+            let _ = fetch_latest_commit_gh("owner/repo");
+            return;
+        }
+        let dir = env::temp_dir().join(format!("pure-upstream-gh-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("gh.log");
+        let fake = dir.join("gh");
+        fs::write(
+            &fake,
+            "#!/bin/sh\ncat > \"$FAKE_GH_LOG.tmp\" && mv \"$FAKE_GH_LOG.tmp\" \"$FAKE_GH_LOG\"\nexit 1\n",
+        )
+        .unwrap();
+        fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+        let path_val = format!("{}:{}", dir.display(), env::var("PATH").unwrap_or_default());
+        let exe = env::current_exe().unwrap();
+        let mut child = Command::new(exe)
+            .args(["--exact", "tests::fetch_latest_commit_gh_nulls_stdin"])
+            .env("PURE_W2C_CHILD", "gh")
+            .env("FAKE_GH_LOG", &log)
+            .env("PATH", path_val)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        use std::io::Write;
+        if let Some(mut s) = child.stdin.take() {
+            let _ = s.write_all(b"SECRET_STDIN\n");
+        }
+        let out = child.wait_with_output().unwrap();
+        let content = fs::read_to_string(&log).unwrap_or_default();
+        let _ = fs::remove_dir_all(&dir);
+        assert!(out.status.success(), "gh child failed");
+        assert!(
+            !content.contains("SECRET_STDIN"),
+            "gh stole parent stdin: {content:?}"
+        );
+    }
 }

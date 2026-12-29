@@ -6317,7 +6317,7 @@ mod tests {
         fs::create_dir_all(proc_root.join("1002")).unwrap();
         fs::write(
             proc_root.join("1002/cmdline"),
-            b"/home/syuan/.local/bin/pure-watch\0wait-event\0--timeout\x0021600\0",
+            b"/home/user/.local/bin/pure-watch\0wait-event\0--timeout\x0021600\0",
         )
         .unwrap();
         assert!(is_wait_event_running(&proc_root), "real pure-watch must match");
@@ -6398,5 +6398,166 @@ mod tests {
         let _ = fs::remove_dir_all(&big_cfg.data_dir);
 
         let _ = fs::remove_dir_all(&cfg.data_dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn query_service_active_times_out_and_nulls_stdin() {
+        use std::os::unix::fs::PermissionsExt;
+        if std::env::var("PURE_W2C_CHILD").as_deref() == Ok("sysc") {
+            let start = Instant::now();
+            let _ = query_service_active();
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "query_service_active lacked timeout: {:?}",
+                start.elapsed()
+            );
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("pure-discord-sysc-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let fake = dir.join("systemctl");
+        fs::write(&fake, "#!/bin/sh\nsleep 6\necho active\n").unwrap();
+        fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+        let path_val = format!("{}:{}", dir.display(), std::env::var("PATH").unwrap_or_default());
+        let exe = std::env::current_exe().unwrap();
+        let mut child = std::process::Command::new(exe)
+            .args(["--exact", "daemon::tests::query_service_active_times_out_and_nulls_stdin"])
+            .env("PURE_W2C_CHILD", "sysc")
+            .env("PATH", path_val)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let st = loop {
+            match child.try_wait().unwrap() {
+                Some(s) => break Some(s),
+                None if Instant::now() >= deadline => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+                None => thread::sleep(Duration::from_millis(50)),
+            }
+        };
+        let _ = fs::remove_dir_all(&dir);
+        assert!(st.is_some_and(|s| s.success()), "query_service_active timed out or failed");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn spawn_attachment_downloads_sets_proto_redir_and_null_stdin() {
+        use std::os::unix::fs::PermissionsExt;
+        if std::env::var("PURE_W2C_CHILD").as_deref() == Ok("curl") {
+            let cfg = temp_cfg("curl-w2c", "123", "456");
+            let payload = json::parse(
+                r#"{"attachments":[{"url":"https://cdn.discordapp.com/attachments/1/2/a.png","filename":"a.png"}]}"#,
+            )
+            .unwrap();
+            spawn_attachment_downloads(&cfg, &payload, "999", false);
+            let log = std::path::PathBuf::from(std::env::var("FAKE_CURL_LOG").unwrap());
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while !log.exists() && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(25));
+            }
+            let _ = fs::remove_dir_all(&cfg.data_dir);
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("pure-discord-curl-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("curl.log");
+        let fake = dir.join("curl");
+        fs::write(
+            &fake,
+            "#!/bin/sh\n{\n  printf 'ARGS:'; for a in \"$@\"; do printf ' %s' \"$a\"; done; printf '\\n'\n  printf 'STDIN:'; cat; printf '\\n'\n} > \"$FAKE_CURL_LOG.tmp\" && mv \"$FAKE_CURL_LOG.tmp\" \"$FAKE_CURL_LOG\"\nexit 1\n",
+        )
+        .unwrap();
+        fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+        let path_val = format!("{}:{}", dir.display(), std::env::var("PATH").unwrap_or_default());
+        let exe = std::env::current_exe().unwrap();
+        let mut child = std::process::Command::new(exe)
+            .args([
+                "--exact",
+                "daemon::tests::spawn_attachment_downloads_sets_proto_redir_and_null_stdin",
+            ])
+            .env("PURE_W2C_CHILD", "curl")
+            .env("PURE_DISCORD_AUTO_DOWNLOAD", "1")
+            .env("FAKE_CURL_LOG", &log)
+            .env("PATH", path_val)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        if let Some(mut s) = child.stdin.take() {
+            let _ = s.write_all(b"SECRET_STDIN\n");
+        }
+        let out = child.wait_with_output().unwrap();
+        let content = fs::read_to_string(&log).unwrap_or_default();
+        let _ = fs::remove_dir_all(&dir);
+        assert!(out.status.success(), "curl child failed");
+        assert!(
+            content.contains("--proto-redir =https"),
+            "curl missing --proto-redir =https: {content:?}"
+        );
+        assert!(
+            !content.contains("SECRET_STDIN"),
+            "curl stole parent stdin: {content:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn spawn_audio_sidecar_stt_nulls_stdin() {
+        use std::os::unix::fs::PermissionsExt;
+        if std::env::var("PURE_W2C_CHILD").as_deref() == Ok("stt") {
+            let home = std::path::PathBuf::from(std::env::var("HOME").unwrap());
+            let audio = home.join("voice.ogg");
+            fs::write(&audio, b"fake").unwrap();
+            spawn_audio_sidecar_stt(audio);
+            let log = std::path::PathBuf::from(std::env::var("FAKE_STT_LOG").unwrap());
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while !log.exists() && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(25));
+            }
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("pure-discord-stt-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let py_dir = dir.join(".local/share/whisper-venv/bin");
+        fs::create_dir_all(&py_dir).unwrap();
+        let log = dir.join("stt.log");
+        let fake_py = py_dir.join("python");
+        fs::write(
+            &fake_py,
+            "#!/bin/sh\nprintf 'STDIN:'; cat > \"$FAKE_STT_LOG.tmp\" && mv \"$FAKE_STT_LOG.tmp\" \"$FAKE_STT_LOG\"\nexit 1\n",
+        )
+        .unwrap();
+        fs::set_permissions(&fake_py, fs::Permissions::from_mode(0o755)).unwrap();
+        let exe = std::env::current_exe().unwrap();
+        let mut child = std::process::Command::new(exe)
+            .args(["--exact", "daemon::tests::spawn_audio_sidecar_stt_nulls_stdin"])
+            .env("PURE_W2C_CHILD", "stt")
+            .env("HOME", &dir)
+            .env("FAKE_STT_LOG", &log)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        if let Some(mut s) = child.stdin.take() {
+            let _ = s.write_all(b"SECRET_STDIN\n");
+        }
+        let out = child.wait_with_output().unwrap();
+        let content = fs::read_to_string(&log).unwrap_or_default();
+        let _ = fs::remove_dir_all(&dir);
+        assert!(out.status.success(), "stt child failed");
+        assert!(
+            !content.contains("SECRET_STDIN"),
+            "stt python stole parent stdin: {content:?}"
+        );
     }
 }

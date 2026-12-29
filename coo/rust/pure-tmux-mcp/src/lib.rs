@@ -935,4 +935,100 @@ mod tests {
         // Normal bash pane allowed when not current.
         assert!(check_kill_guard(&[mk("work", "2", "%2", "bash")], "%9", false).is_ok());
     }
+
+    #[test]
+    fn run_cmd_timeout_does_not_block_on_grandchild_pipes() {
+        let start = Instant::now();
+        let (rc, _, _) = run_cmd_timeout("sh", &["-c", "sleep 4 & sleep 10"], 0.5);
+        assert_eq!(rc, 124);
+        assert!(
+            start.elapsed() < Duration::from_millis(2200),
+            "run_cmd_timeout blocked on grandchild pipes: {:?}",
+            start.elapsed()
+        );
+    }
+
+    #[test]
+    fn run_cmd_timeout_nulls_stdin() {
+        if env::var("PURE_W2C_CHILD").as_deref() == Ok("stdin") {
+            let (_, out, _) = run_cmd_timeout("sh", &["-c", "cat"], 1.5);
+            assert!(out.is_empty(), "child stole parent stdin: {out:?}");
+            return;
+        }
+        let exe = env::current_exe().unwrap();
+        let mut child = Command::new(exe)
+            .args(["--exact", "tests::run_cmd_timeout_nulls_stdin"])
+            .env("PURE_W2C_CHILD", "stdin")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        use std::io::Write;
+        if let Some(mut s) = child.stdin.take() {
+            let _ = s.write_all(b"SECRET_STDIN\n");
+        }
+        let out = child.wait_with_output().unwrap();
+        assert!(
+            out.status.success(),
+            "stdin child failed:\nstdout={}\nstderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tool_send_passes_double_dash_before_keys() {
+        use std::os::unix::fs::PermissionsExt;
+        if env::var("PURE_W2C_CHILD").as_deref() == Ok("send") {
+            let r1 = handle_line(
+                r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"tmux_send","arguments":{"target":"%42","keys":"-flag-like","literal":true,"enter":false}}}"#,
+            )
+            .unwrap();
+            assert!(!r1.contains("\"isError\":true"), "literal send failed: {r1}");
+            let r2 = handle_line(
+                r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"tmux_send","arguments":{"target":"%42","keys":"-x","literal":false,"enter":false}}}"#,
+            )
+            .unwrap();
+            assert!(!r2.contains("\"isError\":true"), "raw send failed: {r2}");
+            return;
+        }
+        let dir = env::temp_dir().join(format!("pure-tmux-mcp-w2c-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("tmux.log");
+        let fake_tmux = dir.join("tmux");
+        std::fs::write(
+            &fake_tmux,
+            "#!/bin/sh\nif [ \"$1\" = \"display-message\" ]; then\n  printf 'work\\t0\\tsh\\t0\\t%%42\\tbash\\t/tmp\\n'\n  exit 0\nfi\nif [ \"$1\" = \"send-keys\" ]; then\n  printf '%s|' \"$@\" >> \"$FAKE_TMUX_LOG\"\n  printf '\\n' >> \"$FAKE_TMUX_LOG\"\n  exit 0\nfi\nexit 1\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_tmux, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path_val = format!("{}:{}", dir.display(), env::var("PATH").unwrap_or_default());
+        let exe = env::current_exe().unwrap();
+        let out = Command::new(exe)
+            .args(["--exact", "tests::tool_send_passes_double_dash_before_keys"])
+            .env("PURE_W2C_CHILD", "send")
+            .env("PATH", path_val)
+            .env("FAKE_TMUX_LOG", &log)
+            .output()
+            .unwrap();
+        let logged = std::fs::read_to_string(&log).unwrap_or_default();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            out.status.success(),
+            "send child failed:\nstdout={}\nstderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            logged.contains("send-keys|-t|%42|-l|--|-flag-like|"),
+            "missing -- in literal send-keys: {logged:?}"
+        );
+        assert!(
+            logged.contains("send-keys|-t|%42|--|-x|"),
+            "missing -- in non-literal send-keys: {logged:?}"
+        );
+    }
 }

@@ -1201,4 +1201,32 @@ mod tests {
         assert_eq!(ok_sum, "tests green (12/12)");
         assert!(ok_line.contains("\"summary\":\"tests green (12/12)\""));
     }
+
+    #[test]
+    fn run_cmd_nulls_stdin() {
+        if env::var("PURE_W2C_CHILD").as_deref() == Ok("stdin") {
+            let (_, out) = run_cmd("sh", &["-c", "cat"]);
+            assert!(out.is_empty(), "child stole parent stdin: {out:?}");
+            return;
+        }
+        let exe = env::current_exe().unwrap();
+        let mut child = Command::new(exe)
+            .args(["--exact", "tests::run_cmd_nulls_stdin"])
+            .env("PURE_W2C_CHILD", "stdin")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        if let Some(mut s) = child.stdin.take() {
+            let _ = s.write_all(b"SECRET_STDIN\n");
+        }
+        let out = child.wait_with_output().unwrap();
+        assert!(
+            out.status.success(),
+            "stdin child failed:\nstdout={}\nstderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
 }

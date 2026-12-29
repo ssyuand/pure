@@ -894,4 +894,91 @@ mod tests {
     fn selftest_passes_all_checks() {
         assert_eq!(run_selftest(), 0);
     }
+
+    #[test]
+    fn run_cmd_timeout_does_not_block_on_grandchild_pipes() {
+        let start = Instant::now();
+        let (rc, _, _) = run_cmd_timeout("sh", &["-c", "sleep 4 & sleep 10"], 0.5, None, false);
+        assert_eq!(rc, 124);
+        assert!(
+            start.elapsed() < Duration::from_millis(2200),
+            "run_cmd_timeout blocked on grandchild pipes: {:?}",
+            start.elapsed()
+        );
+    }
+
+    #[test]
+    fn run_cmd_timeout_nulls_stdin() {
+        if env::var("PURE_W2C_CHILD").as_deref() == Ok("stdin") {
+            let (_, out, _) = run_cmd_timeout("sh", &["-c", "cat"], 1.5, None, false);
+            assert!(out.is_empty(), "child stole parent stdin: {out:?}");
+            return;
+        }
+        let exe = env::current_exe().unwrap();
+        let mut child = Command::new(exe)
+            .args(["--exact", "tests::run_cmd_timeout_nulls_stdin"])
+            .env("PURE_W2C_CHILD", "stdin")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        if let Some(mut s) = child.stdin.take() {
+            let _ = s.write_all(b"SECRET_STDIN\n");
+        }
+        let out = child.wait_with_output().unwrap();
+        assert!(
+            out.status.success(),
+            "stdin child failed:\nstdout={}\nstderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[test]
+    fn run_cmd_timeout_large_bidirectional_pipe_no_deadlock() {
+        if env::var("PURE_W2C_CHILD").as_deref() == Ok("pipe") {
+            let payload = "B".repeat(131_072);
+            let (rc, out, err) = run_cmd_timeout(
+                "python3",
+                &[
+                    "-c",
+                    "import sys; sys.stdout.write('A'*131072); sys.stdout.flush(); sys.stdin.read()",
+                ],
+                3.0,
+                Some(&payload),
+                false,
+            );
+            assert_eq!(rc, 0, "err={err}");
+            assert_eq!(out.len(), 131_072);
+            return;
+        }
+        let exe = env::current_exe().unwrap();
+        let mut child = Command::new(exe)
+            .args([
+                "--exact",
+                "tests::run_cmd_timeout_large_bidirectional_pipe_no_deadlock",
+            ])
+            .env("PURE_W2C_CHILD", "pipe")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(4);
+        let st = loop {
+            match child.try_wait().unwrap() {
+                Some(s) => break Some(s),
+                None if Instant::now() >= deadline => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+                None => std::thread::sleep(Duration::from_millis(50)),
+            }
+        };
+        assert!(
+            st.is_some_and(|s| s.success()),
+            "large bidirectional pipe deadlocked or failed"
+        );
+    }
 }

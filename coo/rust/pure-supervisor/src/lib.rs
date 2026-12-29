@@ -504,4 +504,45 @@ mod tests {
     fn shared_selftest_passes() {
         assert_eq!(run_shared_selftest(), 0);
     }
+
+    #[test]
+    fn run_cmd_timeout_does_not_block_on_grandchild_pipes() {
+        let start = Instant::now();
+        let (rc, _, _) = run_cmd_timeout("sh", &["-c", "sleep 4 & sleep 10"], 0.5);
+        assert_eq!(rc, 124);
+        assert!(
+            start.elapsed() < Duration::from_millis(2200),
+            "run_cmd_timeout blocked on grandchild pipes: {:?}",
+            start.elapsed()
+        );
+    }
+
+    #[test]
+    fn run_cmd_timeout_nulls_stdin() {
+        if std::env::var("PURE_W2C_CHILD").as_deref() == Ok("stdin") {
+            let (_, out, _) = run_cmd_timeout("sh", &["-c", "cat"], 1.5);
+            assert!(out.is_empty(), "child stole parent stdin: {out:?}");
+            return;
+        }
+        let exe = std::env::current_exe().unwrap();
+        let mut child = Command::new(exe)
+            .args(["--exact", "tests::run_cmd_timeout_nulls_stdin"])
+            .env("PURE_W2C_CHILD", "stdin")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        use std::io::Write;
+        if let Some(mut s) = child.stdin.take() {
+            let _ = s.write_all(b"SECRET_STDIN\n");
+        }
+        let out = child.wait_with_output().unwrap();
+        assert!(
+            out.status.success(),
+            "stdin child failed:\nstdout={}\nstderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
 }

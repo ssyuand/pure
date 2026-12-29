@@ -685,4 +685,17 @@ mod tests {
     fn selftest_ok() {
         assert_eq!(run_selftest(), 0);
     }
+
+    #[test]
+    fn run_cmd_timeout_does_not_block_on_grandchild_pipes() {
+        let start = Instant::now();
+        let (rc, _, _) =
+            run_cmd_timeout("sh", &["-c", "sleep 4 & sleep 10"], Duration::from_millis(500));
+        assert_eq!(rc, 124);
+        assert!(
+            start.elapsed() < Duration::from_millis(2200),
+            "run_cmd_timeout blocked on grandchild pipes: {:?}",
+            start.elapsed()
+        );
+    }
 }
