@@ -15,6 +15,7 @@ import json
 import os
 import pathlib
 import re
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -148,6 +149,68 @@ def eval_watchdog_disabled_expiry(
     if violations:
         return "FAIL", "; ".join(violations)
     return "PASS", f"disabled={disabled_count} valid"
+
+
+FORBIDDEN_DIRECT_CHAT_PATTERNS = (
+    "pure-discord",
+    "chief-discord",
+    "discord.com/api/webhooks",
+    "discordapp.com/api/webhooks",
+    "discord_webhook",
+    "chief-discord-webhook",
+)
+
+
+def is_forbidden_direct_chat_alert_cmd(cmd: str) -> bool:
+    """Return True if cmd attempts to post directly to owner Discord chat or webhook."""
+    low = cmd.lower()
+    try:
+        norm = " ".join(shlex.split(cmd)).lower()
+    except ValueError:
+        norm = low
+    return any(pat in low or pat in norm for pat in FORBIDDEN_DIRECT_CHAT_PATTERNS)
+
+
+def eval_watchdog_no_direct_discord(data: dict) -> tuple[str, str]:
+    """Ensure watchdog routes raw alerts to chief_events_path, never direct Discord chat."""
+    violations: list[str] = []
+    defaults = data.get("defaults")
+    def_alert_cmd = ""
+    if isinstance(defaults, dict):
+        raw_def = defaults.get("alert_cmd")
+        if raw_def is None:
+            def_alert_cmd = ""
+        elif isinstance(raw_def, str):
+            def_alert_cmd = raw_def.strip()
+        else:
+            violations.append("defaults.alert_cmd:non_string")
+    if def_alert_cmd:
+        if is_forbidden_direct_chat_alert_cmd(def_alert_cmd):
+            violations.append("defaults.alert_cmd:forbidden_discord")
+        else:
+            violations.append("defaults.alert_cmd:non_empty")
+
+    for target in data.get("targets", []):
+        if not isinstance(target, dict):
+            continue
+        name = str(target.get("name", "<unnamed>"))
+        raw_cmd = target.get("alert_cmd")
+        if isinstance(raw_cmd, str) and raw_cmd.strip() and is_forbidden_direct_chat_alert_cmd(raw_cmd):
+            violations.append(f"target:{name}:forbidden_discord")
+
+    for bridge in data.get("alert_bridges", []):
+        if not isinstance(bridge, dict):
+            continue
+        name = str(bridge.get("name", "<unnamed>"))
+        if bridge.get("notify_alert_cmd", False) is True:
+            violations.append(f"bridge:{name}:notify_alert_cmd_true")
+        raw_cmd = bridge.get("alert_cmd")
+        if isinstance(raw_cmd, str) and raw_cmd.strip() and is_forbidden_direct_chat_alert_cmd(raw_cmd):
+            violations.append(f"bridge:{name}:forbidden_discord")
+
+    if violations:
+        return "FAIL", "; ".join(violations)
+    return "PASS", "defaults.alert_cmd empty, 0 forbidden cmds, 0 notify_alert_cmd=true"
 
 
 def main() -> int:
@@ -641,6 +704,84 @@ def main() -> int:
             return "FAIL", f"live watchdog.json: {live_det}"
         return "PASS", f"selftest ok (pos+6 neg+mut) + live {live_det}"
 
+    # 20. Watchdog quiet-alerts guard: no direct Discord alert_cmd or notify_alert_cmd=true
+    def c_watchdog_no_direct_discord():
+        pos_cfg = {
+            "defaults": {"alert_cmd": ""},
+            "targets": [
+                {"name": "chief-discord", "enabled": True},
+                {"name": "other", "enabled": True, "alert_cmd": ""},
+            ],
+            "alert_bridges": [
+                {"name": "b1", "enabled": True, "notify_alert_cmd": False},
+            ],
+        }
+        st_pos, det_pos = eval_watchdog_no_direct_discord(pos_cfg)
+        if st_pos != "PASS":
+            return "FAIL", f"positive case rejected: {det_pos}"
+
+        wh_url = "https://discord.com/api/" + "webhooks/000/placeholder"
+        wh_app_url = "https://discordapp.com/api/" + "webhooks/000/placeholder"
+        neg_cases = [
+            (
+                "defaults_non_empty",
+                {"defaults": {"alert_cmd": "/usr/bin/true"}},
+                "defaults.alert_cmd:non_empty",
+            ),
+            (
+                "defaults_forbidden",
+                {"defaults": {"alert_cmd": "pure-discord send"}},
+                "defaults.alert_cmd:forbidden_discord",
+            ),
+            (
+                "target_pure_discord",
+                {"defaults": {"alert_cmd": ""}, "targets": [{"name": "t1", "alert_cmd": r"pure-\discord send"}]},
+                "target:t1:forbidden_discord",
+            ),
+            (
+                "target_webhook",
+                {
+                    "defaults": {"alert_cmd": ""},
+                    "targets": [{"name": "t2", "alert_cmd": f"curl {wh_url}"}],
+                },
+                "target:t2:forbidden_discord",
+            ),
+            (
+                "bridge_notify_true_forbidden",
+                {
+                    "defaults": {"alert_cmd": ""},
+                    "alert_bridges": [{"name": "b2", "notify_alert_cmd": True, "alert_cmd": "chief-discord send"}],
+                },
+                "bridge:b2:notify_alert_cmd_true",
+            ),
+        ]
+        for label, cfg_case, expected in neg_cases:
+            st_neg, det_neg = eval_watchdog_no_direct_discord(cfg_case)
+            if st_neg != "FAIL" or expected not in det_neg:
+                return "FAIL", f"negative case {label} missed: st={st_neg} det={det_neg}"
+        st_b_cmd, det_b_cmd = eval_watchdog_no_direct_discord(neg_cases[-1][1])
+        if st_b_cmd != "FAIL" or "bridge:b2:forbidden_discord" not in det_b_cmd:
+            return "FAIL", f"bridge forbidden cmd missed: {det_b_cmd}"
+
+        with tempfile.TemporaryDirectory(prefix="ops-eval-wd-quiet-") as td:
+            wd_tmp = pathlib.Path(td) / "watchdog.json"
+            wd_tmp.write_text(json.dumps(pos_cfg), encoding="utf-8")
+            if eval_watchdog_no_direct_discord(json.loads(wd_tmp.read_text(encoding="utf-8")))[0] != "PASS":
+                return "FAIL", "temp positive file failed"
+            mut = {"defaults": {"alert_cmd": wh_app_url}}
+            wd_tmp.write_text(json.dumps(mut), encoding="utf-8")
+            st_mut, det_mut = eval_watchdog_no_direct_discord(json.loads(wd_tmp.read_text(encoding="utf-8")))
+            if st_mut != "FAIL" or "defaults.alert_cmd:forbidden_discord" not in det_mut:
+                return "FAIL", f"mutation test missed: st={st_mut} det={det_mut}"
+
+        wd = HOME / ".config/pure/watchdog.json"
+        if ci_mode or not wd.is_file():
+            return "PASS", "selftest ok (pos+5 neg+mut); live watchdog.json skipped"
+        live_st, live_det = eval_watchdog_no_direct_discord(json.loads(wd.read_text(encoding="utf-8")))
+        if live_st != "PASS":
+            return "FAIL", f"live watchdog.json: {live_det}"
+        return "PASS", f"selftest ok (pos+5 neg+mut) + live {live_det}"
+
     for name, fn in [
         ("reply-lint-selftest", c_reply_lint_selftest),
         ("reply-lint-sc-leak", c_reply_lint_sc),
@@ -661,6 +802,7 @@ def main() -> int:
         ("agy-pre-tool-guard", c_agy_hook_guard),
         ("chief-core-template-parity", c_chief_core_template_parity),
         ("watchdog-disabled-expiry", c_watchdog_disabled_expiry),
+        ("watchdog-no-direct-discord", c_watchdog_no_direct_discord),
     ]:
         check(name, fn)
 
