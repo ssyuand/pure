@@ -1,0 +1,13 @@
+[
+  {
+    "term": "legacy_term",
+    "replacement": "current_term",
+    "rule": "naming_term",
+    "reason": "Example policy: standardize terminology across replies"
+  },
+  {
+    "term": "forbidden_phrase",
+    "rule": "banned_term",
+    "reason": "Example policy: remove deprecated phrase instead of replacing it"
+  }
+]

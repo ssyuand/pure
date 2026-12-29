@@ -1,0 +1,33 @@
+{
+  "version": 1,
+  "rules": [
+    {
+      "paths": [
+        "/usr/local/sbin/example-guard",
+        "/etc/systemd/system/example-guard.service",
+        "/etc/systemd/system/example-guard.timer"
+      ],
+      "path_prefixes": [
+        "/etc/example-service/secrets"
+      ],
+      "block_reads": false,
+      "units": [
+        "example-guard"
+      ],
+      "nft_tables": [
+        "example_guard_tbl"
+      ],
+      "blocked_bash_regexes": [
+        "\\bpkill\\b.*(?:\\s-[a-zA-Z0-9]*f\\b|--full\\b)"
+      ],
+      "reason": "Example lock: protect critical service units, nft table, and prevent broad pkill -f kills"
+    },
+    {
+      "path_prefixes": [
+        "~/.config/example-private"
+      ],
+      "block_reads": true,
+      "reason": "Example read+write lock: keep private operator credentials unreadable by agent tool calls"
+    }
+  ]
+}

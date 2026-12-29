@@ -1,0 +1,16 @@
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash|Write|Edit|MultiEdit|Read",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/path/to/pure/coo/gemini/plugins/syuan-core/scripts/pre-tool-guard.py",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}

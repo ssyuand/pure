@@ -1,0 +1,64 @@
+{
+  "targets": [
+    {
+      "name": "example-config-mode-0600",
+      "enabled": true,
+      "type": "file_mode_max",
+      "path": "~/.config/pure/protected-paths.json",
+      "max_mode": "0600",
+      "required": false,
+      "reason": "Guard configs should stay owner-read/write only"
+    },
+    {
+      "name": "example-json-flag",
+      "enabled": false,
+      "type": "json_equals",
+      "path": "~/.config/example-app/config.json",
+      "key": "auto_update",
+      "equals": false,
+      "reason": "Prevent unattended restarts during live traffic"
+    },
+    {
+      "name": "example-file-has-rule",
+      "enabled": false,
+      "type": "file_regex",
+      "path": "/etc/example-service/policy.conf",
+      "pattern": "deny_port\\s+8080",
+      "reason": "Admin port must remain blocked externally"
+    },
+    {
+      "name": "example-file-forbids-pattern",
+      "enabled": false,
+      "type": "file_not_regex",
+      "path": "/etc/example-service/policy.conf",
+      "pattern": "debug_bypass\\s*=\\s*true",
+      "reason": "Never ship debug bypass enabled"
+    },
+    {
+      "name": "example-command-check",
+      "enabled": false,
+      "type": "command_regex",
+      "cmd": ["git", "status", "--porcelain=v1"],
+      "pattern": "^$",
+      "reason": "Ensure clean working tree before deploy"
+    },
+    {
+      "name": "example-symptom-map",
+      "enabled": false,
+      "type": "symptom_map_valid",
+      "path": "~/docs/SYMPTOM-MAP.md",
+      "required_scopes": ["app", "network"],
+      "forbid_private_ips": true,
+      "reason": "Private symptom map must cover core scopes with zero leaked private IPs"
+    },
+    {
+      "name": "example-systemd-timer",
+      "enabled": false,
+      "type": "systemd_enabled",
+      "scope": "user",
+      "unit": "example-patrol.timer",
+      "expected": "enabled",
+      "reason": "Patrol timer must stay enabled to detect silent stalls"
+    }
+  ]
+}

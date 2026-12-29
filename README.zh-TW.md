@@ -27,7 +27,7 @@ Markdown 寫的是你*希望* Agent 記住的事；`pure` 把每一條可機械�
 | [**`SYMPTOM-MAP.md`**](coo/gemini/plugins/syuan-core/docs/SYMPTOM-MAP.md) | 通用「症狀 → 根因 → 一行檢查 → 修復 → 守關」範本（主機專屬對照表留於私有倉庫） | `ops-eval.py`（`symptom-map-template-clean`） |
 | [**`ENFORCEMENT.md`**](coo/gemini/plugins/syuan-core/docs/ENFORCEMENT.md) | 誠實狀態表，清楚標示 `HARD-CHECKED`、`HELPER-READY` 與 `POLICY-ONLY` 邊界 | 每次修改守關同步稽核 |
 
-主機專屬綁定（受保護路徑／unit／nft table、`systemd_enabled` 飄移檢查目標、私有症狀地圖）一律放在 git 外的 `~/.config/pure/`（`0600`），確保公開倉庫維持通用、零機密外洩。
+主機專屬綁定（受保護路徑／unit／nft table、`systemd_enabled` 飄移檢查目標、私有症狀地圖）一律放在 git 外的 `~/.config/pure/`（`0600`），確保公開倉庫維持通用、零機密外洩。三分鐘上手教學見 [**docs/GUARD-SETUP.zh-TW.md**](docs/GUARD-SETUP.zh-TW.md)（範本位於 [`examples/`](examples/pure/)），重大決策與取捨見 [**docs/DECISIONS.md**](docs/DECISIONS.md)。
 
 ---
 

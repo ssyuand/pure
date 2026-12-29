@@ -1,0 +1,78 @@
+# Architectural Decisions Log (`DECISIONS.md`)
+
+> Context in chat is ephemeral; durable rationale lives in the repo.
+> Record every significant guard change or trade-off using these four required fields:
+> **Decision / Change** · **Trade-off & Why (incl. rejected alternative)** · **Observed Positive Effect** · **Negative Optimization / Regression / Caveat** · **Enforced By**.
+
+---
+
+## Entry Template
+
+```markdown
+### YYYY-MM-DD — Short Title
+- **Decision / Change**: What changed in concrete terms.
+- **Trade-off & Why**: Why this option won, and what alternative was rejected.
+- **Observed Positive Effect**: Verified command, test count, or measured improvement.
+- **Negative Optimization / Regression / Caveat**: Honest downside, past regression, or remaining boundary.
+- **Enforced By**: Exact `file:symbol`, unit test, or eval name.
+```
+
+---
+
+## Guard Hardening Arc (2026-12)
+
+### 2026-12-29 — Embed `pure-reply-lint` inside `pure-discord` and ignore bypass env vars
+- **Decision / Change**: Link `pure-reply-lint` directly into `pure-discord`, load strictly `~/.config/pure/banned-terms.json`, and ignore `PURE_DISCORD_STRICT_LINT`, `PURE_DISCORD_REPLY_LINT_BIN`, and `PURE_BANNED_TERMS_FILE` with a stderr warning.
+- **Trade-off & Why**: Rejected shelling out to an external binary or honoring runtime env overrides because `PURE_DISCORD_REPLY_LINT_BIN=/bin/true`, `PURE_DISCORD_STRICT_LINT=0`, and swapping `PURE_BANNED_TERMS_FILE` completely bypassed strict-lint. Trade-off: changing `reply-lint` rules requires rebuilding `pure-discord`.
+- **Observed Positive Effect**: `pure-discord` unit tests (`73/73`) verify violations and malformed configs fail closed and `PURE_BANNED_TERMS_FILE` cannot redirect the default loader.
+- **Negative Optimization / Regression / Caveat**: Operators can no longer temporarily skip lint via env var for emergency sends; fix the message or edit the ban list instead.
+- **Enforced By**: `coo/rust/pure-discord/src/main.rs:evaluate_embedded_reply_lint`, `coo/rust/pure-reply-lint/src/lib.rs:load_default_banned_terms_checked`, `reply_lint_spawn_err_and_embedded_gate_fail_closed`.
+
+### 2026-12-29 — Fail closed on explicit `PURE_BANNED_TERMS_FILE` and check fenced/normalized text
+- **Decision / Change**: Distinguish absent default config (skip cleanly) from explicit `PURE_BANNED_TERMS_FILE` (missing/empty/directory/malformed returns `Err`, `rc=2`). Check banned terms before `strip_fenced_blocks`, compact CJK terms across newlines and inline markdown (`*`, `_`, `` ` ``, `~`), fold all Unicode whitespace before `%`, strip combining marks/variation selectors/fillers, and normalize all 214 Kangxi radicals (`U+2F00..U+2FD5`).
+- **Trade-off & Why**: Rejected keeping fenced blocks exempt for banned terms and rejected silent skip on missing explicit overrides, because both let forbidden terms or typoed configs slip through undetected. Cross-line/markdown compaction is restricted to CJK terms so ASCII word boundaries do not trigger false positives.
+- **Observed Positive Effect**: `pure-reply-lint` `10/10` unit tests pass (covering NBSP, ideographic space, `100\n%`, combining marks, variation selector, Hangul filler, Braille blank, soft hyphen, Kangxi `U+2F08`, fenced blocks, cross-line splits, and `**` splits); `2100\n%` remains clean.
+- **Negative Optimization / Regression / Caveat**: Updating the spec required changing the prior fenced-block expectation in `banned_terms_config_pos_neg_missing_mutation_and_validation`; documentation quoting a literal owner-banned term inside a code fence is now flagged intentionally.
+- **Enforced By**: `coo/rust/pure-reply-lint/src/lib.rs:load_banned_terms_from_checked_mode`, `normalize_text`, `compact_for_banned_scan`, `round2_evasion_whitespace_combining_kangxi_fenced_and_crossline`, `ops-eval.py:c_reply_lint_normalization`.
+
+### 2026-12-29 — Recurse into shell substitutions/subshells before `SAFE_REGEX_VERBS` exemption
+- **Decision / Change**: Add `_extract_nested_shells` in `pre-tool-guard.py` to extract and recursively check `$(...)`, backticks, `<(...)`, `>(...)`, and command-position subshells `(...)` (up to `depth > 2`, fail-closed). Also handle `env -u/-C/--chdir/-S`, `nft --file=`, `pushd`, Node `fs` write/unlink verbs, `awk -i inplace`, `busctl` unit mutations, `PURE_BANNED_TERMS_FILE=`, and `os.getcwd()` fallback in `apply_patch`.
+- **Trade-off & Why**: Rejected disabling `SAFE_REGEX_VERBS` entirely because quoting literal warnings inside `pure-discord send '...'`, `grep`, or `git log -S` would cause constant false positives. Single-quoted strings stay exempt inside `_extract_nested_shells` while unquoted and double-quoted substitutions always execute and are inspected.
+- **Observed Positive Effect**: `pre-tool-guard.py --selftest` passes `bypass_deny=39 fp_allow=4` (all Round-2 bypasses caught, all 4 FP allows preserved).
+- **Negative Optimization / Regression / Caveat**: **Round-1 regression caught in Round-2 audit**: Round 1 added `SAFE_REGEX_VERBS` to fix false positives, which accidentally skipped `blocked_bash_regexes` for `echo $(...)`, `pure-discord send $(...)`, and `grep foo <(...)`. Also guards agent `PreToolUse` calls only — direct human/root shells outside agent harnesses remain an OS permission boundary.
+- **Enforced By**: `coo/gemini/plugins/syuan-core/scripts/pre-tool-guard.py:_extract_nested_shells`, `_strip_cmd_wrappers_ex`, `ops-eval.py:c_pre_tool_guard_hardening`.
+
+### 2026-12-29 — Cap `alert-waivers.json` horizon to `<= 365` days and default `levels` to `["warn"]`
+- **Decision / Change**: Require ISO `expires_at` within `MAX_WAIVER_HORIZON_DAYS = 365` of today (UTC) in `pure-alert-poller`, rejecting far-future dates such as `2099-12-31` (fail-open with warning). Keep omitted `levels` scoped strictly to `["warn"]`.
+- **Trade-off & Why**: Rejected trusting arbitrary future dates because `2099-12-31` acts as a permanent mute, and rejected waiving all severities by default so critical thermal/hardware faults (`critical`/`bad`/`error`) never vanish silently. Extracted `parse_alert_waivers_json_with_today` so unit tests remain deterministic instead of drifting with wall-clock time.
+- **Observed Positive Effect**: `pure-alert-poller` `4/4` unit tests pass (`today+365d` accepted; `today+366d` and `2099-12-31` rejected with explicit warnings).
+- **Negative Optimization / Regression / Caveat**: Legitimate multi-year hardware quirks must be renewed annually; horizon uses host UTC date.
+- **Enforced By**: `coo/rust/pure-alert-poller/src/lib.rs:MAX_WAIVER_HORIZON_DAYS`, `parse_alert_waivers_json_with_today`, `alert_waivers_level_scoping_and_required_expiry`.
+
+### 2026-12-29 — Route `pure-reflect` output to `docs/INSIGHTS.local.md` (on-demand)
+- **Decision / Change**: Change `default_insights_path()` from `rules/INSIGHTS.local.md` to `docs/INSIGHTS.local.md`.
+- **Trade-off & Why**: Rejected keeping reflections in always-loaded `rules/` because accumulated operational reflections bloated every prompt and duplicated guidance already codified in guards.
+- **Observed Positive Effect**: `pure-reflect` `4/4` unit tests pass; local duplicate `rules/INSIGHTS.local.md` merged into `docs/INSIGHTS.local.md` (`0600`) and removed.
+- **Negative Optimization / Regression / Caveat**: **Past negative optimization**: writing to `rules/` silently increased baseline prompt size over time. Now agents must read `docs/INSIGHTS.local.md` on demand when reviewing lessons.
+- **Enforced By**: `coo/rust/pure-reflect/src/lib.rs:default_insights_path`, `default_insights_path_targets_docs_not_rules`.
+
+### 2026-12-29 — Scan all `/proc/*/exe` under `~/.local/bin/` in `pure-hub --doctor`
+- **Decision / Change**: Replace the hardcoded 8-binary allowlist in `check_running_exe_deleted` with a prefix scan of every `/proc/*/exe` symlink under `~/.local/bin/`.
+- **Trade-off & Why**: Rejected maintaining a manual binary list because every new tool (`agy`, `pure-watch`, `chief-guard`) silently slipped past stale-process checks.
+- **Observed Positive Effect**: `pure-hub` `6/6` unit tests pass; doctor now truthfully surfaces live un-restarted `~/.local/bin/` binaries including `agy`.
+- **Negative Optimization / Regression / Caveat**: May emit `[WARN]` for long-lived interactive sessions intentionally left un-restarted after an install; does not auto-kill processes.
+- **Enforced By**: `coo/rust/pure-hub/src/doctor.rs:check_running_exe_deleted`, `running_exe_deleted_check_flags_stale_only`.
+
+### 2026-12-29 — Out-of-git `~/.config/pure/*.json` with sanitized `examples/` + onboarding guides
+- **Decision / Change**: Keep host-specific guard configs strictly out of git (`~/.config/pure/`, `0600`) and ship zero-secret starter templates under `examples/` plus plain-language `docs/GUARD-SETUP.md` and `docs/GUARD-SETUP.zh-TW.md`.
+- **Trade-off & Why**: Rejected checking live host configs into git (secret/IP/topology leak risk) and rejected leaving schemas undocumented (poor onboarding for new users and future agents).
+- **Observed Positive Effect**: Public repo stays `pure hygiene` clean while exposing valid, copy-pasteable JSON schemas for all 4 guard layers plus Claude Code and Codex hooks.
+- **Negative Optimization / Regression / Caveat**: Example files are static snapshots; any schema change in Rust/Python must update `examples/` in lockstep.
+- **Enforced By**: `examples/pure/*.example.json`, `examples/hooks/*.example.json`, `docs/GUARD-SETUP.md`, `docs/GUARD-SETUP.zh-TW.md`, `pure hygiene`.
+
+### 2026-12-29 — What we deliberately did NOT copy from `@poteto/noodle`
+- **Decision / Change**: Keep `pure` as a single-writer suckless Unix harness (Rust std/zero-crate + Python stdlib + JSONL + `flock` + `tmux` + systemd timers) instead of adopting `@poteto/noodle`-style heavy orchestration.
+- **Trade-off & Why**: Explicitly rejected (1) 4x parallel blind builders (merge thrash and review bottleneck), (2) 3-OS VM merge queues (heavy infra cost for a lean repo), (3) blanket TLA+/Lean formalization beyond the compact BFS model checker already in `pure-fsm`, and (4) automated LLM A/B CI on small markdown tweaks (non-deterministic cost and noise).
+- **Observed Positive Effect**: Full `ops-eval.py` suite runs in ~2–3 seconds with zero network calls, zero third-party runtime dependencies, and deterministic pass/fail signals.
+- **Negative Optimization / Regression / Caveat**: Cross-OS bugs outside local Linux/macOS harnesses and semantic policy violations remain bounded by targeted tests and human review rather than automated VM fleets or LLM judges.
+- **Enforced By**: `coo/scripts/ops-eval.py`, `coo/rust/pure-fsm`, `coo/gemini/plugins/syuan-core/docs/ENFORCEMENT.md`.

@@ -1,0 +1,15 @@
+[
+  {
+    "key": "sensor:cpu_temp",
+    "source": "edge-node-a",
+    "reason": "Known transient burst during nightly backup; critical/bad/error still alert because levels defaults to [\"warn\"]",
+    "expires_at": "2027-06-30"
+  },
+  {
+    "key": "heartbeat:staging_probe",
+    "source": "staging",
+    "levels": ["warn", "bad"],
+    "reason": "Scheduled staging maintenance window (max horizon 365 days from today UTC)",
+    "expires_at": "2027-03-31"
+  }
+]

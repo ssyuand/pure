@@ -29,7 +29,7 @@ Markdown tells an agent what you *hope* it remembers. `pure` moves every mechani
 | [**`SYMPTOM-MAP.md`**](coo/gemini/plugins/syuan-core/docs/SYMPTOM-MAP.md) | Generic symptom -> root cause -> 1-line check -> fix -> guard template (host-specific maps stay out of public git) | `ops-eval.py` (`symptom-map-template-clean`) |
 | [**`ENFORCEMENT.md`**](coo/gemini/plugins/syuan-core/docs/ENFORCEMENT.md) | Honest status matrix distinguishing `HARD-CHECKED`, `HELPER-READY`, and `POLICY-ONLY` rules plus the code-vs-human boundary | Audited on every guard change |
 
-Host-specific bindings (protected paths/units/tables, `systemd_enabled` drift targets, private symptom maps) live strictly out-of-git in `~/.config/pure/` (`0600`) so the public repository stays generic and zero-leak.
+Host-specific bindings (protected paths/units/tables, `systemd_enabled` drift targets, private symptom maps) live strictly out-of-git in `~/.config/pure/` (`0600`) so the public repository stays generic and zero-leak. Start with [**docs/GUARD-SETUP.md**](docs/GUARD-SETUP.md) (templates in [`examples/`](examples/pure/)) and [**docs/DECISIONS.md**](docs/DECISIONS.md) (architectural trade-offs & rationale).
 
 ---
 
@@ -394,7 +394,7 @@ The SSH target is validated (rejects option-injection and TOML-breaking characte
 
 `pure` 的核心主張：**不靠 AI 記憶或 Markdown 規範，而是把可機械判定的營運不變量下沉到確定性的 Rust／Python 守關、PreToolUse hook、定時器與 fail-closed 測試**；把真正需要判斷力的決策（花錢、真實身分對外發布、架構取捨）留給人類。
 
-- **確定性守關核心**：`pure hygiene`（17 條規則，含 Resend API key、私有／CGNAT IP、webhook 與 symlink）、`pure-reply-lint`（附 `fix=` 修正提示、Unicode/全形正規化與 fail-closed `rc=2`）、`pure-discord` 內嵌必開 fail-closed strict-lint、`agy-pre-tool-guard`（支援 `read_file`/`Read` 與選配 `~/.config/pure/protected-paths.json`）、`ops-eval.py`（32 項內建檢查＋選配 `eval-targets.json`）、`check-test-ratchet.py`（blocking `pre-push` 測試先行棘輪），並於 `ENFORCEMENT.md` 誠實標示 `HARD-CHECKED`／`HASH-LOCK + RUBRIC-SELFTEST ONLY`／`HELPER-READY`／`POLICY-ONLY` 邊界
+- **確定性守關核心**：`pure hygiene`（17 條規則，含 Resend API key、私有／CGNAT IP、webhook 與 symlink）、`pure-reply-lint`（附 `fix=` 修正提示、Unicode/全形正規化與 fail-closed `rc=2`）、`pure-discord` 內嵌必開 fail-closed strict-lint、`agy-pre-tool-guard`（支援 `read_file`/`Read` 與選配 `~/.config/pure/protected-paths.json`）、`ops-eval.py`（32 項內建檢查＋選配 `eval-targets.json`）、`check-test-ratchet.py`（blocking `pre-push` 測試先行棘輪），並於 `ENFORCEMENT.md` 誠實標示 `HARD-CHECKED`／`HASH-LOCK + RUBRIC-SELFTEST ONLY`／`HELPER-READY`／`POLICY-ONLY` 邊界；設定教學見 [`docs/GUARD-SETUP.zh-TW.md`](docs/GUARD-SETUP.zh-TW.md)，架構決策與取捨見 [`docs/DECISIONS.md`](docs/DECISIONS.md)
 - **跨 CLI 規則單一真理來源**：一份 `AGENTS.md` 同時餵給 Antigravity、Claude Code、Codex，`sync-agent-rules.sh --check` 驗證 4/4 零飄移；個人化與主機專屬設定走不進 git 的 `~/.config/pure/`（`0600`）與 `*.local.md` 疊加層
 - **零相依 Rust（`pure-fsm` + `pure-discord` + `pure-cli`）與純 Python 標準庫 Discord 指揮中心**：自寫 RFC 6455 WebSocket，雙向文字／圖片／語音、原生按鈕／選單／Modal、即時置底進度卡（1.5 秒輪詢、2 秒節流、零 LLM 成本）、FSM v2 狀態機（原子快照、冪等事件重放、防卡死 watchdog、窮舉模型檢查器與 30 秒自我修復 Reconciler）
 - **併發與限流**：`fcntl.flock` 跨行程鎖、HTTP 429 `Retry-After` 退避、送出前重讀狀態的 no-clobber 防競態
