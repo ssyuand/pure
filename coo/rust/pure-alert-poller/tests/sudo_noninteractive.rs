@@ -66,6 +66,8 @@ fn ssh_poll_uses_null_stdin_and_sudo_noninteractive() {
     let mut child = Command::new(bin)
         .args(["--ssh-target", "dummy@host", "--source", "test", "--timeout", "5"])
         .env("PATH", test_path)
+        .env("HOME", &dir)
+        .env("PURE_ALERT_WAIVERS_FILE", "")
         .env("WATCHDOG_ALERT_CURSOR", "1")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

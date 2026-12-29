@@ -78,6 +78,18 @@ fn run_check_uses_symlink_resolved_state_flock_and_0600() {
     let mode = fs::metadata(&real_lock).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode, 0o600, "state lock must be 0600, got {mode:o}");
 
+    assert!(
+        fs::symlink_metadata(&link_state).unwrap().file_type().is_symlink(),
+        "run_check must preserve symlink at {} instead of replacing it via rename",
+        link_state.display()
+    );
+    let target_raw = fs::read_to_string(&real_state).unwrap();
+    assert!(
+        target_raw.contains("\"sym-target\""),
+        "expected symlink target {} to contain sym-target, got: {target_raw}",
+        real_state.display()
+    );
+
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -172,6 +184,33 @@ fn run_check_blocks_while_external_state_flock_is_held() {
     assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), 1);
     handle.join().unwrap();
     assert!(state_p.exists());
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn run_check_fails_closed_when_state_lock_cannot_be_acquired() {
+    let dir = temp_dir("lock-err");
+    let state_p = dir.join("watchdog-state.json");
+    let sentinel = "{\"targets\":{\"keep\":{\"state\":\"HEALTHY\"}}}\n";
+    fs::write(&state_p, sentinel).unwrap();
+
+    // Place a directory at watchdog-state.json.lock to force EISDIR on lock acquisition.
+    fs::create_dir(dir.join("watchdog-state.json.lock")).unwrap();
+
+    let cfg = dir.join("wd.json");
+    write_cfg(&cfg, "new-target", "0");
+
+    let err = run_check(&cfg, &state_p, false).unwrap_err();
+    assert!(
+        err.contains("failed locking state"),
+        "expected lock failure error, got: {err}"
+    );
+    let after = fs::read_to_string(&state_p).unwrap();
+    assert_eq!(
+        after, sentinel,
+        "state file was mutated despite lock acquisition failure"
+    );
 
     let _ = fs::remove_dir_all(&dir);
 }
