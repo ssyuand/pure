@@ -25,159 +25,19 @@ use std::fs::DirBuilder;
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 
+mod spec_gen;
 pub mod typestate;
 
-pub const CHAT_STATE_VERSION: u32 = 2;
-pub const CHAT_STATE_HISTORY_MAX: usize = 32;
-pub const CHAT_STATE_ACTIVE_TASKS_MAX: usize = 32;
-pub const CHAT_STATE_SEEN_EVENT_IDS_MAX: usize = 128;
-pub const CHAT_STATE_TASK_ID_MAX_LEN: usize = 64;
-pub const CHAT_STATE_EVENT_ID_MAX_LEN: usize = 96;
-pub const CHAT_STATE_REASON_MAX_LEN: usize = 160;
-pub const CHAT_STATE_MESSAGE_ID_MAX_LEN: usize = 64;
-
-const ALL_STATES: [ChatState; 6] = [
-    ChatState::Idle,
-    ChatState::Received,
-    ChatState::Working,
-    ChatState::NeedInput,
-    ChatState::Warn,
-    ChatState::Done,
-];
-
-// Kept sorted lexicographically by `as_str()` to match Python's `sorted(...)` verbatim.
-const IDLE_TARGETS: [ChatState; 3] = [ChatState::Received, ChatState::Warn, ChatState::Working];
-const RECEIVED_TARGETS: [ChatState; 4] = [
-    ChatState::Idle,
-    ChatState::NeedInput,
-    ChatState::Warn,
-    ChatState::Working,
-];
-const WORKING_TARGETS: [ChatState; 5] = [
-    ChatState::Done,
-    ChatState::Idle,
-    ChatState::NeedInput,
-    ChatState::Warn,
-    ChatState::Working,
-];
-const NEED_INPUT_TARGETS: [ChatState; 5] = [
-    ChatState::Done,
-    ChatState::Idle,
-    ChatState::NeedInput,
-    ChatState::Warn,
-    ChatState::Working,
-];
-const WARN_TARGETS: [ChatState; 5] = [
-    ChatState::Done,
-    ChatState::Idle,
-    ChatState::NeedInput,
-    ChatState::Warn,
-    ChatState::Working,
-];
-const DONE_TARGETS: [ChatState; 2] = [ChatState::Idle, ChatState::Received];
-
-/// Event aliases matching `CHAT_STATE_EVENTS` in `chief-discord.py`.
-pub const EVENT_ALIASES: [(&str, ChatState); 16] = [
-    ("idle", ChatState::Idle),
-    ("reset", ChatState::Idle),
-    ("settle", ChatState::Idle),
-    ("receive", ChatState::Received),
-    ("received", ChatState::Received),
-    ("work", ChatState::Working),
-    ("working", ChatState::Working),
-    ("start", ChatState::Working),
-    ("resume", ChatState::Working),
-    ("need_input", ChatState::NeedInput),
-    ("input", ChatState::NeedInput),
-    ("blocked", ChatState::NeedInput),
-    ("warn", ChatState::Warn),
-    ("error", ChatState::Warn),
-    ("done", ChatState::Done),
-    ("finish", ChatState::Done),
-];
+pub use spec_gen::{
+    ALL_STATES, CHAT_FSM_SPEC_SHA256, CHAT_STATE_ACTIVE_TASKS_MAX, CHAT_STATE_EVENT_ID_MAX_LEN,
+    CHAT_STATE_HISTORY_MAX, CHAT_STATE_MESSAGE_ID_MAX_LEN, CHAT_STATE_REASON_MAX_LEN,
+    CHAT_STATE_SEEN_EVENT_IDS_MAX, CHAT_STATE_TASK_ID_MAX_LEN, CHAT_STATE_VERSION, ChatState,
+    EVENT_ALIASES, INITIAL_STATE, TASK_PRIORITY,
+};
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-/// Discrete states of the Chief chat FSM v2.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum ChatState {
-    Idle,
-    Received,
-    Working,
-    NeedInput,
-    Warn,
-    Done,
-}
-
 impl ChatState {
-    #[inline]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            ChatState::Idle => "IDLE",
-            ChatState::Received => "RECEIVED",
-            ChatState::Working => "WORKING",
-            ChatState::NeedInput => "NEED_INPUT",
-            ChatState::Warn => "WARN",
-            ChatState::Done => "DONE",
-        }
-    }
-
-    #[inline]
-    pub const fn all_states() -> [ChatState; 6] {
-        ALL_STATES
-    }
-
-    #[inline]
-    pub const fn allowed_targets(self) -> &'static [ChatState] {
-        match self {
-            ChatState::Idle => &IDLE_TARGETS,
-            ChatState::Received => &RECEIVED_TARGETS,
-            ChatState::Working => &WORKING_TARGETS,
-            ChatState::NeedInput => &NEED_INPUT_TARGETS,
-            ChatState::Warn => &WARN_TARGETS,
-            ChatState::Done => &DONE_TARGETS,
-        }
-    }
-
-    #[inline]
-    pub const fn is_allowed_transition(self, target: ChatState) -> bool {
-        match self {
-            ChatState::Idle => matches!(
-                target,
-                ChatState::Received | ChatState::Working | ChatState::Warn
-            ),
-            ChatState::Received => matches!(
-                target,
-                ChatState::Working | ChatState::NeedInput | ChatState::Warn | ChatState::Idle
-            ),
-            ChatState::Working => matches!(
-                target,
-                ChatState::Working
-                    | ChatState::NeedInput
-                    | ChatState::Warn
-                    | ChatState::Done
-                    | ChatState::Idle
-            ),
-            ChatState::NeedInput => matches!(
-                target,
-                ChatState::NeedInput
-                    | ChatState::Working
-                    | ChatState::Warn
-                    | ChatState::Done
-                    | ChatState::Idle
-            ),
-            ChatState::Warn => matches!(
-                target,
-                ChatState::Warn
-                    | ChatState::Working
-                    | ChatState::NeedInput
-                    | ChatState::Done
-                    | ChatState::Idle
-            ),
-            ChatState::Done => matches!(target, ChatState::Idle | ChatState::Received),
-        }
-    }
-
     /// Parses either a canonical state name (case-insensitive) or a known event alias.
     pub fn parse_state_or_event(input: &str) -> Result<ChatState, FsmError> {
         let trimmed = input.trim();
@@ -1048,32 +908,21 @@ fn cap_active_tasks(tasks: &mut BTreeMap<String, TaskEntry>, max_tasks: usize) {
     }
 }
 
-/// Derives global chat state from active tasks using priority:
-/// `Warn > NeedInput > Working > Received`.
+/// Derives global chat state from active tasks using generated `TASK_PRIORITY`
+/// (`Warn > NeedInput > Working > Received`).
 pub fn derive_global_state_from_tasks(
     active_tasks: &BTreeMap<String, TaskEntry>,
 ) -> Option<ChatState> {
     if active_tasks.is_empty() {
         return None;
     }
-    for candidate in [
-        ChatState::Warn,
-        ChatState::NeedInput,
-        ChatState::Working,
-        ChatState::Received,
-    ] {
-        if active_tasks.values().any(|entry| entry.state == candidate) {
-            return Some(candidate);
-        }
-    }
-    None
+    TASK_PRIORITY
+        .into_iter()
+        .find(|&candidate| active_tasks.values().any(|entry| entry.state == candidate))
 }
 
 fn is_valid_active_task_state(state: ChatState) -> bool {
-    matches!(
-        state,
-        ChatState::Warn | ChatState::NeedInput | ChatState::Working | ChatState::Received
-    )
+    TASK_PRIORITY.contains(&state)
 }
 
 fn compute_transition_internal(
@@ -1948,6 +1797,336 @@ pub fn verify_model() -> Result<ModelCheckReport, FsmError> {
     Ok(report)
 }
 
+fn push_event_canonical_json(out: &mut String, evt: &TransitionEvent) {
+    out.push_str("{\"event_id\":");
+    push_json_str(out, &evt.event_id);
+    out.push_str(",\"from\":");
+    push_json_str(out, evt.from.as_str());
+    out.push_str(",\"message_id\":");
+    push_json_str(out, &evt.message_id);
+    out.push_str(",\"reason\":");
+    push_json_str(out, &evt.reason);
+    out.push_str(",\"seq\":");
+    out.push_str(&evt.seq.to_string());
+    out.push_str(",\"task_id\":");
+    push_json_str(out, &evt.task_id);
+    out.push_str(",\"task_op\":");
+    push_json_str(out, evt.task_op.map_or("", TaskOp::as_str));
+    out.push_str(",\"task_state\":");
+    push_json_str(out, evt.task_state.map_or("", ChatState::as_str));
+    out.push_str(",\"to\":");
+    push_json_str(out, evt.to.as_str());
+    out.push_str(",\"ts\":");
+    push_json_f64(out, evt.ts);
+    out.push_str(",\"version\":");
+    out.push_str(&evt.version.to_string());
+    out.push('}');
+}
+
+fn push_snapshot_canonical_json(out: &mut String, snap: &ChatSnapshot) {
+    out.push_str("{\"active_tasks\":{");
+    for (i, (tid, entry)) in snap.active_tasks.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        push_json_str(out, tid);
+        out.push_str(":{\"message_id\":");
+        push_json_str(out, &entry.message_id);
+        out.push_str(",\"reason\":");
+        push_json_str(out, &entry.reason);
+        out.push_str(",\"state\":");
+        push_json_str(out, entry.state.as_str());
+        out.push_str(",\"ts\":");
+        push_json_f64(out, entry.ts);
+        out.push('}');
+    }
+    out.push_str("},\"history\":[");
+    for (i, h) in snap.history.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str("{\"from\":");
+        push_json_str(out, h.from.as_str());
+        out.push_str(",\"message_id\":");
+        push_json_str(out, &h.message_id);
+        out.push_str(",\"reason\":");
+        push_json_str(out, &h.reason);
+        out.push_str(",\"seq\":");
+        out.push_str(&h.seq.to_string());
+        out.push_str(",\"to\":");
+        push_json_str(out, h.to.as_str());
+        out.push_str(",\"ts\":");
+        push_json_f64(out, h.ts);
+        out.push('}');
+    }
+    out.push_str("],\"message_id\":");
+    push_json_str(out, &snap.message_id);
+    out.push_str(",\"prev_state\":");
+    push_json_str(out, snap.prev_state.map_or("", ChatState::as_str));
+    out.push_str(",\"reason\":");
+    push_json_str(out, &snap.reason);
+    out.push_str(",\"seen_event_ids\":[");
+    for (i, eid) in snap.seen_event_ids.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        push_json_str(out, eid);
+    }
+    out.push_str("],\"seq\":");
+    out.push_str(&snap.seq.to_string());
+    out.push_str(",\"state\":");
+    push_json_str(out, snap.state.as_str());
+    out.push_str(",\"ts\":");
+    push_json_f64(out, snap.ts);
+    out.push_str(",\"version\":");
+    out.push_str(&snap.version.to_string());
+    out.push('}');
+}
+
+/// Executes all generated conformance vectors and emits canonical sorted-key JSON
+/// for byte-for-byte cross-language comparison against `coo/debian/chief-discord.py`.
+pub fn conformance_report_json() -> Result<String, FsmError> {
+    let mut alias_resolution: BTreeMap<String, &'static str> = BTreeMap::new();
+    for (alias, _) in EVENT_ALIASES {
+        let verdict = ChatState::parse_state_or_event(alias).map_or("ERR", ChatState::as_str);
+        alias_resolution.insert((*alias).to_string(), verdict);
+    }
+    for st in ALL_STATES {
+        let upper = st.as_str();
+        let lower = upper.to_ascii_lowercase();
+        let v_up = ChatState::parse_state_or_event(upper).map_or("ERR", ChatState::as_str);
+        let v_lo = ChatState::parse_state_or_event(&lower).map_or("ERR", ChatState::as_str);
+        alias_resolution.insert(upper.to_string(), v_up);
+        alias_resolution.insert(lower, v_lo);
+    }
+    for bad in spec_gen::CONFORMANCE_INVALID_INPUTS {
+        let verdict = ChatState::parse_state_or_event(bad).map_or("ERR", ChatState::as_str);
+        alias_resolution.insert((*bad).to_string(), verdict);
+    }
+
+    let mut transition_matrix: BTreeMap<String, &'static str> = BTreeMap::new();
+    for src in ALL_STATES {
+        let base = ChatSnapshot {
+            version: CHAT_STATE_VERSION,
+            state: src,
+            prev_state: None,
+            reason: "matrix".to_string(),
+            ts: 100.0,
+            seq: 1,
+            message_id: String::new(),
+            active_tasks: BTreeMap::new(),
+            seen_event_ids: VecDeque::new(),
+            history: VecDeque::new(),
+        };
+        for dst in ALL_STATES {
+            let verdict = match compute_transition(&base, dst, "m", 101.0, None, "") {
+                Ok((nxt, _, changed)) if changed && nxt.state == dst => "ALLOW",
+                _ => "DENY",
+            };
+            transition_matrix.insert(format!("{}->{}", src.as_str(), dst.as_str()), verdict);
+        }
+    }
+
+    let mc = verify_model()?;
+    let mermaid = build_mermaid();
+
+    let mut snap = ChatSnapshot::default();
+    let mut step_outcomes: Vec<(bool, Option<TransitionEvent>, bool, u64, ChatState)> =
+        Vec::with_capacity(spec_gen::CONFORMANCE_TRANSITION_STEPS.len());
+    for step in spec_gen::CONFORMANCE_TRANSITION_STEPS {
+        let (ok, evt, changed) = match ChatState::parse_state_or_event(step.target) {
+            Ok(target_st) => match compute_transition(
+                &snap,
+                target_st,
+                step.reason,
+                step.ts,
+                step.message_id,
+                step.event_id,
+            ) {
+                Ok((nxt, e, ch)) => {
+                    snap = nxt;
+                    (true, e, ch)
+                }
+                Err(_) => (false, None, false),
+            },
+            Err(_) => (false, None, false),
+        };
+        if ok != step.expected_ok
+            || changed != step.expected_changed
+            || snap.state != step.expected_state
+        {
+            return Err(FsmError::ModelCheckFailed(format!(
+                "conformance step mismatch for target '{}': got ok={} changed={} state={}, expected ok={} changed={} state={}",
+                step.target, ok, changed, snap.state, step.expected_ok, step.expected_changed, step.expected_state
+            )));
+        }
+        step_outcomes.push((changed, evt, ok, snap.seq, snap.state));
+    }
+
+    let mut replay_in: Vec<TransitionEvent> =
+        Vec::with_capacity(spec_gen::CONFORMANCE_REPLAY_SEQUENCE.len());
+    for (idx, ev) in spec_gen::CONFORMANCE_REPLAY_SEQUENCE.iter().enumerate() {
+        let task_op = match ev.task_op {
+            "" => None,
+            "start" => Some(TaskOp::Start),
+            "finish" => Some(TaskOp::Finish),
+            other => {
+                return Err(FsmError::ModelCheckFailed(format!(
+                    "unknown replay task_op '{other}'"
+                )));
+            }
+        };
+        replay_in.push(TransitionEvent {
+            version: CHAT_STATE_VERSION,
+            seq: (idx + 1) as u64,
+            event_id: ev.event_id.to_string(),
+            from: ev.from,
+            to: ev.to,
+            reason: ev.reason.to_string(),
+            ts: ev.ts,
+            message_id: ev.message_id.to_string(),
+            task_op,
+            task_id: ev.task_id.to_string(),
+            task_state: ev.task_state,
+        });
+    }
+    let replay_snap = replay_events(&replay_in)?;
+
+    let mut priority_outcomes: Vec<(Option<ChatState>, &'static [(&'static str, ChatState)])> =
+        Vec::with_capacity(spec_gen::CONFORMANCE_TASK_PRIORITY_CASES.len());
+    for case in spec_gen::CONFORMANCE_TASK_PRIORITY_CASES {
+        let mut active = BTreeMap::new();
+        for &(tid, tst) in case.tasks {
+            active.insert(
+                tid.to_string(),
+                TaskEntry {
+                    state: tst,
+                    reason: "p".to_string(),
+                    ts: 1.0,
+                    message_id: String::new(),
+                },
+            );
+        }
+        let derived = derive_global_state_from_tasks(&active);
+        if derived != case.expected {
+            return Err(FsmError::ModelCheckFailed(format!(
+                "task priority mismatch: got {derived:?}, expected {:?}",
+                case.expected
+            )));
+        }
+        priority_outcomes.push((derived, case.tasks));
+    }
+
+    let mut out = String::with_capacity(4096);
+    out.push_str("{\"alias_resolution\":{");
+    for (i, (k, v)) in alias_resolution.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        push_json_str(&mut out, k);
+        out.push(':');
+        push_json_str(&mut out, v);
+    }
+    out.push_str("},\"limits\":{\"active_tasks_max\":");
+    out.push_str(&CHAT_STATE_ACTIVE_TASKS_MAX.to_string());
+    out.push_str(",\"event_id_max_len\":");
+    out.push_str(&CHAT_STATE_EVENT_ID_MAX_LEN.to_string());
+    out.push_str(",\"history_max\":");
+    out.push_str(&CHAT_STATE_HISTORY_MAX.to_string());
+    out.push_str(",\"message_id_max_len\":");
+    out.push_str(&CHAT_STATE_MESSAGE_ID_MAX_LEN.to_string());
+    out.push_str(",\"reason_max_len\":");
+    out.push_str(&CHAT_STATE_REASON_MAX_LEN.to_string());
+    out.push_str(",\"seen_event_ids_max\":");
+    out.push_str(&CHAT_STATE_SEEN_EVENT_IDS_MAX.to_string());
+    out.push_str(",\"task_id_max_len\":");
+    out.push_str(&CHAT_STATE_TASK_ID_MAX_LEN.to_string());
+    out.push_str("},\"mermaid\":");
+    push_json_str(&mut out, &mermaid);
+    out.push_str(",\"model_check\":{\"edges\":");
+    out.push_str(&mc.edges_checked.to_string());
+    out.push_str(",\"interleavings\":");
+    out.push_str(&mc.interleavings_checked.to_string());
+    out.push_str(",\"ok\":");
+    out.push_str(if mc.ok { "true" } else { "false" });
+    out.push_str(",\"states\":");
+    out.push_str(&mc.states_checked.to_string());
+    out.push_str("},\"replay_snapshot\":");
+    push_snapshot_canonical_json(&mut out, &replay_snap);
+    out.push_str(",\"spec_sha256\":");
+    push_json_str(&mut out, CHAT_FSM_SPEC_SHA256);
+    out.push_str(",\"states\":[");
+    for (i, st) in ALL_STATES.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        push_json_str(&mut out, st.as_str());
+    }
+    out.push_str("],\"task_priority\":[");
+    for (i, st) in TASK_PRIORITY.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        push_json_str(&mut out, st.as_str());
+    }
+    out.push_str("],\"task_priority_cases\":[");
+    for (i, (derived, tasks)) in priority_outcomes.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str("{\"derived\":");
+        match derived {
+            Some(st) => push_json_str(&mut out, st.as_str()),
+            None => out.push_str("null"),
+        }
+        out.push_str(",\"tasks\":[");
+        for (j, &(tid, tst)) in tasks.iter().enumerate() {
+            if j > 0 {
+                out.push(',');
+            }
+            out.push('[');
+            push_json_str(&mut out, tid);
+            out.push(',');
+            push_json_str(&mut out, tst.as_str());
+            out.push(']');
+        }
+        out.push_str("]}");
+    }
+    out.push_str("],\"transition_matrix\":{");
+    for (i, (k, v)) in transition_matrix.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        push_json_str(&mut out, k);
+        out.push(':');
+        push_json_str(&mut out, v);
+    }
+    out.push_str("},\"transition_steps\":[");
+    for (i, (changed, evt, ok, seq, state)) in step_outcomes.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str("{\"changed\":");
+        out.push_str(if *changed { "true" } else { "false" });
+        out.push_str(",\"event\":");
+        match evt {
+            Some(e) => push_event_canonical_json(&mut out, e),
+            None => out.push_str("null"),
+        }
+        out.push_str(",\"ok\":");
+        out.push_str(if *ok { "true" } else { "false" });
+        out.push_str(",\"seq\":");
+        out.push_str(&seq.to_string());
+        out.push_str(",\"state\":");
+        push_json_str(&mut out, state.as_str());
+        out.push('}');
+    }
+    out.push_str("],\"version\":");
+    out.push_str(&CHAT_STATE_VERSION.to_string());
+    out.push_str("}\n");
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2419,5 +2598,21 @@ stateDiagram-v2
         ] {
             assert!(out.contains(ok_kv), "non-sensitive kv clobbered: {ok_kv}\nout={out}");
         }
+    }
+
+    #[test]
+    fn generated_spec_conformance_report_is_deterministic() {
+        assert_eq!(CHAT_FSM_SPEC_SHA256.len(), 64);
+        assert_eq!(INITIAL_STATE, ChatState::Idle);
+        assert_eq!(ALL_STATES[0], INITIAL_STATE);
+        assert_eq!(TASK_PRIORITY.len(), 4);
+        let r1 = conformance_report_json().expect("conformance report should succeed");
+        let r2 = conformance_report_json().expect("repeated conformance report should succeed");
+        assert_eq!(r1, r2, "conformance report must be byte-for-byte deterministic");
+        assert!(r1.ends_with('\n'));
+        assert!(r1.contains(&format!("\"spec_sha256\":\"{CHAT_FSM_SPEC_SHA256}\"")));
+        assert!(r1.contains("\"transition_matrix\":{"));
+        assert!(r1.contains("\"IDLE->DONE\":\"DENY\""));
+        assert!(r1.contains("\"IDLE->WORKING\":\"ALLOW\""));
     }
 }

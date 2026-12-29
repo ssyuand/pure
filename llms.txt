@@ -25,6 +25,7 @@ For single-file ingestion (e.g. web LLMs or Gemini Gems), use [llms-full.txt](ht
 
 ## Key Entry Scripts
 
+- [coo/scripts/gen-fsm.py](https://github.com/ssyuand/pure/blob/main/coo/scripts/gen-fsm.py) ([raw](https://raw.githubusercontent.com/ssyuand/pure/main/coo/scripts/gen-fsm.py)): Deterministic single-source Chat FSM v2 codegen (coo/specs/chat-fsm.v2.json -> Rust + Python) and cross-language conformance verifier.
 - [coo/scripts/ops-eval.py](https://github.com/ssyuand/pure/blob/main/coo/scripts/ops-eval.py) ([raw](https://raw.githubusercontent.com/ssyuand/pure/main/coo/scripts/ops-eval.py)): Fast regression eval suite (built-in checks + optional out-of-git eval-targets.json).
 - [coo/scripts/check-test-ratchet.py](https://github.com/ssyuand/pure/blob/main/coo/scripts/check-test-ratchet.py) ([raw](https://raw.githubusercontent.com/ssyuand/pure/main/coo/scripts/check-test-ratchet.py)): Test-first commit ratchet blocking untested impl commits and assertion removal.
 - [coo/scripts/check-worktree-isolation.py](https://github.com/ssyuand/pure/blob/main/coo/scripts/check-worktree-isolation.py) ([raw](https://raw.githubusercontent.com/ssyuand/pure/main/coo/scripts/check-worktree-isolation.py)): Single-writer git worktree isolation checker.

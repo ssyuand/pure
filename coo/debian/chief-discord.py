@@ -154,43 +154,29 @@ CHANNEL_TOPIC_MAP = {
     "NEED_INPUT": "等待回覆｜需你拍板",
     "WARN": "需注意｜有異常",
 }
-CHAT_STATE_VERSION = 2
-CHAT_STATE_HISTORY_MAX = 32
-CHAT_STATE_ACTIVE_TASKS_MAX = 32
-CHAT_STATE_SEEN_EVENT_IDS_MAX = 128
-CHAT_STATE_TASK_ID_MAX_LEN = 64
-CHAT_STATE_EVENT_ID_MAX_LEN = 96
-CHAT_STATE_REASON_MAX_LEN = 160
 STATE_EVENTS_KEEP_LINES = 1000
 STATE_EVENTS_ROTATE_LINES = 2000
 STATE_EVENTS_ROTATE_BYTES = 512 * 1024
-CHAT_STATES = ("IDLE", "RECEIVED", "WORKING", "NEED_INPUT", "WARN", "DONE")
-CHAT_STATE_TRANSITIONS = {
-    "IDLE": frozenset({"RECEIVED", "WORKING", "WARN"}),
-    "RECEIVED": frozenset({"WORKING", "NEED_INPUT", "WARN", "IDLE"}),
-    "WORKING": frozenset({"WORKING", "NEED_INPUT", "WARN", "DONE", "IDLE"}),
-    "NEED_INPUT": frozenset({"NEED_INPUT", "WORKING", "WARN", "DONE", "IDLE"}),
-    "WARN": frozenset({"WARN", "WORKING", "NEED_INPUT", "DONE", "IDLE"}),
-    "DONE": frozenset({"IDLE", "RECEIVED"}),
-}
-CHAT_STATE_EVENTS = {
-    "idle": "IDLE",
-    "reset": "IDLE",
-    "settle": "IDLE",
-    "receive": "RECEIVED",
-    "received": "RECEIVED",
-    "work": "WORKING",
-    "working": "WORKING",
-    "start": "WORKING",
-    "resume": "WORKING",
-    "need_input": "NEED_INPUT",
-    "input": "NEED_INPUT",
-    "blocked": "NEED_INPUT",
-    "warn": "WARN",
-    "error": "WARN",
-    "done": "DONE",
-    "finish": "DONE",
-}
+
+_SCRIPT_DIR = os.path.dirname(os.path.realpath(__file__))
+if _SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPT_DIR)
+from chat_fsm_spec_gen import (  # noqa: E402
+    CHAT_FSM_SPEC_SHA256,
+    CHAT_STATES,
+    CHAT_STATE_ACTIVE_TASKS_MAX,
+    CHAT_STATE_EVENTS,
+    CHAT_STATE_EVENT_ID_MAX_LEN,
+    CHAT_STATE_HISTORY_MAX,
+    CHAT_STATE_INITIAL,
+    CHAT_STATE_MESSAGE_ID_MAX_LEN,
+    CHAT_STATE_REASON_MAX_LEN,
+    CHAT_STATE_SEEN_EVENT_IDS_MAX,
+    CHAT_STATE_TASK_ID_MAX_LEN,
+    CHAT_STATE_TASK_PRIORITY,
+    CHAT_STATE_TRANSITIONS,
+    CHAT_STATE_VERSION,
+)
 PRESENCE_TO_CHAT_STATE = {
     "working": "WORKING",
     "warn": "WARN",
@@ -2112,7 +2098,7 @@ def _sanitize_chat_state_message_id(message_id):
     if message_id is None:
         return ""
     clean = redact_secrets(str(message_id))
-    return re.sub(r"\s+", "", clean).strip()[:64]
+    return re.sub(r"\s+", "", clean).strip()[:CHAT_STATE_MESSAGE_ID_MAX_LEN]
 
 
 def _sanitize_chat_state_task_id(task_id):
@@ -2239,7 +2225,7 @@ def _derive_global_state_from_tasks(active_tasks):
     if not isinstance(active_tasks, dict) or not active_tasks:
         return None
     states = {str(meta.get("state") or "").upper() for meta in active_tasks.values() if isinstance(meta, dict)}
-    for candidate in ("WARN", "NEED_INPUT", "WORKING", "RECEIVED"):
+    for candidate in CHAT_STATE_TASK_PRIORITY:
         if candidate in states:
             return candidate
     return None

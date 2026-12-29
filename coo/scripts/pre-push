@@ -26,14 +26,17 @@ else
   exit 1
 fi
 
-# 2. Fast regression eval suite (fail-closed)
+# 2. Deterministic FSM codegen drift gate (fail-closed)
+python3 "$ROOT/coo/scripts/gen-fsm.py" --check
+
+# 3. Fast regression eval suite (fail-closed; includes FSM selftest & Rust/Python conformance)
 if [[ -n "${PURE_EVAL_CI:-}" ]]; then
   python3 "$ROOT/coo/scripts/ops-eval.py" --ci
 else
   python3 "$ROOT/coo/scripts/ops-eval.py"
 fi
 
-# 3. Test-First Commit Ratchet (fail-closed; supports inline Rust #[cfg(test)] and Ratchet-Skip: <reason>)
+# 4. Test-First Commit Ratchet (fail-closed; supports inline Rust #[cfg(test)] and Ratchet-Skip: <reason>)
 ran_ratchet=0
 if [[ ! -t 0 ]]; then
   while read -r _local_ref local_sha _remote_ref remote_sha; do

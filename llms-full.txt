@@ -1368,6 +1368,9 @@ Enforced in Rust/Python (do not duplicate as prose — edit the guard or config 
 
 === KEY ENTRY SCRIPTS (pointers only, not inlined) ===
 
+- coo/scripts/gen-fsm.py: Deterministic single-source Chat FSM v2 codegen (coo/specs/chat-fsm.v2.json -> Rust + Python) and cross-language conformance verifier.
+  blob: https://github.com/ssyuand/pure/blob/main/coo/scripts/gen-fsm.py
+  raw:  https://raw.githubusercontent.com/ssyuand/pure/main/coo/scripts/gen-fsm.py
 - coo/scripts/ops-eval.py: Fast regression eval suite (built-in checks + optional out-of-git eval-targets.json).
   blob: https://github.com/ssyuand/pure/blob/main/coo/scripts/ops-eval.py
   raw:  https://raw.githubusercontent.com/ssyuand/pure/main/coo/scripts/ops-eval.py

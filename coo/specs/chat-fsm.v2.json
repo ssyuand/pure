@@ -1,0 +1,331 @@
+{
+  "schema_version": 1,
+  "version": 2,
+  "initial_state": "IDLE",
+  "states": [
+    "IDLE",
+    "RECEIVED",
+    "WORKING",
+    "NEED_INPUT",
+    "WARN",
+    "DONE"
+  ],
+  "task_priority": [
+    "WARN",
+    "NEED_INPUT",
+    "WORKING",
+    "RECEIVED"
+  ],
+  "limits": {
+    "active_tasks_max": 32,
+    "event_id_max_len": 96,
+    "history_max": 32,
+    "message_id_max_len": 64,
+    "reason_max_len": 160,
+    "seen_event_ids_max": 128,
+    "task_id_max_len": 64
+  },
+  "transitions": {
+    "IDLE": [
+      "RECEIVED",
+      "WARN",
+      "WORKING"
+    ],
+    "RECEIVED": [
+      "IDLE",
+      "NEED_INPUT",
+      "WARN",
+      "WORKING"
+    ],
+    "WORKING": [
+      "DONE",
+      "IDLE",
+      "NEED_INPUT",
+      "WARN",
+      "WORKING"
+    ],
+    "NEED_INPUT": [
+      "DONE",
+      "IDLE",
+      "NEED_INPUT",
+      "WARN",
+      "WORKING"
+    ],
+    "WARN": [
+      "DONE",
+      "IDLE",
+      "NEED_INPUT",
+      "WARN",
+      "WORKING"
+    ],
+    "DONE": [
+      "IDLE",
+      "RECEIVED"
+    ]
+  },
+  "event_aliases": {
+    "blocked": "NEED_INPUT",
+    "done": "DONE",
+    "error": "WARN",
+    "finish": "DONE",
+    "idle": "IDLE",
+    "input": "NEED_INPUT",
+    "need_input": "NEED_INPUT",
+    "receive": "RECEIVED",
+    "received": "RECEIVED",
+    "reset": "IDLE",
+    "resume": "WORKING",
+    "settle": "IDLE",
+    "start": "WORKING",
+    "warn": "WARN",
+    "work": "WORKING",
+    "working": "WORKING"
+  },
+  "conformance_vectors": {
+    "invalid_inputs": [
+      "",
+      "   ",
+      "UNKNOWN_EVENT",
+      "idle_extra"
+    ],
+    "transition_steps": [
+      {
+        "event_id": "cv-1",
+        "expected_changed": true,
+        "expected_ok": true,
+        "expected_state": "RECEIVED",
+        "message_id": "m-1",
+        "reason": "incoming",
+        "target": "receive",
+        "ts": 100.0
+      },
+      {
+        "event_id": "cv-2",
+        "expected_changed": true,
+        "expected_ok": true,
+        "expected_state": "WORKING",
+        "message_id": "m-1",
+        "reason": "dispatch",
+        "target": "start",
+        "ts": 101.25
+      },
+      {
+        "event_id": "cv-2",
+        "expected_changed": false,
+        "expected_ok": true,
+        "expected_state": "WORKING",
+        "message_id": "m-dup",
+        "reason": "duplicate event_id must be no-op",
+        "target": "receive",
+        "ts": 102.0
+      },
+      {
+        "event_id": "cv-bad-1",
+        "expected_changed": false,
+        "expected_ok": false,
+        "expected_state": "WORKING",
+        "message_id": null,
+        "reason": "illegal working->received",
+        "target": "RECEIVED",
+        "ts": 103.0
+      },
+      {
+        "event_id": "cv-3",
+        "expected_changed": true,
+        "expected_ok": true,
+        "expected_state": "NEED_INPUT",
+        "message_id": null,
+        "reason": "need confirmation",
+        "target": "blocked",
+        "ts": 104.5
+      },
+      {
+        "event_id": "cv-4",
+        "expected_changed": true,
+        "expected_ok": true,
+        "expected_state": "WORKING",
+        "message_id": "m-4",
+        "reason": "owner replied",
+        "target": "resume",
+        "ts": 105.0
+      },
+      {
+        "event_id": "cv-5",
+        "expected_changed": true,
+        "expected_ok": true,
+        "expected_state": "DONE",
+        "message_id": null,
+        "reason": "shipped",
+        "target": "finish",
+        "ts": 106.0
+      },
+      {
+        "event_id": "cv-bad-2",
+        "expected_changed": false,
+        "expected_ok": false,
+        "expected_state": "DONE",
+        "message_id": null,
+        "reason": "illegal done->working",
+        "target": "WORKING",
+        "ts": 107.0
+      },
+      {
+        "event_id": "cv-6",
+        "expected_changed": true,
+        "expected_ok": true,
+        "expected_state": "IDLE",
+        "message_id": null,
+        "reason": "settled",
+        "target": "settle",
+        "ts": 108.0
+      },
+      {
+        "event_id": "cv-bad-3",
+        "expected_changed": false,
+        "expected_ok": false,
+        "expected_state": "IDLE",
+        "message_id": null,
+        "reason": "illegal idle->done",
+        "target": "DONE",
+        "ts": 109.0
+      }
+    ],
+    "replay_sequence": [
+      {
+        "event_id": "rv-1",
+        "from": "IDLE",
+        "message_id": "rm-1",
+        "reason": "start build",
+        "task_id": "t1",
+        "task_op": "start",
+        "task_state": "WORKING",
+        "to": "WORKING",
+        "ts": 200.0
+      },
+      {
+        "event_id": "rv-2",
+        "from": "WORKING",
+        "message_id": "rm-2",
+        "reason": "wait input",
+        "task_id": "t2",
+        "task_op": "start",
+        "task_state": "NEED_INPUT",
+        "to": "NEED_INPUT",
+        "ts": 201.0
+      },
+      {
+        "event_id": "rv-3",
+        "from": "NEED_INPUT",
+        "message_id": "rm-3",
+        "reason": "t1 escalated",
+        "task_id": "t1",
+        "task_op": "start",
+        "task_state": "WARN",
+        "to": "WARN",
+        "ts": 202.0
+      },
+      {
+        "event_id": "rv-2",
+        "from": "WORKING",
+        "message_id": "rm-2",
+        "reason": "duplicate replay event skipped",
+        "task_id": "t2",
+        "task_op": "start",
+        "task_state": "NEED_INPUT",
+        "to": "NEED_INPUT",
+        "ts": 201.0
+      },
+      {
+        "event_id": "rv-4",
+        "from": "WARN",
+        "message_id": "rm-4",
+        "reason": "t1 fixed",
+        "task_id": "t1",
+        "task_op": "finish",
+        "task_state": "DONE",
+        "to": "NEED_INPUT",
+        "ts": 203.5
+      },
+      {
+        "event_id": "rv-5",
+        "from": "NEED_INPUT",
+        "message_id": "rm-5",
+        "reason": "t2 done",
+        "task_id": "t2",
+        "task_op": "finish",
+        "task_state": "DONE",
+        "to": "DONE",
+        "ts": 204.0
+      },
+      {
+        "event_id": "rv-5:settle",
+        "from": "DONE",
+        "message_id": "",
+        "reason": "settled",
+        "task_id": "",
+        "task_op": "",
+        "task_state": "",
+        "to": "IDLE",
+        "ts": 204.0
+      }
+    ],
+    "task_priority_cases": [
+      {
+        "expected": null,
+        "tasks": []
+      },
+      {
+        "expected": "RECEIVED",
+        "tasks": [
+          [
+            "t1",
+            "RECEIVED"
+          ]
+        ]
+      },
+      {
+        "expected": "WORKING",
+        "tasks": [
+          [
+            "t1",
+            "RECEIVED"
+          ],
+          [
+            "t2",
+            "WORKING"
+          ]
+        ]
+      },
+      {
+        "expected": "NEED_INPUT",
+        "tasks": [
+          [
+            "t1",
+            "WORKING"
+          ],
+          [
+            "t2",
+            "NEED_INPUT"
+          ]
+        ]
+      },
+      {
+        "expected": "WARN",
+        "tasks": [
+          [
+            "t1",
+            "NEED_INPUT"
+          ],
+          [
+            "t2",
+            "WARN"
+          ],
+          [
+            "t3",
+            "WORKING"
+          ]
+        ]
+      }
+    ]
+  }
+}

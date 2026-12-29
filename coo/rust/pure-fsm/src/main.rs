@@ -1,11 +1,12 @@
 use pure_fsm::{
-    ChatSnapshot, ChatState, build_mermaid, finish_task, replay_events, start_task, verify_model,
+    ChatSnapshot, ChatState, build_mermaid, conformance_report_json, finish_task, replay_events,
+    start_task, verify_model,
 };
 use std::env;
 use std::process::ExitCode;
 
 fn print_usage() {
-    eprintln!("usage: pure-fsm <verify|mermaid|demo>");
+    eprintln!("usage: pure-fsm <verify|mermaid|demo|conformance>");
 }
 
 fn run_demo() -> Result<(), Box<dyn std::error::Error>> {
@@ -118,6 +119,16 @@ fn main() -> ExitCode {
             Ok(()) => ExitCode::SUCCESS,
             Err(err) => {
                 eprintln!("demo failed: {err}");
+                ExitCode::from(1)
+            }
+        },
+        "conformance" => match conformance_report_json() {
+            Ok(report) => {
+                print!("{report}");
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("conformance failed: {err}");
                 ExitCode::from(1)
             }
         },

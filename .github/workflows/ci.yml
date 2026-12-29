@@ -47,8 +47,9 @@ jobs:
         env:
           PURE_REPO: ${{ github.workspace }}
         run: |
-          cargo build --offline --release --manifest-path coo/rust/Cargo.toml -p pure-cli -p pure-discord -p pure-hub -p pure-guards -p pure-engine -p pure-portal -p pure-patrol -p pure-reply-lint
+          cargo build --offline --release --manifest-path coo/rust/Cargo.toml -p pure-cli -p pure-fsm -p pure-discord -p pure-hub -p pure-guards -p pure-engine -p pure-portal -p pure-patrol -p pure-reply-lint
           ./coo/rust/target/release/pure hygiene
+          ./coo/rust/target/release/pure-fsm verify
           ./coo/rust/target/release/pure-discord verify
           ./coo/rust/target/release/pure-guards --selftest
           ./coo/rust/target/release/pure-engine --selftest
@@ -57,10 +58,13 @@ jobs:
           ./coo/rust/target/release/pure-patrol --selftest
           ./coo/rust/target/release/reply-lint --selftest
 
-      - name: Run regression eval suite, ratchet/isolation/skill-eval selftests, tasks check & hook syntax
+      - name: Run deterministic codegen gate, regression eval suite, ratchet/isolation/skill-eval selftests, tasks check & hook syntax
         env:
           PURE_BIN_DIR: ${{ github.workspace }}/coo/rust/target/release
         run: |
+          python3 coo/scripts/gen-fsm.py --check
+          python3 coo/scripts/gen-fsm.py --selftest
+          python3 coo/scripts/gen-fsm.py --verify-conformance --pure-fsm-bin ./coo/rust/target/release/pure-fsm
           python3 coo/scripts/ops-eval.py --ci
           python3 coo/scripts/check-test-ratchet.py --selftest
           python3 coo/scripts/check-worktree-isolation.py --selftest
@@ -99,13 +103,17 @@ jobs:
         working-directory: coo/rust
         run: cargo test --offline --workspace
 
-      - name: Build pure CLI & run hygiene scan
+      - name: Build pure CLI & run hygiene scan + FSM codegen gate
         env:
           PURE_REPO: ${{ github.workspace }}
         run: |
-          cargo build --offline --release --manifest-path coo/rust/Cargo.toml -p pure-cli -p pure-guards
+          cargo build --offline --release --manifest-path coo/rust/Cargo.toml -p pure-cli -p pure-fsm -p pure-guards
           ./coo/rust/target/release/pure hygiene
+          ./coo/rust/target/release/pure-fsm verify
           ./coo/rust/target/release/pure-guards --selftest
+          python3 coo/scripts/gen-fsm.py --check
+          python3 coo/scripts/gen-fsm.py --selftest
+          python3 coo/scripts/gen-fsm.py --verify-conformance --pure-fsm-bin ./coo/rust/target/release/pure-fsm
 
       - name: Shell syntax (macOS /bin/bash 3.2)
         run: |
