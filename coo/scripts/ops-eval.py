@@ -957,30 +957,39 @@ def main() -> int:
                 )
                 if dec != "deny" or "fix=" not in rsn:
                     return "FAIL", f"chained heredoc bypass missed: {dec} {rsn} for {cmd.splitlines()[0]!r}"
-            # Claude Code PreToolUse schema parity (stdin -> stdout contract)
+            # Claude Code PreToolUse schema parity (stdin -> stdout contract).
+            # Why: symlink reply-lint inside a temp HOME instead of teaching
+            # pre-tool-guard.py to trust PURE_BIN_DIR, keeping CI hermetic
+            # without adding an env-override hijack surface to the live hook.
             cc_deny_payload = json.dumps({
                 "hook_event_name": "PreToolUse",
                 "tool_name": "Bash",
                 "tool_input": {"command": "pure-discord send --stdin <<'EOF'\n100% done\nEOF\n"},
             })
-            r_cc_deny = run([sys.executable, str(script)], stdin=cc_deny_payload, timeout=8)
-            if r_cc_deny.returncode != 0:
-                return "FAIL", f"claude deny rc={r_cc_deny.returncode} err={r_cc_deny.stderr!r}"
-            try:
-                cc_out = json.loads(r_cc_deny.stdout)
-            except Exception:
-                return "FAIL", f"claude deny invalid JSON: {r_cc_deny.stdout!r}"
-            hso = cc_out.get("hookSpecificOutput") if isinstance(cc_out, dict) else None
-            if not isinstance(hso, dict) or hso.get("hookEventName") != "PreToolUse" or hso.get("permissionDecision") != "deny" or "fix=" not in str(hso.get("permissionDecisionReason") or ""):
-                return "FAIL", f"claude deny schema mismatch: {cc_out!r}"
             cc_allow_payload = json.dumps({
                 "hook_event_name": "PreToolUse",
                 "tool_name": "Bash",
                 "tool_input": {"command": "echo hello"},
             })
-            r_cc_allow = run([sys.executable, str(script)], stdin=cc_allow_payload, timeout=8)
-            if r_cc_allow.returncode != 0 or r_cc_allow.stdout.strip() != "":
-                return "FAIL", f"claude allow should exit 0 with empty stdout (no opinion): rc={r_cc_allow.returncode} out={r_cc_allow.stdout!r}"
+            with tempfile.TemporaryDirectory(prefix="ops-eval-cc-home-") as cc_td:
+                cc_home = pathlib.Path(cc_td)
+                cc_bin = cc_home / ".local/bin"
+                cc_bin.mkdir(parents=True)
+                (cc_bin / "reply-lint").symlink_to(rl.resolve())
+                cc_env = {**os.environ, "HOME": str(cc_home)}
+                r_cc_deny = subprocess.run([sys.executable, str(script)], input=cc_deny_payload, text=True, capture_output=True, timeout=8, env=cc_env)
+                if r_cc_deny.returncode != 0:
+                    return "FAIL", f"claude deny rc={r_cc_deny.returncode} err={r_cc_deny.stderr!r}"
+                try:
+                    cc_out = json.loads(r_cc_deny.stdout)
+                except Exception:
+                    return "FAIL", f"claude deny invalid JSON: {r_cc_deny.stdout!r}"
+                hso = cc_out.get("hookSpecificOutput") if isinstance(cc_out, dict) else None
+                if not isinstance(hso, dict) or hso.get("hookEventName") != "PreToolUse" or hso.get("permissionDecision") != "deny" or "fix=" not in str(hso.get("permissionDecisionReason") or ""):
+                    return "FAIL", f"claude deny schema mismatch: {cc_out!r}"
+                r_cc_allow = subprocess.run([sys.executable, str(script)], input=cc_allow_payload, text=True, capture_output=True, timeout=8, env=cc_env)
+                if r_cc_allow.returncode != 0 or r_cc_allow.stdout.strip() != "":
+                    return "FAIL", f"claude allow should exit 0 with empty stdout (no opinion): rc={r_cc_allow.returncode} out={r_cc_allow.stdout!r}"
         return "PASS", r.stdout.strip() + " + heredoc_chain_ok + claude_schema_ok"
 
     # 18. chief-core.system.service template parity with live /etc/systemd/system/chief-core.service
