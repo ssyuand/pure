@@ -267,7 +267,9 @@ pub fn render_status(health: &HealthTelemetry, ledger_path: &Path) -> String {
     };
     format!(
         "狀態：{}｜{health_note}\n心跳：{hb}｜重連：{}｜漏 ACK：{}\n{lag_line}\n{task_line}",
-        health.state, health.reconnects, health.missed_acks
+        sanitize_text(&health.state),
+        health.reconnects,
+        health.missed_acks
     )
 }
 
@@ -275,6 +277,24 @@ pub fn render_quick_cmd(cmd: QuickCmd, health: &HealthTelemetry, ledger_path: &P
     match cmd {
         QuickCmd::Task => render_tasks(ledger_path),
         QuickCmd::Status => render_status(health, ledger_path),
+    }
+}
+
+pub fn send_reply_with<F>(reply_to: &str, send_fn: F) -> Result<(), String>
+where
+    F: FnOnce(&str) -> Result<(), String>,
+{
+    let id = reply_to.trim();
+    if id.is_empty() {
+        return Err("empty reply_to message id".to_string());
+    }
+    record_quick_cmd_echo(id);
+    match send_fn(id) {
+        Ok(()) => Ok(()),
+        Err(err) => {
+            take_quick_cmd_echo(id);
+            Err(err)
+        }
     }
 }
 
@@ -290,30 +310,27 @@ pub fn spawn_reply(
     if is_test_gw {
         return false;
     }
-    let (cfg_c, tok_c, tr_c, health_c, msg_id) = (
+    let msg_id = reply_to.trim().to_string();
+    if msg_id.is_empty() {
+        eprintln!("pure-discord quick_cmd skipped: empty reply_to message id");
+        return false;
+    }
+    let (cfg_c, tok_c, tr_c, health_c) = (
         cfg.clone(),
         token.clone(),
         Arc::clone(transport),
         health.clone(),
-        reply_to.trim().to_string(),
     );
     match std::thread::Builder::new()
         .name("pure-quick-cmd".to_string())
         .spawn(move || {
             let reply = render_quick_cmd(cmd, &health_c, &resolve_tasks_ledger());
-            let rt = (!msg_id.is_empty()).then_some(msg_id.as_str());
-            match send_message_chunks_opts(&cfg_c, &tok_c, &tr_c, &reply, rt, now_ts(), false) {
-                Ok(res) => {
-                    for id in res.message_ids {
-                        record_quick_cmd_echo(&id);
-                    }
-                }
-                Err(err) => {
-                    eprintln!(
-                        "pure-discord quick_cmd reply failed: {}",
-                        sanitize_text(&err.to_string())
-                    );
-                }
+            if let Err(err) = send_reply_with(&msg_id, |rt| {
+                send_message_chunks_opts(&cfg_c, &tok_c, &tr_c, &reply, Some(rt), now_ts(), false)
+                    .map(|_| ())
+                    .map_err(|e| e.to_string())
+            }) {
+                eprintln!("pure-discord quick_cmd reply failed: {}", sanitize_text(&err));
             }
         }) {
         Ok(_) => true,
