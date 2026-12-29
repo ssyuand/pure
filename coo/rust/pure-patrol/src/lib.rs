@@ -1133,6 +1133,7 @@ pub fn run_patrol_check(opts: &PatrolOptions) -> (i32, JsonValue) {
     let (ts_iso, _) = format_taipei_iso(now);
     let epoch_i64 = now as i64;
     let event_id = format_patrol_event_id(&sig, epoch_i64);
+    let mut write_err: Option<String> = None;
     if !opts.no_write {
         let mut ev = BTreeMap::new();
         ev.insert("event".to_string(), JsonValue::String("PATROL_ALERT".to_string()));
@@ -1141,21 +1142,29 @@ pub fn run_patrol_check(opts: &PatrolOptions) -> (i32, JsonValue) {
         ev.insert("epoch".to_string(), JsonValue::Number(epoch_i64 as f64));
         ev.insert("fingerprint".to_string(), JsonValue::String(sig.clone()));
         ev.insert("issues".to_string(), JsonValue::Array(issues.clone()));
-        if let Err(err) = append_chief_event(&opts.events_file, &JsonValue::Object(ev)) {
-            eprintln!(
-                "pure-patrol: failed appending PATROL_ALERT to {}: {err}",
-                opts.events_file.display()
-            );
+        match append_chief_event(&opts.events_file, &JsonValue::Object(ev)) {
+            Ok(()) => {
+                let mut st = BTreeMap::new();
+                st.insert("sig".to_string(), JsonValue::String(sig));
+                st.insert("ts".to_string(), JsonValue::Number(now));
+                let _ = write_atomic_private(&opts.state_file, to_json_compact(&JsonValue::Object(st)).as_bytes());
+            }
+            Err(err) => {
+                eprintln!(
+                    "pure-patrol: failed appending PATROL_ALERT to {}: {err}",
+                    opts.events_file.display()
+                );
+                write_err = Some(err);
+            }
         }
-        let mut st = BTreeMap::new();
-        st.insert("sig".to_string(), JsonValue::String(sig));
-        st.insert("ts".to_string(), JsonValue::Number(now));
-        let _ = write_atomic_private(&opts.state_file, to_json_compact(&JsonValue::Object(st)).as_bytes());
     }
 
     let mut out = BTreeMap::new();
     out.insert("ok".to_string(), JsonValue::Bool(false));
-    out.insert("emitted".to_string(), JsonValue::Bool(!opts.no_write));
+    out.insert("emitted".to_string(), JsonValue::Bool(!opts.no_write && write_err.is_none()));
+    if let Some(err) = write_err {
+        out.insert("error".to_string(), JsonValue::String(err));
+    }
     out.insert("event_id".to_string(), JsonValue::String(event_id));
     out.insert("issues".to_string(), JsonValue::Array(issues));
     (0, JsonValue::Object(out))
@@ -1366,22 +1375,31 @@ pub fn run_proactive_pulse(opts: &PulseOptions) -> JsonValue {
     }
     let eo = ev_or_meta.as_object().unwrap();
     let ts_iso = eo.get("ts").and_then(JsonValue::as_str).unwrap_or("").to_string();
+    let mut write_err: Option<String> = None;
     if !opts.no_write {
-        if let Err(err) = append_chief_event(&opts.events_file, &ev_or_meta) {
-            eprintln!(
-                "pure-patrol: failed appending PROACTIVE_PULSE to {}: {err}",
-                opts.events_file.display()
-            );
+        match append_chief_event(&opts.events_file, &ev_or_meta) {
+            Ok(()) => {
+                let mut st = BTreeMap::new();
+                st.insert("last_pulse_ts".to_string(), JsonValue::Number(now));
+                st.insert("ts".to_string(), JsonValue::String(ts_iso.clone()));
+                let _ = write_atomic_private(&opts.state_file, to_json_compact(&JsonValue::Object(st)).as_bytes());
+            }
+            Err(err) => {
+                eprintln!(
+                    "pure-patrol: failed appending PROACTIVE_PULSE to {}: {err}",
+                    opts.events_file.display()
+                );
+                write_err = Some(err);
+            }
         }
-        let mut st = BTreeMap::new();
-        st.insert("last_pulse_ts".to_string(), JsonValue::Number(now));
-        st.insert("ts".to_string(), JsonValue::String(ts_iso.clone()));
-        let _ = write_atomic_private(&opts.state_file, to_json_compact(&JsonValue::Object(st)).as_bytes());
     }
     let mut out = BTreeMap::new();
-    out.insert("ok".to_string(), JsonValue::Bool(true));
-    out.insert("emitted".to_string(), JsonValue::Bool(!opts.no_write));
+    out.insert("ok".to_string(), JsonValue::Bool(write_err.is_none()));
+    out.insert("emitted".to_string(), JsonValue::Bool(!opts.no_write && write_err.is_none()));
     out.insert("reason".to_string(), JsonValue::String(reason.to_string()));
+    if let Some(err) = write_err {
+        out.insert("error".to_string(), JsonValue::String(err));
+    }
     out.insert("ts".to_string(), JsonValue::String(ts_iso));
     out.insert("hour_tpe".to_string(), eo.get("hour_tpe").cloned().unwrap_or(JsonValue::Null));
     out.insert("mins_since_human".to_string(), eo.get("mins_since_human").cloned().unwrap_or(JsonValue::Null));

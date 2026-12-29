@@ -324,9 +324,9 @@ pub fn emit_chief_alert(
     detail: &str,
     now_ts: f64,
     event_id: Option<&str>,
-) {
+) -> bool {
     let Some(path) = chief_events_path else {
-        return;
+        return false;
     };
     let clean_src = trunc_chars(&redact_secrets(source.trim()), 64);
     let clean_key = trunc_chars(&redact_secrets(key.trim()), 120);
@@ -355,11 +355,15 @@ pub fn emit_chief_alert(
     ev.insert("title".to_string(), JsonValue::String(clean_title));
     ev.insert("ts".to_string(), JsonValue::Number(safe_ts(now_ts)));
 
-    if let Err(err) = append_chief_event(path, &JsonValue::Object(ev)) {
-        eprintln!(
-            "pure-watchdog: failed appending chief event to {}: {err}",
-            path.display()
-        );
+    match append_chief_event(path, &JsonValue::Object(ev)) {
+        Ok(()) => true,
+        Err(err) => {
+            eprintln!(
+                "pure-watchdog: failed appending chief event to {}: {err}",
+                path.display()
+            );
+            false
+        }
     }
 }
 
@@ -1051,7 +1055,7 @@ pub fn run_check(config_path: &Path, state_path: &Path, dry_run: bool) -> Result
                 let (hrc, _hout, herr) = run_cmd_timeout("bash", &["-c", heal_cmd], 30.0, &[]);
                 summary.healed += 1;
                 if hrc != 0 {
-                    emit_chief_alert(
+                    let _ = emit_chief_alert(
                         chief_events_path.as_deref(),
                         "pure-watchdog",
                         &format!("watchdog:{name}"),
@@ -1064,8 +1068,8 @@ pub fn run_check(config_path: &Path, state_path: &Path, dry_run: bool) -> Result
                 }
             }
             if should_alert && !dry_run {
-                summary.alerted += 1;
                 let safe_reason = trunc_chars(&redact_secrets(&last_reason), ALERT_TEXT_MAX_LEN);
+                let mut cmd_sent = false;
                 if !alert_cmd.is_empty() {
                     if is_forbidden_direct_chat_alert_cmd(alert_cmd) {
                         eprintln!(
@@ -1073,10 +1077,11 @@ pub fn run_check(config_path: &Path, state_path: &Path, dry_run: bool) -> Result
                         );
                     } else {
                         let msg = format!("[pure-watchdog] {name} ALERTING: {safe_reason}");
-                        let _ = run_alert_cmd(alert_cmd, &msg);
+                        let (arc, _, _) = run_alert_cmd(alert_cmd, &msg);
+                        cmd_sent = arc == 0;
                     }
                 }
-                emit_chief_alert(
+                let event_sent = emit_chief_alert(
                     chief_events_path.as_deref(),
                     "pure-watchdog",
                     name,
@@ -1086,6 +1091,9 @@ pub fn run_check(config_path: &Path, state_path: &Path, dry_run: bool) -> Result
                     now_ts,
                     Some(&format!("watchdog:{name}:{}", now_ts as i64)),
                 );
+                if event_sent || (chief_events_path.is_none() && cmd_sent) {
+                    summary.alerted += 1;
+                }
                 if learn_signals_path.is_some()
                     && (learn_signal_cd <= 0.0
                         || st.last_learn_signal_ts <= 0.0
@@ -1255,8 +1263,7 @@ pub fn run_check(config_path: &Path, state_path: &Path, dry_run: bool) -> Result
                         now_ts,
                     );
                     if emit && !dry_run {
-                        summary.bridge_emitted += 1;
-                        emit_chief_alert(
+                        if emit_chief_alert(
                             chief_events_path.as_deref(),
                             source,
                             key,
@@ -1265,7 +1272,9 @@ pub fn run_check(config_path: &Path, state_path: &Path, dry_run: bool) -> Result
                             detail,
                             now_ts,
                             Some(&format!("bridge:{bname}:{id}")),
-                        );
+                        ) {
+                            summary.bridge_emitted += 1;
+                        }
                         if !bridge_alert_cmd.is_empty() {
                             if is_forbidden_direct_chat_alert_cmd(bridge_alert_cmd) {
                                 eprintln!(
