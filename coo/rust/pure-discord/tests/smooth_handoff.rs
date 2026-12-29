@@ -527,3 +527,169 @@ fn sync_presence_op3_pushes_on_change_dedups_and_respects_deaf_override() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn silence_guard_filters_inbox_and_processing_reasons() {
+    let inbox_snap = ChatSnapshot {
+        state: ChatState::Received,
+        reason: "inbox".to_string(),
+        message_id: "5001".to_string(),
+        ts: 100.0,
+        seq: 1,
+        ..ChatSnapshot::default()
+    };
+    assert_eq!(
+        pure_discord::daemon::compose_silence_nudge(&inbox_snap),
+        None,
+        "raw 'inbox' reason must not emit English filler"
+    );
+
+    let proc_snap = ChatSnapshot {
+        state: ChatState::Working,
+        reason: "processing".to_string(),
+        message_id: "5001".to_string(),
+        ts: 101.0,
+        seq: 2,
+        ..ChatSnapshot::default()
+    };
+    assert_eq!(
+        pure_discord::daemon::compose_silence_nudge(&proc_snap),
+        None,
+        "raw 'processing' reason must not emit English filler"
+    );
+
+    let real_snap = ChatSnapshot {
+        state: ChatState::Working,
+        reason: "修部署管線".to_string(),
+        message_id: "5002".to_string(),
+        ts: 102.0,
+        seq: 3,
+        ..ChatSnapshot::default()
+    };
+    let nudge = pure_discord::daemon::compose_silence_nudge(&real_snap).unwrap();
+    assert!(nudge.contains("修部署管線"), "nudge={nudge}");
+}
+
+#[test]
+fn non_settling_bot_echo_set_tracks_and_consumes_once() {
+    use pure_discord::daemon::{
+        consume_non_settling_bot_echo, record_non_settling_echo, take_non_settling_echo,
+    };
+
+    assert!(!take_non_settling_echo(""));
+    assert!(!consume_non_settling_bot_echo(Some("unknown-bot-1"), Some("unknown-ref-1")));
+
+    // Standalone deaf-alert echo matched via bot message ID.
+    record_non_settling_echo("deaf-alert-bot-101");
+    assert!(consume_non_settling_bot_echo(Some("deaf-alert-bot-101"), None));
+    assert!(!consume_non_settling_bot_echo(Some("deaf-alert-bot-101"), None));
+
+    // Silence-guard reply echo matched via message_reference ID.
+    record_non_settling_echo("silence-ref-202");
+    assert!(consume_non_settling_bot_echo(Some("brand-new-bot-id"), Some("silence-ref-202")));
+    assert!(!consume_non_settling_bot_echo(Some("another-bot-id"), Some("silence-ref-202")));
+
+    // quick_cmd echo is also suppressed via consume_non_settling_bot_echo.
+    pure_discord::quick_cmd::record_quick_cmd_echo("qcmd-ref-303");
+    assert!(consume_non_settling_bot_echo(Some("qcmd-bot-id"), Some("qcmd-ref-303")));
+    assert!(!consume_non_settling_bot_echo(Some("qcmd-bot-id"), Some("qcmd-ref-303")));
+
+    // Bounded ring buffer evicts oldest beyond cap (64).
+    for i in 0..70 {
+        record_non_settling_echo(&format!("ns-cap-{i}"));
+    }
+    for i in 0..6 {
+        assert!(
+            !take_non_settling_echo(&format!("ns-cap-{i}")),
+            "oldest ns-cap-{i} should be evicted"
+        );
+    }
+    for i in 6..70 {
+        assert!(
+            take_non_settling_echo(&format!("ns-cap-{i}")),
+            "ns-cap-{i} should remain"
+        );
+    }
+}
+
+#[test]
+fn bot_echo_settle_guards_against_stale_reply_and_new_unread() {
+    use pure_discord::store::{settle_state_on_bot_echo_at, should_settle_on_bot_echo};
+
+    let dir = temp_dir("echo-race");
+    let cfg = make_cfg(&dir);
+
+    // Newly arrived msg-2 is RECEIVED with unread=0.
+    assert!(mark_message_received_at(&cfg, "msg-2", 200.0).unwrap());
+    let snap_m2 = read_snapshot_or_default(&cfg.state_snapshot_file);
+
+    // Stale reply echo referencing msg-1 MUST NOT settle msg-2.
+    assert!(!should_settle_on_bot_echo(&snap_m2, Some("msg-1"), 0));
+    assert!(!settle_state_on_bot_echo_at(&cfg, Some("msg-1"), 0, 201.0).unwrap());
+    assert_eq!(
+        read_snapshot_or_default(&cfg.state_snapshot_file).state,
+        ChatState::Received
+    );
+
+    // New unread message waiting in inbox while RECEIVED MUST NOT settle.
+    assert!(!should_settle_on_bot_echo(&snap_m2, Some("msg-2"), 1));
+    assert!(!should_settle_on_bot_echo(&snap_m2, None, 1));
+    assert!(!settle_state_on_bot_echo_at(&cfg, Some("msg-2"), 1, 202.0).unwrap());
+    assert_eq!(
+        read_snapshot_or_default(&cfg.state_snapshot_file).state,
+        ChatState::Received
+    );
+
+    // Matching reply echo with unread=0 settles cleanly to IDLE.
+    assert!(should_settle_on_bot_echo(&snap_m2, Some("msg-2"), 0));
+    assert!(settle_state_on_bot_echo_at(&cfg, Some("msg-2"), 0, 203.0).unwrap());
+    assert_eq!(
+        read_snapshot_or_default(&cfg.state_snapshot_file).state,
+        ChatState::Idle
+    );
+
+    // Standalone reply (ref_id=None) with WORKING and matching/empty unread settles cleanly.
+    assert!(mark_message_received_at(&cfg, "msg-3", 210.0).unwrap());
+    assert!(promote_received_to_working_at(&cfg, 0, 211.0).unwrap());
+    assert!(!settle_state_on_bot_echo_at(&cfg, Some("msg-2"), 0, 212.0).unwrap());
+    assert!(settle_state_on_bot_echo_at(&cfg, None, 0, 213.0).unwrap());
+    assert_eq!(
+        read_snapshot_or_default(&cfg.state_snapshot_file).state,
+        ChatState::Idle
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn alerts_bounds_redacted_sig_and_quota_redacts_link_local_and_ping_alias() {
+    // !ping alias maps to Status.
+    assert_eq!(parse_quick_cmd("!ping"), Some(QuickCmd::Status));
+    assert_eq!(parse_quick_cmd("!PING"), Some(QuickCmd::Status));
+
+    let dir = temp_dir("p2-polish");
+    let now_s = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs_f64();
+
+    // Link-local 169.254.0.0/16 must be redacted in quota output.
+    let meta_ip = ["169", "254", "169", "254"].join(".");
+    let quota = dir.join("quota.txt");
+    fs::write(&quota, format!("usage endpoint={meta_ip} ok\n")).unwrap();
+    let q_out = render_quota_at(&quota, now_s);
+    assert!(!q_out.contains(&meta_ip), "link-local IP leaked: {q_out}");
+    assert!(q_out.contains("[REDACTED_IP]"), "q_out={q_out}");
+
+    // Huge secret-bearing sig must collapse to bounded "[REDACTED]".
+    let fake_sk = ["sk", "-huge0123456789abcdef0123"].concat();
+    let huge_sig = format!("{} {fake_sk}", "a".repeat(2000));
+    let patrol = dir.join("patrol-state.json");
+    fs::write(&patrol, format!(r#"{{"sig":"{huge_sig}","ts":0}}"#)).unwrap();
+    let a_out = render_alerts_at(&patrol, &dir.join("absent.jsonl"), now_s);
+    assert!(!a_out.contains(&fake_sk), "secret leaked: {a_out}");
+    assert!(a_out.contains("代號 [REDACTED]"), "expected collapsed marker: {a_out}");
+    assert!(a_out.chars().count() < 120, "unbounded sig output len={}: {a_out}", a_out.chars().count());
+
+    let _ = fs::remove_dir_all(&dir);
+}
