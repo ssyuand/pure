@@ -315,6 +315,13 @@ pub fn spawn_reply(
         eprintln!("pure-discord quick_cmd skipped: empty reply_to message id");
         return false;
     }
+    let Some(permit) = crate::daemon::try_acquire_side_worker() else {
+        eprintln!(
+            "pure-discord side-worker pool saturated ({}); skipping pure-quick-cmd",
+            crate::daemon::MAX_SIDE_WORKERS
+        );
+        return false;
+    };
     let (cfg_c, tok_c, tr_c, health_c) = (
         cfg.clone(),
         token.clone(),
@@ -324,6 +331,7 @@ pub fn spawn_reply(
     match std::thread::Builder::new()
         .name("pure-quick-cmd".to_string())
         .spawn(move || {
+            let _permit = permit;
             let reply = render_quick_cmd(cmd, &health_c, &resolve_tasks_ledger());
             if let Err(err) = send_reply_with(&msg_id, |rt| {
                 send_message_chunks_opts(&cfg_c, &tok_c, &tr_c, &reply, Some(rt), now_ts(), false)

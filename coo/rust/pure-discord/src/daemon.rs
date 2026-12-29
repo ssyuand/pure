@@ -30,7 +30,7 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 #[cfg(unix)]
@@ -1306,6 +1306,88 @@ where
     fired
 }
 
+/// Maximum concurrent detached `MESSAGE_CREATE` side-effect worker threads.
+pub const MAX_SIDE_WORKERS: usize = 16;
+/// Separate cap for slow Whisper STT workers so they never starve fast reactions/replies.
+pub const MAX_STT_WORKERS: usize = 2;
+
+static ACTIVE_SIDE_WORKERS: AtomicUsize = AtomicUsize::new(0);
+static ACTIVE_STT_WORKERS: AtomicUsize = AtomicUsize::new(0);
+
+/// Non-blocking RAII concurrency permit backed by an `AtomicUsize` CAS loop.
+pub struct WorkerPermit {
+    counter: &'static AtomicUsize,
+}
+
+impl WorkerPermit {
+    /// Attempts to acquire one slot against `counter` without blocking.
+    /// Returns `None` if `counter` is already at or above `max`.
+    pub fn try_acquire(counter: &'static AtomicUsize, max: usize) -> Option<Self> {
+        let mut cur = counter.load(Ordering::Acquire);
+        loop {
+            if cur >= max {
+                return None;
+            }
+            match counter.compare_exchange_weak(
+                cur,
+                cur + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Some(Self { counter }),
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+}
+
+impl Drop for WorkerPermit {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Acquires a non-blocking permit for general `MESSAGE_CREATE` side-effect workers.
+pub fn try_acquire_side_worker() -> Option<WorkerPermit> {
+    WorkerPermit::try_acquire(&ACTIVE_SIDE_WORKERS, MAX_SIDE_WORKERS)
+}
+
+/// Acquires a non-blocking permit for slow audio STT sidecar workers.
+pub fn try_acquire_stt_worker() -> Option<WorkerPermit> {
+    WorkerPermit::try_acquire(&ACTIVE_STT_WORKERS, MAX_STT_WORKERS)
+}
+
+fn spawn_with_permit<F>(name: &str, permit: WorkerPermit, f: F) -> bool
+where
+    F: FnOnce() + Send + 'static,
+{
+    match std::thread::Builder::new()
+        .name(name.to_string())
+        .spawn(move || {
+            let _permit = permit;
+            f();
+        }) {
+        Ok(_) => true,
+        Err(err) => {
+            eprintln!("[pure-discord] failed spawning {name} thread: {err}");
+            false
+        }
+    }
+}
+
+fn spawn_side_worker<F>(name: &str, f: F) -> bool
+where
+    F: FnOnce() + Send + 'static,
+{
+    let Some(permit) = try_acquire_side_worker() else {
+        eprintln!(
+            "[pure-discord] side-worker pool saturated ({MAX_SIDE_WORKERS}); skipping {name}"
+        );
+        return false;
+    };
+    spawn_with_permit(name, permit, f)
+}
+
 fn spawn_typing_indicator(
     cfg: &Config,
     token: &SecretToken,
@@ -1322,27 +1404,25 @@ fn spawn_typing_indicator(
     let cfg_clone = cfg.clone();
     let tok_clone = token.clone();
     let tr_clone = Arc::clone(transport);
-    let _ = std::thread::Builder::new()
-        .name("pure-typing".to_string())
-        .spawn(move || {
-            let interval = Duration::from_secs(TYPING_REFRESH_INTERVAL_SECS);
-            let max_dur = Duration::from_secs(TYPING_MAX_DURATION_SECS);
-            let slice = Duration::from_millis(500);
-            run_typing_loop(
-                interval,
-                max_dur,
-                slice,
-                || {
-                    let _ = trigger_typing_once(&cfg_clone, &tok_clone, &tr_clone);
-                },
-                || {
-                    STOP_REQUESTED.load(Ordering::SeqCst)
-                        || ACTIVE_MESSAGE_GEN.load(Ordering::SeqCst) != msg_gen
-                        || read_typing_stop_signal(&cfg_clone.data_dir) >= arrival_ts
-                },
-                std::thread::sleep,
-            );
-        });
+    spawn_side_worker("pure-typing", move || {
+        let interval = Duration::from_secs(TYPING_REFRESH_INTERVAL_SECS);
+        let max_dur = Duration::from_secs(TYPING_MAX_DURATION_SECS);
+        let slice = Duration::from_millis(500);
+        run_typing_loop(
+            interval,
+            max_dur,
+            slice,
+            || {
+                let _ = trigger_typing_once(&cfg_clone, &tok_clone, &tr_clone);
+            },
+            || {
+                STOP_REQUESTED.load(Ordering::SeqCst)
+                    || ACTIVE_MESSAGE_GEN.load(Ordering::SeqCst) != msg_gen
+                    || read_typing_stop_signal(&cfg_clone.data_dir) >= arrival_ts
+            },
+            std::thread::sleep,
+        );
+    });
 }
 
 /// Parses `PURE_DISCORD_SILENCE_GUARD_SECS` (default `0` = disabled; opt-in via env > 0).
@@ -1488,9 +1568,7 @@ fn spawn_silence_guard(
     let cfg_clone = cfg.clone();
     let tok_clone = token.clone();
     let tr_clone = Arc::clone(transport);
-    let _ = std::thread::Builder::new()
-        .name("pure-silence-guard".to_string())
-        .spawn(move || {
+    spawn_side_worker("pure-silence-guard", move || {
             let deadline = Instant::now() + Duration::from_secs(guard_secs);
             while Instant::now() < deadline {
                 if STOP_REQUESTED.load(Ordering::SeqCst)
@@ -2212,9 +2290,13 @@ fn spawn_audio_sidecar_stt(audio_path: std::path::PathBuf) {
     if !py_bin.is_file() {
         return;
     }
-    let _ = std::thread::Builder::new()
-        .name("pure-voice-stt".to_string())
-        .spawn(move || {
+    let Some(permit) = try_acquire_stt_worker() else {
+        eprintln!(
+            "[pure-discord] stt-worker pool saturated ({MAX_STT_WORKERS}); skipping pure-voice-stt"
+        );
+        return;
+    };
+    spawn_with_permit("pure-voice-stt", permit, move || {
             let txt_path = audio_path.with_file_name(format!(
                 "{}.txt",
                 audio_path
@@ -2253,9 +2335,7 @@ fn spawn_attachment_downloads(cfg: &Config, data: &JsonValue, msg_id: &str, is_t
         return;
     }
     let media_dir = cfg.data_dir.join("media");
-    let _ = std::thread::Builder::new()
-        .name("pure-media-dl".to_string())
-        .spawn(move || {
+    spawn_side_worker("pure-media-dl", move || {
             #[cfg(unix)]
             let dir_res = DirBuilder::new()
                 .recursive(true)
@@ -2333,17 +2413,21 @@ fn spawn_instant_auto_react(
         return;
     }
 
+    let Some(permit) = try_acquire_side_worker() else {
+        eprintln!(
+            "[pure-discord] side-worker pool saturated ({MAX_SIDE_WORKERS}); skipping pure-seen-put"
+        );
+        return;
+    };
     let emoji = pick_intake_emoji(record, &cfg.data_dir, msg_gen as usize);
     let _ = save_pending_seen(&pending_path, &msg_id, &emoji, now_s);
     let cfg_clone = cfg.clone();
     let tok_clone = token.clone();
     let tr_clone = Arc::clone(transport);
     let emoji_owned = emoji;
-    let _ = std::thread::Builder::new()
-        .name("pure-seen-put".to_string())
-        .spawn(move || {
-            let _ = send_reactions(&cfg_clone, &tok_clone, &tr_clone, &msg_id, &[emoji_owned], 0);
-        });
+    spawn_with_permit("pure-seen-put", permit, move || {
+        let _ = send_reactions(&cfg_clone, &tok_clone, &tr_clone, &msg_id, &[emoji_owned], 0);
+    });
 }
 
 /// Telemetry persisted atomically to `health.json` (`0600`, zero secrets).
@@ -4343,13 +4427,14 @@ pub fn run_daemon_loop<T: HttpTransport>(
                                                 let cfg_c = cfg.clone();
                                                 let tok_c = token.clone();
                                                 let tr_c = Arc::clone(&hot_transport);
-                                                let _ = std::thread::Builder::new()
-                                                    .name("pure-bot-echo-clear".to_string())
-                                                    .spawn(move || {
+                                                spawn_side_worker(
+                                                    "pure-bot-echo-clear",
+                                                    move || {
                                                         let _ = update_pending_seen_status(
                                                             &cfg_c, &tok_c, &tr_c, "done", ts,
                                                         );
-                                                    });
+                                                    },
+                                                );
                                             }
                                         }
                                         Ok(_) => {}

@@ -13,6 +13,16 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 const MAX_SEEN_IDS: usize = 200;
+const MAX_TAIL_READ_BYTES: usize = 1024 * 1024;
+
+fn save_cursor_logged(cur: &JsonlCursor, path: &Path) {
+    if let Err(err) = cur.save(path) {
+        eprintln!(
+            "[pure-watch] failed saving cursor {}: {err}",
+            path.display()
+        );
+    }
+}
 
 /// Configuration for `wait-event`.
 #[derive(Debug, Clone)]
@@ -178,8 +188,7 @@ struct FileSig {
     mtime_ns: i128,
 }
 
-fn file_sig(path: &Path) -> Option<FileSig> {
-    let meta = fs::metadata(path).ok()?;
+fn file_sig_from_meta(meta: &fs::Metadata) -> Option<FileSig> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -196,54 +205,95 @@ fn file_sig(path: &Path) -> Option<FileSig> {
     }
 }
 
+fn file_sig(path: &Path) -> Option<FileSig> {
+    let meta = fs::metadata(path).ok()?;
+    file_sig_from_meta(&meta)
+}
+
 /// Reads complete `\n`-terminated unread JSON lines from `path`, deduplicating by `id_field`,
-/// handling inode rotation/truncation, and advancing `cursor_path` atomically (`0600`).
-/// Returns `(raw_json_line, parsed_value)` pairs.
+/// handling inode rotation/truncation, seeking directly to the cursor offset in bounded chunks,
+/// logging corrupt JSON lines and cursor save failures to stderr, and advancing `cursor_path`
+/// atomically (`0600`). Returns `(raw_json_line, parsed_value)` pairs.
 pub fn read_persistent_jsonl_unread(
     path: &Path,
     cursor_path: &Path,
     id_field: &str,
     max_records: usize,
 ) -> Vec<(String, JsonValue)> {
-    let Some(sig) = file_sig(path) else {
+    use std::io::{Read, Seek, SeekFrom};
+
+    let Ok(mut file) = fs::File::open(path) else {
         return Vec::new();
     };
+    let Ok(meta) = file.metadata() else {
+        return Vec::new();
+    };
+    let Some(sig) = file_sig_from_meta(&meta) else {
+        return Vec::new();
+    };
+
     let mut cur = JsonlCursor::load(cursor_path);
-    let mut start_offset = if cur.inode == Some(sig.inode) && cur.offset <= sig.size {
+    let same_inode = cur.inode == Some(sig.inode);
+    let truncated = same_inode && cur.offset > sig.size;
+    let start_offset = if same_inode && cur.offset <= sig.size {
         cur.offset
     } else {
         0
     };
     if start_offset == sig.size {
+        if truncated {
+            cur.offset = 0;
+            save_cursor_logged(&cur, cursor_path);
+        }
         return Vec::new();
     }
-    let Ok(bytes) = fs::read(path) else {
+
+    if start_offset > 0 && file.seek(SeekFrom::Start(start_offset)).is_err() {
         return Vec::new();
-    };
-    if (start_offset as usize) > bytes.len() {
-        start_offset = 0;
+    }
+    let mut bytes = Vec::new();
+    if file
+        .take(MAX_TAIL_READ_BYTES as u64)
+        .read_to_end(&mut bytes)
+        .is_err()
+    {
+        return Vec::new();
     }
 
     let mut out = Vec::new();
-    let mut pos = start_offset as usize;
-    let mut dirty = cur.inode != Some(sig.inode);
+    let mut rel_pos = 0usize;
+    let mut dirty = !same_inode || truncated;
 
-    while pos < bytes.len() {
-        let Some(rel_nl) = bytes[pos..].iter().position(|b| *b == b'\n') else {
+    while rel_pos < bytes.len() {
+        let Some(rel_nl) = bytes[rel_pos..].iter().position(|b| *b == b'\n') else {
             // Incomplete trailing line: stop before advancing cursor.
+            if rel_pos == 0 && bytes.len() == MAX_TAIL_READ_BYTES {
+                eprintln!(
+                    "[pure-watch] line exceeds {MAX_TAIL_READ_BYTES} bytes without newline in {} at offset {start_offset}",
+                    path.display()
+                );
+            }
             break;
         };
-        let end = pos + rel_nl + 1;
-        let line_str = String::from_utf8_lossy(&bytes[pos..pos + rel_nl])
+        let line_start = start_offset + rel_pos as u64;
+        let end = rel_pos + rel_nl + 1;
+        let line_str = String::from_utf8_lossy(&bytes[rel_pos..rel_pos + rel_nl])
             .trim()
             .to_string();
-        pos = end;
+        rel_pos = end;
         dirty = true;
         if line_str.is_empty() {
             continue;
         }
-        let Ok(val) = json::parse(&line_str) else {
-            continue;
+        let val = match json::parse(&line_str) {
+            Ok(v) => v,
+            Err(err) => {
+                eprintln!(
+                    "[pure-watch] skipping corrupt JSONL line in {} at offset {line_start}: {err}",
+                    path.display()
+                );
+                continue;
+            }
         };
         let id = val
             .as_object()
@@ -265,8 +315,8 @@ pub fn read_persistent_jsonl_unread(
 
     if dirty {
         cur.inode = Some(sig.inode);
-        cur.offset = pos as u64;
-        let _ = cur.save(cursor_path);
+        cur.offset = start_offset + rel_pos as u64;
+        save_cursor_logged(&cur, cursor_path);
     }
     out
 }
@@ -348,7 +398,7 @@ fn save_mail_seen(path: &Path, ids: &[String]) {
         seen_ids: ids[start..].to_vec(),
         last_patrol_fp: String::new(),
     };
-    let _ = cur.save(path);
+    save_cursor_logged(&cur, path);
 }
 
 fn stat_project_mail(mail_dir: &Path) -> Vec<(String, u64, i128)> {
@@ -662,7 +712,7 @@ pub fn wait_for_event(cfg: &WatchConfig) -> Option<String> {
                     }
                     if !fp.is_empty() {
                         cur.last_patrol_fp = fp;
-                        let _ = cur.save(&cfg.events_cursor);
+                        save_cursor_logged(&cur, &cfg.events_cursor);
                     }
                 }
                 return Some(raw);
