@@ -1927,6 +1927,27 @@ def main() -> int:
             return "FAIL", "docs/DECISIONS.md header says 'four required fields' but lists 5 bullets"
         return "PASS", f"doc links ok ({det}) + pure-cli Step 2 + DECISIONS field count"
 
+    # 34. llms.txt & llms-full.txt stay in sync and within Gemini Gem upload budget
+    def c_llms_txt_in_sync():
+        script = PURE_REPO / "coo/scripts/build-llms-txt.py"
+        if not script.is_file():
+            return "FAIL", f"missing {script}"
+        llms_idx = PURE_REPO / "llms.txt"
+        llms_full = PURE_REPO / "llms-full.txt"
+        if not llms_idx.is_file() or not llms_full.is_file():
+            return "FAIL", "missing llms.txt or llms-full.txt (run build-llms-txt.py --write)"
+        max_bytes = 200 * 1024
+        full_size = llms_full.stat().st_size
+        idx_size = llms_idx.stat().st_size
+        if idx_size == 0 or full_size == 0:
+            return "FAIL", f"empty llms output: llms.txt={idx_size}B llms-full.txt={full_size}B"
+        if full_size > max_bytes:
+            return "FAIL", f"llms-full.txt exceeds budget: {full_size}B > {max_bytes}B"
+        r = run([sys.executable, str(script), "--check"], timeout=15)
+        if r.returncode != 0:
+            return "FAIL", f"llms drift check failed: {(r.stdout + r.stderr).strip()[:160]}"
+        return "PASS", f"in sync (llms.txt={idx_size}B llms-full.txt={full_size}B <= {max_bytes}B)"
+
     for name, fn in [
         ("reply-lint-selftest", c_reply_lint_selftest),
         ("reply-lint-sc-leak", c_reply_lint_sc),
@@ -1962,6 +1983,7 @@ def main() -> int:
         ("pre-tool-guard-hardening", c_pre_tool_guard_hardening),
         ("pre-tool-guard-round3-bypasses", c_pre_tool_guard_round3_bypasses),
         ("guard-docs-valid", c_guard_docs_valid),
+        ("llms-txt-in-sync", c_llms_txt_in_sync),
     ]:
         check(name, fn)
 
