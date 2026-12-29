@@ -82,24 +82,20 @@ pub fn resolve_target() -> GuardTarget {
 }
 
 pub fn check_blocked_opt(opt: &str) -> bool {
-    let norm = opt
-        .to_ascii_lowercase()
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
-    if norm == "controlpath=none" || norm == "controlpath none" {
+    let lower = opt.to_ascii_lowercase();
+    let norm = lower.split_whitespace().collect::<Vec<_>>().join(" ");
+    let (k, v) = if let Some((k, v)) = norm.split_once('=') {
+        (k.trim(), v.trim())
+    } else if let Some((k, v)) = norm.split_once(' ') {
+        (k.trim(), v.trim())
+    } else {
+        return false;
+    };
+    let v = v.trim_matches(|c| c == '"' || c == '\'').trim();
+    if k == "controlpath" && v == "none" {
         return true;
     }
-    if norm == "controlmaster=no"
-        || norm == "controlmaster no"
-        || norm == "controlmaster=false"
-        || norm == "controlmaster false"
-    {
-        return true;
-    }
-    if let Some(rest) = norm.strip_prefix("controlmaster=")
-        && rest.ends_with("no")
-    {
+    if k == "controlmaster" && (v == "no" || v == "false" || v.ends_with("no")) {
         return true;
     }
     false
@@ -174,6 +170,20 @@ pub fn rewrite_ssh_args(tgt: &GuardTarget, args: &[String]) -> Result<Vec<String
         } else if let Some(rest) = a.strip_prefix("-o") {
             if check_blocked_opt(rest) {
                 blocked = Some(rest.to_string());
+            }
+            i += 1;
+            continue;
+        } else if a == "-S" {
+            if i + 1 < out.len() {
+                if out[i + 1].trim().eq_ignore_ascii_case("none") {
+                    blocked = Some(format!("-S {}", out[i + 1]));
+                }
+                i += 2;
+                continue;
+            }
+        } else if let Some(rest) = a.strip_prefix("-S") {
+            if rest.trim().eq_ignore_ascii_case("none") {
+                blocked = Some(a.to_string());
             }
             i += 1;
             continue;

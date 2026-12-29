@@ -305,16 +305,6 @@ fn civil_from_days(days: i64) -> (i64, i64, i64) {
     (y, m as i64, d as i64)
 }
 
-fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
-    let y = if m <= 2 { y - 1 } else { y };
-    let era = if y >= 0 { y } else { y - 399 } / 400;
-    let yoe = (y - era * 400) as u64;
-    let mp = (if m > 2 { m - 3 } else { m + 9 }) as u64;
-    let doy = (153 * mp + 2) / 5 + (d as u64) - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe as i64 - 719_468
-}
-
 pub fn format_utc_iso(epoch_s: i64) -> String {
     let days = epoch_s.div_euclid(86_400);
     let sod = epoch_s.rem_euclid(86_400);
@@ -341,49 +331,7 @@ pub fn format_utc_stamp(epoch_s: i64) -> String {
 
 /// Parses ISO-8601 timestamp (subset: `YYYY-MM-DDTHH:MM:SS[...][Z|±HH:MM]`) into UTC epoch secs.
 pub fn parse_iso_epoch(raw: &str) -> Option<i64> {
-    let s = raw.trim();
-    if s.len() < 19 {
-        return None;
-    }
-    let b = s.as_bytes();
-    if b[4] != b'-' || b[7] != b'-' || (b[10] != b'T' && b[10] != b' ') || b[13] != b':' || b[16] != b':' {
-        return None;
-    }
-    let year: i64 = s[0..4].parse().ok()?;
-    let month: i64 = s[5..7].parse().ok()?;
-    let day: i64 = s[8..10].parse().ok()?;
-    let hour: i64 = s[11..13].parse().ok()?;
-    let min: i64 = s[14..16].parse().ok()?;
-    let sec: i64 = s[17..19].parse().ok()?;
-    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || hour > 23 || min > 59 || sec > 59 {
-        return None;
-    }
-    let base = days_from_civil(year, month, day) * 86_400 + hour * 3600 + min * 60 + sec;
-    let mut rest = &s[19..];
-    if rest.starts_with('.') {
-        let frac_end = rest[1..]
-            .bytes()
-            .take_while(|c| c.is_ascii_digit())
-            .count();
-        rest = &rest[1 + frac_end..];
-    }
-    if rest.is_empty() || rest == "Z" || rest == "z" {
-        return Some(base);
-    }
-    let sign = match rest.as_bytes()[0] {
-        b'+' => 1i64,
-        b'-' => -1i64,
-        _ => return None,
-    };
-    let tz = &rest[1..];
-    let (oh, om) = if tz.len() == 5 && tz.as_bytes()[2] == b':' {
-        (tz[0..2].parse::<i64>().ok()?, tz[3..5].parse::<i64>().ok()?)
-    } else if tz.len() == 4 {
-        (tz[0..2].parse::<i64>().ok()?, tz[2..4].parse::<i64>().ok()?)
-    } else {
-        return None;
-    };
-    Some(base - sign * (oh * 3600 + om * 60))
+    pure_common::time::parse_iso_epoch(raw).map(|ts| ts.floor() as i64)
 }
 
 fn random_hex_8() -> String {

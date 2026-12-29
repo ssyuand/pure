@@ -122,16 +122,6 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
     (y, m as u32, d as u32)
 }
 
-fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
-    let y = if m <= 2 { y - 1 } else { y };
-    let era = if y >= 0 { y } else { y - 399 } / 400;
-    let yoe = (y - era * 400) as u64;
-    let m_i = m as u64;
-    let doy = (153 * (if m_i > 2 { m_i - 3 } else { m_i + 9 }) + 2) / 5 + d as u64 - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe as i64 - 719_468
-}
-
 fn now_ts() -> f64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -153,47 +143,7 @@ fn utc_now_iso() -> String {
 }
 
 pub fn parse_iso_timestamp(ts: &str) -> Option<f64> {
-    let s = ts.trim();
-    if s.len() < 19 {
-        return None;
-    }
-    let b = s.as_bytes();
-    if b[4] != b'-' || b[7] != b'-' || !matches!(b[10], b'T' | b' ') || b[13] != b':' || b[16] != b':' {
-        return None;
-    }
-    let y: i64 = s[0..4].parse().ok()?;
-    let mo: u32 = s[5..7].parse().ok()?;
-    let d: u32 = s[8..10].parse().ok()?;
-    let hh: i64 = s[11..13].parse().ok()?;
-    let mm: i64 = s[14..16].parse().ok()?;
-    let ss: i64 = s[17..19].parse().ok()?;
-    let mut idx = 19usize;
-    let mut frac = 0.0f64;
-    if idx < b.len() && b[idx] == b'.' {
-        idx += 1;
-        let fs = idx;
-        while idx < b.len() && b[idx].is_ascii_digit() {
-            idx += 1;
-        }
-        if idx > fs {
-            let fstr = format!("0.{}", &s[fs..idx]);
-            frac = fstr.parse::<f64>().unwrap_or(0.0);
-        }
-    }
-    let mut tz_offset_s = 0i64;
-    if idx < b.len() {
-        let rest = &s[idx..];
-        if rest == "Z" || rest == "z" {
-            tz_offset_s = 0;
-        } else if (rest.starts_with('+') || rest.starts_with('-')) && rest.len() >= 6 && rest.as_bytes()[3] == b':' {
-            let sign = if rest.starts_with('-') { -1 } else { 1 };
-            let th: i64 = rest[1..3].parse().ok()?;
-            let tm: i64 = rest[4..6].parse().ok()?;
-            tz_offset_s = sign * (th * 3600 + tm * 60);
-        }
-    }
-    let days = days_from_civil(y, mo, d);
-    Some((days * 86_400 + hh * 3600 + mm * 60 + ss - tz_offset_s) as f64 + frac)
+    pure_common::time::parse_iso_epoch(ts)
 }
 
 // ---------------------------------------------------------------------------

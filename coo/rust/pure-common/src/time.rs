@@ -70,13 +70,23 @@ fn days_in_month(y: i64, m: u32) -> u32 {
     }
 }
 
+fn parse_ascii_digits(b: &[u8]) -> Option<i64> {
+    if b.is_empty() || !b.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    let mut acc = 0i64;
+    for &ch in b {
+        acc = acc.checked_mul(10)?.checked_add((ch - b'0') as i64)?;
+    }
+    Some(acc)
+}
+
 pub fn parse_iso_date_days(s: &str) -> Option<i64> {
-    if !s.is_ascii() { return None; }
     let b = s.as_bytes();
     if b.len() != 10 || b[4] != b'-' || b[7] != b'-' { return None; }
-    let y: i64 = s[..4].parse().ok()?;
-    let m: u32 = s[5..7].parse().ok()?;
-    let d: u32 = s[8..10].parse().ok()?;
+    let y = parse_ascii_digits(&b[..4])?;
+    let m = parse_ascii_digits(&b[5..7])? as u32;
+    let d = parse_ascii_digits(&b[8..10])? as u32;
     if !(1..=12).contains(&m) || d < 1 || d > days_in_month(y, m) { return None; }
     let days = days_from_civil(y, m, d);
     if civil_from_days(days) != (y, m, d) { return None; }
@@ -85,16 +95,15 @@ pub fn parse_iso_date_days(s: &str) -> Option<i64> {
 
 pub fn parse_iso_epoch(ts: &str) -> Option<f64> {
     let s = ts.trim();
-    if s.len() < 19 { return None; }
     let b = s.as_bytes();
-    if !b[..19].is_ascii() { return None; }
+    if b.len() < 19 { return None; }
     if b[4] != b'-' || b[7] != b'-' || !matches!(b[10], b'T' | b't' | b' ') || b[13] != b':' || b[16] != b':' { return None; }
-    let y: i64 = s[0..4].parse().ok()?;
-    let mo: u32 = s[5..7].parse().ok()?;
-    let d: u32 = s[8..10].parse().ok()?;
-    let hh: i64 = s[11..13].parse().ok()?;
-    let mm: i64 = s[14..16].parse().ok()?;
-    let ss: i64 = s[17..19].parse().ok()?;
+    let y = parse_ascii_digits(&b[0..4])?;
+    let mo = parse_ascii_digits(&b[5..7])? as u32;
+    let d = parse_ascii_digits(&b[8..10])? as u32;
+    let hh = parse_ascii_digits(&b[11..13])?;
+    let mm = parse_ascii_digits(&b[14..16])?;
+    let ss = parse_ascii_digits(&b[17..19])?;
     if !(1..=12).contains(&mo) || d < 1 || d > days_in_month(y, mo) || !(0..=23).contains(&hh) || !(0..=59).contains(&mm) || !(0..=59).contains(&ss) {
         return None;
     }
@@ -103,20 +112,20 @@ pub fn parse_iso_epoch(ts: &str) -> Option<f64> {
     if idx < b.len() && b[idx] == b'.' {
         idx += 1; let fs = idx;
         while idx < b.len() && b[idx].is_ascii_digit() { idx += 1; }
-        if idx > fs { frac = format!("0.{}", &s[fs..idx]).parse::<f64>().unwrap_or(0.0); }
+        if idx == fs { return None; }
+        frac = format!("0.{}", &s[fs..idx]).parse::<f64>().unwrap_or(0.0);
     }
     let mut tz_off = 0i64;
     if idx < b.len() {
-        let rest = &s[idx..];
-        if !rest.is_ascii() { return None; }
-        if rest == "Z" || rest == "z" {
+        let rest = &b[idx..];
+        if rest == b"Z" || rest == b"z" {
             tz_off = 0;
-        } else if rest.starts_with('+') || rest.starts_with('-') {
-            let sign = if rest.starts_with('-') { -1i64 } else { 1i64 };
-            let (th, tm): (i64, i64) = if rest.len() == 6 && rest.as_bytes()[3] == b':' {
-                (rest[1..3].parse().ok()?, rest[4..6].parse().ok()?)
+        } else if rest.starts_with(b"+") || rest.starts_with(b"-") {
+            let sign = if rest[0] == b'-' { -1i64 } else { 1i64 };
+            let (th, tm): (i64, i64) = if rest.len() == 6 && rest[3] == b':' {
+                (parse_ascii_digits(&rest[1..3])?, parse_ascii_digits(&rest[4..6])?)
             } else if rest.len() == 5 {
-                (rest[1..3].parse().ok()?, rest[3..5].parse().ok()?)
+                (parse_ascii_digits(&rest[1..3])?, parse_ascii_digits(&rest[3..5])?)
             } else {
                 return None;
             };

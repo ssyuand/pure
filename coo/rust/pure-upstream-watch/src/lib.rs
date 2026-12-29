@@ -109,7 +109,7 @@ pub fn is_valid_sha(sha: &str) -> bool {
 }
 
 pub fn make_event_id(repo: &str, new_sha: &str) -> String {
-    let short = &new_sha[..new_sha.len().min(12)];
+    let short: String = new_sha.chars().take(12).collect();
     let cand = format!("upstream-watch:{repo}:{short}");
     if cand.len() <= EVENT_ID_MAX_LEN {
         cand

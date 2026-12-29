@@ -215,16 +215,6 @@ fn civil_from_days(days: i64) -> (i64, i64, i64) {
     (y, m as i64, d as i64)
 }
 
-fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
-    let y = if m <= 2 { y - 1 } else { y };
-    let era = if y >= 0 { y } else { y - 399 } / 400;
-    let yoe = (y - era * 400) as u64;
-    let mp = (if m > 2 { m - 3 } else { m + 9 }) as u64;
-    let doy = (153 * mp + 2) / 5 + (d as u64) - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe as i64 - 719_468
-}
-
 fn now_epoch_secs() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -244,17 +234,7 @@ fn utc_now_iso() -> String {
 }
 
 fn parse_iso_epoch(raw: &str) -> Option<i64> {
-    let s = raw.trim();
-    if s.len() < 19 {
-        return None;
-    }
-    let y: i64 = s[0..4].parse().ok()?;
-    let m: i64 = s[5..7].parse().ok()?;
-    let d: i64 = s[8..10].parse().ok()?;
-    let hh: i64 = s[11..13].parse().ok()?;
-    let mm: i64 = s[14..16].parse().ok()?;
-    let ss: i64 = s[17..19].parse().ok()?;
-    Some(days_from_civil(y, m, d) * 86_400 + hh * 3600 + mm * 60 + ss)
+    pure_common::time::parse_iso_epoch(raw).map(|ts| ts.floor() as i64)
 }
 
 fn format_age(iso_opt: Option<&str>) -> String {
@@ -1158,4 +1138,18 @@ pub fn run_selftest() -> i32 {
 
     println!("SELFTEST PASS: positive (status --json, zero-orange palette, AGENTS.md regression) + negative (invalid cmd, restart guard)");
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_iso_epoch_rejects_utf8_signed_trailing_dot_and_bad_leap() {
+        assert_eq!(parse_iso_epoch("2026-12-28T11:00:中Z"), None);
+        assert_eq!(parse_iso_epoch("2026-+1-+1T-0:+5:-0"), None);
+        assert_eq!(parse_iso_epoch("2026-12-28T11:00:00."), None);
+        assert_eq!(parse_iso_epoch("1900-02-29T00:00:00Z"), None);
+        assert!(parse_iso_epoch("2000-02-29T00:00:00Z").is_some());
+    }
 }

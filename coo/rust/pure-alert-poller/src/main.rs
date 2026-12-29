@@ -123,6 +123,10 @@ fn main() -> ExitCode {
                     eprintln!("invalid --timeout '{v}'");
                     return ExitCode::from(2);
                 };
+                if !n.is_finite() || n <= 0.0 {
+                    eprintln!("invalid --timeout '{v}'");
+                    return ExitCode::from(2);
+                }
                 timeout_s = n;
                 i += 1;
             }

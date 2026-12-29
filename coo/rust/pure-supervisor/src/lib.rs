@@ -243,9 +243,8 @@ fn read_stat_starttime(proc_root: &Path, pid: u32) -> u64 {
     let Some(rp) = s.rfind(')') else {
         return 0;
     };
-    s[rp + 2..]
-        .split_whitespace()
-        .nth(19)
+    s.get(rp + 1..)
+        .and_then(|rest| rest.split_whitespace().nth(19))
         .and_then(|v| v.parse::<u64>().ok())
         .unwrap_or(0)
 }

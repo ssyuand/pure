@@ -125,12 +125,26 @@ pub fn strip_ansi(input: &str) -> String {
                 }
                 // Charset/designate: ESC ( X, ESC ) X, etc.
                 b'(' | b')' | b'*' | b'+' => {
-                    i = (i + 3).min(bytes.len());
+                    i += 2;
+                    if i < bytes.len() {
+                        if let Some(ch) = input[i..].chars().next() {
+                            i += ch.len_utf8();
+                        } else {
+                            i = bytes.len();
+                        }
+                    }
                     continue;
                 }
                 // Single-char ESC sequence
                 _ => {
-                    i += 2;
+                    i += 1;
+                    if i < bytes.len() {
+                        if let Some(ch) = input[i..].chars().next() {
+                            i += ch.len_utf8();
+                        } else {
+                            i = bytes.len();
+                        }
+                    }
                     continue;
                 }
             }
@@ -163,7 +177,9 @@ pub fn strip_ansi(input: &str) -> String {
             continue;
         }
         // Preserve valid UTF-8 sequences
-        let ch = input[i..].chars().next().unwrap();
+        let Some(ch) = input[i..].chars().next() else {
+            break;
+        };
         out.push(ch);
         i += ch.len_utf8();
     }

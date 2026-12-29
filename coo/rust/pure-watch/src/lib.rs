@@ -497,7 +497,7 @@ fn extract_hhmmss(ts: &str) -> &str {
         .split(['.', '+', 'Z', 'z'])
         .next()
         .unwrap_or(after_t);
-    if trimmed.len() >= 8 {
+    if trimmed.len() >= 8 && trimmed.as_bytes()[..8].is_ascii() {
         let cand = &trimmed[..8];
         let b = cand.as_bytes();
         if b[2] == b':' && b[5] == b':' {
@@ -835,7 +835,7 @@ pub fn find_pane_tracked_pid(root_pid: u32, pattern: &str) -> Option<u32> {
                     .ok()
                     .and_then(|s| {
                         let rp = s.rfind(')')?;
-                        s[rp + 2..].split_whitespace().nth(19)?.parse::<u64>().ok()
+                        s.get(rp + 1..)?.split_whitespace().nth(19)?.parse::<u64>().ok()
                     })
                     .unwrap_or(0);
                 matches.push((starttime, pid));

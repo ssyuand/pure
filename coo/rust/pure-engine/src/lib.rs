@@ -940,6 +940,10 @@ pub fn cmd_verify(target: &str, as_json: bool) -> i32 {
     let (rc, pinfo) = run_tmux(&["display-message", "-p", "-t", target, "#{pane_id}\t#{session_name}\t#{window_index}\t#{window_name}\t#{pane_current_path}"]);
     if rc != 0 || pinfo.trim().is_empty() { eprintln!("Error: target not found: {target}"); return 1; }
     let p: Vec<&str> = pinfo.lines().next().unwrap_or("").split('\t').collect();
+    if p.len() < 4 {
+        eprintln!("Error: malformed tmux pane info for target: {target}");
+        return 1;
+    }
     let (pid, sess, widx, wname, cwd) = (p[0], p[1], p[2], p[3], p.get(4).copied().unwrap_or(""));
     let (_, cap) = run_tmux(&["capture-pane", "-p", "-t", pid, "-S", "-60"]);
     let st = classify_pane_output(&cap);

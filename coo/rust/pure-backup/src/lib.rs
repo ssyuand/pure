@@ -417,20 +417,29 @@ fn rsync_tree(src_dir: &Path, dst_dir: &Path, link_dest: Option<&Path>) -> Resul
 }
 
 pub fn parse_snapshot_days_secs(name: &str) -> Option<(i64, i64)> {
-    let base = if name.len() >= 15 { &name[..15] } else { return None };
-    let b = base.as_bytes();
-    if b[8] != b'-' {
+    let b = name.as_bytes();
+    if b.len() < 15 || !b[..15].is_ascii() || b[8] != b'-' {
         return None;
     }
-    let y: i64 = base[0..4].parse().ok()?;
-    let m: i64 = base[4..6].parse().ok()?;
-    let d: i64 = base[6..8].parse().ok()?;
-    let hh: i64 = base[9..11].parse().ok()?;
-    let mm: i64 = base[11..13].parse().ok()?;
-    let ss: i64 = base[13..15].parse().ok()?;
-    if name.len() > 15 {
-        let tail = &name[15..];
-        if !tail.starts_with('-') || tail.len() < 2 || !tail[1..].bytes().all(|c| c.is_ascii_digit()) {
+    let digits = |slice: &[u8]| -> Option<i64> {
+        if slice.is_empty() || !slice.iter().all(u8::is_ascii_digit) {
+            return None;
+        }
+        let mut acc = 0i64;
+        for &c in slice {
+            acc = acc.checked_mul(10)?.checked_add((c - b'0') as i64)?;
+        }
+        Some(acc)
+    };
+    let y = digits(&b[0..4])?;
+    let m = digits(&b[4..6])?;
+    let d = digits(&b[6..8])?;
+    let hh = digits(&b[9..11])?;
+    let mm = digits(&b[11..13])?;
+    let ss = digits(&b[13..15])?;
+    if b.len() > 15 {
+        let tail = &b[15..];
+        if tail[0] != b'-' || tail.len() < 2 || !tail[1..].iter().all(u8::is_ascii_digit) {
             return None;
         }
     }
@@ -957,7 +966,10 @@ pub fn run_restore(
 
     let stamp = utc_stamp(now_epoch_secs());
     for src_db in &db_files {
-        let fname = src_db.file_name().and_then(|n| n.to_str()).unwrap();
+        let fname = src_db
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| format!("invalid database filename: {}", src_db.display()))?;
         let dst_db = if fname == "conversation_summaries.db" {
             target_ag.join(fname)
         } else {

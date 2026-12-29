@@ -436,16 +436,18 @@ pub fn shell_quote(s: &str) -> String {
 
 pub fn build_remote_cmd(lima_vm: Option<&str>, db_path: &str, source: &str, cursor: &str) -> String {
     let py = [
-        "import json, sqlite3, sys",
+        "import json, sqlite3, sys, urllib.parse",
         "cur = sys.argv[1] if len(sys.argv) > 1 else \"\"",
-        &format!("c = sqlite3.connect(\"file:{db_path}?mode=ro\", uri=True, timeout=3)"),
+        "db_path = sys.argv[2]",
+        "source = sys.argv[3]",
+        "c = sqlite3.connect(\"file:\" + urllib.parse.quote(db_path, safe=\"/\") + \"?mode=ro\", uri=True, timeout=3)",
         "row = c.execute(\"SELECT COALESCE(MAX(id), 0) FROM alerts\").fetchone()",
         "max_id = int(row[0] or 0) if row else 0",
         "alerts = []",
         "online_max_id = {}",
         "if cur.isdigit():",
         "    rows = c.execute(\"SELECT id, key, level, title, detail, updated FROM alerts WHERE id > ? ORDER BY id ASC LIMIT 50\", (int(cur),)).fetchall()",
-        &format!("    alerts = [{{\"id\": int(r[0]), \"key\": str(r[1] or \"\"), \"level\": str(r[2] or \"\"), \"title\": str(r[3] or \"\"), \"detail\": str(r[4] or \"\"), \"ts\": int((r[5] or 0) // 1000), \"source\": {source:?}}} for r in rows]"),
+        "    alerts = [{\"id\": int(r[0]), \"key\": str(r[1] or \"\"), \"level\": str(r[2] or \"\"), \"title\": str(r[3] or \"\"), \"detail\": str(r[4] or \"\"), \"ts\": int((r[5] or 0) // 1000), \"source\": source} for r in rows]",
         "    if rows:",
         "        max_id = max(max_id, int(rows[-1][0]))",
         "    for k, mid in c.execute(\"SELECT key, MAX(id) FROM alerts WHERE substr(key, 1, 6) = 'watch:' AND substr(key, -7) = '_online' GROUP BY key\").fetchall():",
@@ -454,7 +456,13 @@ pub fn build_remote_cmd(lima_vm: Option<&str>, db_path: &str, source: &str, curs
         "print(json.dumps({\"cursor\": str(max_id), \"alerts\": alerts, \"online_max_id\": online_max_id}, ensure_ascii=False))",
     ]
     .join("\n");
-    let inner = format!("sudo -n python3 -c {} {}", shell_quote(&py), shell_quote(cursor));
+    let inner = format!(
+        "sudo -n python3 -c {} {} {} {}",
+        shell_quote(&py),
+        shell_quote(cursor),
+        shell_quote(db_path),
+        shell_quote(source),
+    );
     match lima_vm.map(str::trim).filter(|s| !s.is_empty()) {
         Some(vm) => format!("/opt/homebrew/bin/limactl shell {} -- {inner}", shell_quote(vm)),
         None => inner,
@@ -471,6 +479,7 @@ pub fn build_ssh_args(ssh_target: &str, remote_cmd: &str) -> Vec<String> {
         "ServerAliveCountMax=2".to_string(),
         "-o".to_string(),
         "BatchMode=yes".to_string(),
+        "--".to_string(),
         ssh_target.to_string(),
         remote_cmd.to_string(),
     ]
@@ -484,6 +493,12 @@ pub fn run_ssh_poll(
     cursor: &str,
     timeout_s: f64,
 ) -> Result<(String, Vec<AlertRow>, usize), (i32, String)> {
+    if ssh_target.is_empty() || ssh_target.starts_with('-') {
+        return Err((2, format!("invalid ssh target: '{ssh_target}'")));
+    }
+    if !timeout_s.is_finite() || timeout_s <= 0.0 {
+        return Err((2, format!("invalid timeout: {timeout_s}")));
+    }
     if !cursor.is_empty() && !cursor.bytes().all(|b| b.is_ascii_digit()) {
         return Err((2, format!("invalid cursor: '{cursor}'")));
     }
