@@ -3,16 +3,16 @@
 //! Parity port of `.github/scripts/hygiene-check.sh`:
 //! - Rejects symlink arguments and tracked git symlinks (mode `120000`).
 //! - Skips binary files (containing NUL bytes, matching `grep -I`).
-//! - Scans lines against all 16 private-IPv4 / CGNAT / credential / private-key /
+//! - Scans lines against all 17 private-IPv4 / CGNAT / credential / private-key /
 //!   debug-tag / UI PUA patterns.
-//! - Reports exact `HYGIENE_OK files=N patterns=16` or `[FAIL] <label>:\n  <file>:<line>`
+//! - Reports exact `HYGIENE_OK files=N patterns=17` or `[FAIL] <label>:\n  <file>:<line>`
 //!   plus `HYGIENE_FAIL categories=K`.
 
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-pub const PATTERN_COUNT: usize = 16;
+pub const PATTERN_COUNT: usize = 17;
 
 pub const LABELS: [&str; PATTERN_COUNT] = [
     "private IPv4 192.168/16",
@@ -31,6 +31,7 @@ pub const LABELS: [&str; PATTERN_COUNT] = [
     "Discord webhook URL",
     "CGNAT IPv4 100.64/10",
     "unverified PUA glyph",
+    "Resend API key",
 ];
 
 fn is_ipv4_left_bound(bytes: &[u8], pos: usize) -> bool {
@@ -420,6 +421,42 @@ fn match_pua_glyph(line: &[u8]) -> bool {
     s.chars().any(|c| (0xE000..=0xF8FF).contains(&(c as u32)))
 }
 
+fn match_resend_api_key(line: &[u8]) -> bool {
+    // \bre_(?:[A-Za-z0-9]{8}_[A-Za-z0-9]{20,}|[A-Za-z0-9]{20,})\b
+    let prefix = ["re", "_"].concat();
+    let pb = prefix.as_bytes();
+    if line.len() < pb.len() + 20 {
+        return false;
+    }
+    for i in 0..=line.len() - pb.len() - 20 {
+        if i > 0 && is_alnum_underscore(line[i - 1]) {
+            continue;
+        }
+        if !line[i..].starts_with(pb) {
+            continue;
+        }
+        let body = i + pb.len();
+        let seg1 = count_while(line, body, is_alnum);
+        if seg1 >= 20 {
+            let end = body + seg1;
+            if end == line.len() || !is_alnum_underscore(line[end]) {
+                return true;
+            }
+        }
+        if seg1 == 8 && body + 8 < line.len() && line[body + 8] == b'_' {
+            let seg2_start = body + 9;
+            let seg2 = count_while(line, seg2_start, is_alnum);
+            if seg2 >= 20 {
+                let end = seg2_start + seg2;
+                if end == line.len() || !is_alnum_underscore(line[end]) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 const MATCHERS: [fn(&[u8]) -> bool; PATTERN_COUNT] = [
     match_private_192_168,
     match_private_10,
@@ -437,6 +474,7 @@ const MATCHERS: [fn(&[u8]) -> bool; PATTERN_COUNT] = [
     match_discord_webhook,
     match_cgnat_100_64,
     match_pua_glyph,
+    match_resend_api_key,
 ];
 
 fn should_skip_matcher(cat_idx: usize, display: &str) -> bool {
@@ -641,11 +679,12 @@ mod tests {
     fn clean_temp_file_passes_with_exact_summary() {
         let dir = temp_dir("clean");
         let file = dir.join("clean.txt");
-        fs::write(&file, "hello world\npublic dns 8.8.8.8\n172.15.0.1\n172.32.0.1\n1192.168.1.1\n192.168.1.1234\n100.63.0.1\n100.128.0.1\ntask-01234567890123456789\n").unwrap();
+        let prefixed_re = ["my_", "re_", "0123456789abcdefghij"].concat();
+        fs::write(&file, format!("hello world\npublic dns 8.8.8.8\n172.15.0.1\n172.32.0.1\n1192.168.1.1\n192.168.1.1234\n100.63.0.1\n100.128.0.1\ntask-01234567890123456789\nre_validate_user_session_token\nre_initialize_connection_pool\n{prefixed_re}\n")).unwrap();
         let report = run_hygiene(&[file.to_string_lossy().into_owned()]).unwrap();
         assert_eq!(report.files_scanned, 1);
         assert_eq!(report.failure_categories(), 0);
-        assert_eq!(report.format_output(), "HYGIENE_OK files=1 patterns=16\n");
+        assert_eq!(report.format_output(), "HYGIENE_OK files=1 patterns=17\n");
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -674,6 +713,7 @@ mod tests {
             (13, "txt", ["https://discord", ".com/api/", "webhooks/12345/AbCdEf"].concat()),
             (14, "txt", ["100", ".64", ".12.34"].concat()),
             (15, "conf", pua.clone()),
+            (16, "txt", ["re", "_c1tpEyD8_", "NKFusih9vKVQknRAQfmFcWCv"].concat()),
         ];
 
         for (expected_idx, ext, payload) in &cases {
@@ -715,19 +755,21 @@ mod tests {
         let red_rep = run_hygiene(&[red.to_string_lossy().into_owned()]).unwrap();
         assert_eq!(red_rep.failure_categories(), 0);
 
-        // Also test github_pat_ and RSA PRIVATE KEY variants and 172.31 / 100.127 boundaries.
+        // Also test github_pat_, RSA PRIVATE KEY, 172.31 / 100.127 boundaries, and legacy Resend key.
         let extra = dir.join("extra.txt");
         let gh_pat = ["github_", "pat_", &"Ab_1".repeat(15)].concat();
         let rsa_hdr = ["-----", "BEGIN ", "RSA ", "PRIVATE ", "KEY-----"].concat();
         let ip_172_31 = ["172", ".31", ".255.255"].concat();
         let ip_100_127 = ["100", ".127", ".0.1"].concat();
-        fs::write(&extra, format!("{gh_pat}\n{rsa_hdr}\n{ip_172_31}\n{ip_100_127}\n")).unwrap();
+        let resend_legacy = ["re", "_", "0123456789abcdefghij"].concat();
+        fs::write(&extra, format!("{gh_pat}\n{rsa_hdr}\n{ip_172_31}\n{ip_100_127}\n{resend_legacy}\n")).unwrap();
         let rep = run_hygiene(&[extra.to_string_lossy().into_owned()]).unwrap();
-        assert_eq!(rep.failure_categories(), 4);
+        assert_eq!(rep.failure_categories(), 5);
         assert_eq!(rep.hits[2].len(), 1);
         assert_eq!(rep.hits[3].len(), 1);
         assert_eq!(rep.hits[9].len(), 1);
         assert_eq!(rep.hits[14].len(), 1);
+        assert_eq!(rep.hits[16].len(), 1);
 
         let _ = fs::remove_dir_all(&dir);
     }
