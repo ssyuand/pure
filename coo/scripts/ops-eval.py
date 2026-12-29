@@ -447,6 +447,39 @@ def main() -> int:
             return "FAIL", f"clean reply flagged: out={pos.stdout!r}"
         return "PASS", "all 4 style categories caught with fix= hints + clean reply passed"
 
+    # 3b. reply-lint config-driven banned-terms guard (synthetic pos + neg + missing + mutation)
+    def c_reply_lint_banned_terms():
+        bin_p = find_bin("reply-lint", "pure-reply-lint")
+        if bin_p is None:
+            return "FAIL", "missing reply-lint / pure-reply-lint"
+        with tempfile.TemporaryDirectory(prefix="ops-eval-banned-") as td:
+            cfg = pathlib.Path(td) / "banned-terms.json"
+            base_env = os.environ.copy()
+            # 1. Missing file skipped cleanly
+            env_miss = dict(base_env, PURE_BANNED_TERMS_FILE=str(pathlib.Path(td) / "absent.json"))
+            r_miss = subprocess.run([str(bin_p), "-"], input="foo_banned_term ok\n", text=True, capture_output=True, timeout=8, env=env_miss)
+            if r_miss.returncode != 0:
+                return "FAIL", f"missing config should skip cleanly: rc={r_miss.returncode} out={r_miss.stdout!r}"
+            # 2. Negative: banned term blocked with replacement hint
+            cfg.write_text(
+                json.dumps([{"term": "foo_banned_term", "replacement": "bar_allowed_term", "rule": "owner_term"}]),
+                encoding="utf-8",
+            )
+            env_cfg = dict(base_env, PURE_BANNED_TERMS_FILE=str(cfg))
+            r_neg = subprocess.run([str(bin_p), "-"], input="Please avoid foo_banned_term here.\n", text=True, capture_output=True, timeout=8, env=env_cfg)
+            if r_neg.returncode != 1 or ":owner_term:foo_banned_term | fix=" not in r_neg.stdout or "bar_allowed_term" not in r_neg.stdout:
+                return "FAIL", f"banned term not flagged properly: rc={r_neg.returncode} out={r_neg.stdout!r}"
+            # 3. Positive: replacement allowed + inline code ignored
+            r_pos = subprocess.run([str(bin_p), "-"], input="Use bar_allowed_term and ignore `foo_banned_term`.\n", text=True, capture_output=True, timeout=8, env=env_cfg)
+            if r_pos.returncode != 0:
+                return "FAIL", f"allowed text/code span flagged: rc={r_pos.returncode} out={r_pos.stdout!r}"
+            # 4. Mutation: removing entry flips deny -> allow
+            cfg.write_text("[]", encoding="utf-8")
+            r_mut = subprocess.run([str(bin_p), "-"], input="Please avoid foo_banned_term here.\n", text=True, capture_output=True, timeout=8, env=env_cfg)
+            if r_mut.returncode != 0:
+                return "FAIL", f"mutation (empty config) still flagged: rc={r_mut.returncode} out={r_mut.stdout!r}"
+        return "PASS", "banned-terms ok (missing=skip neg=1 pos=1 code_ignored=1 mut=1)"
+
     # 4. pure-patrol selftest + proactive-pulse stale-source hard guard
     def c_pure_patrol_pulse_guard():
         bin_p = find_bin("pure-patrol")
@@ -829,7 +862,31 @@ def main() -> int:
                 )
                 if dec != "deny" or "fix=" not in rsn:
                     return "FAIL", f"chained heredoc bypass missed: {dec} {rsn} for {cmd.splitlines()[0]!r}"
-        return "PASS", r.stdout.strip() + " + heredoc_chain_ok"
+            # Claude Code PreToolUse schema parity (stdin -> stdout contract)
+            cc_deny_payload = json.dumps({
+                "hook_event_name": "PreToolUse",
+                "tool_name": "Bash",
+                "tool_input": {"command": "pure-discord send --stdin <<'EOF'\n100% done\nEOF\n"},
+            })
+            r_cc_deny = run([sys.executable, str(script)], stdin=cc_deny_payload, timeout=8)
+            if r_cc_deny.returncode != 0:
+                return "FAIL", f"claude deny rc={r_cc_deny.returncode} err={r_cc_deny.stderr!r}"
+            try:
+                cc_out = json.loads(r_cc_deny.stdout)
+            except Exception:
+                return "FAIL", f"claude deny invalid JSON: {r_cc_deny.stdout!r}"
+            hso = cc_out.get("hookSpecificOutput") if isinstance(cc_out, dict) else None
+            if not isinstance(hso, dict) or hso.get("hookEventName") != "PreToolUse" or hso.get("permissionDecision") != "deny" or "fix=" not in str(hso.get("permissionDecisionReason") or ""):
+                return "FAIL", f"claude deny schema mismatch: {cc_out!r}"
+            cc_allow_payload = json.dumps({
+                "hook_event_name": "PreToolUse",
+                "tool_name": "Bash",
+                "tool_input": {"command": "echo hello"},
+            })
+            r_cc_allow = run([sys.executable, str(script)], stdin=cc_allow_payload, timeout=8)
+            if r_cc_allow.returncode != 0 or r_cc_allow.stdout.strip() != "":
+                return "FAIL", f"claude allow should exit 0 with empty stdout (no opinion): rc={r_cc_allow.returncode} out={r_cc_allow.stdout!r}"
+        return "PASS", r.stdout.strip() + " + heredoc_chain_ok + claude_schema_ok"
 
     # 18. chief-core.system.service template parity with live /etc/systemd/system/chief-core.service
     def c_chief_core_template_parity():
@@ -1175,6 +1232,7 @@ def main() -> int:
         ("reply-lint-selftest", c_reply_lint_selftest),
         ("reply-lint-sc-leak", c_reply_lint_sc),
         ("reply-lint-style-guards", c_reply_lint_style),
+        ("reply-lint-banned-terms", c_reply_lint_banned_terms),
         ("pure-patrol-stale-guard", c_pure_patrol_pulse_guard),
         ("pure-discord-health", c_discord_health),
         ("watchdog-chief-listener", c_watchdog_listener),
