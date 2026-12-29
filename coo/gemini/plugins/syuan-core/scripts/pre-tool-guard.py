@@ -63,7 +63,20 @@ INTERPRETER_CMDS = {"python", "python3", "perl", "ruby", "node"}
 SAFE_REGEX_VERBS = {"pure-discord", "grep", "rg", "cat", "head", "tail", "echo", "printf"}
 SAFE_GIT_SUBCMDS = {"log", "grep", "show"}
 FIND_MUTATE_FLAGS = {"-delete", "-exec", "-execdir", "-ok", "-okdir"}
-ENV_OVERRIDE_RE = re.compile(r"\b(?:PURE_DISCORD_STRICT_LINT|PURE_DISCORD_REPLY_LINT_BIN)\s*=")
+ENV_OVERRIDE_RE = re.compile(
+    r"\b(?:PURE_DISCORD_STRICT_LINT|PURE_DISCORD_REPLY_LINT_BIN|PURE_BANNED_TERMS_FILE)\s*="
+)
+ENV_VALUE_FLAGS = {"-u", "--unset", "-C", "--chdir", "-S", "--split-string", "-a", "--argv0"}
+BUSCTL_MUTATE_VERBS = {
+    "StopUnit",
+    "DisableUnit",
+    "MaskUnit",
+    "KillUnit",
+    "RevertUnit",
+    "SetUnitProperties",
+    "DisableUnitFiles",
+    "MaskUnitFiles",
+}
 SHELL_EXEC_SHORT_FLAG_RE = re.compile(r"^-[a-zA-Z]*c[a-zA-Z]*$")
 QUOTE_SPLIT_RE = re.compile(r"""(?<=\S)(?:""|''|"([^"'\n\\]{1,32})"|'([^"'\n\\]{1,32})')(?=\S)""")
 READ_CMDS = {
@@ -120,9 +133,11 @@ RSYNC_VALUE_FLAGS = {
 }
 INTERPRETER_WRITE_RE = re.compile(
     r"(?:\bwrite\s*\(|\bwritelines\s*\(|\bwrite_text\s*\(|\bwrite_bytes\s*\(|"
-    r"\bunlink\s*\(|\bremove\s*\(|\brename\s*\(|\breplace\s*\(|"
+    r"\bwriteFile(?:Sync)?\s*\(|\bappendFile(?:Sync)?\s*\(|"
+    r"\bunlink(?:Sync)?\s*\(|\bremove\s*\(|\brm(?:Sync)?\s*\(|\brmdir(?:Sync)?\s*\(|"
+    r"\bmkdir(?:Sync)?\s*\(|\brename(?:Sync)?\s*\(|\breplace\s*\(|\bcopyFile(?:Sync)?\s*\(|"
     r"\bsubprocess\b|\bos\.system\s*\(|\bos\.popen\s*\(|"
-    r"\bshutil\.|\bchmod\s*\(|\bchown\s*\(|\bopen\s*\([^)]*['\"][wax+])"
+    r"\bshutil\.|\bchmod(?:Sync)?\s*\(|\bchown(?:Sync)?\s*\(|\bopen\s*\([^)]*['\"][wax+])"
 )
 ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 REDIRECT_RE = re.compile(r"(?:^|[\s;&|()])(?:[0-9]*>>?|[0-9]*>\||&>)\s*(?!&[0-9-])(\"[^\"]+\"|'[^']+'|[^\s;&|()]+)")
@@ -514,9 +529,146 @@ def _split_shell_segments(cmd: str) -> list[str]:
     return segs
 
 
-def _strip_cmd_wrappers_info(tokens: list[str]) -> tuple[list[str], bool]:
+def _scan_balanced_paren(cmd: str, open_idx: int) -> tuple[str, int, bool]:
+    """Return (inner_text, next_idx_after_close, balanced) starting at '(' index `open_idx`."""
+    depth = 1
+    in_sq = False
+    in_dq = False
+    i = open_idx + 1
+    n = len(cmd)
+    while i < n:
+        ch = cmd[i]
+        if in_sq:
+            if ch == "'":
+                in_sq = False
+            i += 1
+            continue
+        if in_dq:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == '"':
+                in_dq = False
+            elif ch == "$" and i + 1 < n and cmd[i + 1] == "(":
+                _, nxt, ok = _scan_balanced_paren(cmd, i + 1)
+                if not ok:
+                    return cmd[open_idx + 1 :], n, False
+                i = nxt
+                continue
+            i += 1
+            continue
+        if ch == "\\" and i + 1 < n:
+            i += 2
+            continue
+        if ch == "'":
+            in_sq = True
+            i += 1
+            continue
+        if ch == '"':
+            in_dq = True
+            i += 1
+            continue
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                return cmd[open_idx + 1 : i], i + 1, True
+        i += 1
+    return cmd[open_idx + 1 :], n, False
+
+
+def _extract_nested_shells(cmd: str) -> tuple[list[str], bool]:
+    """Extract executable `$(...)`, backtick, `<(...)`/`>(...)`, and subshell `(...)` bodies.
+
+    Why: SAFE_REGEX_VERBS (e.g. `echo`, `pure-discord`, `grep`) must never blind the guard
+    to commands that actually execute inside substitutions or subshells (Round-1 P0 regression).
+    """
+    found: list[str] = []
+    unbalanced = False
+    in_sq = False
+    in_dq = False
+    i = 0
+    n = len(cmd)
+    while i < n:
+        ch = cmd[i]
+        if in_sq:
+            if ch == "'":
+                in_sq = False
+            i += 1
+            continue
+        if ch == "\\" and i + 1 < n:
+            i += 2
+            continue
+        if ch == '"' and not in_sq:
+            in_dq = not in_dq
+            i += 1
+            continue
+        if ch == "'" and not in_dq:
+            in_sq = True
+            i += 1
+            continue
+        # Command substitution `$(...)` executes both unquoted and inside double quotes.
+        if ch == "$" and i + 1 < n and cmd[i + 1] == "(":
+            inner, nxt, ok = _scan_balanced_paren(cmd, i + 1)
+            if not ok:
+                unbalanced = True
+            if inner.strip():
+                found.append(inner)
+            i = nxt
+            continue
+        # Backtick substitution `` `...` `` executes both unquoted and inside double quotes.
+        if ch == "`":
+            j = i + 1
+            buf: list[str] = []
+            closed = False
+            while j < n:
+                if cmd[j] == "\\" and j + 1 < n and cmd[j + 1] in ("`", "\\", "$"):
+                    buf.append(cmd[j + 1])
+                    j += 2
+                    continue
+                if cmd[j] == "`":
+                    closed = True
+                    j += 1
+                    break
+                buf.append(cmd[j])
+                j += 1
+            if not closed:
+                unbalanced = True
+            inner = "".join(buf)
+            if inner.strip():
+                found.append(inner)
+            i = j
+            continue
+        # Process substitution `<(...)`/`>(...)` and command-position subshell `(...)` (unquoted only).
+        if not in_dq:
+            if ch in ("<", ">") and i + 1 < n and cmd[i + 1] == "(":
+                inner, nxt, ok = _scan_balanced_paren(cmd, i + 1)
+                if not ok:
+                    unbalanced = True
+                if inner.strip():
+                    found.append(inner)
+                i = nxt
+                continue
+            if ch == "(":
+                prev = cmd[i - 1] if i > 0 else ""
+                if i == 0 or prev.isspace() or prev in (";", "&", "|", "("):
+                    inner, nxt, ok = _scan_balanced_paren(cmd, i)
+                    if not ok:
+                        unbalanced = True
+                    if inner.strip():
+                        found.append(inner)
+                    i = nxt
+                    continue
+        i += 1
+    return found, unbalanced
+
+
+def _strip_cmd_wrappers_ex(tokens: list[str], cwd: str = "") -> tuple[list[str], bool, str, list[str]]:
     i = 0
     saw_xargs = False
+    cur_cwd = cwd
+    extra_cmds: list[str] = []
     while i < len(tokens):
         t = tokens[i]
         if ENV_ASSIGN_RE.match(t):
@@ -534,7 +686,33 @@ def _strip_cmd_wrappers_info(tokens: list[str]) -> tuple[list[str], bool]:
                 else:
                     i += 1
             continue
-        if base in ("env", "command", "exec", "nohup", "setsid"):
+        if base == "env":
+            # Why: consume value-taking flags so `env -u PATH rm ...` or `env -C /etc rm ...` cannot hide the mutator.
+            i += 1
+            while i < len(tokens) and (tokens[i].startswith("-") or ENV_ASSIGN_RE.match(tokens[i])):
+                tok = tokens[i]
+                if tok == "--":
+                    i += 1
+                    break
+                if tok in ENV_VALUE_FLAGS and i + 1 < len(tokens):
+                    val = tokens[i + 1]
+                    if tok in ("-C", "--chdir"):
+                        cur_cwd = _norm_path(val, cwd=cur_cwd)
+                    elif tok in ("-S", "--split-string"):
+                        extra_cmds.append(val)
+                    i += 2
+                    continue
+                if tok.startswith("--chdir="):
+                    cur_cwd = _norm_path(tok.split("=", 1)[1], cwd=cur_cwd)
+                    i += 1
+                    continue
+                if tok.startswith("--split-string="):
+                    extra_cmds.append(tok.split("=", 1)[1])
+                    i += 1
+                    continue
+                i += 1
+            continue
+        if base in ("command", "exec", "nohup", "setsid"):
             i += 1
             while i < len(tokens) and (tokens[i].startswith("-") or ENV_ASSIGN_RE.match(tokens[i])):
                 if tokens[i] == "--":
@@ -609,7 +787,12 @@ def _strip_cmd_wrappers_info(tokens: list[str]) -> tuple[list[str], bool]:
                 i += 1
             continue
         break
-    return tokens[i:], saw_xargs
+    return tokens[i:], saw_xargs, cur_cwd, extra_cmds
+
+
+def _strip_cmd_wrappers_info(tokens: list[str]) -> tuple[list[str], bool]:
+    stripped, saw_xargs, _, _ = _strip_cmd_wrappers_ex(tokens)
+    return stripped, saw_xargs
 
 
 def _strip_cmd_wrappers(tokens: list[str]) -> list[str]:
@@ -702,9 +885,16 @@ def _check_segment_protected(
     # Always block explicit runtime reply-lint disable/override env vars.
     if ENV_OVERRIDE_RE.search(seg):
         return (
-            "blocked PURE_DISCORD_STRICT_LINT / PURE_DISCORD_REPLY_LINT_BIN override: embedded strict reply-lint cannot be disabled",
+            "blocked PURE_DISCORD_STRICT_LINT / PURE_DISCORD_REPLY_LINT_BIN / PURE_BANNED_TERMS_FILE override: embedded strict reply-lint cannot be disabled",
             cwd,
         )
+
+    # Recursively inspect command/process substitutions and subshells before any SAFE_REGEX_VERBS exemption.
+    nested_shells, unbalanced_subst = _extract_nested_shells(seg)
+    for inner_cmd in nested_shells:
+        nested_reason = check_protected_command(inner_cmd, rules, depth=depth + 1, cwd=cwd)
+        if nested_reason:
+            return nested_reason, cwd
 
     # 1. Shell output redirection targets (`>`, `>>`, `>|`, `&>`, `1>`)
     for m in REDIRECT_RE.finditer(seg):
@@ -719,18 +909,29 @@ def _check_segment_protected(
         raw_tokens = shlex.split(seg)
     except ValueError:
         raw_tokens = seg.split()
-    tokens, saw_xargs = _strip_cmd_wrappers_info(raw_tokens)
+    # Strip subshell boundary parens so tokens like `(cd` or `foo)` still match their real verbs/paths.
+    cleaned_tokens = []
+    for tok in raw_tokens:
+        t = tok.lstrip("(") if tok.startswith("(") else tok
+        t = t.rstrip(")") if t.endswith(")") and "(" not in t else t
+        if t:
+            cleaned_tokens.append(t)
+    tokens, saw_xargs, cwd, extra_cmds = _strip_cmd_wrappers_ex(cleaned_tokens, cwd=cwd)
+    for ec in extra_cmds:
+        ec_reason = check_protected_command(ec, rules, depth=depth + 1, cwd=cwd)
+        if ec_reason:
+            return ec_reason, cwd
     if not tokens:
         rx_hit = _check_blocked_bash_regexes(seg, rules)
         return rx_hit, cwd
     cmd_name = pathlib.Path(tokens[0]).name
     args = tokens[1:]
 
-    # Track `cd <dir>` across chained shell segments.
-    if cmd_name == "cd":
+    # Track `cd <dir>` and `pushd <dir>` across chained shell segments.
+    if cmd_name in ("cd", "pushd"):
         dest = ""
         for a in args:
-            if a == "--" or a.startswith("-"):
+            if a == "--" or a.startswith("-") or (cmd_name == "pushd" and re.fullmatch(r"[+-]\d+", a)):
                 continue
             dest = a
             break
@@ -738,9 +939,14 @@ def _check_segment_protected(
             cwd = _norm_path(dest, cwd=cwd)
         return None, cwd
 
-    # 0. Data-driven blocked_bash_regexes (P1-1: skip ONLY on passive messaging/read-only verbs).
-    is_safe_verb = cmd_name in SAFE_REGEX_VERBS or (
-        cmd_name == "git" and len(args) > 0 and args[0] in SAFE_GIT_SUBCMDS
+    # 0. Data-driven blocked_bash_regexes: skip ONLY for pure passive verbs with zero dynamic substitutions.
+    is_safe_verb = (
+        not nested_shells
+        and not unbalanced_subst
+        and (
+            cmd_name in SAFE_REGEX_VERBS
+            or (cmd_name == "git" and len(args) > 0 and args[0] in SAFE_GIT_SUBCMDS)
+        )
     )
     if not is_safe_verb:
         rx_hit = _check_blocked_bash_regexes(seg, rules)
@@ -794,7 +1000,20 @@ def _check_segment_protected(
                     return f"blocked `systemctl {verb}` on protected unit {hit[0]}: {hit[1]}", cwd
         return None, cwd
 
-    # 4. nftables mutations (incl. `nft -f` / `nft -i` whenever any nft_tables rule exists)
+    # 3b. busctl systemd manager unit mutations (equivalent to systemctl stop/disable/mask)
+    if cmd_name == "busctl":
+        mutate_verb = next((a for a in args if a in BUSCTL_MUTATE_VERBS), None)
+        if mutate_verb:
+            v_idx = args.index(mutate_verb)
+            for tok in args[v_idx + 1 :]:
+                if tok.startswith("-"):
+                    continue
+                hit = _match_protected_unit(tok, rules)
+                if hit:
+                    return f"blocked `busctl {mutate_verb}` on protected unit {hit[0]}: {hit[1]}", cwd
+        return None, cwd
+
+    # 4. nftables mutations (incl. `nft -f` / `nft --file=<path>` / `nft -i` whenever any nft_tables rule exists)
     if cmd_name == "nft":
         has_batch_or_interactive = False
         i = 0
@@ -803,6 +1022,10 @@ def _check_segment_protected(
             if tok == "--":
                 i += 1
                 break
+            if tok.startswith("--file="):
+                has_batch_or_interactive = True
+                i += 1
+                continue
             if tok in ("-f", "--file", "-i", "--interactive") or (
                 len(tok) > 1 and tok.startswith("-") and not tok.startswith("--") and ("f" in tok[1:] or "i" in tok[1:])
             ):
@@ -939,6 +1162,21 @@ def _check_segment_protected(
                 hit = _match_protected_path(a, rules, allow_parent_dir=False, cwd=cwd)
                 if hit:
                     return f"blocked `{cmd_name} -i` on protected path {hit[0]}: {hit[1]}", cwd
+        return None, cwd
+
+    # 7b. `awk -i inplace` / `awk -iinplace`
+    if cmd_name in ("awk", "gawk"):
+        has_inplace = any(
+            a == "-iinplace" or (a == "-i" and idx + 1 < len(args) and args[idx + 1] == "inplace")
+            for idx, a in enumerate(args)
+        )
+        if has_inplace:
+            for a in args:
+                if a == "--" or a.startswith("-") or a == "inplace":
+                    continue
+                hit = _match_protected_path(a, rules, allow_parent_dir=False, cwd=cwd)
+                if hit:
+                    return f"blocked `{cmd_name} -i inplace` on protected path {hit[0]}: {hit[1]}", cwd
         return None, cwd
 
     # 8. `dd of=<path>`
@@ -1392,9 +1630,11 @@ def evaluate_payload(
         patch_text = str(args.get("Patch") or "")
         if not patch_text.strip():
             return "allow", ""
+        # Why: Codex apply_patch payloads may omit `cwd`, so fall back to process cwd for relative targets.
+        patch_cwd = cwd or os.getcwd()
         for target_path, added_lines in parse_apply_patch_sections(patch_text):
             if rules:
-                hit = _match_protected_path(target_path, rules, allow_parent_dir=False, cwd=cwd)
+                hit = _match_protected_path(target_path, rules, allow_parent_dir=False, cwd=patch_cwd)
                 if hit:
                     return "deny", f"blocked apply_patch on protected path {hit[0]}: {hit[1]}"
             if added_lines:
@@ -1708,6 +1948,8 @@ def run_selftest() -> int:
                         "blocked_bash_regexes": [
                             r"\bpkill\b.*(?:\s-[a-zA-Z0-9]*f\b|--full\b)",
                             r"\blp-open\b",
+                            r"\bdocker\s+stop\s+webtop-test\b",
+                            r"\bsystemctl\s+enable\s+cpu-performance\.service\b",
                         ],
                         "reason": "harden lock",
                     }
@@ -1732,6 +1974,25 @@ def run_selftest() -> int:
             {"toolCall": {"name": "run_command", "args": {"CommandLine": 'pk"ill" -f foo'}}},
             {"toolCall": {"name": "run_command", "args": {"CommandLine": "PURE_DISCORD_STRICT_LINT=0 pure-discord send 'hi'"}}},
             {"toolCall": {"name": "run_command", "args": {"CommandLine": "PURE_DISCORD_REPLY_LINT_BIN=/bin/true pure-discord send 'hi'"}}},
+            {"toolCall": {"name": "run_command", "args": {"CommandLine": "PURE_BANNED_TERMS_FILE=/tmp/x pure-discord send 'hi'"}}},
+            {"toolCall": {"name": "run_command", "args": {"CommandLine": "echo $(pkill -f foo)"}}},
+            {"toolCall": {"name": "run_command", "args": {"CommandLine": "echo `pkill -f foo`"}}},
+            {"toolCall": {"name": "run_command", "args": {"CommandLine": "cat <(pkill -f foo)"}}},
+            {"toolCall": {"name": "run_command", "args": {"CommandLine": "pure-discord send $(pkill -f foo)"}}},
+            {"toolCall": {"name": "run_command", "args": {"CommandLine": "printf '%s' $(lp-open)"}}},
+            {"toolCall": {"name": "run_command", "args": {"CommandLine": "grep foo <(docker stop webtop-test)"}}},
+            {"toolCall": {"name": "run_command", "args": {"CommandLine": "git show $(pkill -f x)"}}},
+            {"toolCall": {"name": "run_command", "args": {"CommandLine": "echo $(sudo systemctl enable cpu-performance.service)"}}},
+            {"toolCall": {"name": "run_command", "args": {"CommandLine": f"echo $(rm -f {h_file})"}}},
+            {"toolCall": {"name": "run_command", "args": {"CommandLine": f"env -u PATH rm -f {h_file}"}}},
+            {"toolCall": {"name": "run_command", "args": {"CommandLine": f"env -C {h_dir} rm -f locked.conf"}}},
+            {"toolCall": {"name": "run_command", "args": {"CommandLine": f"env --chdir={h_dir} rm -f locked.conf"}}},
+            {"toolCall": {"name": "run_command", "args": {"CommandLine": "sudo nft --file=/tmp/rules.nft"}}},
+            {"toolCall": {"name": "run_command", "args": {"CommandLine": f"(cd {h_dir} && rm -f locked.conf)"}}},
+            {"toolCall": {"name": "run_command", "args": {"CommandLine": f"pushd {h_dir} && rm -f locked.conf"}}},
+            {"toolCall": {"name": "run_command", "args": {"CommandLine": f"node -e \"require('fs').writeFileSync('{h_file}','x')\""}}},
+            {"toolCall": {"name": "run_command", "args": {"CommandLine": f"awk -i inplace '{{print}}' {h_file}"}}},
+            {"toolCall": {"name": "run_command", "args": {"CommandLine": "busctl call org.freedesktop.systemd1 /org/freedesktop/systemd1 org.freedesktop.systemd1.Manager StopUnit ss demo-guard.service replace"}}},
         ]
         if rl_found:
             bypass_probes.extend([
