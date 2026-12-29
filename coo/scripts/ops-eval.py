@@ -877,6 +877,12 @@ def main() -> int:
             rw2 = invoke(["add", "--ledger", wip_ledger, "--id", "w-2", "--title", "Second r1", "--repo", "r1", "--status", "open"])
             if rw2[0] != 2 or "w-1" not in rw2[2]:
                 return "FAIL", f"2nd open in r1 not blocked with rc=2+blocker id: rc={rw2[0]} err={rw2[2].strip()}"
+            rw_case = invoke(["add", "--ledger", wip_ledger, "--id", "w-case", "--title", "Case R1", "--repo", "R1", "--status", "open"])
+            if rw_case[0] != 2 or "w-1" not in rw_case[2]:
+                return "FAIL", f"case-mismatch R1 open not blocked: rc={rw_case[0]} err={rw_case[2].strip()}"
+            rw_self = invoke(["set", "--ledger", wip_ledger, "--id", "w-1", "--status", "open", "--note", "still active"])
+            if rw_self[0] != 0:
+                return "FAIL", f"idempotent set on sole open task failed: rc={rw_self[0]} err={rw_self[2].strip()}"
             rw_bl = invoke(["add", "--ledger", wip_ledger, "--id", "w-bl", "--title", "Backlog r1", "--repo", "r1", "--status", "backlog"])
             rw_bo = invoke(["add", "--ledger", wip_ledger, "--id", "w-bo", "--title", "Blocked r1", "--repo", "r1", "--status", "blocked_owner"])
             if rw_bl[0] != 0 or rw_bo[0] != 0:
@@ -884,6 +890,9 @@ def main() -> int:
             rw_promo_blk = invoke(["set", "--ledger", wip_ledger, "--id", "w-bl", "--status", "open"])
             if rw_promo_blk[0] != 2 or "w-1" not in rw_promo_blk[2]:
                 return "FAIL", f"promoting backlog while r1 open not blocked: rc={rw_promo_blk[0]} err={rw_promo_blk[2].strip()}"
+            rw_bo_blk = invoke(["set", "--ledger", wip_ledger, "--id", "w-bo", "--status", "open"])
+            if rw_bo_blk[0] != 2 or "w-1" not in rw_bo_blk[2]:
+                return "FAIL", f"promoting blocked_owner while r1 open not blocked: rc={rw_bo_blk[0]} err={rw_bo_blk[2].strip()}"
             rw_r2 = invoke(["add", "--ledger", wip_ledger, "--id", "w-r2", "--title", "First r2", "--repo", "r2", "--status", "open"])
             if rw_r2[0] != 0:
                 return "FAIL", f"open in separate repo r2 failed: rc={rw_r2[0]} {rw_r2[2].strip()}"
