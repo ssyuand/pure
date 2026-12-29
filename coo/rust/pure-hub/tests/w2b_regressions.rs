@@ -69,7 +69,7 @@ fn cmd_memory_uses_private_0600_non_predictable_temp_file() {
     fs::write(
         &fake_bat,
         format!(
-            "#!/bin/sh\nfor a in \"$@\"; do last=\"$a\"; done\n/usr/bin/stat -c '%a %n' \"$last\" > '{}'\n",
+            "#!/bin/sh\nfor a in \"$@\"; do last=\"$a\"; done\npython3 -c 'import os,stat,sys; p=sys.argv[1]; print(f\"{{stat.S_IMODE(os.lstat(p).st_mode):o}} {{p}}\")' \"$last\" > '{}'\n",
             report.display()
         ),
     )
@@ -82,7 +82,7 @@ fn cmd_memory_uses_private_0600_non_predictable_temp_file() {
             "import os, pty, select, subprocess\n",
             "env = dict(os.environ)\n",
             "env['HOME'] = {home:?}\n",
-            "env['PATH'] = {path:?}\n",
+            "env['PATH'] = {path:?} + ':/usr/bin:/bin'\n",
             "m, s = pty.openpty()\n",
             "p = subprocess.Popen([{bin:?}, '--memory'], stdin=s, stdout=s, stderr=s, env=env)\n",
             "os.close(s)\n",

@@ -69,3 +69,26 @@ fn append_jsonl_0600_appends_to_resolved_symlink_target_with_0600() {
     assert_eq!(mode, 0o600);
     assert_eq!(txt, format!("{}\n", to_json_compact(&val)));
 }
+
+#[cfg(unix)]
+#[test]
+fn ensure_private_dir_owned_rejects_file_and_symlink() {
+    use std::os::unix::fs::symlink;
+
+    let dir = temp_dir("dir-owned");
+    let reg = dir.join("regular-file");
+    fs::write(&reg, "x").unwrap();
+    let real_d = dir.join("real-dir");
+    fs::create_dir_all(&real_d).unwrap();
+    let sym_d = dir.join("sym-dir");
+    symlink(&real_d, &sym_d).unwrap();
+
+    let reg_res = pure_common::fs::ensure_private_dir_owned(&reg, None);
+    let sym_res = pure_common::fs::ensure_private_dir_owned(&sym_d, None);
+    let ok_res = pure_common::fs::ensure_private_dir_owned(&real_d, None);
+    let _ = fs::remove_dir_all(&dir);
+
+    assert!(reg_res.is_err(), "ensure_private_dir_owned must reject regular file");
+    assert!(sym_res.is_err(), "ensure_private_dir_owned must reject symlink dir");
+    assert!(ok_res.is_ok(), "ensure_private_dir_owned should accept existing real dir");
+}

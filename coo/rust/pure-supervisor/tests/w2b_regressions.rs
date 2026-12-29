@@ -78,4 +78,42 @@ fn watchdog_source_handles_root_cooldown_ownership_and_errors() {
         !src.contains("write_cooldown_ts_atomic_0600(&cd_file, now);"),
         "chief-watchdog must not ignore ownership/errors when writing cooldown as root"
     );
+    assert!(
+        !src.contains("if now - last < cd_sec"),
+        "chief-watchdog must guard against future/skewed clock timestamps"
+    );
+
+    let core_src = fs::read_to_string(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/bin/chief-core.rs"),
+    )
+    .expect("read chief-core.rs");
+    assert!(
+        !core_src.contains("if now - read_cooldown_ts(cd_file) < cd_sec"),
+        "chief-core must guard against future/skewed clock timestamps"
+    );
+
+    let lib_src = fs::read_to_string(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/lib.rs"),
+    )
+    .expect("read pure-supervisor/src/lib.rs");
+    assert!(
+        lib_src.contains("is_symlink()"),
+        "root cooldown path must refuse symlinks before resolving/fchowning"
+    );
+}
+
+#[test]
+fn try_claim_auto_arm_cooldown_reclaims_future_skewed_clock() {
+    let dir = temp_dir("future-clock");
+    let cd_file = dir.join("last-auto-arm.ts");
+    let now = 1_700_000_000;
+    fs::write(&cd_file, format!("{}\n", now + 3600)).unwrap();
+
+    let claimed = pure_supervisor::try_claim_auto_arm_cooldown(&cd_file, now, 45, None)
+        .expect("future clock timestamp must not fail");
+    let stored = read_cooldown_ts(&cd_file);
+    let _ = fs::remove_dir_all(&dir);
+
+    assert!(claimed, "future/skewed cooldown timestamp must be reclaimed instead of wedging");
+    assert_eq!(stored, now);
 }

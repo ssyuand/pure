@@ -122,6 +122,20 @@ class TestPureLibW2B(unittest.TestCase):
             spy.assert_called_once()
             self.assertEqual(len(ev.read_text(encoding="utf-8").splitlines()), 5)
 
+    def test_rotate_jsonl_rejects_symlink_before_creating_lock(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="pure-lib-rotate-sym-") as td:
+            root = pathlib.Path(td)
+            real = root / "real.jsonl"
+            real.write_text("\n".join(f'{{"i":{i}}}' for i in range(40)) + "\n", encoding="utf-8")
+            link = root / "events.jsonl"
+            link.symlink_to(real)
+            lock_path = root / "events.jsonl.lock"
+
+            with self.assertRaises(OSError) as ctx:
+                pure_lib.rotate_jsonl(link, keep_lines=5, max_bytes=50)
+            self.assertEqual(ctx.exception.errno, errno.ELOOP)
+            self.assertFalse(lock_path.exists(), "rotate_jsonl must not create lock for symlink path")
+
 
 if __name__ == "__main__":
     unittest.main()
