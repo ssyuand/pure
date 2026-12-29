@@ -1,0 +1,427 @@
+#!/usr/bin/env python3
+"""Fault-injection & rollback regression tests for atomic install/deploy paths.
+
+Covers:
+  1. coo/scripts/atomic-install.py (swap, first-time install, health-check failure
+     rollback, timeout killpg rollback, input validation, symlink refusal,
+     mutation sanity check).
+  2. launch.sh install_dotfile() (atomic install via helper, collision-free
+     backups, symlink target protection, same-source symlink no-op).
+  3. coo/debian/sync-agent-rules.sh --import (rollback on failed --check).
+  4. coo/bin/chief-context-backup restore_file_atomic() (stage before moving dst,
+     rollback on replace failure, rollback on corrupt post-restore DB).
+
+Zero external dependencies; runs strictly inside temporary directories.
+"""
+
+from __future__ import annotations
+
+import importlib.machinery
+import importlib.util
+import os
+import shlex
+import shutil
+import sqlite3
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+ATOMIC_INSTALL = REPO_ROOT / "coo" / "scripts" / "atomic-install.py"
+LAUNCH_SH = REPO_ROOT / "launch.sh"
+SYNC_RULES_SH = REPO_ROOT / "coo" / "debian" / "sync-agent-rules.sh"
+CONTEXT_BACKUP = REPO_ROOT / "coo" / "bin" / "chief-context-backup"
+
+
+def _run_atomic_install(*args: str, script: Path = ATOMIC_INSTALL, timeout: float = 15.0) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [sys.executable, str(script), *args],
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+    )
+
+
+def _stray_entries(directory: Path, name: str) -> list[str]:
+    return sorted(
+        p.name
+        for p in directory.iterdir()
+        if p.name != name and (".stage" in p.name or ".rollback" in p.name or p.name.endswith(".tmp"))
+    )
+
+
+def _load_context_backup_module():
+    loader = importlib.machinery.SourceFileLoader("chief_context_backup_mod", str(CONTEXT_BACKUP))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    assert spec is not None
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+def _make_sqlite_db(path: Path, value: str) -> None:
+    conn = sqlite3.connect(str(path))
+    try:
+        conn.execute("CREATE TABLE kv (k TEXT PRIMARY KEY, v TEXT)")
+        conn.execute("INSERT INTO kv (k, v) VALUES ('state', ?)", (value,))
+        conn.commit()
+    finally:
+        conn.close()
+
+
+class AtomicInstallHelperTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._td = tempfile.TemporaryDirectory(prefix="pure-atomic-install-test-")
+        self.root = Path(self._td.name)
+
+    def tearDown(self) -> None:
+        self._td.cleanup()
+
+    def _write_file(self, rel: str, content: bytes, mode: int = 0o644) -> Path:
+        p = self.root / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(content)
+        os.chmod(p, mode)
+        return p
+
+    def test_swap_existing_binary_with_passing_check(self) -> None:
+        src = self._write_file("src/tool", b"#!/bin/sh\necho v2\n", 0o755)
+        dst = self._write_file("dst/tool", b"#!/bin/sh\necho v1\n", 0o755)
+
+        res = _run_atomic_install(
+            "--src", str(src),
+            "--dst", str(dst),
+            "--mode", "0755",
+            "--check", 'test "$("$ATOMIC_INSTALL_DST")" = "v2"',
+        )
+        self.assertEqual(res.returncode, 0, f"stdout={res.stdout!r} stderr={res.stderr!r}")
+        self.assertEqual(dst.read_bytes(), b"#!/bin/sh\necho v2\n")
+        self.assertEqual(stat.S_IMODE(dst.stat().st_mode), 0o755)
+        self.assertEqual(_stray_entries(dst.parent, dst.name), [])
+        self.assertIn("ATOMIC_INSTALL_OK", res.stdout)
+
+    def test_swap_preserves_existing_mode_when_omitted(self) -> None:
+        src = self._write_file("src/app.conf", b"v=2\n", 0o644)
+        dst = self._write_file("dst/app.conf", b"v=1\n", 0o640)
+
+        res = _run_atomic_install("--src", str(src), "--dst", str(dst))
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(dst.read_bytes(), b"v=2\n")
+        self.assertEqual(stat.S_IMODE(dst.stat().st_mode), 0o640)
+        self.assertEqual(_stray_entries(dst.parent, dst.name), [])
+
+    def test_first_time_install_with_passing_check(self) -> None:
+        src = self._write_file("src/newbin", b"#!/bin/sh\necho ok\n", 0o751)
+        dst = self.root / "dst" / "newbin"
+
+        res = _run_atomic_install(
+            "--src", str(src),
+            "--dst", str(dst),
+            "--check", 'test -x "$ATOMIC_INSTALL_DST"',
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertTrue(dst.is_file())
+        self.assertEqual(dst.read_bytes(), b"#!/bin/sh\necho ok\n")
+        self.assertEqual(stat.S_IMODE(dst.stat().st_mode), 0o751)
+        self.assertEqual(_stray_entries(dst.parent, dst.name), [])
+
+    def test_fault_injection_failing_check_rolls_back_content_and_mode(self) -> None:
+        old_bytes = b"#!/bin/sh\necho stable-v1\n"
+        new_bytes = b"#!/bin/sh\necho broken-v2\n"
+        src = self._write_file("src/tool", new_bytes, 0o755)
+        dst = self._write_file("dst/tool", old_bytes, 0o750)
+
+        res = _run_atomic_install(
+            "--src", str(src),
+            "--dst", str(dst),
+            "--mode", "0755",
+            "--check", "exit 1",
+        )
+        self.assertNotEqual(res.returncode, 0, "failing check must exit non-zero")
+        self.assertEqual(dst.read_bytes(), old_bytes, "old content must be restored identically")
+        self.assertEqual(stat.S_IMODE(dst.stat().st_mode), 0o750, "old mode must be restored identically")
+        self.assertEqual(_stray_entries(dst.parent, dst.name), [], "no staging/rollback leftovers allowed")
+        self.assertIn("rollback", res.stderr.lower())
+
+    def test_fault_injection_timeout_kills_process_group_and_rolls_back(self) -> None:
+        old_bytes = b"stable-config\n"
+        new_bytes = b"hanging-config\n"
+        src = self._write_file("src/cfg", new_bytes, 0o644)
+        dst = self._write_file("dst/cfg", old_bytes, 0o600)
+        pid_file = self.root / "grandchild.pid"
+
+        check_cmd = f"sleep 30 & echo $! > {shlex.quote(str(pid_file))}; wait"
+        start = time.monotonic()
+        res = _run_atomic_install(
+            "--src", str(src),
+            "--dst", str(dst),
+            "--timeout", "0.5",
+            "--check", check_cmd,
+            timeout=10.0,
+        )
+        elapsed = time.monotonic() - start
+        self.assertNotEqual(res.returncode, 0)
+        self.assertLess(elapsed, 5.0, "timeout check must not hang")
+        self.assertEqual(dst.read_bytes(), old_bytes)
+        self.assertEqual(stat.S_IMODE(dst.stat().st_mode), 0o600)
+        self.assertEqual(_stray_entries(dst.parent, dst.name), [])
+        self.assertIn("timeout", res.stderr.lower())
+
+        time.sleep(0.1)
+        if pid_file.is_file():
+            gpid = int(pid_file.read_text(encoding="utf-8").strip())
+            with self.assertRaises(ProcessLookupError, msg="grandchild must be killed with process group"):
+                os.kill(gpid, 0)
+
+    def test_fault_injection_first_time_install_failing_check_removes_target(self) -> None:
+        src = self._write_file("src/newcfg", b"bad=1\n", 0o644)
+        dst = self.root / "dst" / "newcfg"
+
+        res = _run_atomic_install(
+            "--src", str(src),
+            "--dst", str(dst),
+            "--check", "exit 42",
+        )
+        self.assertNotEqual(res.returncode, 0)
+        self.assertFalse(dst.exists() or dst.is_symlink(), "failed first-time install must leave no target")
+        self.assertEqual(_stray_entries(dst.parent, dst.name), [])
+
+    def test_invalid_inputs_do_not_touch_existing_target(self) -> None:
+        old_bytes = b"untouched\n"
+        dst = self._write_file("dst/live", old_bytes, 0o640)
+        valid_src = self._write_file("src/ok", b"new\n", 0o644)
+        src_dir = self.root / "src_dir"
+        src_dir.mkdir()
+        dst_dir = self.root / "dst_dir"
+        dst_dir.mkdir()
+
+        cases = [
+            ("--src", str(self.root / "src" / "missing"), "--dst", str(dst)),
+            ("--src", str(src_dir), "--dst", str(dst)),
+            ("--src", str(valid_src), "--dst", str(dst_dir)),
+            ("--src", str(valid_src), "--dst", str(dst), "--mode", "notoctal"),
+            ("--src", str(valid_src), "--dst", str(dst), "--timeout", "0"),
+            ("--src", str(valid_src), "--dst", str(dst), "--timeout", "-1"),
+        ]
+        for argv in cases:
+            with self.subTest(argv=argv):
+                res = _run_atomic_install(*argv)
+                self.assertNotEqual(res.returncode, 0)
+                self.assertEqual(dst.read_bytes(), old_bytes)
+                self.assertEqual(stat.S_IMODE(dst.stat().st_mode), 0o640)
+                self.assertEqual(_stray_entries(dst.parent, dst.name), [])
+
+    def test_symlink_destination_refused_without_clobbering_target(self) -> None:
+        src = self._write_file("src/new", b"evil-overwrite\n", 0o644)
+        real_target = self._write_file("real/target", b"keep-me\n", 0o644)
+        link = self.root / "dst" / "link"
+        link.parent.mkdir(parents=True, exist_ok=True)
+        os.symlink(real_target, link)
+
+        res = _run_atomic_install("--src", str(src), "--dst", str(link))
+        self.assertNotEqual(res.returncode, 0)
+        self.assertTrue(link.is_symlink(), "symlink must remain intact")
+        self.assertEqual(os.readlink(link), str(real_target))
+        self.assertEqual(real_target.read_bytes(), b"keep-me\n")
+        self.assertIn("symlink", res.stderr.lower())
+
+    def test_mutation_sanity_check_detects_disabled_rollback(self) -> None:
+        if not ATOMIC_INSTALL.is_file():
+            self.fail(f"missing {ATOMIC_INSTALL}")
+        src_code = ATOMIC_INSTALL.read_text(encoding="utf-8")
+        # Mutate helper copy so rollback is skipped.
+        self.assertIn("def _rollback(", src_code, "expected _rollback helper for mutation check")
+        marker = 'if __name__ == "__main__":'
+        self.assertIn(marker, src_code)
+        patched = src_code.replace("def _rollback(", "def _rollback_orig(", 1).replace(
+            marker,
+            "def _rollback(*args, **kwargs):\n    return True\n\n\n" + marker,
+            1,
+        )
+        mut_script = self.root / "mutated-atomic-install.py"
+        mut_script.write_text(patched, encoding="utf-8")
+
+        src = self._write_file("src/mut", b"BAD_V2\n", 0o644)
+        dst = self._write_file("dst/mut", b"GOOD_V1\n", 0o644)
+        res = _run_atomic_install("--src", str(src), "--dst", str(dst), "--check", "exit 1", script=mut_script)
+        self.assertNotEqual(res.returncode, 0)
+        # Assert our verification catches the bug: disabled rollback leaves BAD_V2 behind.
+        self.assertNotEqual(dst.read_bytes(), b"GOOD_V1\n", "mutation check failed: test did not catch disabled rollback")
+
+
+class LaunchShInstallDotfileTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._td = tempfile.TemporaryDirectory(prefix="pure-launch-install-test-")
+        self.root = Path(self._td.name)
+        self.home = self.root / "home"
+        self.home.mkdir()
+
+    def tearDown(self) -> None:
+        self._td.cleanup()
+
+    def _call_install_dotfile(self, src: Path, dst: Path, mode: str = "644") -> subprocess.CompletedProcess[str]:
+        script = f"""
+set -euo pipefail
+PURE_DIR={shlex.quote(str(REPO_ROOT))}
+eval "$(sed -n '/^install_dotfile()/,/^}}/p' {shlex.quote(str(LAUNCH_SH))})"
+install_dotfile {shlex.quote(str(src))} {shlex.quote(str(dst))} {shlex.quote(mode)}
+"""
+        env = os.environ.copy()
+        env["HOME"] = str(self.home)
+        return subprocess.run(["bash", "-c", script], capture_output=True, text=True, env=env, timeout=15.0)
+
+    def test_install_dotfile_collision_free_backups_and_mode(self) -> None:
+        src1 = self.root / "src1"
+        src2 = self.root / "src2"
+        src3 = self.root / "src3"
+        src1.write_text("v1\n", encoding="utf-8")
+        src2.write_text("v2\n", encoding="utf-8")
+        src3.write_text("v3\n", encoding="utf-8")
+        dst = self.home / ".config" / "debian" / "demo.conf"
+
+        r1 = self._call_install_dotfile(src1, dst, "644")
+        self.assertEqual(r1.returncode, 0, r1.stderr)
+        r2 = self._call_install_dotfile(src2, dst, "640")
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+        r3 = self._call_install_dotfile(src3, dst, "600")
+        self.assertEqual(r3.returncode, 0, r3.stderr)
+
+        self.assertEqual(dst.read_text(encoding="utf-8"), "v3\n")
+        self.assertEqual(stat.S_IMODE(dst.stat().st_mode), 0o600)
+        bak_dir = self.home / ".config" / "debian" / ".backups"
+        baks = sorted(p for p in bak_dir.iterdir() if p.name.startswith("demo.conf.bak."))
+        contents = sorted(p.read_text(encoding="utf-8") for p in baks)
+        self.assertEqual(contents, ["v1\n", "v2\n"], f"expected two distinct backups, got {baks}")
+
+    def test_install_dotfile_refuses_foreign_symlink_and_preserves_same_source_symlink(self) -> None:
+        src = self.root / "canonical.sh"
+        src.write_text("#!/bin/sh\necho ok\n", encoding="utf-8")
+        other = self.root / "other.sh"
+        other.write_text("keep-other\n", encoding="utf-8")
+
+        foreign_link = self.home / ".local" / "bin" / "tool"
+        foreign_link.parent.mkdir(parents=True, exist_ok=True)
+        os.symlink(other, foreign_link)
+
+        r_foreign = self._call_install_dotfile(src, foreign_link, "755")
+        self.assertNotEqual(r_foreign.returncode, 0, "foreign symlink destination must be refused")
+        self.assertTrue(foreign_link.is_symlink())
+        self.assertEqual(other.read_text(encoding="utf-8"), "keep-other\n")
+
+        same_link = self.home / ".config" / "debian" / "canonical.sh"
+        same_link.parent.mkdir(parents=True, exist_ok=True)
+        os.symlink(src, same_link)
+        r_same = self._call_install_dotfile(src, same_link, "755")
+        self.assertEqual(r_same.returncode, 0, r_same.stderr)
+        self.assertTrue(same_link.is_symlink())
+        self.assertEqual(os.readlink(same_link), str(src))
+
+
+class SyncAgentRulesImportRollbackTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._td = tempfile.TemporaryDirectory(prefix="pure-sync-rules-test-")
+        self.root = Path(self._td.name)
+        self.home = self.root / "home"
+        self.master = self.root / "repo" / "rules" / "AGENTS.md"
+        self.master.parent.mkdir(parents=True, exist_ok=True)
+        self.master.write_text("# original master rules\n", encoding="utf-8")
+
+    def tearDown(self) -> None:
+        self._td.cleanup()
+
+    def test_import_rolls_back_master_when_post_import_check_fails(self) -> None:
+        # Leave HOME targets unlinked so --check fails after --import.
+        self.home.mkdir(parents=True, exist_ok=True)
+        candidate = self.root / "candidate.md"
+        candidate.write_text("# new unverified rules\n", encoding="utf-8")
+
+        env = os.environ.copy()
+        env["HOME"] = str(self.home)
+        env["AGENT_RULES_MASTER"] = str(self.master)
+        env["AGENT_SKILLS_SRC"] = str(self.root / "no-skills")
+        res = subprocess.run(
+            ["bash", str(SYNC_RULES_SH), "--import", str(candidate)],
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=15.0,
+        )
+        self.assertNotEqual(res.returncode, 0)
+        self.assertEqual(
+            self.master.read_text(encoding="utf-8"),
+            "# original master rules\n",
+            "master rules must be rolled back when post-import --check fails",
+        )
+        self.assertIn("rollback", res.stderr.lower())
+
+
+class ContextBackupRestoreRollbackTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._td = tempfile.TemporaryDirectory(prefix="pure-ctx-restore-test-")
+        self.root = Path(self._td.name)
+
+    def tearDown(self) -> None:
+        self._td.cleanup()
+
+    def test_restore_file_atomic_keeps_dst_when_staging_fails(self) -> None:
+        mod = _load_context_backup_module()
+        src = self.root / "src.db"
+        dst = self.root / "dst.db"
+        src.write_bytes(b"new-db")
+        dst.write_bytes(b"live-db")
+        backups: list[str] = []
+
+        with mock.patch.object(mod.shutil, "copyfileobj", side_effect=OSError("disk full")), \
+             mock.patch.object(mod.shutil, "copy2", side_effect=OSError("disk full")):
+            with self.assertRaises(OSError):
+                mod.restore_file_atomic(src, dst, "20261230-000000", backups)
+
+        self.assertTrue(dst.exists(), "dst must stay intact if staging fails before swap")
+        self.assertEqual(dst.read_bytes(), b"live-db")
+        self.assertEqual(backups, [])
+
+    def test_run_restore_rolls_back_when_post_restore_integrity_check_fails(self) -> None:
+        mod = _load_context_backup_module()
+        conv_id = "11111111-2222-3333-4444-555555555555"
+        dest_dir = self.root / "backups"
+        snap_dir = dest_dir / "snapshots" / "20261230-000000"
+        (snap_dir / "db").mkdir(parents=True)
+        snap_db = snap_dir / "db" / f"{conv_id}.db"
+        _make_sqlite_db(snap_db, "snapshot")
+        (snap_dir / "manifest.json").write_text(f'{{"conv_id": "{conv_id}"}}', encoding="utf-8")
+
+        target_root = self.root / "target-home"
+        dst_db = target_root / ".gemini" / "antigravity-cli" / "conversations" / f"{conv_id}.db"
+        dst_db.parent.mkdir(parents=True)
+        _make_sqlite_db(dst_db, "live")
+        orig_bytes = dst_db.read_bytes()
+
+        calls = {"n": 0}
+        real_check = mod.check_sqlite_integrity
+
+        def flaky_check(path: Path) -> str:
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return real_check(path)
+            raise mod.BackupError("simulated post-restore integrity failure")
+
+        with mock.patch.object(mod, "check_sqlite_integrity", side_effect=flaky_check):
+            with self.assertRaises(mod.BackupError):
+                mod.run_restore(
+                    snapshot_ref="20261230-000000",
+                    dest_dir=dest_dir,
+                    target_root=target_root,
+                    dry_run=False,
+                )
+
+        self.assertTrue(dst_db.exists(), "dst_db must exist after rollback")
+        self.assertEqual(dst_db.read_bytes(), orig_bytes, "dst_db must be rolled back to live bytes")
+
+
+if __name__ == "__main__":
+    unittest.main()
