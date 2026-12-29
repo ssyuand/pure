@@ -277,6 +277,78 @@ def eval_readme_links(
     return "PASS", f"files={len(filenames)} links={checked} broken=0"
 
 
+README_EN_COUNT_RE = re.compile(r"\b(\d+)\s+built-in\s+regression\s+checks\b")
+README_EN_ZH_COUNT_RE = re.compile(r"ops-eval\.py`[^|\n]*?（(\d+)\s*項內建檢查")
+README_ZHTW_COUNT_RE = re.compile(r"\b(\d+)\s*項內建回歸檢查")
+RETIRED_DOC_SCRIPTS: tuple[str, ...] = ("hygiene-check.sh",)
+ACTIVE_DOC_FILES: tuple[str, ...] = (
+    "README.md",
+    "README.zh-TW.md",
+    "docs/GUARD-SETUP.md",
+    "docs/GUARD-SETUP.zh-TW.md",
+    "docs/ARCHITECTURE.md",
+)
+
+
+def eval_docs_eval_sync(
+    root: pathlib.Path,
+    expected_builtin_count: int,
+) -> tuple[str, str]:
+    """Verify README built-in check counts match ops-eval.py and active docs drop retired scripts."""
+    errors: list[str] = []
+    readme_en = root / "README.md"
+    readme_zh = root / "README.zh-TW.md"
+
+    if not readme_en.is_file():
+        errors.append("README.md:missing")
+    else:
+        txt_en = readme_en.read_text(encoding="utf-8")
+        en_hits = [int(m.group(1)) for m in README_EN_COUNT_RE.finditer(txt_en)]
+        zh_sum_hits = [int(m.group(1)) for m in README_EN_ZH_COUNT_RE.finditer(txt_en)]
+        if not en_hits:
+            errors.append("README.md:missing_en_count")
+        else:
+            bad = [n for n in en_hits if n != expected_builtin_count]
+            if bad:
+                errors.append(f"README.md:en_count={bad}!=expected({expected_builtin_count})")
+        if not zh_sum_hits:
+            errors.append("README.md:missing_zh_summary_count")
+        else:
+            bad_zh = [n for n in zh_sum_hits if n != expected_builtin_count]
+            if bad_zh:
+                errors.append(f"README.md:zh_summary_count={bad_zh}!=expected({expected_builtin_count})")
+
+    if not readme_zh.is_file():
+        errors.append("README.zh-TW.md:missing")
+    else:
+        txt_zh = readme_zh.read_text(encoding="utf-8")
+        zh_hits = [int(m.group(1)) for m in README_ZHTW_COUNT_RE.finditer(txt_zh)]
+        if not zh_hits:
+            errors.append("README.zh-TW.md:missing_count")
+        else:
+            bad_z = [n for n in zh_hits if n != expected_builtin_count]
+            if bad_z:
+                errors.append(f"README.zh-TW.md:count={bad_z}!=expected({expected_builtin_count})")
+
+    retired_hits: list[str] = []
+    checked_docs = 0
+    for rel in ACTIVE_DOC_FILES:
+        doc_p = root / rel
+        if not doc_p.is_file():
+            continue
+        checked_docs += 1
+        doc_txt = doc_p.read_text(encoding="utf-8")
+        for retired in RETIRED_DOC_SCRIPTS:
+            if retired in doc_txt:
+                retired_hits.append(f"{rel}:{retired}")
+    if retired_hits:
+        errors.append(f"retired_script_refs={retired_hits}")
+
+    if errors:
+        return "FAIL", "; ".join(errors)
+    return "PASS", f"count={expected_builtin_count} docs={checked_docs} retired_refs=0"
+
+
 def parse_iso_expiry(raw: str) -> datetime.datetime | None:
     """Parse ISO date (YYYY-MM-DD -> end of UTC day) or RFC3339/ISO datetime to UTC."""
     if not isinstance(raw, str):
@@ -660,6 +732,8 @@ def main() -> int:
 
     # 8. Zero broken symlinks in local runtime dirs
     def c_broken_symlinks():
+        if ci_mode:
+            return "SKIP", "ci mode"
         broken = []
         for root in (LOCAL_BIN, HOME / ".config/debian", HOME / ".config/systemd/user", HOME / ".config/pure"):
             if not root.is_dir():
@@ -1927,7 +2001,7 @@ def main() -> int:
             return "FAIL", "docs/DECISIONS.md header says 'four required fields' but lists 5 bullets"
         return "PASS", f"doc links ok ({det}) + pure-cli Step 2 + DECISIONS field count"
 
-    # 34. llms.txt & llms-full.txt stay in sync and within Gemini Gem upload budget
+    # 35. llms.txt & llms-full.txt stay in sync and within Gemini Gem upload budget
     def c_llms_txt_in_sync():
         script = PURE_REPO / "coo/scripts/build-llms-txt.py"
         if not script.is_file():
@@ -1948,7 +2022,7 @@ def main() -> int:
             return "FAIL", f"llms drift check failed: {(r.stdout + r.stderr).strip()[:160]}"
         return "PASS", f"in sync (llms.txt={idx_size}B llms-full.txt={full_size}B <= {max_bytes}B)"
 
-    # 35. Deterministic Chat FSM v2 codegen drift, selftest, and Rust/Python conformance gate
+    # 36. Deterministic Chat FSM v2 codegen drift, selftest, and Rust/Python conformance gate
     def c_fsm_codegen_in_sync():
         spec = PURE_REPO / "coo/specs/chat-fsm.v2.json"
         script = PURE_REPO / "coo/scripts/gen-fsm.py"
@@ -1965,7 +2039,74 @@ def main() -> int:
             return "FAIL", f"gen-fsm --verify-conformance failed: {(r_conf.stdout + r_conf.stderr).strip()[:160]}"
         return "PASS", f"{r_chk.stdout.strip()} | {r_conf.stdout.strip()}"
 
-    for name, fn in [
+    builtin_checks: list[tuple[str, object]] = []
+
+    # 37. README built-in check counts match len(builtin_checks) and active docs drop retired scripts
+    def c_docs_eval_sync():
+        expected = len(builtin_checks)
+        with tempfile.TemporaryDirectory(prefix="ops-eval-docs-sync-") as td:
+            root = pathlib.Path(td)
+            (root / "docs").mkdir(parents=True)
+            en_ok = (
+                f"| ops-eval.py | {expected} built-in regression checks |\n"
+                f"- `ops-eval.py`（{expected} 項內建檢查＋選配 `eval-targets.json`）\n"
+            )
+            zh_ok = f"| ops-eval.py | {expected} 項內建回歸檢查 |\n"
+            arch_ok = "Uses `pure hygiene`.\n"
+            (root / "README.md").write_text(en_ok, encoding="utf-8")
+            (root / "README.zh-TW.md").write_text(zh_ok, encoding="utf-8")
+            (root / "docs/ARCHITECTURE.md").write_text(arch_ok, encoding="utf-8")
+
+            st_pos, det_pos = eval_docs_eval_sync(root, expected)
+            if st_pos != "PASS":
+                return "FAIL", f"synthetic positive failed: {det_pos}"
+
+            # Negative 1: stale EN count
+            (root / "README.md").write_text(en_ok.replace(f"{expected} built-in", "32 built-in"), encoding="utf-8")
+            st_n1, det_n1 = eval_docs_eval_sync(root, expected)
+            if st_n1 != "FAIL" or "en_count=[32]" not in det_n1:
+                return "FAIL", f"neg stale EN count missed: {st_n1} {det_n1}"
+
+            # Negative 2: stale ZH summary count in README.md
+            (root / "README.md").write_text(en_ok.replace(f"{expected} 項內建檢查", "32 項內建檢查"), encoding="utf-8")
+            st_n2, det_n2 = eval_docs_eval_sync(root, expected)
+            if st_n2 != "FAIL" or "zh_summary_count=[32]" not in det_n2:
+                return "FAIL", f"neg stale ZH summary count missed: {st_n2} {det_n2}"
+
+            # Negative 3: missing count claim (cannot bypass by erasing text)
+            (root / "README.md").write_text("# pure\n", encoding="utf-8")
+            st_n3, det_n3 = eval_docs_eval_sync(root, expected)
+            if st_n3 != "FAIL" or "missing_en_count" not in det_n3:
+                return "FAIL", f"neg missing count claim missed: {st_n3} {det_n3}"
+            (root / "README.md").write_text(en_ok, encoding="utf-8")
+
+            # Negative 4: stale count in README.zh-TW.md
+            (root / "README.zh-TW.md").write_text("| ops-eval.py | 32 項內建回歸檢查 |\n", encoding="utf-8")
+            st_n4, det_n4 = eval_docs_eval_sync(root, expected)
+            if st_n4 != "FAIL" or "README.zh-TW.md:count=[32]" not in det_n4:
+                return "FAIL", f"neg README.zh-TW count missed: {st_n4} {det_n4}"
+            (root / "README.zh-TW.md").write_text(zh_ok, encoding="utf-8")
+
+            # Negative 5: retired script re-introduced in active doc
+            (root / "docs/ARCHITECTURE.md").write_text("Runs `hygiene-check.sh`.\n", encoding="utf-8")
+            st_n5, det_n5 = eval_docs_eval_sync(root, expected)
+            if st_n5 != "FAIL" or "docs/ARCHITECTURE.md:hygiene-check.sh" not in det_n5:
+                return "FAIL", f"neg retired script missed: {st_n5} {det_n5}"
+            (root / "docs/ARCHITECTURE.md").write_text(arch_ok, encoding="utf-8")
+
+            # Mutation: changing expected count flips PASS -> FAIL, restoring flips back to PASS
+            st_mut, _ = eval_docs_eval_sync(root, expected + 1)
+            if st_mut != "FAIL":
+                return "FAIL", "mutation (expected+1) did not fail"
+            if eval_docs_eval_sync(root, expected)[0] != "PASS":
+                return "FAIL", "mutation restore failed"
+
+        live_st, live_det = eval_docs_eval_sync(PURE_REPO, expected)
+        if live_st != "PASS":
+            return "FAIL", f"live docs: {live_det}"
+        return "PASS", f"selftest ok (pos+5 neg+mut) + live {live_det}"
+
+    builtin_checks.extend([
         ("reply-lint-selftest", c_reply_lint_selftest),
         ("reply-lint-sc-leak", c_reply_lint_sc),
         ("reply-lint-style-guards", c_reply_lint_style),
@@ -2002,7 +2143,9 @@ def main() -> int:
         ("guard-docs-valid", c_guard_docs_valid),
         ("llms-txt-in-sync", c_llms_txt_in_sync),
         ("fsm-codegen-in-sync", c_fsm_codegen_in_sync),
-    ]:
+        ("docs-eval-sync", c_docs_eval_sync),
+    ])
+    for name, fn in builtin_checks:
         check(name, fn)
 
     # Optional private host-specific invariants from ~/.config/pure/eval-targets.json

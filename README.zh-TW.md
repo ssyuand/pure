@@ -24,7 +24,8 @@ Markdown 寫的是你*希望* Agent 記住的事；`pure` 把每一條可機械�
 | [**`pure-reply-lint`**](coo/rust/pure-reply-lint/) | 偵測簡體漏字、反引號 URL、Markdown 表格、奉承與絕對語氣，並輸出 ` \| fix=` 修正提示 | `reply-lint --selftest` + `ops-eval.py` |
 | [**`pure-discord` strict-lint**](coo/rust/pure-discord/) | 送出前強制執行內嵌 `pure-reply-lint`（fail-closed，忽略環境變數覆寫） | Rust 單元測試（擋違規、Unicode/全形繞過與損毀禁用詞設定） |
 | [**`agy-pre-tool-guard`**](coo/gemini/plugins/syuan-core/scripts/pre-tool-guard.py) | `PreToolUse` hook（`agy` + Claude Code + Codex）：寫入／編輯／`apply_patch` 擋金鑰、`pure-discord send`（含管線、herestring、stdin 檔）跑 `reply-lint`，強制 `protected-paths.json`（含 `read_file`/`Read`、`cd`/`cwd` 追蹤、wrapper 剝除、`nft -f/-i`、`find` 異動與引號拆分），僅在被動唯讀／傳訊指令跳過 `blocked_bash_regexes` | `pre-tool-guard.py --selftest` + `ops-eval.py`（`agy-pre-tool-guard`、`pre-tool-guard-hardening`） |
-| [**`ops-eval.py`**](coo/scripts/ops-eval.py) | 32 項內建回歸檢查（**~2–3 s**），另可載入 git 外選配的 `~/.config/pure/eval-targets.json`（預設 `required: true`；`json_equals`、`file_regex`、`file_not_regex`、`command_regex`、`symptom_map_valid`、`systemd_enabled`、`file_mode_max`） | Blocking `pre-push` + CI（`--ci`） |
+| [**`ops-eval.py`**](coo/scripts/ops-eval.py) | 37 項內建回歸檢查（**~2–3 s**），另可載入 git 外選配的 `~/.config/pure/eval-targets.json`（預設 `required: true`；`json_equals`、`file_regex`、`file_not_regex`、`command_regex`、`symptom_map_valid`、`systemd_enabled`、`file_mode_max`） | Blocking `pre-push` + CI（`--ci`） |
+| [**`gen-fsm.py`**](coo/scripts/gen-fsm.py) | 單一規格確定性 Chat FSM v2 程式碼產生器（[`coo/specs/chat-fsm.v2.json`](coo/specs/chat-fsm.v2.json) -> Rust 編譯模組 `spec_gen.rs` + Python 匯入模組 `chat_fsm_spec_gen.py`）與 Rust／Python 逐位元組一致性驗證 | `ops-eval.py`、`pre-push` 與 Linux／macOS CI 的 fail-closed `--check` / `--selftest` / `--verify-conformance` |
 | [**`check-test-ratchet.py`**](coo/scripts/check-test-ratchet.py) | 測試先行提交棘輪：要求測試先於實作（或 Rust 內嵌 `#[cfg(test)]`），禁止刪弱鎖定斷言 | Blocking `pre-push`（無 `--warn`） |
 | [**`SYMPTOM-MAP.md`**](coo/gemini/plugins/syuan-core/docs/SYMPTOM-MAP.md) | 通用「症狀 → 根因 → 一行檢查 → 修復 → 守關」範本（主機專屬對照表留於私有倉庫） | `ops-eval.py`（`symptom-map-template-clean`） |
 | [**`ENFORCEMENT.md`**](coo/gemini/plugins/syuan-core/docs/ENFORCEMENT.md) | 誠實狀態表，清楚標示 `HARD-CHECKED`、`HELPER-READY` 與 `POLICY-ONLY` 邊界 | 每次修改守關同步稽核 |
@@ -60,7 +61,7 @@ Pure v2 將健康監控、線上上下文備份、離峰自動壓縮、模型版
 |---|---|
 | `pure status [--json] [--quota]` | 單畫面總覽 Chief PID/OOM、Discord Gateway、備份時效與完整性、模型基準與主機健康狀態。 |
 | `pure doctor [--fix]` | 一致性檢查關卡：`tmux-hub --doctor`、`sync-agent-rules.sh --check`、`chief-discord health` 與 `patrol-check`。 |
-| `pure test [--fast] [--ci]` | 依序執行 `py_compile`、`bash -n`、`agy-safe`、`agy-model-watch`、`chief-context-backup`、`chief-auto-compact`、`chief-discord.py`、`pure --selftest` 與 `hygiene-check.sh`。 |
+| `pure test [--fast] [--ci]` | 依序執行 `py_compile`、`bash -n`、`agy-safe`、`agy-model-watch`、`chief-context-backup`、`chief-auto-compact`、`chief-discord.py`、`pure --selftest` 與 `pure hygiene`。 |
 | `pure chief <attach\|status\|logs\|backup\|restore\|compact\|restart>` | 管理隔離的 PID 1 `chief-core.service`（`tmux -L chief`）、線上 SQLite 快照、安全離峰 `/compact` 與需 `--yes` 保護的重啟。 |
 | `pure models <status\|check\|list>` | 追蹤 Antigravity 模型清單與官方發布差異，零雜訊回報。 |
 | `pure logs [--tail N] [--rotate] [--clear-stale]` | 檢視並限制 `~/.local/state/tmux-ai/errors.log` 大小與輪替。 |
@@ -158,7 +159,7 @@ Discord 限流採逐路由（per-route）且易有突發限制（尤其 reaction
 
 ## Discord 橋接層 FSM v2、快照與模型檢查器
 
-`chief-discord.py` 以嚴格的有限狀態機（`CHAT_STATE_VERSION = 2`）建立對話與任務生命週期模型，背後搭配原子持久化、冪等重放、窮舉式標準庫模型檢查器與自我修復 Reconciler。這組機制確保**中斷的任務、突發重啟與重複重試，最終都會收斂回完全一致的狀態**，不會卡死、不會寫壞檔案，也不會遺失進行中的任務追蹤。
+`chief-discord.py` 以嚴格的有限狀態機（`CHAT_STATE_VERSION = 2`）建立對話與任務生命週期模型，背後搭配原子持久化、冪等重放、窮舉式標準庫模型檢查器與自我修復 Reconciler。狀態集合、上限常數、任務優先序、24 條轉移邊、16 組事件別名與跨語言一致性測試向量均由單一規格 [`coo/specs/chat-fsm.v2.json`](coo/specs/chat-fsm.v2.json) 透過 [`coo/scripts/gen-fsm.py`](coo/scripts/gen-fsm.py) 確定性產生至 Rust（`pure-fsm/src/spec_gen.rs`）與 Python（`coo/debian/chat_fsm_spec_gen.py`）。這組機制確保**中斷的任務、突發重啟與重複重試，最終都會收斂回完全一致的狀態**，不會卡死、不會寫壞檔案，也不會遺失進行中的任務追蹤。
 
 | 機制 | 作用 | 為什麼重要 |
 |---|---|---|

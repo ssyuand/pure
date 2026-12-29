@@ -72,7 +72,7 @@ flowchart TD
 |---|---|---|
 | `pure status [--json] [--quota]` | Parallel single-screen cockpit (Chief, Discord, Backup, Models/API, Host). | Read-only; masks conversation IDs; optional `--quota` live query. |
 | `pure doctor [--fix]` | Runs `tmux-hub --doctor`, `sync-agent-rules.sh --check`, `chief-discord health`, and `patrol-check`. | Non-zero exit on any critical gate failure. |
-| `pure test [--fast] [--ci]` | Unified suite: `py_compile`, `bash -n`, all component `--selftest`s, and `hygiene-check.sh`. | Hermetic `HOME` in `--ci`; runs directly in GitHub Actions. |
+| `pure test [--fast] [--ci]` | Unified suite: `py_compile`, `bash -n`, all component `--selftest`s, and `pure hygiene`. | Hermetic `HOME` in `--ci`; runs directly in GitHub Actions. |
 | `pure chief attach [--direct]` | Attaches via workspace portal (`assistant:1`) or directly to `tmux -L chief`. | Never kills or replaces the isolated server on detach. |
 | `pure chief status` | JSON snapshot of Chief supervisor state and latest backup metadata. | Read-only. |
 | `pure chief logs [--tail N]` | Inspects `journalctl -u chief-core.service`. | Read-only. |
@@ -99,7 +99,7 @@ All runtime state, credentials, and machine-specific configuration live **outsid
 | `~/.config/pure/gemini-api.env` | `0600` | Optional fallback API key (never logged or echoed). |
 | `~/.config/debian/.backups/` | `0700` | Timestamped backups created before dotfile overwrites. |
 
-**Public Repository Hygiene Gate** ([`.github/scripts/hygiene-check.sh`](../.github/scripts/hygiene-check.sh)):
+**Public Repository Hygiene Gate** ([`pure hygiene`](../coo/rust/pure-cli/src/hygiene.rs)):
 - Fails CI if any tracked text file contains RFC 1918 private IPv4 addresses (`10/8`, `172.16/12`, `192.168/16`), GitHub/Slack/AWS/Google/Discord token patterns, or private key blocks.
 - Local overlays (`*.local.md`) are git-excluded and never synced into the public tree.
 
