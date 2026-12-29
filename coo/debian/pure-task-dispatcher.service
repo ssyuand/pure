@@ -7,4 +7,4 @@ StartLimitBurst=10
 Type=oneshot
 TimeoutStartSec=15s
 Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
-ExecStart=/usr/bin/python3 %h/pure/coo/scripts/pure-task-dispatcher.py
+ExecStart=%h/.local/bin/pure-task-dispatcher

@@ -39,6 +39,7 @@ MAX_TITLE_LEN = 160
 EVENT_SOURCE = "pure-task-dispatcher"
 NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 MAX_SORT_TS = dt.datetime.max.replace(tzinfo=dt.timezone.utc)
+CTRL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")
 
 
 def _load_pure_tasks():
@@ -60,7 +61,8 @@ DEFAULT_LEDGER = _TASKS.DEFAULT_LEDGER
 
 def _sanitize_title(raw: str) -> str:
     redacted = _TASKS.redact(raw or "")
-    collapsed = re.sub(r"\s+", " ", redacted).strip()
+    cleaned = CTRL_CHARS_RE.sub("", redacted)
+    collapsed = re.sub(r"\s+", " ", cleaned).strip()
     if len(collapsed) <= MAX_TITLE_LEN:
         return collapsed
     return collapsed[: MAX_TITLE_LEN - 3] + "..."
@@ -273,13 +275,74 @@ def _plan_dispatch(
     return emitted, next_last
 
 
+def _replay_ledger_text(raw: str) -> dict[str, dict]:
+    tasks: dict[str, dict] = {}
+    for line in raw.split("\n"):
+        s = line.strip()
+        if not s:
+            continue
+        try:
+            ev = json.loads(s)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(ev, dict):
+            continue
+        tid = str(ev.get("id") or "").strip()
+        if not tid:
+            continue
+        op = ev.get("op")
+        ts = str(ev.get("ts") or "")
+        if op == "add":
+            tasks[tid] = {
+                "id": tid,
+                "title": str(ev.get("title") or ""),
+                "status": str(ev.get("status") or "open"),
+                "src_msg": str(ev.get("src_msg") or ""),
+                "repo": str(ev.get("repo") or ""),
+                "evidence": str(ev.get("evidence") or ""),
+                "note": str(ev.get("note") or ""),
+                "created_ts": ts,
+                "updated_ts": ts,
+            }
+        elif op == "set" and tid in tasks:
+            rec = tasks[tid]
+            new_status = str(ev["status"]) if ev.get("status") else rec["status"]
+            rec["status"] = new_status
+            if "evidence" in ev and ev.get("evidence"):
+                rec["evidence"] = str(ev["evidence"])
+            elif new_status in _TASKS.ADD_STATUSES:
+                rec["evidence"] = ""
+            if ev.get("note"):
+                rec["note"] = str(ev["note"])
+            if ts:
+                rec["updated_ts"] = ts
+    return tasks
+
+
+def _read_ledger_nofollow(ledger_path: pathlib.Path) -> tuple[bool, dict[str, dict]]:
+    _ensure_not_symlink(ledger_path, "ledger")
+    try:
+        fd = _open_nofollow(ledger_path, os.O_RDONLY, 0o600, "ledger")
+    except FileNotFoundError:
+        return False, {}
+    with os.fdopen(fd, "r", encoding="utf-8") as f:
+        raw = f.read()
+    return True, _replay_ledger_text(raw)
+
+
 def dispatch(
     ledger_path: pathlib.Path,
     events_path: pathlib.Path,
     state_path: pathlib.Path,
     dry_run: bool = False,
 ) -> dict:
-    if not ledger_path.is_file():
+    # Fail closed on symlink targets before checking existence or creating locks.
+    _ensure_not_symlink(ledger_path, "ledger")
+    _ensure_not_symlink(events_path, "events")
+    _ensure_not_symlink(state_path, "state")
+
+    exists, initial_tasks = _read_ledger_nofollow(ledger_path)
+    if not exists:
         return {
             "ok": True,
             "dry_run": dry_run,
@@ -288,15 +351,10 @@ def dispatch(
             "candidates": [],
         }
 
-    # Fail closed on symlink targets even before mutating anything.
-    _ensure_not_symlink(events_path, "events")
-    _ensure_not_symlink(state_path, "state")
-
     now = _TASKS.utc_now()
     if dry_run:
         prev_last = _read_state(state_path)
-        tasks = _TASKS.replay_ledger(ledger_path)
-        candidates, _ = _plan_dispatch(tasks, prev_last, now)
+        candidates, _ = _plan_dispatch(initial_tasks, prev_last, now)
         return {
             "ok": True,
             "dry_run": True,
@@ -307,7 +365,15 @@ def dispatch(
 
     with _flock_path(state_path, "state"):
         prev_last = _read_state(state_path)
-        tasks = _TASKS.replay_ledger(ledger_path)
+        exists_locked, tasks = _read_ledger_nofollow(ledger_path)
+        if not exists_locked:
+            return {
+                "ok": True,
+                "dry_run": False,
+                "ledger_exists": False,
+                "emitted_count": 0,
+                "candidates": [],
+            }
         emitted, next_last = _plan_dispatch(tasks, prev_last, now)
         if emitted:
             _append_events(events_path, emitted)
