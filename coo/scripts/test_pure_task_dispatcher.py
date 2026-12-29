@@ -588,12 +588,221 @@ class PureTaskDispatcherTests(unittest.TestCase):
         self.assertIn("StartLimitIntervalSec=", svc_txt)
         self.assertIn("StartLimitBurst=", svc_txt)
         self.assertIn("TimeoutStartSec=", svc_txt)
+        self.assertIn("ExecStart=%h/.local/bin/pure-task-dispatcher", svc_txt)
+        self.assertNotIn("%h/pure/", svc_txt)
         self.assertNotIn("OnCalendar=", svc_txt)
         self.assertNotIn("OnUnitActiveSec=", svc_txt)
 
         home_pat = re.compile(r"/home/[a-zA-Z0-9._-]+")
         self.assertIsNone(home_pat.search(path_txt), msg="hardcoded /home path in .path unit")
         self.assertIsNone(home_pat.search(svc_txt), msg="hardcoded /home path in .service unit")
+
+    def test_malformed_state_schema_fails_closed(self) -> None:
+        _write_jsonl(
+            self.ledger,
+            [
+                {
+                    "op": "add",
+                    "id": "t-schema",
+                    "title": "Schema guard",
+                    "status": "backlog",
+                    "repo": "schema",
+                    "ts": "2026-12-29T08:00:00Z",
+                }
+            ],
+        )
+        self.state.parent.mkdir(parents=True, exist_ok=True)
+        bad_payloads = [
+            "[]",
+            "null",
+            "{}",
+            '{"version":1,"last_emitted":"bad"}',
+            '{"version":1,"last_emitted":{"schema":{"task_id":""}}}',
+        ]
+        for raw in bad_payloads:
+            with self.subTest(raw=raw):
+                self.state.write_text(raw, encoding="utf-8")
+                res = self._run()
+                self.assertNotEqual(res.returncode, 0)
+                self.assertIn("state", res.stderr.lower())
+                self.assertEqual(_read_jsonl(self.events), [])
+                self.assertEqual(self.state.read_text(encoding="utf-8"), raw)
+
+    def test_corrupt_ledger_line_skipped_while_valid_task_dispatches(self) -> None:
+        self.ledger.parent.mkdir(parents=True, exist_ok=True)
+        raw = "\n".join(
+            [
+                json.dumps(
+                    {
+                        "op": "add",
+                        "id": "t-ok",
+                        "title": "Valid oldest",
+                        "status": "backlog",
+                        "repo": "resilient",
+                        "ts": "2026-12-29T08:00:00Z",
+                    }
+                ),
+                '{"op":"add","id":"t-trunc',
+                '["not-an-object"]',
+                json.dumps(
+                    {
+                        "op": "add",
+                        "id": "t-later",
+                        "title": "Valid newer",
+                        "status": "backlog",
+                        "repo": "resilient",
+                        "ts": "2026-12-29T09:00:00Z",
+                    }
+                ),
+                "",
+            ]
+        )
+        self.ledger.write_text(raw, encoding="utf-8")
+        res = self._run()
+        self.assertEqual(res.returncode, 0, msg=res.stderr)
+        evs = _read_jsonl(self.events)
+        self.assertEqual(len(evs), 1)
+        self.assertEqual(evs[0]["task_id"], "t-ok")
+        self.assertEqual(evs[0]["backlog_count"], 2)
+
+    def test_symlink_ledger_and_lock_files_fail_closed(self) -> None:
+        real_ledger = self.root / "real-tasks.jsonl"
+        _write_jsonl(
+            real_ledger,
+            [
+                {
+                    "op": "add",
+                    "id": "t-lsym",
+                    "title": "Ledger symlink",
+                    "status": "backlog",
+                    "repo": "lsym",
+                    "ts": "2026-12-29T08:00:00Z",
+                }
+            ],
+        )
+        self.ledger.parent.mkdir(parents=True, exist_ok=True)
+
+        # 1. Valid symlink at --ledger (live and --dry-run)
+        self.ledger.symlink_to(real_ledger)
+        r_valid = self._run()
+        self.assertNotEqual(r_valid.returncode, 0)
+        self.assertIn("symlink", r_valid.stderr.lower())
+        self.assertEqual(_read_jsonl(self.events), [])
+        r_valid_dry = self._run("--dry-run")
+        self.assertNotEqual(r_valid_dry.returncode, 0)
+        self.assertIn("symlink", r_valid_dry.stderr.lower())
+        self.ledger.unlink()
+
+        # 2. Dangling symlink at --ledger
+        self.ledger.symlink_to(self.root / "does-not-exist.jsonl")
+        r_dangling = self._run()
+        self.assertNotEqual(r_dangling.returncode, 0)
+        self.assertIn("symlink", r_dangling.stderr.lower())
+        self.assertEqual(_read_jsonl(self.events), [])
+        self.ledger.unlink()
+
+        # Restore real ledger for lock-file symlink checks.
+        _write_jsonl(
+            self.ledger,
+            [
+                {
+                    "op": "add",
+                    "id": "t-lock",
+                    "title": "Lock symlink",
+                    "status": "backlog",
+                    "repo": "locksym",
+                    "ts": "2026-12-29T08:00:00Z",
+                }
+            ],
+        )
+        self.events.parent.mkdir(parents=True, exist_ok=True)
+        lock_target = self.root / "real-lock"
+        lock_target.write_text("", encoding="utf-8")
+
+        # 3. Symlinked chief-events.jsonl.lock
+        ev_lock = self.events.with_name(self.events.name + ".lock")
+        ev_lock.symlink_to(lock_target)
+        r_ev_lock = self._run()
+        self.assertNotEqual(r_ev_lock.returncode, 0)
+        self.assertIn("symlink", r_ev_lock.stderr.lower())
+        self.assertEqual(_read_jsonl(self.events), [])
+        ev_lock.unlink()
+
+        # 4. Symlinked task-dispatcher-state.json.lock
+        st_lock = self.state.with_name(self.state.name + ".lock")
+        st_lock.unlink(missing_ok=True)
+        st_lock.symlink_to(lock_target)
+        r_st_lock = self._run()
+        self.assertNotEqual(r_st_lock.returncode, 0)
+        self.assertIn("symlink", r_st_lock.stderr.lower())
+        self.assertEqual(_read_jsonl(self.events), [])
+        st_lock.unlink()
+
+    def test_control_chars_stripped_from_title(self) -> None:
+        _write_jsonl(
+            self.ledger,
+            [
+                {
+                    "op": "add",
+                    "id": "t-ctrl",
+                    "title": "Alert\x1b[31m\x00\x07\x08\x0b\x0c\x0e\x1f\x7f\x85\x9f Clean\ttitle",
+                    "status": "backlog",
+                    "repo": "ctrl",
+                    "ts": "2026-12-29T08:00:00Z",
+                }
+            ],
+        )
+        res = self._run()
+        self.assertEqual(res.returncode, 0, msg=res.stderr)
+        evs = _read_jsonl(self.events)
+        self.assertEqual(len(evs), 1)
+        title = evs[0]["title"]
+        self.assertIsNone(re.search(r"[\x00-\x1f\x7f-\x9f]", title), msg=f"control char leaked: {title!r}")
+        self.assertEqual(title, "Alert[31m Clean title")
+
+    def test_clears_last_emitted_when_repo_becomes_blocked_owner_or_vanishes(self) -> None:
+        records = [
+            {
+                "op": "add",
+                "id": "t-b",
+                "title": "Initially backlog",
+                "status": "backlog",
+                "repo": "repo-b",
+                "ts": "2026-12-29T08:00:00Z",
+            },
+            {
+                "op": "add",
+                "id": "t-v",
+                "title": "Will vanish",
+                "status": "backlog",
+                "repo": "repo-v",
+                "ts": "2026-12-29T08:00:00Z",
+            },
+        ]
+        _write_jsonl(self.ledger, records)
+        self.assertEqual(self._run().returncode, 0)
+        self.assertEqual(len(_read_jsonl(self.events)), 2)
+
+        # repo-b becomes blocked_owner-only; repo-v vanishes completely.
+        next_records = [
+            records[0],
+            {"op": "set", "id": "t-b", "status": "blocked_owner", "ts": "2026-12-29T08:30:00Z"},
+        ]
+        _write_jsonl(self.ledger, next_records)
+        self.assertEqual(self._run().returncode, 0)
+        self.assertEqual(len(_read_jsonl(self.events)), 2)
+        st = json.loads(self.state.read_text(encoding="utf-8"))
+        self.assertNotIn("repo-b", st["last_emitted"])
+        self.assertNotIn("repo-v", st["last_emitted"])
+
+        # Returning t-b to backlog re-arms and emits again.
+        next_records.append({"op": "set", "id": "t-b", "status": "backlog", "ts": "2026-12-29T09:00:00Z"})
+        _write_jsonl(self.ledger, next_records)
+        self.assertEqual(self._run().returncode, 0)
+        evs = _read_jsonl(self.events)
+        self.assertEqual(len(evs), 3)
+        self.assertEqual(evs[2]["repo"], "repo-b")
+        self.assertEqual(evs[2]["task_id"], "t-b")
 
 
 if __name__ == "__main__":
