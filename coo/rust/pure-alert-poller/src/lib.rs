@@ -454,7 +454,7 @@ pub fn build_remote_cmd(lima_vm: Option<&str>, db_path: &str, source: &str, curs
         "print(json.dumps({\"cursor\": str(max_id), \"alerts\": alerts, \"online_max_id\": online_max_id}, ensure_ascii=False))",
     ]
     .join("\n");
-    let inner = format!("sudo python3 -c {} {}", shell_quote(&py), shell_quote(cursor));
+    let inner = format!("sudo -n python3 -c {} {}", shell_quote(&py), shell_quote(cursor));
     match lima_vm.map(str::trim).filter(|s| !s.is_empty()) {
         Some(vm) => format!("/opt/homebrew/bin/limactl shell {} -- {inner}", shell_quote(vm)),
         None => inner,
@@ -491,6 +491,7 @@ pub fn run_ssh_poll(
     let ssh_args = build_ssh_args(ssh_target, &remote_cmd);
     let mut child = Command::new("ssh")
         .args(&ssh_args)
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()

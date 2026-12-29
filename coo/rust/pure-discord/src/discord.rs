@@ -2768,6 +2768,7 @@ pub fn pick_from_pool_with_state<'a>(
 }
 
 /// Thread-safe helper that persists a pool pick under `<data_dir>/reaction-state.json`.
+/// Logs lock failures and refuses to mutate the state file unlocked.
 pub fn pick_from_pool_persisted<'a>(
     data_dir: &Path,
     key: &str,
@@ -2775,15 +2776,32 @@ pub fn pick_from_pool_persisted<'a>(
     seed: usize,
 ) -> &'a str {
     let path = data_dir.join("reaction-state.json");
-    let _lock = FileLock::acquire(&path).ok();
-    let mut state = read_reaction_state_full(&path);
-    let picked = pick_from_pool_with_state(key, pool, seed, &mut state);
-    let _ = write_reaction_state_full_unlocked(&path, &state);
-    picked
+    match FileLock::acquire(&path) {
+        Ok(_lock) => {
+            let mut state = read_reaction_state_full(&path);
+            let picked = pick_from_pool_with_state(key, pool, seed, &mut state);
+            if let Err(err) = write_reaction_state_full_unlocked(&path, &state) {
+                eprintln!(
+                    "pure-discord: failed writing reaction state {}: {err}",
+                    path.display()
+                );
+            }
+            picked
+        }
+        Err(err) => {
+            eprintln!(
+                "pure-discord: reaction-state lock failed for {}: {err} (skipping unlocked write)",
+                path.display()
+            );
+            let mut fallback = ReactionState::default();
+            pick_from_pool_with_state(key, pool, seed, &mut fallback)
+        }
+    }
 }
 
 /// Thread-safe helper that merges optional cached custom guild emojis with a static base
 /// pool and persists the non-cyclic pick under `<data_dir>/reaction-state.json`.
+/// Logs lock failures and refuses to mutate the state file unlocked.
 pub fn pick_from_pool_with_extras_persisted(
     data_dir: &Path,
     key: &str,
@@ -2792,16 +2810,32 @@ pub fn pick_from_pool_with_extras_persisted(
     seed: usize,
 ) -> String {
     let path = data_dir.join("reaction-state.json");
-    let _lock = FileLock::acquire(&path).ok();
-    let mut state = read_reaction_state_full(&path);
     let mut merged: Vec<&str> = Vec::with_capacity(base_pool.len() + extras.len());
     merged.extend_from_slice(base_pool);
     for ex in extras {
         merged.push(ex.as_str());
     }
-    let picked = pick_from_pool_with_state(key, &merged, seed, &mut state).to_string();
-    let _ = write_reaction_state_full_unlocked(&path, &state);
-    picked
+    match FileLock::acquire(&path) {
+        Ok(_lock) => {
+            let mut state = read_reaction_state_full(&path);
+            let picked = pick_from_pool_with_state(key, &merged, seed, &mut state).to_string();
+            if let Err(err) = write_reaction_state_full_unlocked(&path, &state) {
+                eprintln!(
+                    "pure-discord: failed writing reaction state {}: {err}",
+                    path.display()
+                );
+            }
+            picked
+        }
+        Err(err) => {
+            eprintln!(
+                "pure-discord: reaction-state lock failed for {}: {err} (skipping unlocked write)",
+                path.display()
+            );
+            let mut fallback = ReactionState::default();
+            pick_from_pool_with_state(key, &merged, seed, &mut fallback).to_string()
+        }
+    }
 }
 
 fn parse_mood_name(raw: &str) -> Option<String> {
