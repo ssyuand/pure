@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import ast
 import importlib.util
+import io
 import os
 import pathlib
 import plistlib
@@ -14,6 +15,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import textwrap
 import unittest
 from unittest import mock
 
@@ -179,6 +181,12 @@ class TestTrackedSystemdUnits(unittest.TestCase):
             self.assertNotIn(FORBIDDEN_USER_HOME, txt, f"{name} contains hardcoded user home")
             if name.endswith(".service"):
                 self.assertIn("ExecStart=%h/.local/bin/", txt, f"{name} should use %h/.local/bin/")
+                self.assertIn(
+                    "Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin",
+                    txt,
+                    f"{name} missing standard PATH Environment",
+                )
+                self.assertIn("TimeoutStartSec=90s", txt, f"{name} missing TimeoutStartSec=90s")
 
 
 class TestP2Hardening(unittest.TestCase):
@@ -188,6 +196,36 @@ class TestP2Hardening(unittest.TestCase):
         m = re.search(r"r\s*=\s*subprocess\.run\(\[agy_bin\]\s*\+\s*final_usage_args,[^)]*\)", txt)
         self.assertIsNotNone(m, "usage --json subprocess.run call not found")
         self.assertIn("timeout=", m.group(0))
+
+        bm = re.search(
+            r"(        if want_json:\n.*?)(?=\n        rc = subprocess\.call)",
+            txt,
+            flags=re.S,
+        )
+        self.assertIsNotNone(bm, "if want_json block not found in agy-safe")
+        snippet = textwrap.dedent(bm.group(1))
+        fake_stderr = io.StringIO()
+
+        def raise_timeout(*args, **kwargs):
+            raise subprocess.TimeoutExpired(cmd=args[0], timeout=kwargs.get("timeout", 30))
+
+        ns = {
+            "want_json": True,
+            "agy_bin": "agy",
+            "final_usage_args": ["usage", "--json"],
+            "sub_env": {},
+            "subprocess": mock.Mock(
+                TimeoutExpired=subprocess.TimeoutExpired,
+                run=raise_timeout,
+            ),
+            "sys": mock.Mock(stderr=fake_stderr, stdout=io.StringIO(), exit=sys.exit),
+            "json": __import__("json"),
+            "build_api_usage_report": lambda: (None, 1),
+        }
+        with self.assertRaises(SystemExit) as ctx:
+            exec(compile(snippet, str(DEBIAN_DIR / "agy-safe"), "exec"), ns)
+        self.assertEqual(ctx.exception.code, 124)
+        self.assertIn("timed out", fake_stderr.getvalue().lower())
 
     def test_agy_model_watch_service_has_timeout(self) -> None:
         txt = (DEBIAN_DIR / "agy-model-watch.service").read_text(encoding="utf-8")
@@ -227,6 +265,39 @@ class TestP2Hardening(unittest.TestCase):
         self.assertIn("mktemp", body)
         self.assertIn("trap ", body)
         self.assertIn("cmd_file", body)
+        self.assertIn('cmd_file="$(mktemp)" || return 1', body)
+        self.assertNotIn("RETURN EXIT", body)
+
+        with tempfile.TemporaryDirectory(prefix="w2d-bashrc-") as td:
+            root = pathlib.Path(td)
+            fake_home = root / "home"
+            fake_bin = fake_home / ".local/bin"
+            fake_bin.mkdir(parents=True)
+            path_bin = root / "bin"
+            path_bin.mkdir()
+            record = root / "recorded_cmd_file"
+
+            fzf_stub = path_bin / "fzf"
+            fzf_stub.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            os.chmod(fzf_stub, 0o755)
+
+            hub_stub = fake_bin / "pure-hub"
+            hub_stub.write_text(
+                f'#!/bin/sh\nfor a in "$@"; do case "$a" in --cmd-file=*) printf "%s" "${{a#--cmd-file=}}" > "{record}" ;; esac; done\nexit 0\n',
+                encoding="utf-8",
+            )
+            os.chmod(hub_stub, 0o755)
+
+            script = body + "\ntrap 'echo OUTER' EXIT\n__tmux_session_picker\n"
+            env = os.environ.copy()
+            env["HOME"] = str(fake_home)
+            env["PATH"] = f"{path_bin}:{env.get('PATH', '')}"
+            r = subprocess.run(["bash", "-c", script], env=env, capture_output=True, text=True, timeout=10)
+            self.assertEqual(r.returncode, 0, f"stderr={r.stderr!r}")
+            self.assertIn("OUTER", r.stdout.splitlines(), f"outer EXIT trap lost: stdout={r.stdout!r}")
+            self.assertTrue(record.is_file(), "pure-hub stub did not receive --cmd-file")
+            cmd_file = pathlib.Path(record.read_text(encoding="utf-8").strip())
+            self.assertFalse(cmd_file.exists(), f"mktemp file leaked: {cmd_file}")
 
     def test_chief_core_and_watchdog_use_mktemp(self) -> None:
         core = (DEBIAN_DIR / "chief-core").read_text(encoding="utf-8")
@@ -235,6 +306,31 @@ class TestP2Hardening(unittest.TestCase):
         self.assertIn("mktemp", core)
         self.assertNotIn(".tmp.$$", wd)
         self.assertIn("mktemp", wd)
+
+        m = re.search(r"mark_auto_arm_ts\(\)\s*\{.*?\n\}", core, flags=re.S)
+        self.assertIsNotNone(m, "mark_auto_arm_ts not found in chief-core")
+        fn_body = m.group(0)
+
+        with tempfile.TemporaryDirectory(prefix="w2d-core-") as td:
+            cd_file = pathlib.Path(td) / "last-auto-arm.ts"
+            cd_file.write_text("12345\n", encoding="utf-8")
+            fail_script = (
+                fn_body
+                + f'\nARM_COOLDOWN_FILE="{cd_file}"\n'
+                + "printf() { return 1; }\n"
+                + "mark_auto_arm_ts\n"
+            )
+            r = subprocess.run(["bash", "-c", fail_script], capture_output=True, text=True, timeout=10)
+            self.assertEqual(r.returncode, 0, f"stderr={r.stderr!r}")
+            self.assertEqual(cd_file.read_text(encoding="utf-8"), "12345\n", "write failure overwrote cooldown file")
+            self.assertEqual(list(pathlib.Path(td).glob("*.tmp.*")), [], "temp file leaked on write failure")
+
+            ok_script = fn_body + f'\nARM_COOLDOWN_FILE="{cd_file}"\nmark_auto_arm_ts\n'
+            r_ok = subprocess.run(["bash", "-c", ok_script], capture_output=True, text=True, timeout=10)
+            self.assertEqual(r_ok.returncode, 0, f"stderr={r_ok.stderr!r}")
+            val = cd_file.read_text(encoding="utf-8").strip()
+            self.assertTrue(val.isdigit() and val != "12345", f"expected updated timestamp, got {val!r}")
+            self.assertEqual(stat.S_IMODE(cd_file.stat().st_mode), 0o600)
 
 
 if __name__ == "__main__":
