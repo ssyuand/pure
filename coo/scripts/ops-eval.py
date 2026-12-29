@@ -57,9 +57,35 @@ def run(cmd: list[str], stdin: str | None = None, timeout: int = 8) -> subproces
     )
 
 
-def eval_local_target(spec: dict) -> tuple[str, str]:
+SAFE_SYSTEMD_UNIT_RE = re.compile(r"^[A-Za-z0-9@._:][A-Za-z0-9@._:-]*$")
+
+
+def eval_local_target(spec: dict, runner=run) -> tuple[str, str]:
     """Evaluate one generic invariant entry from `~/.config/pure/eval-targets.json`."""
     kind = spec.get("type", "")
+
+    if kind == "systemd_enabled":
+        scope = spec.get("scope", "user")
+        if scope not in ("system", "user"):
+            return "FAIL", f"invalid systemd scope: {scope!r}"
+        unit = spec.get("unit", "")
+        if not isinstance(unit, str) or not SAFE_SYSTEMD_UNIT_RE.fullmatch(unit):
+            return "FAIL", f"invalid systemd unit: {unit!r}"
+        expected = spec.get("expected", "")
+        if expected not in ("enabled", "disabled"):
+            return "FAIL", f"invalid expected state: {expected!r}"
+        cmd = ["systemctl", "is-enabled", unit] if scope == "system" else ["systemctl", "--user", "is-enabled", unit]
+        try:
+            r = runner(cmd, timeout=5)
+        except (OSError, subprocess.SubprocessError) as exc:
+            return "FAIL", f"{scope}:{unit} check failed: {exc}"
+        actual = (r.stdout or "").strip() or (r.stderr or "").strip()
+        if expected == "enabled" and r.returncode != 0:
+            return "FAIL", f"{scope}:{unit}: expected enabled (rc=0), got {actual!r} (rc={r.returncode})"
+        if actual == expected:
+            return "PASS", f"{scope}:{unit}={actual}"
+        return "FAIL", f"{scope}:{unit}: expected {expected!r}, got {actual!r}"
+
     raw_path = spec.get("path", "")
     p = pathlib.Path(raw_path).expanduser()
     if not raw_path or not p.is_file():
@@ -922,6 +948,58 @@ def main() -> int:
             return "FAIL", f"live watchdog.json: {live_det}"
         return "PASS", f"selftest ok (pos+{len(neg_cases)} neg+mut) + live {live_det}"
 
+    # 22. eval_local_target systemd_enabled invariant (pos + neg + mutation, fake runner)
+    def c_systemd_enabled_eval():
+        def make_runner(out: str, rc: int):
+            def _fake(cmd: list[str], timeout: int = 5):
+                return subprocess.CompletedProcess(cmd, rc, stdout=out, stderr="")
+            return _fake
+
+        st1, d1 = eval_local_target(
+            {"type": "systemd_enabled", "scope": "system", "unit": "demo.timer", "expected": "enabled"},
+            runner=make_runner("enabled\n", 0),
+        )
+        st2, d2 = eval_local_target(
+            {"type": "systemd_enabled", "scope": "user", "unit": "demo.service", "expected": "disabled"},
+            runner=make_runner("disabled\n", 1),
+        )
+        if st1 != "PASS" or st2 != "PASS":
+            return "FAIL", f"positive failed: ({st1}, {d1}) ({st2}, {d2})"
+
+        neg_cases = [
+            ("drift_disabled", {"type": "systemd_enabled", "scope": "system", "unit": "demo.timer", "expected": "enabled"}, make_runner("disabled\n", 1)),
+            ("drift_enabled", {"type": "systemd_enabled", "scope": "user", "unit": "demo.service", "expected": "disabled"}, make_runner("enabled\n", 0)),
+            ("not_found", {"type": "systemd_enabled", "scope": "user", "unit": "missing.timer", "expected": "disabled"}, make_runner("not-found\n", 4)),
+            ("rc_nonzero_enabled", {"type": "systemd_enabled", "scope": "system", "unit": "demo.service", "expected": "enabled"}, make_runner("enabled\n", 1)),
+            ("bad_scope", {"type": "systemd_enabled", "scope": "root", "unit": "demo.service", "expected": "enabled"}, make_runner("enabled\n", 0)),
+            ("bad_unit_dash", {"type": "systemd_enabled", "scope": "system", "unit": "--now", "expected": "enabled"}, make_runner("enabled\n", 0)),
+            ("bad_unit_inj", {"type": "systemd_enabled", "scope": "system", "unit": "a;rm", "expected": "enabled"}, make_runner("enabled\n", 0)),
+            ("bad_expected", {"type": "systemd_enabled", "scope": "system", "unit": "demo.service", "expected": "static"}, make_runner("static\n", 0)),
+        ]
+        for label, spec, fn in neg_cases:
+            stn, dn = eval_local_target(spec, runner=fn)
+            if stn != "FAIL":
+                return "FAIL", f"negative case {label} not rejected: {stn} {dn}"
+
+        # Mutation check: flipping state from enabled -> disabled changes PASS -> FAIL.
+        spec_m = {"type": "systemd_enabled", "scope": "system", "unit": "demo.service", "expected": "enabled"}
+        if eval_local_target(spec_m, runner=make_runner("enabled\n", 0))[0] != "PASS":
+            return "FAIL", "mutation baseline failed"
+        if eval_local_target(spec_m, runner=make_runner("disabled\n", 1))[0] != "FAIL":
+            return "FAIL", "mutation flip not caught"
+
+        # Verify command arguments passed for system vs user scope.
+        seen_cmds: list[list[str]] = []
+        def _cap(cmd: list[str], timeout: int = 5):
+            seen_cmds.append(cmd)
+            return subprocess.CompletedProcess(cmd, 0, stdout="enabled\n", stderr="")
+        eval_local_target({"type": "systemd_enabled", "scope": "system", "unit": "s.service", "expected": "enabled"}, runner=_cap)
+        eval_local_target({"type": "systemd_enabled", "scope": "user", "unit": "u.timer", "expected": "enabled"}, runner=_cap)
+        if seen_cmds != [["systemctl", "is-enabled", "s.service"], ["systemctl", "--user", "is-enabled", "u.timer"]]:
+            return "FAIL", f"unexpected systemctl args: {seen_cmds}"
+
+        return "PASS", f"selftest ok (pos=2 neg={len(neg_cases)} mut=1 args=ok)"
+
     for name, fn in [
         ("reply-lint-selftest", c_reply_lint_selftest),
         ("reply-lint-sc-leak", c_reply_lint_sc),
@@ -944,6 +1022,7 @@ def main() -> int:
         ("watchdog-disabled-expiry", c_watchdog_disabled_expiry),
         ("watchdog-no-direct-discord", c_watchdog_no_direct_discord),
         ("watchdog-preventive-probes", c_watchdog_preventive_probes),
+        ("systemd-enabled-eval", c_systemd_enabled_eval),
     ]:
         check(name, fn)
 
