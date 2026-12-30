@@ -7,7 +7,9 @@ fn temp_dir(label: &str) -> PathBuf {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
-    let dir = std::env::temp_dir().join(format!(
+    let base = std::env::temp_dir();
+    let base = fs::canonicalize(&base).unwrap_or(base);
+    let dir = base.join(format!(
         "pure-common-w4-{label}-{}-{nanos}",
         std::process::id()
     ));

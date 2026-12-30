@@ -8,7 +8,9 @@ fn temp_dir(label: &str) -> PathBuf {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
-    let dir = std::env::temp_dir().join(format!(
+    let base = std::env::temp_dir();
+    let base = fs::canonicalize(&base).unwrap_or(base);
+    let dir = base.join(format!(
         "pure-supervisor-w4r-{label}-{}-{nanos}",
         std::process::id()
     ));
@@ -71,10 +73,13 @@ fn chief_watchdog_hardens_root_read_double_dash_and_now_flag() {
     let run_as_start = src.find("fn run_as_user(").expect("run_as_user exists");
     let run_as_end = src[run_as_start..].find("fn run_systemctl_sys(").expect("end of run_as_user");
     let run_as_body = &src[run_as_start..run_as_start + run_as_end];
-    let sep_count = run_as_body.matches("args.push(\"--\");").count();
-    assert_eq!(
-        sep_count, 3,
-        "all 3 run_as_user branches must insert '--' before appending cmd, found {sep_count}"
+    assert!(
+        run_as_body.contains("build_run_as_user_env_args("),
+        "run_as_user must build env args via build_run_as_user_env_args"
+    );
+    assert!(
+        !run_as_body.contains("args.push(\"--\");"),
+        "run_as_user must not append '--' after env NAME=VALUE assignments"
     );
 
     assert!(
