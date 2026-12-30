@@ -33,6 +33,47 @@ DEFAULT_REMOTE_DIR = "backups/chief-context/latest"
 RETAIN_RECENT_COUNT = 8
 RETAIN_DAILY_DAYS = 7
 REMOTE_TIMEOUT_SEC = 30
+RSYNC_RC_VANISHED = 24
+BRAIN_RSYNC_EXCLUDES: tuple[str, ...] = ("/.system_generated/messages/undelivered/",)
+RSYNC_STDERR_MAX_CHARS = 240
+RSYNC_BEARER_RE = re.compile(r"(?i)(?<![A-Za-z0-9_])(bearer\s+)[A-Za-z0-9._~+/=-]{6,}")
+RSYNC_SECRET_RES = (
+    re.compile(r"https://discord(?:app)?\.com/api/webhooks/\d+/[A-Za-z0-9_-]+"),
+    re.compile(r"(?<![A-Za-z0-9])github_pat_[A-Za-z0-9_]{20,}"),
+    re.compile(r"(?<![A-Za-z0-9])gh[pousr]_[A-Za-z0-9]{20,}"),
+    re.compile(r"(?<![A-Za-z0-9])sk-[A-Za-z0-9_-]{16,}"),
+    re.compile(r"(?<![A-Za-z0-9])xox[baprs]-[A-Za-z0-9-]{16,}"),
+    re.compile(r"(?<![A-Za-z0-9])AIza[0-9A-Za-z_-]{35,}"),
+    re.compile(r"(?<![A-Za-z0-9])AQ\.[A-Za-z0-9._-]{20,}"),
+)
+RSYNC_AUTH_MULTIPARAM_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9_-])(authorization)(\s*[:=]\s*)((?:digest|aws4-hmac-sha256)\s+)"
+    r"(?!\[REDACTED\])"
+    r"((?:[^=\s,;]+=(?:\"[^\"]*\"|'[^']*'|[^\s,;\"')]+)(?:,\s*[^=\s,;]+=(?:\"[^\"]*\"|'[^']*'|[^\s,;\"')]+))*)|[^\s\"',;&)]+)"
+)
+RSYNC_AUTH_SINGLE_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9_-])(authorization)(\s*[:=]\s*)((?:basic|bearer|token|bot|apikey)\s+)"
+    r"(?!\[REDACTED\])([^\s\"',;&)]+)"
+)
+RSYNC_COOKIE_CHAIN_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9_-])(cookie)(\s*[:=]\s*)(?!\[REDACTED\])"
+    r"([^\s\"',;&)]+(?:\s*;\s*[^=\s\"',;&)]+=[^\s\"',;&)]+)*)"
+)
+RSYNC_HEADER_KV_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9_-])(authorization|set-cookie|x-api-key)(\s*[:=]\s*)"
+    r"(?!\[REDACTED\]|(?:basic|bearer|digest|token|bot|apikey|aws4-hmac-sha256)\s+\[REDACTED\])"
+    r"([^\s\"',;&)]+)"
+)
+RSYNC_KV_SECRET_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9])"
+    r"(password|api-key|api_key|apikey|passwd|secret|token)"
+    r"(\s*[:=]\s*)"
+    r"(?!\[REDACTED\])"
+    r"([^\s\"',;&)]+)"
+)
+RSYNC_IPV4_RE = re.compile(
+    r"(?<![0-9.])(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})(?![0-9]|\.[0-9])"
+)
 SNAPSHOT_RE = re.compile(r"^(\d{8})-(\d{6})(?:-(\d+))?$")
 SAFE_CONV_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 SAFE_REMOTE_HOST_RE = re.compile(r"^[A-Za-z0-9._-]+(?:@[A-Za-z0-9._-]+)?$")
@@ -225,19 +266,73 @@ def backup_sqlite_online(src_db: Path, dst_db: Path) -> dict[str, Any]:
     }
 
 
-def rsync_tree(src_dir: Path, dst_dir: Path, link_dest_dir: Path | None = None) -> None:
+def _redact_private_ipv4_match(match: re.Match[str]) -> str:
+    parts = match.groups()
+    if any(len(p) > 1 and p.startswith("0") for p in parts):
+        return match.group(0)
+    nums = [int(p) for p in parts]
+    if any(n > 255 for n in nums):
+        return match.group(0)
+    a, b = nums[0], nums[1]
+    if (
+        a == 10
+        or (a == 172 and 16 <= b <= 31)
+        or (a == 192 and b == 168)
+        or (a == 100 and 64 <= b <= 127)
+    ):
+        return "[REDACTED]"
+    return match.group(0)
+
+
+def summarize_rsync_stderr(raw: str) -> str:
+    collapsed = " ".join(raw.split())
+    if not collapsed:
+        return ""
+    out = RSYNC_BEARER_RE.sub(r"\1[REDACTED]", collapsed)
+    out = RSYNC_AUTH_MULTIPARAM_RE.sub(r"\1\2\3[REDACTED]", out)
+    out = RSYNC_AUTH_SINGLE_RE.sub(r"\1\2\3[REDACTED]", out)
+    out = RSYNC_COOKIE_CHAIN_RE.sub(r"\1\2[REDACTED]", out)
+    out = RSYNC_HEADER_KV_RE.sub(r"\1\2[REDACTED]", out)
+    out = RSYNC_KV_SECRET_RE.sub(r"\1\2[REDACTED]", out)
+    for rx in RSYNC_SECRET_RES:
+        out = rx.sub("[REDACTED]", out)
+    out = RSYNC_IPV4_RE.sub(_redact_private_ipv4_match, out)
+    if len(out) > RSYNC_STDERR_MAX_CHARS:
+        return out[: RSYNC_STDERR_MAX_CHARS - 3] + "..."
+    return out
+
+
+def rsync_tree(
+    src_dir: Path,
+    dst_dir: Path,
+    link_dest_dir: Path | None = None,
+    *,
+    excludes: tuple[str, ...] = (),
+    allow_vanished: bool = False,
+) -> str | None:
     ensure_private_dir(dst_dir)
     if not src_dir.is_dir():
-        return
+        return None
     cmd = ["rsync", "-a", "--delete"]
+    for pat in excludes:
+        cmd.extend(["--exclude", pat])
     if link_dest_dir is not None and link_dest_dir.is_dir():
         cmd.extend(["--link-dest", str(link_dest_dir.resolve())])
     cmd.extend([f"{src_dir}/", f"{dst_dir}/"])
     proc = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
-    if proc.returncode != 0:
-        raise BackupError(
-            f"rsync failed ({proc.returncode}) for {src_dir}: {proc.stderr.strip()}"
-        )
+    summary = summarize_rsync_stderr(proc.stderr)
+    if proc.returncode == 0:
+        return None
+    if allow_vanished and proc.returncode == RSYNC_RC_VANISHED:
+        if summary:
+            warning = f"rsync rc=24 (vanished source files) for {src_dir}: {summary}"
+        else:
+            warning = f"rsync rc=24 (vanished source files) for {src_dir}"
+        log(f"WARN: {warning}")
+        return warning
+    raise BackupError(
+        f"rsync failed ({proc.returncode}) for {src_dir}: {summary}"
+    )
 
 
 def parse_snapshot_dt(name: str) -> dt.datetime | None:
@@ -482,13 +577,30 @@ def run_backup(
                 src_sum_db, staging_dir / "db" / "conversation_summaries.db"
             )
 
+            warnings: list[str] = []
             prev_brain = (prev_snap / "brain" / conv_id) if prev_snap else None
             dst_brain = staging_dir / "brain" / conv_id
-            rsync_tree(src_brain_dir, dst_brain, prev_brain)
+            w_brain = rsync_tree(
+                src_brain_dir,
+                dst_brain,
+                prev_brain,
+                excludes=BRAIN_RSYNC_EXCLUDES,
+                allow_vanished=True,
+            )
+            if w_brain is not None:
+                warnings.append(w_brain)
 
             prev_assistant = (prev_snap / "assistant") if prev_snap else None
             dst_assistant = staging_dir / "assistant"
-            rsync_tree(assistant_dir, dst_assistant, prev_assistant)
+            w_asst = rsync_tree(
+                assistant_dir,
+                dst_assistant,
+                prev_assistant,
+                allow_vanished=True,
+            )
+            if w_asst is not None:
+                warnings.append(w_asst)
+            vanished_files = bool(warnings)
 
             transcript_path = dst_brain / ".system_generated" / "logs" / "transcript.jsonl"
             transcript_full_path = dst_brain / ".system_generated" / "logs" / "transcript_full.jsonl"
@@ -509,6 +621,8 @@ def run_backup(
                 "transcript_full_lines": count_lines(transcript_full_path),
                 "brain": {"files": brain_files, "bytes": brain_bytes},
                 "assistant": {"files": asst_files, "bytes": asst_bytes},
+                "vanished_files": vanished_files,
+                "warnings": warnings,
                 "duration_sec": round(time.monotonic() - started, 3),
             }
             manifest_path = staging_dir / "manifest.json"
@@ -546,6 +660,8 @@ def run_backup(
             "integrity_check": "ok",
             "pruned_count": len(pruned),
             "pruned": pruned,
+            "vanished_files": vanished_files,
+            "warnings": warnings,
             "remote": remote_result,
             "updated_at": dt.datetime.now().astimezone().isoformat(timespec="seconds"),
         }
@@ -1284,13 +1400,16 @@ def main(argv: list[str] | None = None) -> int:
     )
     m = result["manifest"]
     r = result["remote"]
+    warn_suffix = (
+        f" vanished_files=true warnings={len(m['warnings'])}" if m.get("vanished_files") else ""
+    )
     log(
         f"LOCAL OK snap={m['snapshot_id']} conv={conv_id[:12]} "
         f"conv_db={m['databases']['conversation']['size_bytes']}B "
         f"sum_db={m['databases']['conversation_summaries']['size_bytes']}B "
         f"brain={m['brain']['files']}files/{m['brain']['bytes']}B "
         f"transcript_lines={m['transcript_lines']} pruned={len(result['pruned'])} "
-        f"duration={m['duration_sec']}s remote={r['status']}"
+        f"duration={m['duration_sec']}s remote={r['status']}{warn_suffix}"
     )
     if not r.get("ok"):
         log(f"REMOTE WARN ({r.get('status')}): {r.get('error')}")

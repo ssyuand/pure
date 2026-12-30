@@ -37,7 +37,10 @@ unsafe extern "C" {
 pub const DEFAULT_REMOTE_DIR: &str = "backups/chief-context/latest";
 pub const RETAIN_RECENT_COUNT: usize = 8;
 pub const RETAIN_DAILY_DAYS: i64 = 7;
+pub const RSYNC_RC_VANISHED: i32 = 24;
+pub const BRAIN_RSYNC_EXCLUDES: &[&str] = &["/.system_generated/messages/undelivered/"];
 const REMOTE_TIMEOUT_S: f64 = 30.0;
+const RSYNC_STDERR_MAX_CHARS: usize = 240;
 
 pub fn home_dir() -> PathBuf {
     env::var("HOME")
@@ -395,12 +398,482 @@ fn run_cmd_timeout(program: &str, args: &[String], timeout_s: f64) -> (i32, Stri
     (status.and_then(|s| s.code()).unwrap_or(1), out_s, err_s)
 }
 
-fn rsync_tree(src_dir: &Path, dst_dir: &Path, link_dest: Option<&Path>) -> Result<(), String> {
+fn push_json_str_array(out: &mut String, items: &[String]) {
+    out.push('[');
+    for (idx, item) in items.iter().enumerate() {
+        if idx > 0 {
+            out.push_str(", ");
+        }
+        push_json_str(out, item);
+    }
+    out.push(']');
+}
+
+fn is_b64_token_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'~' | b'+' | b'/' | b'=' | b'-')
+}
+
+fn is_kv_stop_byte(b: u8) -> bool {
+    b.is_ascii_whitespace() || matches!(b, b'"' | b'\'' | b',' | b';' | b'&' | b')')
+}
+
+fn is_webhook_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')
+}
+
+fn starts_with_ascii_ci(bytes: &[u8], pat: &[u8]) -> bool {
+    bytes.len() >= pat.len() && bytes[..pat.len()].eq_ignore_ascii_case(pat)
+}
+
+fn redact_bearer_tokens(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let prev_ok = i == 0 || (!bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'_');
+        if prev_ok && starts_with_ascii_ci(&bytes[i..], b"bearer") {
+            let mut j = i + 6;
+            if j < bytes.len() && bytes[j] == b' ' {
+                while j < bytes.len() && bytes[j] == b' ' {
+                    j += 1;
+                }
+                let tok_start = j;
+                while j < bytes.len() && is_b64_token_byte(bytes[j]) {
+                    j += 1;
+                }
+                if j - tok_start >= 6 {
+                    out.push_str(&input[i..tok_start]);
+                    out.push_str("[REDACTED]");
+                    i = j;
+                    continue;
+                }
+            }
+        }
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn already_redacted_value(tail: &[u8]) -> bool {
+    if tail.starts_with(b"[REDACTED]") {
+        return true;
+    }
+    for scheme in [
+        b"bearer ".as_slice(),
+        b"basic ".as_slice(),
+        b"digest ".as_slice(),
+        b"token ".as_slice(),
+        b"bot ".as_slice(),
+        b"apikey ".as_slice(),
+        b"aws4-hmac-sha256 ".as_slice(),
+    ] {
+        if starts_with_ascii_ci(tail, scheme) && tail[scheme.len()..].starts_with(b"[REDACTED]") {
+            return true;
+        }
+    }
+    false
+}
+
+fn consume_multiparam_auth_value(bytes: &[u8]) -> usize {
+    let mut pos = 0;
+    let mut any_pair = false;
+    loop {
+        let mut p = pos;
+        let k_start = p;
+        while p < bytes.len() && !matches!(bytes[p], b'=' | b' ' | b',' | b';') {
+            p += 1;
+        }
+        if p == k_start || p >= bytes.len() || bytes[p] != b'=' {
+            break;
+        }
+        p += 1; // skip '='
+        if p >= bytes.len() {
+            break;
+        }
+        if matches!(bytes[p], b'"' | b'\'') {
+            let quote = bytes[p];
+            p += 1;
+            while p < bytes.len() && bytes[p] != quote {
+                if bytes[p] == b'\\' && p + 1 < bytes.len() {
+                    p += 2;
+                } else {
+                    p += 1;
+                }
+            }
+            if p < bytes.len() {
+                p += 1;
+            }
+        } else {
+            let v_start = p;
+            while p < bytes.len() && !matches!(bytes[p], b' ' | b',' | b';' | b'"' | b'\'' | b')') {
+                p += 1;
+            }
+            if p == v_start {
+                break;
+            }
+        }
+        pos = p;
+        any_pair = true;
+        let mut sep = pos;
+        if sep < bytes.len() && bytes[sep] == b',' {
+            sep += 1;
+            while sep < bytes.len() && bytes[sep] == b' ' {
+                sep += 1;
+            }
+            pos = sep;
+            continue;
+        }
+        break;
+    }
+    if any_pair {
+        return pos;
+    }
+    let mut j = 0;
+    while j < bytes.len() && !is_kv_stop_byte(bytes[j]) {
+        j += 1;
+    }
+    j
+}
+
+fn consume_cookie_chain(bytes: &[u8]) -> usize {
+    let mut pos = 0;
+    while pos < bytes.len() && !is_kv_stop_byte(bytes[pos]) {
+        pos += 1;
+    }
+    if pos == 0 {
+        return 0;
+    }
+    loop {
+        let mut p = pos;
+        while p < bytes.len() && bytes[p] == b' ' {
+            p += 1;
+        }
+        if p >= bytes.len() || bytes[p] != b';' {
+            break;
+        }
+        p += 1;
+        while p < bytes.len() && bytes[p] == b' ' {
+            p += 1;
+        }
+        let name_start = p;
+        while p < bytes.len() && bytes[p] != b'=' && !is_kv_stop_byte(bytes[p]) {
+            p += 1;
+        }
+        if p == name_start || p >= bytes.len() || bytes[p] != b'=' {
+            break;
+        }
+        p += 1; // skip '='
+        let val_start = p;
+        while p < bytes.len() && !is_kv_stop_byte(bytes[p]) {
+            p += 1;
+        }
+        if p == val_start {
+            break;
+        }
+        pos = p;
+    }
+    pos
+}
+
+fn match_auth_scheme_span(tail: &[u8]) -> Option<(usize, usize)> {
+    const MULTIPARAM: &[&[u8]] = &[b"digest", b"aws4-hmac-sha256"];
+    const SINGLE: &[&[u8]] = &[b"basic", b"bearer", b"token", b"bot", b"apikey"];
+    for scheme in MULTIPARAM {
+        if starts_with_ascii_ci(tail, scheme) {
+            let mut j = scheme.len();
+            if j < tail.len() && tail[j] == b' ' {
+                while j < tail.len() && tail[j] == b' ' {
+                    j += 1;
+                }
+                if j < tail.len() && !tail[j..].starts_with(b"[REDACTED]") {
+                    let consumed = consume_multiparam_auth_value(&tail[j..]);
+                    if consumed > 0 {
+                        return Some((j, j + consumed));
+                    }
+                }
+            }
+        }
+    }
+    for scheme in SINGLE {
+        if starts_with_ascii_ci(tail, scheme) {
+            let mut j = scheme.len();
+            if j < tail.len() && tail[j] == b' ' {
+                while j < tail.len() && tail[j] == b' ' {
+                    j += 1;
+                }
+                if j < tail.len() && !tail[j..].starts_with(b"[REDACTED]") {
+                    let mut end = j;
+                    while end < tail.len() && !is_kv_stop_byte(tail[end]) {
+                        end += 1;
+                    }
+                    if end > j {
+                        return Some((j, end));
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn redact_kv_secrets(input: &str) -> String {
+    const HEADER_KEYS: &[&[u8]] = &[b"authorization", b"set-cookie", b"x-api-key", b"cookie"];
+    const VALUE_KEYS: &[&[u8]] = &[
+        b"password",
+        b"api-key",
+        b"api_key",
+        b"apikey",
+        b"passwd",
+        b"secret",
+        b"token",
+    ];
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let prev_strict = i == 0
+            || (!bytes[i - 1].is_ascii_alphanumeric()
+                && bytes[i - 1] != b'_'
+                && bytes[i - 1] != b'-');
+        let prev_loose = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+        let mut matched = false;
+        let groups: &[(bool, &[&[u8]])] =
+            &[(prev_strict, HEADER_KEYS), (prev_loose, VALUE_KEYS)];
+        for &(prev_ok, keys) in groups {
+            if !prev_ok || matched {
+                continue;
+            }
+            for key in keys {
+                if starts_with_ascii_ci(&bytes[i..], key) {
+                    let mut j = i + key.len();
+                    while j < bytes.len() && bytes[j] == b' ' {
+                        j += 1;
+                    }
+                    if j < bytes.len() && matches!(bytes[j], b':' | b'=') {
+                        j += 1;
+                        while j < bytes.len() && bytes[j] == b' ' {
+                            j += 1;
+                        }
+                        if j < bytes.len() && !already_redacted_value(&bytes[j..]) {
+                            if *key == b"authorization"
+                                && let Some((s_end, v_end)) = match_auth_scheme_span(&bytes[j..])
+                            {
+                                out.push_str(&input[i..j + s_end]);
+                                out.push_str("[REDACTED]");
+                                i = j + v_end;
+                                matched = true;
+                                break;
+                            }
+                            let val_start = j;
+                            let consumed = if *key == b"cookie" {
+                                consume_cookie_chain(&bytes[j..])
+                            } else {
+                                let mut end = j;
+                                while end < bytes.len() && !is_kv_stop_byte(bytes[end]) {
+                                    end += 1;
+                                }
+                                end - j
+                            };
+                            if consumed > 0 {
+                                out.push_str(&input[i..val_start]);
+                                out.push_str("[REDACTED]");
+                                i = val_start + consumed;
+                                matched = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if matched {
+            continue;
+        }
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn match_discord_webhook(tail: &[u8]) -> Option<usize> {
+    for prefix in [
+        b"https://discord.com/api/webhooks/".as_slice(),
+        b"https://discordapp.com/api/webhooks/".as_slice(),
+    ] {
+        if tail.starts_with(prefix) {
+            let mut j = prefix.len();
+            let id_start = j;
+            while j < tail.len() && tail[j].is_ascii_digit() {
+                j += 1;
+            }
+            if j > id_start && j < tail.len() && tail[j] == b'/' {
+                j += 1;
+                let tok_start = j;
+                while j < tail.len() && is_webhook_char(tail[j]) {
+                    j += 1;
+                }
+                if j > tok_start {
+                    return Some(j);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn match_prefixed_token(tail: &[u8]) -> Option<usize> {
+    type PrefixRule = (&'static [u8], usize, fn(u8) -> bool);
+    let rules: &[PrefixRule] = &[
+        (b"github_pat_", 20, |b| b.is_ascii_alphanumeric() || b == b'_'),
+        (b"ghp_", 20, |b| b.is_ascii_alphanumeric()),
+        (b"gho_", 20, |b| b.is_ascii_alphanumeric()),
+        (b"ghu_", 20, |b| b.is_ascii_alphanumeric()),
+        (b"ghs_", 20, |b| b.is_ascii_alphanumeric()),
+        (b"ghr_", 20, |b| b.is_ascii_alphanumeric()),
+        (b"sk-", 16, |b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')),
+        (b"xoxb-", 16, |b| b.is_ascii_alphanumeric() || b == b'-'),
+        (b"xoxa-", 16, |b| b.is_ascii_alphanumeric() || b == b'-'),
+        (b"xoxp-", 16, |b| b.is_ascii_alphanumeric() || b == b'-'),
+        (b"xoxr-", 16, |b| b.is_ascii_alphanumeric() || b == b'-'),
+        (b"xoxs-", 16, |b| b.is_ascii_alphanumeric() || b == b'-'),
+        (b"AIza", 35, |b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')),
+        (b"AQ.", 20, |b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')),
+    ];
+    for (prefix, min_body, valid) in rules {
+        if tail.starts_with(prefix) {
+            let mut j = prefix.len();
+            while j < tail.len() && valid(tail[j]) {
+                j += 1;
+            }
+            if j - prefix.len() >= *min_body {
+                return Some(j);
+            }
+        }
+    }
+    None
+}
+
+fn redact_prefixed_secrets(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if let Some(len) = match_discord_webhook(&bytes[i..]) {
+            out.push_str("[REDACTED]");
+            i += len;
+            continue;
+        }
+        let prev_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+        if prev_ok && let Some(len) = match_prefixed_token(&bytes[i..]) {
+            out.push_str("[REDACTED]");
+            i += len;
+            continue;
+        }
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn parse_ipv4_octet(bytes: &[u8]) -> Option<(u8, usize)> {
+    let mut j = 0;
+    while j < bytes.len() && j < 3 && bytes[j].is_ascii_digit() {
+        j += 1;
+    }
+    if j == 0 || (j > 1 && bytes[0] == b'0') {
+        return None;
+    }
+    let mut val = 0u16;
+    for &b in &bytes[..j] {
+        val = val * 10 + (b - b'0') as u16;
+    }
+    if val <= 255 { Some((val as u8, j)) } else { None }
+}
+
+fn match_private_ipv4(tail: &[u8]) -> Option<usize> {
+    let mut pos = 0;
+    let mut octets = [0u8; 4];
+    for (idx, slot) in octets.iter_mut().enumerate() {
+        let (oct, used) = parse_ipv4_octet(&tail[pos..])?;
+        *slot = oct;
+        pos += used;
+        if idx < 3 {
+            if pos >= tail.len() || tail[pos] != b'.' {
+                return None;
+            }
+            pos += 1;
+        }
+    }
+    let next_bad = tail.get(pos).is_some_and(|&b| {
+        b.is_ascii_digit() || (b == b'.' && tail.get(pos + 1).is_some_and(u8::is_ascii_digit))
+    });
+    if next_bad {
+        return None;
+    }
+    let [a, b, _, _] = octets;
+    let is_priv = a == 10
+        || (a == 172 && (16..=31).contains(&b))
+        || (a == 192 && b == 168)
+        || (a == 100 && (64..=127).contains(&b));
+    if is_priv { Some(pos) } else { None }
+}
+
+fn redact_private_ipv4(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let prev_ok = i == 0 || (!bytes[i - 1].is_ascii_digit() && bytes[i - 1] != b'.');
+        if prev_ok && bytes[i].is_ascii_digit() && let Some(len) = match_private_ipv4(&bytes[i..]) {
+            out.push_str("[REDACTED]");
+            i += len;
+            continue;
+        }
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn summarize_rsync_stderr(raw: &str) -> String {
+    let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        return String::new();
+    }
+    let step1 = redact_bearer_tokens(&collapsed);
+    let step2 = redact_kv_secrets(&step1);
+    let step3 = redact_prefixed_secrets(&step2);
+    let redacted = redact_private_ipv4(&step3);
+    if redacted.chars().count() > RSYNC_STDERR_MAX_CHARS {
+        let mut s: String = redacted.chars().take(RSYNC_STDERR_MAX_CHARS - 3).collect();
+        s.push_str("...");
+        s
+    } else {
+        redacted
+    }
+}
+
+fn rsync_tree(
+    src_dir: &Path,
+    dst_dir: &Path,
+    link_dest: Option<&Path>,
+    excludes: &[&str],
+    allow_vanished: bool,
+) -> Result<Option<String>, String> {
     ensure_private_dir(dst_dir)?;
     if !src_dir.is_dir() {
-        return Ok(());
+        return Ok(None);
     }
     let mut args = vec!["-a".to_string(), "--delete".to_string()];
+    for pat in excludes {
+        args.push("--exclude".to_string());
+        args.push((*pat).to_string());
+    }
     if let Some(ld) = link_dest
         && ld.is_dir()
         && let Ok(canon) = fs::canonicalize(ld)
@@ -411,10 +884,23 @@ fn rsync_tree(src_dir: &Path, dst_dir: &Path, link_dest: Option<&Path>) -> Resul
     args.push(format!("{}/", src_dir.display()));
     args.push(format!("{}/", dst_dir.display()));
     let (rc, _, err) = run_cmd_timeout("rsync", &args, 120.0);
-    if rc != 0 {
-        return Err(format!("rsync failed ({rc}) for {}: {}", src_dir.display(), err.trim()));
+    let summary = summarize_rsync_stderr(&err);
+    if rc == 0 {
+        return Ok(None);
     }
-    Ok(())
+    if allow_vanished && rc == RSYNC_RC_VANISHED {
+        let warning = if summary.is_empty() {
+            format!("rsync rc=24 (vanished source files) for {}", src_dir.display())
+        } else {
+            format!(
+                "rsync rc=24 (vanished source files) for {}: {summary}",
+                src_dir.display()
+            )
+        };
+        log(&format!("WARN: {warning}"));
+        return Ok(Some(warning));
+    }
+    Err(format!("rsync failed ({rc}) for {}: {summary}", src_dir.display()))
 }
 
 fn days_in_month(y: i64, m: i64) -> i64 {
@@ -709,6 +1195,8 @@ pub struct BackupSummary {
     pub brain_bytes: u64,
     pub transcript_lines: u64,
     pub pruned_count: usize,
+    pub vanished_files: bool,
+    pub warnings: Vec<String>,
     pub duration_sec: f64,
     pub remote_status: String,
     pub remote_ok: bool,
@@ -771,7 +1259,17 @@ pub fn run_backup_with_retention(
         fs::canonicalize(&latest).ok().filter(|p| p.is_dir())
     };
 
-    let build_res = (|| -> Result<(u64, u64, u64, u64, u64, f64), String> {
+    struct SnapshotBuildStats {
+        conv_sz: u64,
+        sum_sz: u64,
+        brain_files: u64,
+        brain_bytes: u64,
+        tr_lines: u64,
+        warnings: Vec<String>,
+        dur: f64,
+    }
+
+    let build_res = (|| -> Result<SnapshotBuildStats, String> {
         let db_dst = staging.join("db");
         ensure_private_dir(&db_dst)?;
         let src_conv = antigravity_dir.join("conversations").join(format!("{conv_id}.db"));
@@ -790,17 +1288,25 @@ pub fn run_backup_with_retention(
         let sum_sz = fs::metadata(&dst_sum).map(|m| m.len()).unwrap_or(0);
         let sum_sha = sha256_file(&dst_sum)?;
 
+        let mut warnings = Vec::new();
         let prev_brain = prev_snap.as_ref().map(|p| p.join("brain").join(&conv_id));
         let dst_brain = staging.join("brain").join(&conv_id);
-        rsync_tree(
+        if let Some(w) = rsync_tree(
             &antigravity_dir.join("brain").join(&conv_id),
             &dst_brain,
             prev_brain.as_deref(),
-        )?;
+            BRAIN_RSYNC_EXCLUDES,
+            true,
+        )? {
+            warnings.push(w);
+        }
 
         let prev_asst = prev_snap.as_ref().map(|p| p.join("assistant"));
         let dst_asst = staging.join("assistant");
-        rsync_tree(assistant_dir, &dst_asst, prev_asst.as_deref())?;
+        if let Some(w) = rsync_tree(assistant_dir, &dst_asst, prev_asst.as_deref(), &[], true)? {
+            warnings.push(w);
+        }
+        let vanished_files = !warnings.is_empty();
 
         let tr_lines = count_lines(&dst_brain.join(".system_generated/logs/transcript.jsonl"));
         let tr_full = count_lines(&dst_brain.join(".system_generated/logs/transcript_full.jsonl"));
@@ -828,8 +1334,10 @@ pub fn run_backup_with_retention(
         manifest.push_str(", \"integrity_check\": ");
         push_json_str(&mut manifest, &sum_int);
         manifest.push_str(&format!(
-            "}}\n  }},\n  \"transcript_lines\": {tr_lines},\n  \"transcript_full_lines\": {tr_full},\n  \"brain\": {{\"files\": {brain_files}, \"bytes\": {brain_bytes}}},\n  \"assistant\": {{\"files\": {asst_files}, \"bytes\": {asst_bytes}}},\n  \"duration_sec\": "
+            "}}\n  }},\n  \"transcript_lines\": {tr_lines},\n  \"transcript_full_lines\": {tr_full},\n  \"brain\": {{\"files\": {brain_files}, \"bytes\": {brain_bytes}}},\n  \"assistant\": {{\"files\": {asst_files}, \"bytes\": {asst_bytes}}},\n  \"vanished_files\": {vanished_files},\n  \"warnings\": "
         ));
+        push_json_str_array(&mut manifest, &warnings);
+        manifest.push_str(",\n  \"duration_sec\": ");
         push_json_f64(&mut manifest, dur);
         manifest.push_str("\n}\n");
 
@@ -842,16 +1350,33 @@ pub fn run_backup_with_retention(
             .map_err(|e| format!("failed finalizing snapshot: {e}"))?;
         ensure_private_dir(&final_dir)?;
         update_latest_symlink(dest_dir, &snap_name)?;
-        Ok((conv_sz, sum_sz, brain_files, brain_bytes, tr_lines, dur))
+        Ok(SnapshotBuildStats {
+            conv_sz,
+            sum_sz,
+            brain_files,
+            brain_bytes,
+            tr_lines,
+            warnings,
+            dur,
+        })
     })();
 
-    let (conv_sz, sum_sz, brain_files, brain_bytes, tr_lines, dur) = match build_res {
+    let SnapshotBuildStats {
+        conv_sz,
+        sum_sz,
+        brain_files,
+        brain_bytes,
+        tr_lines,
+        warnings,
+        dur,
+    } = match build_res {
         Ok(v) => v,
         Err(e) => {
             let _ = fs::remove_dir_all(&staging);
             return Err(e);
         }
     };
+    let vanished_files = !warnings.is_empty();
 
     let pruned = apply_retention(&snapshots_dir, Some(&snap_name), retain_recent, retain_days);
 
@@ -874,9 +1399,11 @@ pub fn run_backup_with_retention(
     status_j.push_str(",\n  \"conv_id\": ");
     push_json_str(&mut status_j, &conv_id);
     status_j.push_str(&format!(
-        ",\n  \"local_ok\": true,\n  \"integrity_check\": \"ok\",\n  \"pruned_count\": {},\n  \"remote\": {remote_json},\n  \"updated_at\": ",
+        ",\n  \"local_ok\": true,\n  \"integrity_check\": \"ok\",\n  \"pruned_count\": {},\n  \"vanished_files\": {vanished_files},\n  \"warnings\": ",
         pruned.len()
     ));
+    push_json_str_array(&mut status_j, &warnings);
+    status_j.push_str(&format!(",\n  \"remote\": {remote_json},\n  \"updated_at\": "));
     push_json_str(&mut status_j, &utc_iso(now_epoch_secs()));
     status_j.push_str("\n}\n");
     let status_p = dest_dir.join("last_status.json");
@@ -892,6 +1419,8 @@ pub fn run_backup_with_retention(
         brain_bytes,
         transcript_lines: tr_lines,
         pruned_count: pruned.len(),
+        vanished_files,
+        warnings,
         duration_sec: dur,
         remote_status,
         remote_ok,
@@ -1096,7 +1625,7 @@ pub fn run_restore(
             fs::rename(&dst_brain, &bak)
                 .map_err(|e| format!("failed backing up {}: {e}", dst_brain.display()))?;
         }
-        rsync_tree(&src_brain, &dst_brain, None)?;
+        rsync_tree(&src_brain, &dst_brain, None, &[], false)?;
     }
     let src_asst = snap_dir.join("assistant");
     if src_asst.is_dir() {
@@ -1108,7 +1637,7 @@ pub fn run_restore(
             fs::rename(&target_asst, &bak)
                 .map_err(|e| format!("failed backing up {}: {e}", target_asst.display()))?;
         }
-        rsync_tree(&src_asst, &target_asst, None)?;
+        rsync_tree(&src_asst, &target_asst, None, &[], false)?;
     }
 
     let mut out = String::from("{\"ok\":true,\"dry_run\":false,\"snapshot_id\":");

@@ -169,8 +169,13 @@ fn main() -> ExitCode {
     ) {
         Ok(res) => {
             let cid_short = &res.conv_id[..res.conv_id.len().min(12)];
+            let warn_suffix = if res.vanished_files {
+                format!(" vanished_files=true warnings={}", res.warnings.len())
+            } else {
+                String::new()
+            };
             log(&format!(
-                "LOCAL OK snap={} conv={cid_short} conv_db={}B sum_db={}B brain={}files/{}B transcript_lines={} pruned={} duration={}s remote={}",
+                "LOCAL OK snap={} conv={cid_short} conv_db={}B sum_db={}B brain={}files/{}B transcript_lines={} pruned={} duration={}s remote={}{warn_suffix}",
                 res.snapshot_id,
                 res.conv_db_bytes,
                 res.sum_db_bytes,

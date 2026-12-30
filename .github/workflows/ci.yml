@@ -86,6 +86,7 @@ jobs:
           python3 coo/scripts/test_w2b_locks.py
           python3 coo/scripts/test_w2d_scripts_plists_units.py
           python3 coo/scripts/test_chief_context_backup_utc.py
+          python3 coo/scripts/test_chief_context_backup_rc24.py
           python3 coo/scripts/pure-task-dispatcher.py --selftest
           bash -n coo/scripts/pre-push
 
