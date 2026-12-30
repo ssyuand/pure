@@ -717,7 +717,7 @@ fn read_open_tasks(path: &Path) -> (usize, usize, Vec<OpenTask>) {
         }
         if status == "blocked_owner" {
             blocked_count += 1;
-        } else {
+        } else if status != "review" {
             open_count += 1;
         }
         items.push(OpenTask {
@@ -728,9 +728,14 @@ fn read_open_tasks(path: &Path) -> (usize, usize, Vec<OpenTask>) {
         });
     }
     items.sort_by(|a, b| {
-        let ra = if a.status == "blocked_owner" { 0 } else { 1 };
-        let rb = if b.status == "blocked_owner" { 0 } else { 1 };
-        ra.cmp(&rb).then_with(|| a.id.cmp(&b.id))
+        let rank = |st: &str| match st {
+            "blocked_owner" => 0,
+            "review" => 1,
+            "open" => 2,
+            "backlog" => 3,
+            _ => 4,
+        };
+        rank(&a.status).cmp(&rank(&b.status)).then_with(|| a.id.cmp(&b.id))
     });
     (open_count, blocked_count, items)
 }
@@ -864,9 +869,16 @@ fn render_snapshot(
         s.push_str(&format!("- pure_repo: HEAD={git_head} dirty={git_dirty}\n"));
         s.push_str(&format!("- chief_discord: {health}\n\n"));
 
-        s.push_str(&format!(
-            "## Open Tasks (open={open_tasks_count} blocked_owner={blocked_tasks_count})\n"
-        ));
+        let review_tasks_count = open_tasks.iter().filter(|t| t.status == "review").count();
+        if review_tasks_count > 0 {
+            s.push_str(&format!(
+                "## Open Tasks (open={open_tasks_count} review={review_tasks_count} blocked_owner={blocked_tasks_count})\n"
+            ));
+        } else {
+            s.push_str(&format!(
+                "## Open Tasks (open={open_tasks_count} blocked_owner={blocked_tasks_count})\n"
+            ));
+        }
         if open_tasks.is_empty() {
             s.push_str("- (none)\n");
         } else if task_cap > 0 {

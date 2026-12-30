@@ -53,6 +53,8 @@ pub enum ChiefEventKind {
     PatrolAlert,
     ProactivePulse,
     LearnProposal,
+    TaskReady,
+    TaskLeaseExpired,
     Other(String),
 }
 
@@ -63,6 +65,8 @@ impl ChiefEventKind {
             Self::PatrolAlert => "PATROL_ALERT",
             Self::ProactivePulse => "PROACTIVE_PULSE",
             Self::LearnProposal => "LEARN_PROPOSAL",
+            Self::TaskReady => "TASK_READY",
+            Self::TaskLeaseExpired => "TASK_LEASE_EXPIRED",
             Self::Other(s) => s.as_str(),
         }
     }
@@ -77,6 +81,8 @@ impl ChiefEventKind {
             "PATROL_ALERT" => Self::PatrolAlert,
             "PROACTIVE_PULSE" => Self::ProactivePulse,
             "LEARN_PROPOSAL" => Self::LearnProposal,
+            "TASK_READY" => Self::TaskReady,
+            "TASK_LEASE_EXPIRED" => Self::TaskLeaseExpired,
             other => Self::Other(other.to_string()),
         })
     }

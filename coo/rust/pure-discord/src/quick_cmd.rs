@@ -94,6 +94,7 @@ pub struct TaskItem {
     pub title: String,
     pub status: String,
     pub repo: String,
+    pub priority: String,
     pub created_ts: String,
 }
 
@@ -277,11 +278,13 @@ pub fn load_tasks_ledger(path: &Path) -> LedgerRead {
         match str_field(obj, "op") {
             "add" => {
                 let st = str_field(obj, "status");
+                let prio = str_field(obj, "priority");
                 let item = TaskItem {
                     id: tid.to_string(),
                     title: str_field(obj, "title").to_string(),
                     status: if st.is_empty() { "open" } else { st }.to_string(),
                     repo: str_field(obj, "repo").to_string(),
+                    priority: if prio.is_empty() { "p2" } else { prio }.to_string(),
                     created_ts: str_field(obj, "ts").to_string(),
                 };
                 if let Some(&pos) = index.get(tid) {
@@ -293,10 +296,14 @@ pub fn load_tasks_ledger(path: &Path) -> LedgerRead {
             }
             "set" => {
                 let st = str_field(obj, "status");
-                if let Some(&pos) = index.get(tid)
-                    && !st.is_empty()
-                {
-                    tasks[pos].status = st.to_string();
+                let prio = str_field(obj, "priority");
+                if let Some(&pos) = index.get(tid) {
+                    if !st.is_empty() {
+                        tasks[pos].status = st.to_string();
+                    }
+                    if !prio.is_empty() {
+                        tasks[pos].priority = prio.to_string();
+                    }
                 }
             }
             _ => {}
@@ -323,13 +330,20 @@ pub fn render_tasks(ledger_path: &Path) -> String {
     };
 
     let open: Vec<&TaskItem> = tasks.iter().filter(|t| t.status == "open").collect();
+    let review: Vec<&TaskItem> = tasks.iter().filter(|t| t.status == "review").collect();
     let backlog: Vec<&TaskItem> = tasks.iter().filter(|t| t.status == "backlog").collect();
     let blocked: Vec<&TaskItem> = tasks.iter().filter(|t| t.status == "blocked_owner").collect();
-    let groups = [("正在做", open), ("排隊中", backlog), ("等你決定", blocked)];
+    let no_active_wip = open.is_empty() && review.is_empty();
+    let groups = [
+        ("正在做", open),
+        ("待審查", review),
+        ("排隊中", backlog),
+        ("等你決定", blocked),
+    ];
 
     let total_items: usize = groups.iter().map(|(_, v)| v.len()).sum();
     let footer_reserve = format!("\n…其餘 {total_items} 件").chars().count();
-    let mut out = if groups[0].1.is_empty() {
+    let mut out = if no_active_wip {
         "目前無執行中任務。".to_string()
     } else {
         String::new()
@@ -810,9 +824,14 @@ fn format_task_summary_line(ledger_path: &Path) -> String {
         }
         LedgerRead::Ok(items) => {
             let open = items.iter().filter(|t| t.status == "open").count();
+            let review = items.iter().filter(|t| t.status == "review").count();
             let backlog = items.iter().filter(|t| t.status == "backlog").count();
             let blocked = items.iter().filter(|t| t.status == "blocked_owner").count();
-            format!("任務：進行中 {open}｜排隊 {backlog}｜等你決定 {blocked}")
+            if review > 0 {
+                format!("任務：進行中 {open}｜待審查 {review}｜排隊 {backlog}｜等你決定 {blocked}")
+            } else {
+                format!("任務：進行中 {open}｜排隊 {backlog}｜等你決定 {blocked}")
+            }
         }
     }
 }
@@ -1183,10 +1202,11 @@ fn str_field<'a>(obj: &'a std::collections::BTreeMap<String, JsonValue>, key: &s
 fn status_rank(status: &str) -> u8 {
     match status {
         "open" => 0,
-        "backlog" => 1,
-        "blocked_owner" => 2,
-        "done" => 3,
-        "dropped" => 4,
+        "review" => 1,
+        "backlog" => 2,
+        "blocked_owner" => 3,
+        "done" => 4,
+        "dropped" => 5,
         _ => 9,
     }
 }
@@ -1264,10 +1284,14 @@ fn sanitize_text(raw: &str) -> String {
 fn format_bullet(item: &TaskItem) -> String {
     let clean_title = truncate_chars(&sanitize_text(&item.title), MAX_BULLET_TITLE_CHARS);
     let clean_repo = truncate_chars(&sanitize_text(&item.repo), MAX_REPO_CHARS);
+    let prio_prefix = match item.priority.as_str() {
+        "p0" | "p1" | "p3" => format!("[{}] ", item.priority),
+        _ => String::new(),
+    };
     if clean_repo.is_empty() {
-        format!("• {clean_title}")
+        format!("• {prio_prefix}{clean_title}")
     } else {
-        format!("• {clean_title}（{clean_repo}）")
+        format!("• {prio_prefix}{clean_title}（{clean_repo}）")
     }
 }
 
