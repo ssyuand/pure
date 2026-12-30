@@ -1,0 +1,808 @@
+{
+  "schema_version": 1,
+  "version": 1,
+  "states": [
+    "backlog",
+    "open",
+    "review",
+    "blocked_owner",
+    "done",
+    "dropped"
+  ],
+  "initial_state": "backlog",
+  "allowed_initial_states": [
+    "backlog",
+    "open",
+    "blocked_owner"
+  ],
+  "terminal_states": [
+    "done",
+    "dropped"
+  ],
+  "evidence_required_states": [
+    "done",
+    "dropped"
+  ],
+  "wip_active_states": [
+    "open",
+    "review"
+  ],
+  "derived_states": [
+    "blocked_cycle",
+    "blocked_dep",
+    "retry_wait",
+    "ready"
+  ],
+  "priorities": {
+    "p0": 0,
+    "p1": 1,
+    "p2": 2,
+    "p3": 3
+  },
+  "default_priority": "p2",
+  "limits": {
+    "max_attempts": 3,
+    "backoff_base_s": 60,
+    "backoff_max_s": 3600,
+    "lease_ttl_default_s": 1800,
+    "lease_ttl_min_s": 60,
+    "lease_ttl_max_s": 86400,
+    "max_deps": 16,
+    "max_rejected": 8
+  },
+  "transition_matrix": {
+    "backlog": [
+      "blocked_owner",
+      "done",
+      "dropped",
+      "open"
+    ],
+    "open": [
+      "backlog",
+      "blocked_owner",
+      "done",
+      "dropped",
+      "open",
+      "review"
+    ],
+    "review": [
+      "backlog",
+      "blocked_owner",
+      "done",
+      "dropped"
+    ],
+    "blocked_owner": [
+      "backlog",
+      "done",
+      "dropped",
+      "open"
+    ],
+    "done": [
+      "backlog",
+      "blocked_owner",
+      "open"
+    ],
+    "dropped": [
+      "backlog",
+      "blocked_owner",
+      "open"
+    ]
+  },
+  "events": {
+    "create": {
+      "allowed_from": [],
+      "allowed_to": [
+        "backlog",
+        "blocked_owner",
+        "open"
+      ],
+      "requires_evidence": false,
+      "clears_evidence": false
+    },
+    "promote": {
+      "allowed_from": [
+        "backlog"
+      ],
+      "allowed_to": [
+        "open"
+      ],
+      "requires_evidence": false,
+      "clears_evidence": false
+    },
+    "claim": {
+      "allowed_from": [
+        "backlog",
+        "open"
+      ],
+      "allowed_to": [
+        "open"
+      ],
+      "requires_evidence": false,
+      "clears_evidence": false
+    },
+    "submit_review": {
+      "allowed_from": [
+        "open"
+      ],
+      "allowed_to": [
+        "review"
+      ],
+      "requires_evidence": false,
+      "clears_evidence": false
+    },
+    "approve": {
+      "allowed_from": [
+        "review"
+      ],
+      "allowed_to": [
+        "done"
+      ],
+      "requires_evidence": true,
+      "clears_evidence": false
+    },
+    "reject": {
+      "allowed_from": [
+        "review"
+      ],
+      "allowed_to": [
+        "backlog",
+        "blocked_owner"
+      ],
+      "requires_evidence": false,
+      "clears_evidence": false
+    },
+    "block_owner": {
+      "allowed_from": [
+        "backlog",
+        "open",
+        "review"
+      ],
+      "allowed_to": [
+        "blocked_owner"
+      ],
+      "requires_evidence": false,
+      "clears_evidence": false
+    },
+    "unblock": {
+      "allowed_from": [
+        "blocked_owner"
+      ],
+      "allowed_to": [
+        "backlog",
+        "open"
+      ],
+      "requires_evidence": false,
+      "clears_evidence": false
+    },
+    "complete": {
+      "allowed_from": [
+        "backlog",
+        "blocked_owner",
+        "open",
+        "review"
+      ],
+      "allowed_to": [
+        "done"
+      ],
+      "requires_evidence": true,
+      "clears_evidence": false
+    },
+    "drop": {
+      "allowed_from": [
+        "backlog",
+        "blocked_owner",
+        "open",
+        "review"
+      ],
+      "allowed_to": [
+        "dropped"
+      ],
+      "requires_evidence": true,
+      "clears_evidence": false
+    },
+    "reopen": {
+      "allowed_from": [
+        "done",
+        "dropped"
+      ],
+      "allowed_to": [
+        "backlog",
+        "blocked_owner",
+        "open"
+      ],
+      "requires_evidence": false,
+      "clears_evidence": true
+    },
+    "expire_lease": {
+      "allowed_from": [
+        "open"
+      ],
+      "allowed_to": [
+        "backlog",
+        "blocked_owner"
+      ],
+      "requires_evidence": false,
+      "clears_evidence": false
+    }
+  },
+  "conformance_vectors": {
+    "invalid_inputs": [
+      "",
+      "   ",
+      "unknown_state",
+      "OPEN",
+      "in_progress",
+      "cancelled"
+    ],
+    "backoff_cases": [
+      { "attempts": 0, "expected_s": 0 },
+      { "attempts": 1, "expected_s": 60 },
+      { "attempts": 2, "expected_s": 120 },
+      { "attempts": 3, "expected_s": 240 },
+      { "attempts": 4, "expected_s": 480 },
+      { "attempts": 10, "expected_s": 3600 },
+      { "attempts": 100, "expected_s": 3600 }
+    ],
+    "transition_steps": [
+      {
+        "case_id": "promote_ok",
+        "initial_status": "backlog",
+        "initial_attempts": 0,
+        "initial_evidence": "",
+        "initial_owner": null,
+        "initial_lease_until": null,
+        "other_wip_repo": null,
+        "repo": "pure",
+        "event": "promote",
+        "target_state": null,
+        "now_epoch_s": 1000,
+        "owner": null,
+        "lease_ttl_s": null,
+        "evidence": null,
+        "reason": null,
+        "expected_ok": true,
+        "expected_error_kind": null,
+        "expected_status": "open",
+        "expected_attempts": 0,
+        "expected_evidence": "",
+        "expected_owner": null,
+        "expected_lease_until": null,
+        "expected_retry_after": null,
+        "expected_rejected_len": 0
+      },
+      {
+        "case_id": "backlog_to_review_denied",
+        "initial_status": "backlog",
+        "initial_attempts": 0,
+        "initial_evidence": "",
+        "initial_owner": null,
+        "initial_lease_until": null,
+        "other_wip_repo": null,
+        "repo": "pure",
+        "event": "submit_review",
+        "target_state": null,
+        "now_epoch_s": 1000,
+        "owner": null,
+        "lease_ttl_s": null,
+        "evidence": null,
+        "reason": null,
+        "expected_ok": false,
+        "expected_error_kind": "invalid_event_for_state",
+        "expected_status": "backlog",
+        "expected_attempts": 0,
+        "expected_evidence": "",
+        "expected_owner": null,
+        "expected_lease_until": null,
+        "expected_retry_after": null,
+        "expected_rejected_len": 0
+      },
+      {
+        "case_id": "complete_no_evidence_denied",
+        "initial_status": "open",
+        "initial_attempts": 0,
+        "initial_evidence": "",
+        "initial_owner": null,
+        "initial_lease_until": null,
+        "other_wip_repo": null,
+        "repo": "pure",
+        "event": "complete",
+        "target_state": null,
+        "now_epoch_s": 1000,
+        "owner": null,
+        "lease_ttl_s": null,
+        "evidence": null,
+        "reason": null,
+        "expected_ok": false,
+        "expected_error_kind": "missing_evidence",
+        "expected_status": "open",
+        "expected_attempts": 0,
+        "expected_evidence": "",
+        "expected_owner": null,
+        "expected_lease_until": null,
+        "expected_retry_after": null,
+        "expected_rejected_len": 0
+      },
+      {
+        "case_id": "complete_with_evidence_ok",
+        "initial_status": "open",
+        "initial_attempts": 0,
+        "initial_evidence": "",
+        "initial_owner": "w1",
+        "initial_lease_until": 2000,
+        "other_wip_repo": null,
+        "repo": "pure",
+        "event": "complete",
+        "target_state": null,
+        "now_epoch_s": 1000,
+        "owner": null,
+        "lease_ttl_s": null,
+        "evidence": "sha:abc1234",
+        "reason": null,
+        "expected_ok": true,
+        "expected_error_kind": null,
+        "expected_status": "done",
+        "expected_attempts": 0,
+        "expected_evidence": "sha:abc1234",
+        "expected_owner": null,
+        "expected_lease_until": null,
+        "expected_retry_after": null,
+        "expected_rejected_len": 0
+      },
+      {
+        "case_id": "reopen_clears_evidence",
+        "initial_status": "done",
+        "initial_attempts": 2,
+        "initial_evidence": "sha:abc1234",
+        "initial_owner": null,
+        "initial_lease_until": null,
+        "other_wip_repo": null,
+        "repo": "pure",
+        "event": "reopen",
+        "target_state": "backlog",
+        "now_epoch_s": 1500,
+        "owner": null,
+        "lease_ttl_s": null,
+        "evidence": null,
+        "reason": "regression",
+        "expected_ok": true,
+        "expected_error_kind": null,
+        "expected_status": "backlog",
+        "expected_attempts": 0,
+        "expected_evidence": "",
+        "expected_owner": null,
+        "expected_lease_until": null,
+        "expected_retry_after": null,
+        "expected_rejected_len": 0
+      },
+      {
+        "case_id": "claim_default_ttl_ok",
+        "initial_status": "backlog",
+        "initial_attempts": 0,
+        "initial_evidence": "",
+        "initial_owner": null,
+        "initial_lease_until": null,
+        "other_wip_repo": null,
+        "repo": "pure",
+        "event": "claim",
+        "target_state": null,
+        "now_epoch_s": 1000,
+        "owner": "worker-a",
+        "lease_ttl_s": null,
+        "evidence": null,
+        "reason": null,
+        "expected_ok": true,
+        "expected_error_kind": null,
+        "expected_status": "open",
+        "expected_attempts": 0,
+        "expected_evidence": "",
+        "expected_owner": "worker-a",
+        "expected_lease_until": 2800,
+        "expected_retry_after": null,
+        "expected_rejected_len": 0
+      },
+      {
+        "case_id": "claim_bad_ttl_denied",
+        "initial_status": "backlog",
+        "initial_attempts": 0,
+        "initial_evidence": "",
+        "initial_owner": null,
+        "initial_lease_until": null,
+        "other_wip_repo": null,
+        "repo": "pure",
+        "event": "claim",
+        "target_state": null,
+        "now_epoch_s": 1000,
+        "owner": "worker-a",
+        "lease_ttl_s": 30,
+        "evidence": null,
+        "reason": null,
+        "expected_ok": false,
+        "expected_error_kind": "invalid_lease_ttl",
+        "expected_status": "backlog",
+        "expected_attempts": 0,
+        "expected_evidence": "",
+        "expected_owner": null,
+        "expected_lease_until": null,
+        "expected_retry_after": null,
+        "expected_rejected_len": 0
+      },
+      {
+        "case_id": "expire_early_denied",
+        "initial_status": "open",
+        "initial_attempts": 0,
+        "initial_evidence": "",
+        "initial_owner": "worker-a",
+        "initial_lease_until": 2800,
+        "other_wip_repo": null,
+        "repo": "pure",
+        "event": "expire_lease",
+        "target_state": null,
+        "now_epoch_s": 2000,
+        "owner": null,
+        "lease_ttl_s": null,
+        "evidence": null,
+        "reason": null,
+        "expected_ok": false,
+        "expected_error_kind": "lease_not_expired",
+        "expected_status": "open",
+        "expected_attempts": 0,
+        "expected_evidence": "",
+        "expected_owner": "worker-a",
+        "expected_lease_until": 2800,
+        "expected_retry_after": null,
+        "expected_rejected_len": 0
+      },
+      {
+        "case_id": "expire_ok_backoff",
+        "initial_status": "open",
+        "initial_attempts": 0,
+        "initial_evidence": "",
+        "initial_owner": "worker-a",
+        "initial_lease_until": 2800,
+        "other_wip_repo": null,
+        "repo": "pure",
+        "event": "expire_lease",
+        "target_state": null,
+        "now_epoch_s": 2800,
+        "owner": null,
+        "lease_ttl_s": null,
+        "evidence": null,
+        "reason": null,
+        "expected_ok": true,
+        "expected_error_kind": null,
+        "expected_status": "backlog",
+        "expected_attempts": 1,
+        "expected_evidence": "",
+        "expected_owner": null,
+        "expected_lease_until": null,
+        "expected_retry_after": 2860,
+        "expected_rejected_len": 0
+      },
+      {
+        "case_id": "promote_blocked_by_review_wip",
+        "initial_status": "backlog",
+        "initial_attempts": 0,
+        "initial_evidence": "",
+        "initial_owner": null,
+        "initial_lease_until": null,
+        "other_wip_repo": "pure",
+        "repo": "Pure",
+        "event": "promote",
+        "target_state": null,
+        "now_epoch_s": 1000,
+        "owner": null,
+        "lease_ttl_s": null,
+        "evidence": null,
+        "reason": null,
+        "expected_ok": false,
+        "expected_error_kind": "wip_conflict",
+        "expected_status": "backlog",
+        "expected_attempts": 0,
+        "expected_evidence": "",
+        "expected_owner": null,
+        "expected_lease_until": null,
+        "expected_retry_after": null,
+        "expected_rejected_len": 0
+      },
+      {
+        "case_id": "reject_attempt_1_backoff",
+        "initial_status": "review",
+        "initial_attempts": 0,
+        "initial_evidence": "",
+        "initial_owner": null,
+        "initial_lease_until": null,
+        "other_wip_repo": null,
+        "repo": "pure",
+        "event": "reject",
+        "target_state": null,
+        "now_epoch_s": 1000,
+        "owner": null,
+        "lease_ttl_s": null,
+        "evidence": null,
+        "reason": "missing test",
+        "expected_ok": true,
+        "expected_error_kind": null,
+        "expected_status": "backlog",
+        "expected_attempts": 1,
+        "expected_evidence": "",
+        "expected_owner": null,
+        "expected_lease_until": null,
+        "expected_retry_after": 1060,
+        "expected_rejected_len": 1
+      },
+      {
+        "case_id": "reject_attempt_3_blocks_owner",
+        "initial_status": "review",
+        "initial_attempts": 2,
+        "initial_evidence": "",
+        "initial_owner": null,
+        "initial_lease_until": null,
+        "other_wip_repo": null,
+        "repo": "pure",
+        "event": "reject",
+        "target_state": null,
+        "now_epoch_s": 2000,
+        "owner": null,
+        "lease_ttl_s": null,
+        "evidence": null,
+        "reason": "third failure",
+        "expected_ok": true,
+        "expected_error_kind": null,
+        "expected_status": "blocked_owner",
+        "expected_attempts": 3,
+        "expected_evidence": "",
+        "expected_owner": null,
+        "expected_lease_until": null,
+        "expected_retry_after": null,
+        "expected_rejected_len": 1
+      },
+      {
+        "case_id": "approve_ok",
+        "initial_status": "review",
+        "initial_attempts": 0,
+        "initial_evidence": "",
+        "initial_owner": null,
+        "initial_lease_until": null,
+        "other_wip_repo": null,
+        "repo": "pure",
+        "event": "approve",
+        "target_state": null,
+        "now_epoch_s": 3000,
+        "owner": null,
+        "lease_ttl_s": null,
+        "evidence": "pr:42",
+        "reason": null,
+        "expected_ok": true,
+        "expected_error_kind": null,
+        "expected_status": "done",
+        "expected_attempts": 0,
+        "expected_evidence": "pr:42",
+        "expected_owner": null,
+        "expected_lease_until": null,
+        "expected_retry_after": null,
+        "expected_rejected_len": 0
+      },
+      {
+        "case_id": "drop_no_evidence_denied",
+        "initial_status": "backlog",
+        "initial_attempts": 0,
+        "initial_evidence": "",
+        "initial_owner": null,
+        "initial_lease_until": null,
+        "other_wip_repo": null,
+        "repo": "pure",
+        "event": "drop",
+        "target_state": null,
+        "now_epoch_s": 1000,
+        "owner": null,
+        "lease_ttl_s": null,
+        "evidence": "   ",
+        "reason": null,
+        "expected_ok": false,
+        "expected_error_kind": "missing_evidence",
+        "expected_status": "backlog",
+        "expected_attempts": 0,
+        "expected_evidence": "",
+        "expected_owner": null,
+        "expected_lease_until": null,
+        "expected_retry_after": null,
+        "expected_rejected_len": 0
+      },
+      {
+        "case_id": "drop_with_evidence_ok",
+        "initial_status": "backlog",
+        "initial_attempts": 0,
+        "initial_evidence": "",
+        "initial_owner": null,
+        "initial_lease_until": null,
+        "other_wip_repo": null,
+        "repo": "pure",
+        "event": "drop",
+        "target_state": null,
+        "now_epoch_s": 1000,
+        "owner": null,
+        "lease_ttl_s": null,
+        "evidence": "superseded:t9",
+        "reason": null,
+        "expected_ok": true,
+        "expected_error_kind": null,
+        "expected_status": "dropped",
+        "expected_attempts": 0,
+        "expected_evidence": "superseded:t9",
+        "expected_owner": null,
+        "expected_lease_until": null,
+        "expected_retry_after": null,
+        "expected_rejected_len": 0
+      },
+      {
+        "case_id": "review_to_open_denied",
+        "initial_status": "review",
+        "initial_attempts": 0,
+        "initial_evidence": "",
+        "initial_owner": null,
+        "initial_lease_until": null,
+        "other_wip_repo": null,
+        "repo": "pure",
+        "event": "promote",
+        "target_state": null,
+        "now_epoch_s": 1000,
+        "owner": null,
+        "lease_ttl_s": null,
+        "evidence": null,
+        "reason": null,
+        "expected_ok": false,
+        "expected_error_kind": "invalid_event_for_state",
+        "expected_status": "review",
+        "expected_attempts": 0,
+        "expected_evidence": "",
+        "expected_owner": null,
+        "expected_lease_until": null,
+        "expected_retry_after": null,
+        "expected_rejected_len": 0
+      },
+      {
+        "case_id": "done_to_review_denied",
+        "initial_status": "done",
+        "initial_attempts": 0,
+        "initial_evidence": "sha:1",
+        "initial_owner": null,
+        "initial_lease_until": null,
+        "other_wip_repo": null,
+        "repo": "pure",
+        "event": "submit_review",
+        "target_state": null,
+        "now_epoch_s": 1000,
+        "owner": null,
+        "lease_ttl_s": null,
+        "evidence": null,
+        "reason": null,
+        "expected_ok": false,
+        "expected_error_kind": "invalid_event_for_state",
+        "expected_status": "done",
+        "expected_attempts": 0,
+        "expected_evidence": "sha:1",
+        "expected_owner": null,
+        "expected_lease_until": null,
+        "expected_retry_after": null,
+        "expected_rejected_len": 0
+      },
+      {
+        "case_id": "unblock_resets_attempts",
+        "initial_status": "blocked_owner",
+        "initial_attempts": 3,
+        "initial_evidence": "",
+        "initial_owner": null,
+        "initial_lease_until": null,
+        "other_wip_repo": null,
+        "repo": "pure",
+        "event": "unblock",
+        "target_state": "backlog",
+        "now_epoch_s": 4000,
+        "owner": null,
+        "lease_ttl_s": null,
+        "evidence": null,
+        "reason": "owner fixed",
+        "expected_ok": true,
+        "expected_error_kind": null,
+        "expected_status": "backlog",
+        "expected_attempts": 0,
+        "expected_evidence": "",
+        "expected_owner": null,
+        "expected_lease_until": null,
+        "expected_retry_after": null,
+        "expected_rejected_len": 0
+      }
+    ],
+    "schedule_cases": [
+      {
+        "case_id": "deps_satisfied",
+        "now_epoch_s": 1000,
+        "tasks": [
+          { "id": "d1", "status": "done", "repo": "r1", "priority": "p2", "depends_on": [], "retry_after": null, "created_ts": "2026-12-30T00:00:00Z" },
+          { "id": "t1", "status": "backlog", "repo": "r1", "priority": "p2", "depends_on": ["d1"], "retry_after": null, "created_ts": "2026-12-30T00:01:00Z" }
+        ],
+        "expected_next_ready": "t1"
+      },
+      {
+        "case_id": "deps_unmet_and_missing",
+        "now_epoch_s": 1000,
+        "tasks": [
+          { "id": "d1", "status": "open", "repo": "r1", "priority": "p2", "depends_on": [], "retry_after": null, "created_ts": "2026-12-30T00:00:00Z" },
+          { "id": "t1", "status": "backlog", "repo": "r2", "priority": "p0", "depends_on": ["d1"], "retry_after": null, "created_ts": "2026-12-30T00:01:00Z" },
+          { "id": "t2", "status": "backlog", "repo": "r2", "priority": "p0", "depends_on": ["ghost"], "retry_after": null, "created_ts": "2026-12-30T00:02:00Z" }
+        ],
+        "expected_next_ready": null
+      },
+      {
+        "case_id": "cycles_self_multi_transitive",
+        "now_epoch_s": 1000,
+        "tasks": [
+          { "id": "self", "status": "backlog", "repo": "r1", "priority": "p0", "depends_on": ["self"], "retry_after": null, "created_ts": "2026-12-30T00:00:00Z" },
+          { "id": "a", "status": "backlog", "repo": "r1", "priority": "p0", "depends_on": ["b"], "retry_after": null, "created_ts": "2026-12-30T00:01:00Z" },
+          { "id": "b", "status": "backlog", "repo": "r1", "priority": "p0", "depends_on": ["c"], "retry_after": null, "created_ts": "2026-12-30T00:02:00Z" },
+          { "id": "c", "status": "backlog", "repo": "r1", "priority": "p0", "depends_on": ["a"], "retry_after": null, "created_ts": "2026-12-30T00:03:00Z" },
+          { "id": "tail", "status": "backlog", "repo": "r1", "priority": "p0", "depends_on": ["a"], "retry_after": null, "created_ts": "2026-12-30T00:04:00Z" },
+          { "id": "ok", "status": "backlog", "repo": "r1", "priority": "p3", "depends_on": [], "retry_after": null, "created_ts": "2026-12-30T00:05:00Z" }
+        ],
+        "expected_next_ready": "ok"
+      },
+      {
+        "case_id": "retry_wait_skips_until_ready",
+        "now_epoch_s": 1000,
+        "tasks": [
+          { "id": "w1", "status": "backlog", "repo": "r1", "priority": "p0", "depends_on": [], "retry_after": 1060, "created_ts": "2026-12-30T00:00:00Z" },
+          { "id": "r2", "status": "backlog", "repo": "r1", "priority": "p2", "depends_on": [], "retry_after": null, "created_ts": "2026-12-30T00:01:00Z" }
+        ],
+        "expected_next_ready": "r2"
+      },
+      {
+        "case_id": "priority_and_tiebreak",
+        "now_epoch_s": 1000,
+        "tasks": [
+          { "id": "p2-old", "status": "backlog", "repo": "r1", "priority": "p2", "depends_on": [], "retry_after": null, "created_ts": "2026-12-30T00:00:00Z" },
+          { "id": "p1-late", "status": "backlog", "repo": "r1", "priority": "p1", "depends_on": [], "retry_after": null, "created_ts": "2026-12-30T02:00:00Z" },
+          { "id": "p1-b", "status": "backlog", "repo": "r1", "priority": "p1", "depends_on": [], "retry_after": null, "created_ts": "2026-12-30T01:00:00Z" },
+          { "id": "p1-a", "status": "backlog", "repo": "r1", "priority": "p1", "depends_on": [], "retry_after": null, "created_ts": "2026-12-30T01:00:00Z" }
+        ],
+        "expected_next_ready": "p1-a"
+      },
+      {
+        "case_id": "review_holds_wip_lock",
+        "now_epoch_s": 1000,
+        "tasks": [
+          { "id": "rev1", "status": "review", "repo": "Pure", "priority": "p2", "depends_on": [], "retry_after": null, "created_ts": "2026-12-30T00:00:00Z" },
+          { "id": "b1", "status": "backlog", "repo": "pure", "priority": "p0", "depends_on": [], "retry_after": null, "created_ts": "2026-12-30T00:01:00Z" },
+          { "id": "b2", "status": "backlog", "repo": "other", "priority": "p3", "depends_on": [], "retry_after": null, "created_ts": "2026-12-30T00:02:00Z" }
+        ],
+        "expected_next_ready": "b2"
+      }
+    ],
+    "legacy_replay_cases": [
+      {
+        "case_id": "legacy_add_set_done",
+        "lines": [
+          "{\"op\":\"add\",\"id\":\"t1\",\"title\":\"legacy open\",\"status\":\"open\",\"repo\":\"pure\",\"ts\":\"2026-12-30T01:00:00Z\"}",
+          "{\"op\":\"set\",\"id\":\"t1\",\"status\":\"done\",\"evidence\":\"sha:1111\",\"ts\":\"2026-12-30T02:00:00Z\"}"
+        ],
+        "expected_ok": true
+      },
+      {
+        "case_id": "legacy_reopen_clears_evidence",
+        "lines": [
+          "{\"op\":\"add\",\"id\":\"t2\",\"title\":\"reopen me\",\"status\":\"open\",\"repo\":\"pure\",\"ts\":\"2026-12-30T01:00:00Z\"}",
+          "{\"op\":\"set\",\"id\":\"t2\",\"status\":\"done\",\"evidence\":\"sha:2222\",\"ts\":\"2026-12-30T02:00:00Z\"}",
+          "{\"op\":\"set\",\"id\":\"t2\",\"status\":\"backlog\",\"ts\":\"2026-12-30T03:00:00Z\"}"
+        ],
+        "expected_ok": true
+      },
+      {
+        "case_id": "legacy_done_without_evidence_fails",
+        "lines": [
+          "{\"op\":\"add\",\"id\":\"t3\",\"title\":\"no ev\",\"status\":\"open\",\"repo\":\"pure\",\"ts\":\"2026-12-30T01:00:00Z\"}",
+          "{\"op\":\"set\",\"id\":\"t3\",\"status\":\"done\",\"ts\":\"2026-12-30T02:00:00Z\"}"
+        ],
+        "expected_ok": false
+      }
+    ]
+  }
+}

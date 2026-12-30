@@ -1,12 +1,14 @@
 use pure_fsm::{
-    ChatSnapshot, ChatState, build_mermaid, conformance_report_json, finish_task, replay_events,
-    start_task, verify_model,
+    ChatSnapshot, ChatState, build_mermaid, conformance_report_json, finish_task, redact_secrets,
+    replay_events, start_task, task_fsm, verify_model,
 };
 use std::env;
+use std::path::Path;
 use std::process::ExitCode;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 fn print_usage() {
-    eprintln!("usage: pure-fsm <verify|mermaid|demo|conformance>");
+    eprintln!("usage: pure-fsm <verify|mermaid|demo|conformance|task-verify <path>|task-conformance>");
 }
 
 fn run_demo() -> Result<(), Box<dyn std::error::Error>> {
@@ -89,6 +91,35 @@ fn run_demo() -> Result<(), Box<dyn std::error::Error>> {
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
+    if args.is_empty() {
+        print_usage();
+        return ExitCode::from(1);
+    }
+
+    if args[0] == "task-verify" {
+        if args.len() != 2 {
+            print_usage();
+            return ExitCode::from(1);
+        }
+        let now_epoch_s = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        return match task_fsm::verify_jsonl(Path::new(&args[1]), now_epoch_s) {
+            Ok(report) => {
+                print!("{}", report.to_json());
+                if report.ok {
+                    ExitCode::SUCCESS
+                } else {
+                    ExitCode::from(1)
+                }
+            }
+            Err(err) => {
+                eprintln!("task-verify failed: {}", redact_secrets(&err.to_string()));
+                ExitCode::from(1)
+            }
+        };
+    }
+
     if args.len() != 1 {
         print_usage();
         return ExitCode::from(1);
@@ -129,6 +160,16 @@ fn main() -> ExitCode {
             }
             Err(err) => {
                 eprintln!("conformance failed: {err}");
+                ExitCode::from(1)
+            }
+        },
+        "task-conformance" => match task_fsm::task_conformance_report_json() {
+            Ok(report) => {
+                print!("{report}");
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("task-conformance failed: {}", redact_secrets(&err.to_string()));
                 ExitCode::from(1)
             }
         },

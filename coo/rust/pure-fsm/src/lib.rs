@@ -26,6 +26,8 @@ use std::fs::DirBuilder;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 
 mod spec_gen;
+pub mod task_fsm;
+mod task_spec_gen;
 pub mod typestate;
 
 pub use spec_gen::{
@@ -800,9 +802,73 @@ fn redact_sensitive_kv(input: &str) -> String {
     String::from_utf8(out).expect("ASCII-boundary redaction preserves valid UTF-8")
 }
 
+fn is_private_or_cgnat_ipv4(slice: &[u8]) -> bool {
+    let mut parts = slice.split(|&b| b == b'.');
+    let (Some(p0), Some(p1), Some(p2), Some(p3), None) = (
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+    ) else {
+        return false;
+    };
+    let parse_octet = |p: &[u8]| -> Option<u8> {
+        if p.is_empty() || p.len() > 3 || !p.iter().all(u8::is_ascii_digit) {
+            return None;
+        }
+        let mut v: u16 = 0;
+        for &b in p {
+            v = v * 10 + (b - b'0') as u16;
+        }
+        if v <= 255 { Some(v as u8) } else { None }
+    };
+    let (Some(a), Some(b), Some(_c), Some(_d)) = (
+        parse_octet(p0),
+        parse_octet(p1),
+        parse_octet(p2),
+        parse_octet(p3),
+    ) else {
+        return false;
+    };
+    a == 10
+        || (a == 172 && (16..=31).contains(&b))
+        || (a == 192 && b == 168)
+        || (a == 100 && (64..=127).contains(&b))
+}
+
+fn redact_private_ips(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let prev_ok = i == 0 || (!bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'.');
+        if prev_ok && bytes[i].is_ascii_digit() {
+            let mut end = i;
+            while end < bytes.len() && (bytes[end].is_ascii_digit() || bytes[end] == b'.') {
+                end += 1;
+            }
+            let next_ok = end == bytes.len()
+                || (!bytes[end].is_ascii_alphanumeric() && bytes[end] != b'.');
+            if next_ok && is_private_or_cgnat_ipv4(&bytes[i..end]) {
+                out.extend_from_slice(b"[REDACTED_IP]");
+                i = end;
+                continue;
+            }
+            out.extend_from_slice(&bytes[i..end]);
+            i = end;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).expect("ASCII-boundary redaction preserves valid UTF-8")
+}
+
 /// Redacts common secret formats (PEM private keys, `Bearer`, `sk-`, `AIza`, `AQ.`,
 /// GitHub tokens `ghp_`/`github_pat_`/`gho_`/`ghu_`/`ghs_`/`ghr_`, Discord 3-segment tokens,
-/// `Bot <token>`, Discord webhooks, interaction callbacks, `?key=`/`&key=`, and sensitive `KEY=VALUE`).
+/// `Bot <token>`, Discord webhooks, interaction callbacks, `?key=`/`&key=`, sensitive `KEY=VALUE`,
+/// and RFC1918/RFC6598 private/CGNAT IPv4 addresses).
 pub fn redact_secrets(input: &str) -> String {
     let s = redact_pem_private_keys(input);
     let s = redact_webhooks(&s);
@@ -820,7 +886,8 @@ pub fn redact_secrets(input: &str) -> String {
     let s = redact_prefixed_keys(&s, b"ghr_", 16, false, false, b"[REDACTED_TOKEN]");
     let s = redact_three_segment_tokens(&s);
     let s = redact_key_query_param(&s);
-    redact_sensitive_kv(&s)
+    let s = redact_sensitive_kv(&s);
+    redact_private_ips(&s)
 }
 
 fn truncate_chars(s: &str, max_chars: usize) -> String {
