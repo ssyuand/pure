@@ -251,7 +251,12 @@ def parse_snapshot_dt(name: str) -> dt.datetime | None:
 
 
 def next_snapshot_name(snapshots_dir: Path, now: dt.datetime | None = None) -> str:
-    now = now or dt.datetime.now()
+    if now is None:
+        now = dt.datetime.now(dt.timezone.utc)
+    elif now.tzinfo is None or now.utcoffset() is None:
+        raise ValueError("next_snapshot_name requires a timezone-aware datetime")
+    else:
+        now = now.astimezone(dt.timezone.utc)
     base = now.strftime("%Y%m%d-%H%M%S")
     if not (snapshots_dir / base).exists():
         return base
@@ -813,7 +818,7 @@ def run_restore(
             "plan": plan_items,
         }
 
-    stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
+    stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%d-%H%M%S")
     pre_backups: list[str] = []
     restored_dbs: dict[str, str] = {}
     restored_records: list[tuple[Path, Path | None, list[tuple[Path, Path]]]] = []
