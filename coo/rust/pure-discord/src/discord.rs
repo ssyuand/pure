@@ -411,9 +411,14 @@ pub struct Attachment {
 }
 
 fn sanitize_header_filename(raw: &str) -> String {
-    let cleaned: String = raw
+    let leaf = raw
+        .split(['/', '\\'])
+        .rev()
+        .find(|seg| !seg.trim().is_empty())
+        .unwrap_or("");
+    let cleaned: String = leaf
         .chars()
-        .filter(|c| !c.is_control() && !matches!(c, '\r' | '\n' | '"' | '\\' | ';'))
+        .filter(|c| !c.is_control() && !matches!(c, '\r' | '\n' | '"' | '/' | '\\' | ';'))
         .collect();
     let trimmed = cleaned.trim();
     if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
@@ -1589,13 +1594,14 @@ impl TempBodyFile {
         let mut file = opts
             .open(&path)
             .map_err(|e| DiscordError::Transport(format!("temp body create failed: {e}")))?;
+        let guard = Self { path };
         #[cfg(unix)]
         let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
         file.write_all(bytes)
             .map_err(|e| DiscordError::Transport(format!("temp body write failed: {e}")))?;
         file.flush()
             .map_err(|e| DiscordError::Transport(format!("temp body flush failed: {e}")))?;
-        Ok(Self { path })
+        Ok(guard)
     }
 }
 
@@ -1668,6 +1674,8 @@ impl CurlTransport {
         if self.require_https {
             args.push("--proto".to_string());
             args.push("=https".to_string());
+            args.push("--proto-redir".to_string());
+            args.push("=https".to_string());
         }
         args.push("-X".to_string());
         args.push(method.as_str().to_string());
@@ -1729,13 +1737,15 @@ impl CurlTransport {
             .spawn()
             .map_err(|e| DiscordError::Transport(format!("failed to spawn curl: {e}")))?;
 
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin.write_all(&stdin_headers.0).map_err(|e| {
-                DiscordError::Transport(scrub_secret(
-                    &format!("failed writing headers to curl stdin: {e}"),
-                    Some(token),
-                ))
-            })?;
+        if let Some(mut stdin) = child.stdin.take()
+            && let Err(e) = stdin.write_all(&stdin_headers.0)
+        {
+            drop(stdin);
+            let _ = child.wait();
+            return Err(DiscordError::Transport(scrub_secret(
+                &format!("failed writing headers to curl stdin: {e}"),
+                Some(token),
+            )));
         }
 
         let output = child.wait_with_output().map_err(|e| {
@@ -4084,6 +4094,7 @@ mod tests {
             .unwrap();
         assert!(prod_args.windows(2).any(|w| w == ["-H", "@-"]));
         assert!(prod_args.windows(2).any(|w| w == ["--proto", "=https"]));
+        assert!(prod_args.windows(2).any(|w| w == ["--proto-redir", "=https"]));
         for arg in &prod_args {
             assert!(
                 !arg.contains(tok.expose()),
