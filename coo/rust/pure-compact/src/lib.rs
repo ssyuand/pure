@@ -972,11 +972,33 @@ pub fn execute_auto_compact(opts: &CompactOptions) -> (i32, CompactStatus) {
 }
 
 fn write_exec_script(path: &Path, body: &str) {
-    fs::write(path, body).unwrap();
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+        // Write and chmod in a child process so this process never holds a writable
+        // FD on the script inode across another thread's fork/clone (avoids ETXTBSY).
+        use std::io::Write;
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", "set -e; cat > \"$1\"; chmod 0755 \"$1\"", "sh"])
+            .arg(path)
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(body.as_bytes())
+            .unwrap();
+        let status = child.wait().unwrap();
+        assert!(
+            status.success(),
+            "write_exec_script failed for {}: {status}",
+            path.display()
+        );
+    }
+    #[cfg(not(unix))]
+    {
+        fs::write(path, body).unwrap();
     }
 }
 
@@ -1555,5 +1577,25 @@ mod tests {
             String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr)
         );
+    }
+
+    #[test]
+    fn write_exec_script_handles_special_path_and_mode() {
+        let root = env::temp_dir().join(format!("pure-compact-wes-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let dir = root.join("dir with 'quote'");
+        fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("ok script.sh");
+        write_exec_script(&script, "#!/bin/sh\necho ready\n");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&script).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o755);
+        }
+        let (rc, out, err) = run_cmd_timeout(script.to_str().unwrap(), &[], 5.0);
+        assert_eq!(rc, 0, "err={err:?}");
+        assert_eq!(out.trim(), "ready");
+        let _ = fs::remove_dir_all(&root);
     }
 }
