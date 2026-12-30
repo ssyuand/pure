@@ -19,12 +19,15 @@ import contextlib
 import datetime as dt
 import errno
 import fcntl
+import hashlib
 import importlib.util
 import json
 import os
 import pathlib
 import re
+import secrets
 import stat
+import subprocess
 import sys
 
 
@@ -91,27 +94,28 @@ _PEM_KEY_RE = re.compile(
     r"-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----.*?-----END (?:[A-Z0-9 ]+ )?PRIVATE KEY-----",
     re.DOTALL,
 )
+_PEM_BEGIN_RE = re.compile(r"-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----")
 _HEADER_RES = [
     (
-        re.compile(r"(?i)(?<![A-Za-z0-9_-])(authorization\s*:\s*digest\s+)(?!\[REDACTED)[^\r\n]+"),
+        re.compile(r"(?i)(?<![A-Za-z0-9_-])(authorization\s*:\s*digest\s+)(?!\s*\[REDACTED)[^\r\n]+"),
         r"\1[REDACTED]",
     ),
     (
         re.compile(
             r"(?i)(?<![A-Za-z0-9_-])(authorization\s*:\s*(?:(?:basic|digest|bearer|bot|token)\s+)?)"
-            r"(?!\[REDACTED|(?:basic|digest|bearer|bot|token)\s+\[REDACTED)[^\s,;\"'\)\]}]+"
+            r"(?!\s*\[REDACTED|\s*(?:basic|digest|bearer|bot|token)\s+\[REDACTED)[^\s,;\"'\)\]}]+"
         ),
         r"\1[REDACTED]",
     ),
     (
         re.compile(
-            r"(?i)(?<![A-Za-z0-9_-])(set-cookie\s*:\s*)(?!\[REDACTED)([^=\s;\r\n]+=[^;\r\n]+|[^;\r\n]+)"
+            r"(?i)(?<![A-Za-z0-9_-])(set-cookie\s*:\s*)(?!\s*\[REDACTED)([^=\s;\r\n]+=[^;\r\n]+|[^;\r\n]+)"
         ),
         r"\1[REDACTED]",
     ),
     (
         re.compile(
-            r"(?i)(?<![A-Za-z0-9_-])(cookie\s*:\s*)(?!\[REDACTED)([^ \t\r\n;]+(?:;\s*[^ \t\r\n;]+)*)"
+            r"(?i)(?<![A-Za-z0-9_-])(cookie\s*:\s*)(?!\s*\[REDACTED)([^ \t\r\n;]+(?:;\s*[^ \t\r\n;]+)*)"
         ),
         r"\1[REDACTED]",
     ),
@@ -477,30 +481,22 @@ def _ensure_regular_or_absent(path: pathlib.Path) -> None:
         raise OSError(errno.EINVAL, f"refusing non-regular path: {redact(str(path))}")
 
 
-def replay_ledger_detailed(ledger: pathlib.Path) -> tuple[dict[str, dict], dict[str, list]]:
-    """Replay JSONL ledger strictly, returning (tasks, diagnostics).
+def _read_ledger_bytes_strict(ledger: pathlib.Path) -> bytes:
+    """Read a regular ledger file via O_NOFOLLOW | O_NONBLOCK with size cap.
 
-    Refuses symlinks via O_NOFOLLOW (raises OSError(ELOOP)) and non-regular
-    files (FIFOs, devices, dirs) via O_NONBLOCK + fstat S_ISREG (raises
-    OSError(EINVAL)). Checks trailing newline, line/file size caps, JSON
-    validity, duplicate keys, schema types, illegal transitions, missing
-    evidence, and malformed timestamps.
+    Raises FileNotFoundError if absent, OSError(ELOOP) on symlink,
+    OSError(EINVAL) on non-regular files (FIFO/dir/device), and ValueError if
+    larger than MAX_LEDGER_BYTES.
     """
-    tasks: dict[str, dict] = {}
-    diag = _empty_diagnostics()
     nofollow = getattr(os, "O_NOFOLLOW", 0)
     nonblock = getattr(os, "O_NONBLOCK", 0)
-    try:
-        fd = os.open(str(ledger), os.O_RDONLY | nofollow | nonblock)
-    except FileNotFoundError:
-        return tasks, diag
+    fd = os.open(str(ledger), os.O_RDONLY | nofollow | nonblock)
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
             raise OSError(errno.EINVAL, f"refusing non-regular ledger: {redact(str(ledger))}")
         if st.st_size > MAX_LEDGER_BYTES:
-            diag["corrupt_lines"].append(redact(f"ledger exceeds max size ({MAX_LEDGER_BYTES} bytes)"))
-            return tasks, diag
+            raise ValueError(f"ledger exceeds max size ({MAX_LEDGER_BYTES} bytes)")
         with os.fdopen(fd, "rb") as f:
             fd = -1
             raw = f.read(MAX_LEDGER_BYTES + 1)
@@ -508,8 +504,13 @@ def replay_ledger_detailed(ledger: pathlib.Path) -> tuple[dict[str, dict], dict[
         if fd >= 0:
             os.close(fd)
     if len(raw) > MAX_LEDGER_BYTES:
-        diag["corrupt_lines"].append(redact(f"ledger exceeds max size ({MAX_LEDGER_BYTES} bytes)"))
-        return tasks, diag
+        raise ValueError(f"ledger exceeds max size ({MAX_LEDGER_BYTES} bytes)")
+    return raw
+
+
+def _replay_ledger_bytes(raw: bytes) -> tuple[dict[str, dict], dict[str, list]]:
+    tasks: dict[str, dict] = {}
+    diag = _empty_diagnostics()
     if raw and not raw.endswith(b"\n"):
         diag["corrupt_lines"].append("missing trailing newline (possible truncated tail)")
     try:
@@ -669,6 +670,26 @@ def replay_ledger_detailed(ledger: pathlib.Path) -> tuple[dict[str, dict], dict[
         else:
             diag["corrupt_lines"].append(redact(f"line {line_no}: unknown op '{op}'"))
     return tasks, diag
+
+
+def replay_ledger_detailed(ledger: pathlib.Path) -> tuple[dict[str, dict], dict[str, list]]:
+    """Replay JSONL ledger strictly, returning (tasks, diagnostics).
+
+    Refuses symlinks via O_NOFOLLOW (raises OSError(ELOOP)) and non-regular
+    files (FIFOs, devices, dirs) via O_NONBLOCK + fstat S_ISREG (raises
+    OSError(EINVAL)). Checks trailing newline, line/file size caps, JSON
+    validity, duplicate keys, schema types, illegal transitions, missing
+    evidence, and malformed timestamps.
+    """
+    try:
+        raw = _read_ledger_bytes_strict(ledger)
+    except FileNotFoundError:
+        return {}, _empty_diagnostics()
+    except ValueError as exc:
+        diag = _empty_diagnostics()
+        diag["corrupt_lines"].append(redact(str(exc)))
+        return {}, diag
+    return _replay_ledger_bytes(raw)
 
 
 def replay_ledger(ledger: pathlib.Path) -> dict[str, dict]:
@@ -1779,6 +1800,335 @@ def cmd_check(args: argparse.Namespace) -> int:
     return 0 if ok else 1
 
 
+def _build_home_redact_re() -> re.Pattern[str] | None:
+    home_str = str(pathlib.Path.home()).rstrip("/")
+    if not home_str:
+        return None
+    return re.compile(re.escape(home_str) + r"(?=$|[/\\:\s\"'`,;)\]}>])")
+
+
+def _sanitize_value(val: object, *, home_re: re.Pattern[str] | None = None) -> object:
+    if isinstance(val, str):
+        out = redact(val)
+        if home_re is not None:
+            out = home_re.sub("~", out)
+        return out
+    if isinstance(val, list):
+        return [_sanitize_value(item, home_re=home_re) for item in val]
+    if isinstance(val, dict):
+        return {k: _sanitize_value(v, home_re=home_re) for k, v in val.items()}
+    return val
+
+
+def _find_mirror_leak(serialized: str, *, home_re: re.Pattern[str] | None = None) -> str | None:
+    if _PEM_BEGIN_RE.search(serialized):
+        return "truncated_pem_header"
+    if redact(serialized) != serialized:
+        return "unredacted_secret_or_ip"
+    if home_re is not None and home_re.search(serialized):
+        return "unredacted_home_path"
+    return None
+
+
+def _validate_dst_path(dst: pathlib.Path) -> None:
+    if dst.name in ("", ".", ".."):
+        raise OSError(errno.EINVAL, f"invalid mirror destination filename: {redact(str(dst))}")
+    _ensure_regular_or_absent(dst)
+    try:
+        pst = os.lstat(str(dst.parent))
+    except FileNotFoundError:
+        return
+    if stat.S_ISLNK(pst.st_mode):
+        raise OSError(errno.ELOOP, f"refusing symlink parent directory: {redact(str(dst.parent))}")
+    if not stat.S_ISDIR(pst.st_mode):
+        raise OSError(errno.ENOTDIR, f"mirror parent path is not a directory: {redact(str(dst.parent))}")
+
+
+def _sha256_regular_file(path: pathlib.Path) -> str | None:
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    nonblock = getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(str(path), os.O_RDONLY | nofollow | nonblock)
+    except FileNotFoundError:
+        return None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError(errno.EINVAL, f"refusing non-regular destination: {redact(str(path))}")
+        h = hashlib.sha256()
+        with os.fdopen(fd, "rb") as f:
+            fd = -1
+            while True:
+                chunk = f.read(65536)
+                if not chunk:
+                    break
+                h.update(chunk)
+        return h.hexdigest()
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+
+def _atomic_write_0600(dst: pathlib.Path, data: bytes) -> None:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    _validate_dst_path(dst)
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    tmp_name = f".{dst.name}.tmp.{os.getpid()}.{secrets.token_hex(8)}"
+    tmp_path = dst.parent / tmp_name
+    fd = os.open(str(tmp_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY | nofollow, 0o600)
+    replaced = False
+    try:
+        os.fchmod(fd, 0o600)
+        view = memoryview(data)
+        total = 0
+        while total < len(view):
+            written = os.write(fd, view[total:])
+            if written <= 0:
+                raise OSError("short write to mirror temp file returned 0 bytes")
+            total += written
+        os.fsync(fd)
+        os.close(fd)
+        fd = -1
+        _validate_dst_path(dst)
+        os.replace(str(tmp_path), str(dst))
+        replaced = True
+    finally:
+        if fd >= 0:
+            os.close(fd)
+        if not replaced:
+            try:
+                os.unlink(str(tmp_path))
+            except OSError:
+                pass
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+    dir_fd = -1
+    try:
+        dir_fd = os.open(str(dst.parent), dir_flags)
+        os.fsync(dir_fd)
+    except OSError as exc:
+        if exc.errno not in (errno.EINVAL, errno.EBADF, errno.EROFS):
+            raise
+    finally:
+        if dir_fd >= 0:
+            os.close(dir_fd)
+
+
+def _resolve_git_mirror_target(dst: pathlib.Path, repo_dir_arg: str | None) -> tuple[pathlib.Path, str]:
+    dst_abs = pathlib.Path(os.path.abspath(str(dst)))
+    if repo_dir_arg and repo_dir_arg.strip():
+        repo_abs = pathlib.Path(os.path.abspath(str(pathlib.Path(repo_dir_arg).expanduser())))
+        st = os.lstat(str(repo_abs))
+        if stat.S_ISLNK(st.st_mode):
+            raise OSError(errno.ELOOP, f"refusing symlink repo-dir: {redact(str(repo_abs))}")
+        if not stat.S_ISDIR(st.st_mode):
+            raise ValueError(f"--repo-dir is not a directory: {redact(str(repo_abs))}")
+        if not (repo_abs / ".git").exists():
+            raise ValueError(f"--repo-dir does not contain .git: {redact(str(repo_abs))}")
+    else:
+        repo_abs = None
+        cur = dst_abs.parent
+        while True:
+            if (cur / ".git").exists():
+                repo_abs = cur
+                break
+            if cur == cur.parent:
+                break
+            cur = cur.parent
+        if repo_abs is None:
+            raise ValueError("cannot locate git repo containing --dst (missing .git)")
+
+    try:
+        rel_path = dst_abs.relative_to(repo_abs)
+    except ValueError as exc:
+        raise ValueError(f"--dst escapes --repo-dir: {redact(str(dst_abs))}") from exc
+    if not rel_path.parts or ".." in rel_path.parts:
+        raise ValueError(f"--dst escapes --repo-dir: {redact(str(dst_abs))}")
+
+    cur = repo_abs
+    for part in rel_path.parts:
+        cur = cur / part
+        try:
+            cst = os.lstat(str(cur))
+        except FileNotFoundError:
+            break
+        if stat.S_ISLNK(cst.st_mode):
+            raise OSError(errno.ELOOP, f"refusing symlink path inside repo-dir: {redact(str(cur))}")
+
+    repo_real = repo_abs.resolve(strict=True)
+    dst_parent_real = dst_abs.parent.resolve(strict=False)
+    try:
+        dst_parent_real.relative_to(repo_real)
+    except ValueError as exc:
+        raise ValueError(f"--dst escapes --repo-dir after symlink resolution: {redact(str(dst_abs))}") from exc
+    return repo_real, rel_path.as_posix()
+
+
+def _git_commit_mirror(repo_dir: pathlib.Path, rel: str, sha12: str) -> None:
+    add_proc = subprocess.run(
+        ["git", "-C", str(repo_dir), "add", "--", rel],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=20,
+        check=False,
+    )
+    if add_proc.returncode != 0:
+        detail = redact((add_proc.stderr or add_proc.stdout).strip())
+        raise RuntimeError(f"git add failed (rc={add_proc.returncode}): {detail}")
+    commit_proc = subprocess.run(
+        ["git", "-C", str(repo_dir), "commit", "-m", f"chore(tasks): mirror snapshot {sha12}", "--", rel],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=20,
+        check=False,
+    )
+    if commit_proc.returncode != 0:
+        detail = redact((commit_proc.stderr or commit_proc.stdout).strip())
+        raise RuntimeError(f"git commit failed (rc={commit_proc.returncode}): {detail}")
+
+
+def _emit_mirror_result(
+    *,
+    as_json: bool,
+    ok: bool,
+    check_only: bool,
+    changed: bool,
+    lines: int,
+    sha256: str,
+    committed: bool,
+    dst: pathlib.Path,
+    redact_home: bool,
+    home_re: re.Pattern[str] | None,
+) -> None:
+    sha12 = sha256[:12]
+    if as_json:
+        dst_out = redact(str(dst))
+        if home_re is not None:
+            dst_out = home_re.sub("~", dst_out)
+        print(
+            json.dumps(
+                {
+                    "ok": ok,
+                    "check_only": check_only,
+                    "changed": changed,
+                    "lines": lines,
+                    "sha256": sha256,
+                    "sha256_short": sha12,
+                    "committed": committed,
+                    "dst": dst_out,
+                    "redact_home": redact_home,
+                },
+                ensure_ascii=False,
+            )
+        )
+        return
+    tag = "MIRROR_DRIFT" if (check_only and changed) else "MIRROR_OK"
+    changed_s = "true" if changed else "false"
+    committed_s = "true" if committed else "false"
+    print(f"{tag} changed={changed_s} lines={lines} sha256={sha12} committed={committed_s}")
+
+
+def cmd_mirror(args: argparse.Namespace) -> int:
+    if args.check_only and args.commit:
+        print("error: --check-only and --commit are mutually exclusive", file=sys.stderr)
+        return 2
+    ledger = resolve_ledger(args.ledger)
+    dst = pathlib.Path(args.dst).expanduser()
+    _validate_dst_path(dst)
+
+    repo_dir: pathlib.Path | None = None
+    rel_dst = ""
+    if args.commit:
+        try:
+            repo_dir, rel_dst = _resolve_git_mirror_target(dst, args.repo_dir)
+        except ValueError as exc:
+            print(f"error: {redact(str(exc))}", file=sys.stderr)
+            return 2
+
+    try:
+        raw = _read_ledger_bytes_strict(ledger)
+    except FileNotFoundError:
+        print(f"error: ledger not found: {redact(str(ledger))}", file=sys.stderr)
+        return 2
+    except ValueError as exc:
+        print(f"error: {redact(str(exc))}", file=sys.stderr)
+        return 2
+
+    _, diag = _replay_ledger_bytes(raw)
+    if _fail_if_corrupt(diag):
+        return 2
+
+    home_re = _build_home_redact_re() if args.redact_home else None
+    text = raw.decode("utf-8")
+    raw_lines = (text[:-1] if text.endswith("\n") else text).split("\n")
+    sanitized_lines: list[str] = []
+    for line in raw_lines:
+        s = line.strip()
+        if not s:
+            continue
+        ev = json.loads(
+            s,
+            object_pairs_hook=_no_dup_keys_hook,
+            parse_constant=_reject_json_constant,
+        )
+        san_ev = _sanitize_value(ev, home_re=home_re)
+        sanitized_lines.append(json.dumps(san_ev, ensure_ascii=False, separators=(",", ":")))
+
+    serialized = ("\n".join(sanitized_lines) + "\n") if sanitized_lines else ""
+    leak = _find_mirror_leak(serialized, home_re=home_re)
+    if leak is not None:
+        print(
+            f"error: mirror post-scan aborted ({leak}); destination was not modified",
+            file=sys.stderr,
+        )
+        return 2
+
+    data = serialized.encode("utf-8")
+    sha256 = hashlib.sha256(data).hexdigest()
+    existing_sha = _sha256_regular_file(dst)
+    changed = existing_sha != sha256
+
+    if args.check_only:
+        _emit_mirror_result(
+            as_json=args.json,
+            ok=not changed,
+            check_only=True,
+            changed=changed,
+            lines=len(sanitized_lines),
+            sha256=sha256,
+            committed=False,
+            dst=dst,
+            redact_home=bool(args.redact_home),
+            home_re=home_re,
+        )
+        return 1 if changed else 0
+
+    committed = False
+    if changed:
+        _atomic_write_0600(dst, data)
+        if args.commit and repo_dir is not None:
+            try:
+                _git_commit_mirror(repo_dir, rel_dst, sha256[:12])
+            except (RuntimeError, subprocess.TimeoutExpired) as exc:
+                print(f"error: {redact(str(exc))}", file=sys.stderr)
+                return 2
+            committed = True
+
+    _emit_mirror_result(
+        as_json=args.json,
+        ok=True,
+        check_only=False,
+        changed=changed,
+        lines=len(sanitized_lines),
+        sha256=sha256,
+        committed=committed,
+        dst=dst,
+        redact_home=bool(args.redact_home),
+        home_re=home_re,
+    )
+    return 0
+
+
 def _add_common_event_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--id", required=True)
     p.add_argument("--note", default="")
@@ -1897,6 +2247,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_chk.add_argument("--now", default=None)
     p_chk.add_argument("--json", action="store_true")
     p_chk.set_defaults(func=cmd_check)
+
+    p_mir = sub.add_parser("mirror", parents=[common], help="Atomically write a redacted snapshot of the ledger")
+    p_mir.add_argument("--dst", required=True, help="Destination snapshot file path")
+    p_mir.add_argument("--redact-home", action="store_true", help="Replace current user home path with ~")
+    p_mir.add_argument("--check-only", action="store_true", help="Report drift without writing (exit 1 if drifted)")
+    p_mir.add_argument("--commit", action="store_true", help="Stage and commit changed snapshot inside git repo (no push)")
+    p_mir.add_argument("--repo-dir", default=None, help="Explicit git repo root for --commit")
+    p_mir.add_argument("--json", action="store_true")
+    p_mir.set_defaults(func=cmd_mirror)
 
     return parser
 
