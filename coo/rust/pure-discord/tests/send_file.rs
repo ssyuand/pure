@@ -601,3 +601,111 @@ fn multipart_builder_rejects_unsafe_or_colliding_boundary() {
     assert!(build_multipart_body("bad\r\nboundary", payload, &[]).is_err());
     assert!(build_multipart_body("COLLIDE123", payload, &[att]).is_err());
 }
+
+#[test]
+fn direct_attachment_traversal_filenames_sanitized_in_payload_and_multipart() {
+    let cases = [
+        ("../../etc/passwd", "passwd"),
+        ("a\\b\\icon.png", "icon.png"),
+        ("../../", "attachment.bin"),
+        ("sub/..", "attachment.bin"),
+    ];
+    for (raw_name, expected) in cases {
+        let att = Attachment {
+            filename: raw_name.to_string(),
+            mime_type: "application/octet-stream".to_string(),
+            bytes: b"data".to_vec(),
+        };
+        let payload_json =
+            build_send_payload_with_attachments("hi", None, std::slice::from_ref(&att)).unwrap();
+        let parsed = json::parse(&payload_json).expect("valid payload JSON");
+        let got_name = parsed
+            .as_object()
+            .unwrap()
+            .get("attachments")
+            .and_then(JsonValue::as_array)
+            .unwrap()[0]
+            .as_object()
+            .unwrap()
+            .get("filename")
+            .and_then(JsonValue::as_str)
+            .unwrap();
+        assert_eq!(got_name, expected, "payload filename mismatch for {raw_name:?}");
+
+        let body = build_multipart_body("PureDiscordTestBound99", &payload_json, &[att]).unwrap();
+        let body_text = String::from_utf8_lossy(&body);
+        assert!(
+            body_text.contains(&format!("filename=\"{expected}\"")),
+            "multipart header missing sanitized filename={expected:?} for {raw_name:?}: {body_text}"
+        );
+        assert!(
+            !body_text.contains("filename=\"../../"),
+            "traversal leaked into Content-Disposition: {body_text}"
+        );
+    }
+
+    assert_eq!(
+        sanitize_attachment_filename(Path::new("a\\b\\icon.png")),
+        "icon.png"
+    );
+}
+
+#[test]
+fn multi_chunk_send_with_file_attaches_on_final_chunk_and_reply_on_first() {
+    let tmp = TempDir::new("multi-chunk");
+    let cfg = Config::with_channel_id(tmp.path(), "555666777".to_string());
+    let tok = fake_token();
+    let mock = MockMultipartTransport::default();
+    let f1 = tmp.path().join("report.txt");
+    fs::write(&f1, b"report bytes").unwrap();
+    let atts = load_attachments(&[f1]).unwrap();
+    let long_text = format!("{} {}", "alpha".repeat(300), "omega".repeat(300));
+
+    let res = send_message_with_attachments_opts(
+        &cfg,
+        &tok,
+        &mock,
+        &long_text,
+        Some("111222333"),
+        &atts,
+        1_700_000_200.0,
+        true,
+    )
+    .expect("multi-chunk send with attachment");
+    assert_eq!(res.chunks, 2);
+    assert_eq!(res.files, vec!["report.txt".to_string()]);
+
+    let calls = mock.calls.lock().unwrap();
+    assert_eq!(calls.len(), 2);
+
+    // Chunk 0: JSON only with message_reference, no multipart.
+    let c0_json = calls[0].json_body.as_deref().expect("chunk 0 JSON body");
+    assert!(calls[0].multipart_body.is_none());
+    let c0_parsed = json::parse(c0_json).unwrap();
+    assert_eq!(
+        c0_parsed
+            .as_object()
+            .unwrap()
+            .get("message_reference")
+            .and_then(JsonValue::as_object)
+            .and_then(|m| m.get("message_id"))
+            .and_then(JsonValue::as_str),
+        Some("111222333")
+    );
+
+    // Chunk 1: multipart with attachment and no message_reference.
+    assert!(calls[1].json_body.is_none());
+    let c1_body = calls[1].multipart_body.as_deref().expect("chunk 1 multipart body");
+    assert!(find_subslice(c1_body, b"report bytes").is_some());
+    assert!(find_subslice(c1_body, b"message_reference").is_none());
+}
+
+#[test]
+fn empty_file_flag_values_rejected() {
+    let tmp = TempDir::new("empty-flag");
+    let out_space = run_cli(tmp.path(), &["send", "--dry-run", "--file", "", "hi"]);
+    assert!(!out_space.status.success(), "--file \"\" must fail");
+
+    let out_eq = run_cli(tmp.path(), &["send", "--dry-run", "--file=", "hi"]);
+    assert!(!out_eq.status.success(), "--file= must fail");
+}
