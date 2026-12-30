@@ -15,7 +15,7 @@ use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 const DEFAULT_LEDGER_REL: &str = ".local/share/chief/tasks.jsonl";
@@ -544,6 +544,48 @@ pub fn parse_quota_summary(raw: &str) -> Option<String> {
     }
 }
 
+fn is_quota_cache_fresh(mtime_s: Option<f64>, now_s: f64, ttl_s: f64) -> bool {
+    mtime_s.is_some_and(|mt| {
+        now_s.is_finite()
+            && mt.is_finite()
+            && ttl_s.is_finite()
+            && now_s >= mt
+            && (now_s - mt) <= ttl_s
+    })
+}
+
+fn refresh_quota_as_leader(
+    cache_path: &Path,
+    agy_bin: &Path,
+    now_s: f64,
+    ttl_s: f64,
+    timeout: Duration,
+) -> Result<String, RefreshErr> {
+    // Re-check cache freshness inside the leader slot so a caller preempted right after another
+    // leader wrote a fresh cache reuses it instead of spawning a redundant subprocess.
+    match read_quota_cache_regular(cache_path) {
+        Err(QuotaReadErr::Refused(_)) => return Err(RefreshErr::Failed),
+        Ok(Some((raw, mtime_s))) => {
+            let clean = truncate_chars(&sanitize_text(&raw), MAX_REPLY_CHARS.saturating_sub(64));
+            if !clean.is_empty() && is_quota_cache_fresh(mtime_s, now_s, ttl_s) {
+                return Ok(clean);
+            }
+        }
+        Ok(None) | Err(QuotaReadErr::Invalid(_)) => {}
+    }
+
+    let res = fetch_agy_quota_bounded(agy_bin, timeout);
+    if let Ok(ref summary) = res
+        && let Err(err) = write_quota_cache_atomic_0600(cache_path, summary)
+    {
+        eprintln!(
+            "pure-discord quota cache write failed: {}",
+            sanitize_text(&err)
+        );
+    }
+    res
+}
+
 /// Reads `cache_path` (refusing symlinks/FIFOs/non-regular files), returning cached
 /// quota immediately when fresh (`0.0 <= now_s - mtime_s <= ttl_s`), or running a
 /// bounded `agy usage` refresh on missing, empty, stale, or future-mtime cache.
@@ -577,13 +619,7 @@ pub fn render_quota_with_refresh_at(
             if clean.is_empty() {
                 CacheState::Empty
             } else {
-                let fresh = mtime_s.is_some_and(|mt| {
-                    now_s.is_finite()
-                        && mt.is_finite()
-                        && ttl_s.is_finite()
-                        && now_s >= mt
-                        && (now_s - mt) <= ttl_s
-                });
+                let fresh = is_quota_cache_fresh(mtime_s, now_s, ttl_s);
                 CacheState::Valid {
                     clean,
                     mtime_s,
@@ -603,18 +639,18 @@ pub fn render_quota_with_refresh_at(
     }
 
     let refresh_res = match agy_bin {
-        Some(bin) => fetch_agy_quota_bounded(bin, timeout),
+        Some(bin) => {
+            let key = normalize_singleflight_key(cache_path);
+            let wait_timeout = timeout.saturating_add(Duration::from_secs(1));
+            quota_singleflight().run(&key, wait_timeout, || {
+                refresh_quota_as_leader(cache_path, bin, now_s, ttl_s, timeout)
+            })
+        }
         None => Err(RefreshErr::Failed),
     };
 
     match refresh_res {
         Ok(summary) => {
-            if let Err(err) = write_quota_cache_atomic_0600(cache_path, &summary) {
-                eprintln!(
-                    "pure-discord quota cache write failed: {}",
-                    sanitize_text(&err)
-                );
-            }
             let safe = truncate_chars(&summary, MAX_REPLY_CHARS.saturating_sub(64));
             format!("額度：{safe}")
         }
@@ -854,9 +890,109 @@ enum QuotaReadErr {
     Invalid(String),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RefreshErr {
     Timeout,
     Failed,
+}
+
+struct QuotaFlight {
+    outcome: Mutex<Option<Result<String, RefreshErr>>>,
+    done: Condvar,
+}
+
+#[derive(Default)]
+struct QuotaSingleflight {
+    in_flight: Mutex<HashMap<PathBuf, Arc<QuotaFlight>>>,
+}
+
+struct FlightGuard<'a> {
+    sf: &'a QuotaSingleflight,
+    key: PathBuf,
+    flight: Arc<QuotaFlight>,
+    result: Option<Result<String, RefreshErr>>,
+}
+
+impl Drop for FlightGuard<'_> {
+    fn drop(&mut self) {
+        let outcome = self.result.take().unwrap_or(Err(RefreshErr::Failed));
+        {
+            let mut map = self
+                .sf
+                .in_flight
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if map.get(&self.key).is_some_and(|cur| Arc::ptr_eq(cur, &self.flight)) {
+                map.remove(&self.key);
+            }
+        }
+        let mut slot = self
+            .flight
+            .outcome
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *slot = Some(outcome);
+        self.flight.done.notify_all();
+    }
+}
+
+impl QuotaSingleflight {
+    fn run<F>(&self, key: &Path, wait_timeout: Duration, runner: F) -> Result<String, RefreshErr>
+    where
+        F: FnOnce() -> Result<String, RefreshErr>,
+    {
+        let existing = {
+            let mut map = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(flight) = map.get(key) {
+                Err(Arc::clone(flight))
+            } else {
+                let flight = Arc::new(QuotaFlight {
+                    outcome: Mutex::new(None),
+                    done: Condvar::new(),
+                });
+                map.insert(key.to_path_buf(), Arc::clone(&flight));
+                Ok(flight)
+            }
+        };
+
+        match existing {
+            Ok(flight) => {
+                let mut guard = FlightGuard {
+                    sf: self,
+                    key: key.to_path_buf(),
+                    flight,
+                    result: None,
+                };
+                let res = runner();
+                guard.result = Some(res.clone());
+                drop(guard);
+                res
+            }
+            Err(flight) => {
+                let guard = flight.outcome.lock().unwrap_or_else(|e| e.into_inner());
+                let (guard, _) = flight
+                    .done
+                    .wait_timeout_while(guard, wait_timeout, |st| st.is_none())
+                    .unwrap_or_else(|e| e.into_inner());
+                guard.clone().unwrap_or(Err(RefreshErr::Timeout))
+            }
+        }
+    }
+}
+
+fn quota_singleflight() -> &'static QuotaSingleflight {
+    static SF: OnceLock<QuotaSingleflight> = OnceLock::new();
+    SF.get_or_init(QuotaSingleflight::default)
+}
+
+fn normalize_singleflight_key(cache_path: &Path) -> PathBuf {
+    if cache_path.is_absolute() {
+        cache_path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(cache_path))
+            .unwrap_or_else(|_| cache_path.to_path_buf())
+    }
 }
 
 fn check_quota_parent_not_symlink(path: &Path) -> Result<(), String> {
@@ -1303,5 +1439,151 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
         format!("{trimmed}…")
     } else {
         head
+    }
+}
+
+#[cfg(test)]
+mod singleflight_tests {
+    use super::*;
+    use std::sync::Barrier;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn singleflight_coalesces_concurrent_callers_to_one_run() {
+        let sf = Arc::new(QuotaSingleflight::default());
+        let runs = Arc::new(AtomicUsize::new(0));
+        const N: usize = 6;
+        let barrier = Arc::new(Barrier::new(N));
+        let key = PathBuf::from("/tmp/pure-discord-sf-coalesce");
+
+        let mut handles = Vec::with_capacity(N);
+        for _ in 0..N {
+            let sf = Arc::clone(&sf);
+            let runs = Arc::clone(&runs);
+            let barrier = Arc::clone(&barrier);
+            let key = key.clone();
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                sf.run(&key, Duration::from_secs(2), || {
+                    runs.fetch_add(1, Ordering::SeqCst);
+                    std::thread::sleep(Duration::from_millis(80));
+                    Ok("91%".to_string())
+                })
+            }));
+        }
+
+        let results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+        assert!(results.iter().all(|r| r.as_deref() == Ok("91%")));
+        assert!(sf.in_flight.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn singleflight_resets_guard_after_leader_panic_and_error() {
+        let sf = Arc::new(QuotaSingleflight::default());
+        let key = PathBuf::from("/tmp/pure-discord-sf-panic");
+        let leader_started = Arc::new((Mutex::new(false), Condvar::new()));
+        let release_panic = Arc::new((Mutex::new(false), Condvar::new()));
+
+        let sf_leader = Arc::clone(&sf);
+        let key_leader = key.clone();
+        let leader_started_tx = Arc::clone(&leader_started);
+        let release_panic_rx = Arc::clone(&release_panic);
+        let leader = std::thread::spawn(move || {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                sf_leader.run(&key_leader, Duration::from_secs(2), || {
+                    {
+                        let mut flag = leader_started_tx.0.lock().unwrap();
+                        *flag = true;
+                        leader_started_tx.1.notify_all();
+                    }
+                    let gate = release_panic_rx.0.lock().unwrap();
+                    drop(release_panic_rx.1.wait_while(gate, |go| !*go).unwrap());
+                    panic!("simulated leader panic");
+                })
+            }))
+        });
+
+        {
+            let guard = leader_started.0.lock().unwrap();
+            drop(leader_started.1.wait_while(guard, |flag| !*flag).unwrap());
+        }
+        let flight = Arc::clone(
+            sf.in_flight
+                .lock()
+                .unwrap()
+                .get(&key)
+                .expect("leader flight must be registered"),
+        );
+
+        let sf_follower = Arc::clone(&sf);
+        let key_follower = key.clone();
+        let follower = std::thread::spawn(move || {
+            sf_follower.run(&key_follower, Duration::from_secs(2), || {
+                Ok("follower-must-not-run".to_string())
+            })
+        });
+
+        // Deterministically wait until the follower has cloned the leader's exact flight Arc
+        // (1=map, 1=leader FlightGuard, 1=local check handle, 1=follower => strong_count >= 4).
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Arc::strong_count(&flight) < 4 {
+            assert!(
+                Instant::now() < deadline,
+                "follower never attached to leader flight"
+            );
+            std::thread::yield_now();
+        }
+        drop(flight);
+
+        {
+            let mut go = release_panic.0.lock().unwrap();
+            *go = true;
+            release_panic.1.notify_all();
+        }
+
+        assert!(leader.join().unwrap().is_err());
+        assert_eq!(follower.join().unwrap(), Err(RefreshErr::Failed));
+        assert!(sf.in_flight.lock().unwrap().is_empty());
+
+        let err_res = sf.run(&key, Duration::from_secs(2), || Err(RefreshErr::Failed));
+        assert_eq!(err_res, Err(RefreshErr::Failed));
+        assert!(sf.in_flight.lock().unwrap().is_empty());
+
+        let ok_res = sf.run(&key, Duration::from_secs(2), || Ok("recovered".to_string()));
+        assert_eq!(ok_res.as_deref(), Ok("recovered"));
+        assert!(sf.in_flight.lock().unwrap().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn leader_recheck_reuses_fresh_cache_without_spawning_subprocess() {
+        let dir = std::env::temp_dir().join(format!(
+            "pure-discord-sf-recheck-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let cache = dir.join("agy-usage-cache.txt");
+        let marker = dir.join("spawned.flag");
+        let shim = dir.join("counting-agy");
+        write_quota_cache_atomic_0600(&cache, "Gemini 5h 88%").unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::write(&shim, format!("#!/bin/sh\ntouch '{}'\n", marker.display())).unwrap();
+            fs::set_permissions(&shim, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let res = refresh_quota_as_leader(
+            &cache,
+            &shim,
+            now_ts() + 1.0,
+            QUOTA_REFRESH_TTL_SECS,
+            Duration::from_secs(2),
+        );
+        assert_eq!(res.as_deref(), Ok("Gemini 5h 88%"));
+        assert!(!marker.exists(), "leader must not spawn when cache is already fresh");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
