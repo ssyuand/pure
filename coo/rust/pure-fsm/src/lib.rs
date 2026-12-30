@@ -850,9 +850,16 @@ fn redact_private_ips(input: &str) -> String {
             }
             let next_ok = end == bytes.len()
                 || (!bytes[end].is_ascii_alphanumeric() && bytes[end] != b'.');
-            if next_ok && is_private_or_cgnat_ipv4(&bytes[i..end]) {
+            // Allow a single trailing sentence period while preserving it and still rejecting
+            // malformed extra octets, trailing dot+label, or repeated trailing periods.
+            let cand_end = if end > i && bytes[end - 1] == b'.' {
+                end - 1
+            } else {
+                end
+            };
+            if next_ok && is_private_or_cgnat_ipv4(&bytes[i..cand_end]) {
                 out.extend_from_slice(b"[REDACTED_IP]");
-                i = end;
+                i = cand_end;
                 continue;
             }
             out.extend_from_slice(&bytes[i..end]);
