@@ -550,3 +550,51 @@ fn refuses_symlink_and_fifo_without_blocking_or_clobbering_target() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[cfg(unix)]
+#[test]
+fn concurrent_quota_refresh_coalesces_to_single_subprocess() {
+    use std::sync::{Arc, Barrier};
+
+    let dir = temp_dir("singleflight");
+    let cache = dir.join("agy-usage-cache.txt");
+    let counter = dir.join("invocations.log");
+    let shim = dir.join("slow-agy");
+    write_exec_script(
+        &shim,
+        &format!(
+            "printf 'x\\n' >> '{}'\nsleep 0.25\nprintf 'Gemini Models\\tFive Hour Limit Remaining\\t91%%\\t2027-01-01T00:00:00Z\\n'\n",
+            counter.display()
+        ),
+    );
+
+    const N: usize = 6;
+    let barrier = Arc::new(Barrier::new(N));
+    let mut handles = Vec::with_capacity(N);
+    let now = now_secs();
+    for _ in 0..N {
+        let barrier = Arc::clone(&barrier);
+        let cache = cache.clone();
+        let shim = shim.clone();
+        handles.push(std::thread::spawn(move || {
+            barrier.wait();
+            render_quota_with_refresh_at(
+                &cache,
+                Some(&shim),
+                now,
+                QUOTA_REFRESH_TTL_SECS,
+                Duration::from_secs(5),
+            )
+        }));
+    }
+
+    let replies: Vec<String> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+    let count = fs::read_to_string(&counter).unwrap_or_default().lines().count();
+    assert_eq!(count, 1, "expected exactly 1 subprocess invocation, got {count}");
+    for reply in &replies {
+        assert!(reply.contains("額度：") && reply.contains("91%"), "unexpected reply={reply}");
+    }
+    assert_mode_0600(&cache);
+
+    let _ = fs::remove_dir_all(&dir);
+}
