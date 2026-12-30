@@ -3,29 +3,80 @@
 use crate::config::Config;
 use crate::daemon::{HealthTelemetry, reply_lag_percentiles};
 use crate::discord::{KeepAliveTransport, SecretToken, send_message_chunks_opts};
-use pure_common::fs::{expand_tilde, home_dir};
+use pure_common::fs::{
+    O_NOFOLLOW, create_unique_temp_0600, ensure_private_dir_owned, expand_tilde, home_dir,
+    sync_parent_dir,
+};
 use pure_common::json::{self, JsonValue};
 use pure_common::time::now_ts;
 use pure_fsm::redact_secrets;
 use std::collections::{HashMap, VecDeque};
 use std::fs;
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
-use std::time::UNIX_EPOCH;
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 const DEFAULT_LEDGER_REL: &str = ".local/share/chief/tasks.jsonl";
 const DEFAULT_QUOTA_CACHE_REL: &str = ".local/state/tmux-ai/agy-usage-cache.txt";
 const DEFAULT_PATROL_STATE_REL: &str = ".local/state/tmux-ai/patrol-state.json";
 const MAX_LEDGER_BYTES: usize = 2 * 1024 * 1024;
 const MAX_QUOTA_BYTES: usize = 16 * 1024;
+const MAX_AGY_OUTPUT_BYTES: usize = 64 * 1024;
 const MAX_PATROL_BYTES: usize = 64 * 1024;
 pub const QUOTA_STALE_SECS: f64 = 3600.0;
+pub const QUOTA_REFRESH_TTL_SECS: f64 = 300.0;
+pub const QUOTA_REFRESH_TIMEOUT_SECS: u64 = 8;
 const MAX_REPLY_CHARS: usize = 1800;
 const MAX_BULLET_TITLE_CHARS: usize = 160;
 const MAX_REPO_CHARS: usize = 48;
 const MAX_ERR_CHARS: usize = 200;
 const MAX_ECHO_IDS: usize = 32;
+
+#[cfg(unix)]
+use std::ffi::c_int;
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
+#[cfg(unix)]
+use std::os::unix::io::AsRawFd;
+#[cfg(unix)]
+use std::os::unix::process::CommandExt;
+
+#[cfg(unix)]
+const F_GETFL: c_int = 3;
+#[cfg(unix)]
+const F_SETFL: c_int = 4;
+#[cfg(unix)]
+const SIGKILL: c_int = 9;
+#[cfg(all(
+    unix,
+    any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd"
+    )
+))]
+const O_NONBLOCK: c_int = 0x0004;
+#[cfg(all(
+    unix,
+    not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd"
+    ))
+))]
+const O_NONBLOCK: c_int = 0o4000;
+
+#[cfg(unix)]
+unsafe extern "C" {
+    fn fcntl(fd: c_int, cmd: c_int, ...) -> c_int;
+    fn kill(pid: c_int, sig: c_int) -> c_int;
+}
 
 static QUICK_CMD_ECHO_IDS: Mutex<VecDeque<String>> = Mutex::new(VecDeque::new());
 
@@ -102,6 +153,51 @@ pub fn resolve_quota_cache_path() -> PathBuf {
         return expand_tilde(&val);
     }
     home_dir().join(DEFAULT_QUOTA_CACHE_REL)
+}
+
+/// Resolves the `agy` binary path: `AGY_BIN` override, then `PATH`,
+/// then `~/.local/bin/agy`, then `/usr/local/bin/agy`.
+pub fn resolve_agy_bin() -> Option<PathBuf> {
+    if let Ok(val) = std::env::var("AGY_BIN")
+        && !val.trim().is_empty()
+    {
+        return Some(expand_tilde(&val));
+    }
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            if dir.as_os_str().is_empty() {
+                continue;
+            }
+            let cand = dir.join("agy");
+            if is_executable_file(&cand) {
+                return Some(cand);
+            }
+        }
+    }
+    [
+        home_dir().join(".local/bin/agy"),
+        PathBuf::from("/usr/local/bin/agy"),
+    ]
+    .into_iter()
+    .find(|cand| is_executable_file(cand))
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
 }
 
 pub fn resolve_patrol_state_path() -> PathBuf {
@@ -314,10 +410,10 @@ pub fn render_quota(cache_path: &Path) -> String {
 }
 
 pub fn render_quota_at(cache_path: &Path, now_s: f64) -> String {
-    let (raw, mtime_s) = match read_text_bounded_with_mtime(cache_path, MAX_QUOTA_BYTES, "額度快取") {
+    let (raw, mtime_s) = match read_quota_cache_regular(cache_path) {
         Ok(Some(res)) => res,
         Ok(None) => return "額度快取尚未建立，目前無法顯示用量。".to_string(),
-        Err(msg) => {
+        Err(QuotaReadErr::Refused(msg)) | Err(QuotaReadErr::Invalid(msg)) => {
             let safe = truncate_chars(&sanitize_text(&msg), MAX_ERR_CHARS);
             return format!("讀取額度快取失敗：{safe}");
         }
@@ -337,6 +433,213 @@ pub fn render_quota_at(cache_path: &Path, now_s: f64) -> String {
         );
     }
     format!("額度：{clean}")
+}
+
+fn format_pair_label(label: &str, h5: &Option<String>, wk: &Option<String>, collapse: bool) -> Option<String> {
+    if h5.is_none() && wk.is_none() {
+        return None;
+    }
+    if collapse && h5.is_some() && h5 == wk {
+        return Some(format!("{label} {}", h5.as_deref().unwrap_or_default()));
+    }
+    let mut sub = Vec::new();
+    if let Some(v) = h5 {
+        sub.push(format!("5h {v}"));
+    }
+    if let Some(v) = wk {
+        sub.push(format!("7d {v}"));
+    }
+    Some(format!("{label} {}", sub.join(" · ")))
+}
+
+/// Parses `agy usage` output (ANSI-stripped) into the single-line summary format
+/// stored in `agy-usage-cache.txt`, returning `None` if no valid `0..=100%` metric is found.
+pub fn parse_quota_summary(raw: &str) -> Option<String> {
+    let clean = strip_ansi(raw);
+    let mut g5 = None;
+    let mut gw = None;
+    let mut cb5 = None;
+    let mut cbw = None;
+    let mut c5 = None;
+    let mut cw = None;
+    let mut p5 = None;
+    let mut pw = None;
+    for ln in clean.lines() {
+        let is_5h = ln.contains("Five Hour");
+        let is_wk = ln.contains("Weekly");
+        if !is_5h && !is_wk {
+            continue;
+        }
+        let Some(p) = first_valid_percent(ln) else {
+            continue;
+        };
+        let has_gemini = ln.contains("Gemini");
+        let has_claude = ln.contains("Claude");
+        let has_gpt = ln.contains("GPT");
+        if has_gemini {
+            if is_5h {
+                g5 = Some(p);
+            } else {
+                gw = Some(p);
+            }
+        } else if has_claude && has_gpt {
+            if is_5h {
+                cb5 = Some(p);
+            } else {
+                cbw = Some(p);
+            }
+        } else if has_claude {
+            if is_5h {
+                c5 = Some(p);
+            } else {
+                cw = Some(p);
+            }
+        } else if has_gpt {
+            if is_5h {
+                p5 = Some(p);
+            } else {
+                pw = Some(p);
+            }
+        }
+    }
+    let mut parts = Vec::new();
+    if let Some(g) = format_pair_label("Gemini", &g5, &gw, false) {
+        parts.push(g);
+    }
+    let has_comb = cb5.is_some() || cbw.is_some();
+    let has_claude_only = c5.is_some() || cw.is_some();
+    let has_gpt_only = p5.is_some() || pw.is_some();
+    if !has_comb && has_claude_only && has_gpt_only && (c5 != p5 || cw != pw) {
+        if let Some(c) = format_pair_label("Claude", &c5, &cw, true) {
+            parts.push(c);
+        }
+        if let Some(p) = format_pair_label("GPT", &p5, &pw, true) {
+            parts.push(p);
+        }
+    } else {
+        let m5 = cb5.or(c5).or(p5);
+        let mw = cbw.or(cw).or(pw);
+        if let Some(cg) = format_pair_label("Claude/GPT", &m5, &mw, true) {
+            parts.push(cg);
+        }
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("  │  "))
+    }
+}
+
+/// Reads `cache_path` (refusing symlinks/FIFOs/non-regular files), returning cached
+/// quota immediately when fresh (`0.0 <= now_s - mtime_s <= ttl_s`), or running a
+/// bounded `agy usage` refresh on missing, empty, stale, or future-mtime cache.
+pub fn render_quota_with_refresh_at(
+    cache_path: &Path,
+    agy_bin: Option<&Path>,
+    now_s: f64,
+    ttl_s: f64,
+    timeout: Duration,
+) -> String {
+    enum CacheState {
+        Missing,
+        Empty,
+        Invalid(String),
+        Valid {
+            clean: String,
+            mtime_s: Option<f64>,
+            fresh: bool,
+        },
+    }
+
+    let state = match read_quota_cache_regular(cache_path) {
+        Err(QuotaReadErr::Refused(msg)) => {
+            let safe = truncate_chars(&sanitize_text(&msg), MAX_ERR_CHARS);
+            return format!("讀取額度快取失敗：{safe}");
+        }
+        Err(QuotaReadErr::Invalid(msg)) => CacheState::Invalid(msg),
+        Ok(None) => CacheState::Missing,
+        Ok(Some((raw, mtime_s))) => {
+            let clean = truncate_chars(&sanitize_text(&raw), MAX_REPLY_CHARS.saturating_sub(64));
+            if clean.is_empty() {
+                CacheState::Empty
+            } else {
+                let fresh = mtime_s.is_some_and(|mt| {
+                    now_s.is_finite()
+                        && mt.is_finite()
+                        && ttl_s.is_finite()
+                        && now_s >= mt
+                        && (now_s - mt) <= ttl_s
+                });
+                CacheState::Valid {
+                    clean,
+                    mtime_s,
+                    fresh,
+                }
+            }
+        }
+    };
+
+    if let CacheState::Valid {
+        ref clean,
+        fresh: true,
+        ..
+    } = state
+    {
+        return format!("額度：{clean}");
+    }
+
+    let refresh_res = match agy_bin {
+        Some(bin) => fetch_agy_quota_bounded(bin, timeout),
+        None => Err(RefreshErr::Failed),
+    };
+
+    match refresh_res {
+        Ok(summary) => {
+            if let Err(err) = write_quota_cache_atomic_0600(cache_path, &summary) {
+                eprintln!(
+                    "pure-discord quota cache write failed: {}",
+                    sanitize_text(&err)
+                );
+            }
+            let safe = truncate_chars(&summary, MAX_REPLY_CHARS.saturating_sub(64));
+            format!("額度：{safe}")
+        }
+        Err(err) => {
+            let reason_zh = match err {
+                RefreshErr::Timeout => "重新整理逾時",
+                RefreshErr::Failed => "重新整理失敗",
+            };
+            match state {
+                CacheState::Valid { clean, mtime_s, .. } => {
+                    if let Some(mt) = mtime_s
+                        && now_s.is_finite()
+                        && mt.is_finite()
+                    {
+                        if now_s >= mt {
+                            format!(
+                                "額度：{clean}（快取過期，約 {} 更新，{reason_zh}）",
+                                format_age_zh(now_s - mt)
+                            )
+                        } else {
+                            format!("額度：{clean}（快取時間異常，{reason_zh}）")
+                        }
+                    } else {
+                        format!("額度：{clean}（快取時間未知，{reason_zh}）")
+                    }
+                }
+                CacheState::Missing => {
+                    format!("額度快取尚未建立，且{reason_zh}。")
+                }
+                CacheState::Empty => {
+                    format!("額度快取為空，且{reason_zh}。")
+                }
+                CacheState::Invalid(msg) => {
+                    let safe = truncate_chars(&sanitize_text(&msg), MAX_ERR_CHARS);
+                    format!("讀取額度快取失敗：{safe}（{reason_zh}）")
+                }
+            }
+        }
+    }
 }
 
 pub fn render_alerts(patrol_state_path: &Path, ledger_path: &Path) -> String {
@@ -462,14 +765,23 @@ pub fn spawn_reply(
         .name("pure-quick-cmd".to_string())
         .spawn(move || {
             let _permit = permit;
-            let reply = render_quick_cmd_with_paths(
-                cmd,
-                &health_c,
-                &resolve_tasks_ledger(),
-                &resolve_quota_cache_path(),
-                &resolve_patrol_state_path(),
-                now_ts(),
-            );
+            let reply = match cmd {
+                QuickCmd::Quota => render_quota_with_refresh_at(
+                    &resolve_quota_cache_path(),
+                    resolve_agy_bin().as_deref(),
+                    now_ts(),
+                    QUOTA_REFRESH_TTL_SECS,
+                    Duration::from_secs(QUOTA_REFRESH_TIMEOUT_SECS),
+                ),
+                other => render_quick_cmd_with_paths(
+                    other,
+                    &health_c,
+                    &resolve_tasks_ledger(),
+                    &resolve_quota_cache_path(),
+                    &resolve_patrol_state_path(),
+                    now_ts(),
+                ),
+            };
             if let Err(err) = send_reply_with(&msg_id, |rt| {
                 send_message_chunks_opts(&cfg_c, &tok_c, &tr_c, &reply, Some(rt), now_ts(), false)
                     .map(|_| ())
@@ -516,6 +828,291 @@ fn format_age_zh(age_s: f64) -> String {
     } else {
         format!("{} 天前", (s / 86_400.0).floor() as u64)
     }
+}
+
+enum QuotaReadErr {
+    Refused(String),
+    Invalid(String),
+}
+
+enum RefreshErr {
+    Timeout,
+    Failed,
+}
+
+fn check_quota_parent_not_symlink(path: &Path) -> Result<(), String> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        match fs::symlink_metadata(parent) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err("拒絕存取符號連結目錄".to_string());
+                }
+                if !meta.is_dir() {
+                    return Err("額度快取父路徑非目錄".to_string());
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(sanitize_text(&err.to_string())),
+        }
+    }
+    Ok(())
+}
+
+fn read_quota_cache_regular(path: &Path) -> Result<Option<(String, Option<f64>)>, QuotaReadErr> {
+    check_quota_parent_not_symlink(path).map_err(QuotaReadErr::Refused)?;
+    let meta = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(QuotaReadErr::Invalid(sanitize_text(&err.to_string()))),
+    };
+    if meta.file_type().is_symlink() {
+        return Err(QuotaReadErr::Refused("拒絕存取符號連結".to_string()));
+    }
+    if !meta.file_type().is_file() {
+        return Err(QuotaReadErr::Refused("額度快取非一般檔案".to_string()));
+    }
+
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    opts.custom_flags(O_NOFOLLOW | O_NONBLOCK);
+    let file = match opts.open(path) {
+        Ok(f) => f,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(QuotaReadErr::Refused(sanitize_text(&err.to_string()))),
+    };
+    let fmeta = file
+        .metadata()
+        .map_err(|e| QuotaReadErr::Invalid(sanitize_text(&e.to_string())))?;
+    if !fmeta.file_type().is_file() {
+        return Err(QuotaReadErr::Refused("額度快取非一般檔案".to_string()));
+    }
+    let mtime_s = fmeta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs_f64());
+
+    let mut buf = Vec::new();
+    file.take((MAX_QUOTA_BYTES + 1) as u64)
+        .read_to_end(&mut buf)
+        .map_err(|e| QuotaReadErr::Invalid(sanitize_text(&e.to_string())))?;
+    if buf.len() > MAX_QUOTA_BYTES {
+        return Err(QuotaReadErr::Invalid(format!(
+            "額度快取檔案超過上限（{} KiB）",
+            MAX_QUOTA_BYTES / 1024
+        )));
+    }
+    String::from_utf8(buf)
+        .map(|s| Some((s, mtime_s)))
+        .map_err(|e| QuotaReadErr::Invalid(sanitize_text(&e.to_string())))
+}
+
+fn write_quota_cache_atomic_0600(cache_path: &Path, summary: &str) -> Result<(), String> {
+    check_quota_parent_not_symlink(cache_path)?;
+    if let Some(parent) = cache_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        ensure_private_dir_owned(parent, None)?;
+    }
+    if let Ok(meta) = fs::symlink_metadata(cache_path)
+        && (meta.file_type().is_symlink() || !meta.file_type().is_file())
+    {
+        return Err("refusing symlink or non-regular quota cache target".to_string());
+    }
+    let prefix = cache_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("agy-usage-cache.txt");
+    let (tmp_path, mut file) = create_unique_temp_0600(cache_path, false, prefix)?;
+    let res: Result<(), String> = (|| {
+        file.write_all(format!("{summary}\n").as_bytes())
+            .map_err(|e| format!("write failed: {e}"))?;
+        file.sync_all().map_err(|e| format!("fsync failed: {e}"))?;
+        drop(file);
+        if let Ok(meta) = fs::symlink_metadata(cache_path)
+            && (meta.file_type().is_symlink() || !meta.file_type().is_file())
+        {
+            return Err("refusing symlink or non-regular quota cache target".to_string());
+        }
+        fs::rename(&tmp_path, cache_path).map_err(|e| format!("rename failed: {e}"))?;
+        sync_parent_dir(cache_path);
+        Ok(())
+    })();
+    if res.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+    res
+}
+
+fn strip_ansi(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' && chars.peek() == Some(&'[') {
+            chars.next();
+            for c in chars.by_ref() {
+                if c.is_ascii_alphabetic() {
+                    break;
+                }
+            }
+            continue;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn first_valid_percent(line: &str) -> Option<String> {
+    let b = line.as_bytes();
+    for i in 0..b.len() {
+        if b[i] == b'%' {
+            let mut s = i;
+            while s > 0 && b[s - 1].is_ascii_digit() {
+                s -= 1;
+            }
+            if s == i {
+                continue;
+            }
+            let prev_bad = s > 0
+                && matches!(b[s - 1], b'-' | b'+' | b'.' | b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9');
+            let next_bad = i + 1 < b.len() && b[i + 1].is_ascii_alphanumeric();
+            if prev_bad || next_bad {
+                continue;
+            }
+            if let Ok(num_s) = std::str::from_utf8(&b[s..i])
+                && let Ok(val) = num_s.parse::<u16>()
+                && val <= 100
+            {
+                return Some(format!("{val}%"));
+            }
+        }
+    }
+    None
+}
+
+#[cfg(unix)]
+fn set_nonblocking(fd: c_int) {
+    // SAFETY: `fcntl(F_GETFL/F_SETFL)` on a valid owned pipe fd.
+    unsafe {
+        let flags = fcntl(fd, F_GETFL);
+        if flags >= 0 {
+            let _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+        }
+    }
+}
+
+#[cfg(unix)]
+fn kill_process_group(pid: u32) {
+    let Some(pgid) = c_int::try_from(pid).ok().filter(|&p| p > 0) else {
+        return;
+    };
+    // SAFETY: `child` was spawned with `process_group(0)`, so `-pgid` targets only its group.
+    unsafe {
+        let _ = kill(-pgid, SIGKILL);
+    }
+}
+
+/// Drains available non-blocking bytes from `stdout` up to `MAX_AGY_OUTPUT_BYTES`.
+/// Returns `true` if output exceeded `MAX_AGY_OUTPUT_BYTES` (caller must drop pipe and terminate child).
+fn drain_stdout_bounded(stdout: &mut impl Read, buf: &mut Vec<u8>) -> bool {
+    let mut chunk = [0u8; 4096];
+    let limit = MAX_AGY_OUTPUT_BYTES + 1;
+    loop {
+        let remain = limit.saturating_sub(buf.len());
+        if remain == 0 {
+            return true;
+        }
+        let cap = chunk.len().min(remain);
+        match stdout.read(&mut chunk[..cap]) {
+            Ok(0) => return false,
+            Ok(n) => {
+                buf.extend_from_slice(&chunk[..n]);
+                if buf.len() > MAX_AGY_OUTPUT_BYTES {
+                    return true;
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => return false,
+            Err(_) => return false,
+        }
+    }
+}
+
+fn terminate_child(child: &mut std::process::Child, pid: u32) {
+    #[cfg(unix)]
+    kill_process_group(pid);
+    #[cfg(not(unix))]
+    let _ = pid;
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+fn fetch_agy_quota_bounded(agy_bin: &Path, timeout: Duration) -> Result<String, RefreshErr> {
+    let mut cmd = Command::new(agy_bin);
+    cmd.env_remove("GEMINI_API_KEY")
+        .env_remove("GEMINI_BACKUP_API_KEY")
+        .args(["--settings", "{\"modelProvider\":\"\"}", "usage"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    #[cfg(unix)]
+    cmd.process_group(0);
+
+    let mut child = cmd.spawn().map_err(|_| RefreshErr::Failed)?;
+    let pid = child.id();
+    let mut stdout = child.stdout.take();
+    #[cfg(unix)]
+    if let Some(ref p) = stdout {
+        set_nonblocking(p.as_raw_fd());
+    }
+
+    let mut buf = Vec::new();
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        if let Some(ref mut p) = stdout
+            && drain_stdout_bounded(p, &mut buf)
+        {
+            drop(stdout.take());
+            terminate_child(&mut child, pid);
+            return Err(RefreshErr::Failed);
+        }
+        match child.try_wait() {
+            Ok(Some(st)) => {
+                if let Some(ref mut p) = stdout
+                    && drain_stdout_bounded(p, &mut buf)
+                {
+                    drop(stdout.take());
+                    #[cfg(unix)]
+                    kill_process_group(pid);
+                    return Err(RefreshErr::Failed);
+                }
+                break Some(st);
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    drop(stdout.take());
+                    terminate_child(&mut child, pid);
+                    return Err(RefreshErr::Timeout);
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(_) => {
+                drop(stdout.take());
+                terminate_child(&mut child, pid);
+                return Err(RefreshErr::Failed);
+            }
+        }
+    };
+    drop(stdout);
+
+    if !status.is_some_and(|s| s.success()) {
+        return Err(RefreshErr::Failed);
+    }
+    let raw = String::from_utf8_lossy(&buf);
+    parse_quota_summary(&raw).ok_or(RefreshErr::Failed)
 }
 
 fn read_text_bounded_with_mtime(
