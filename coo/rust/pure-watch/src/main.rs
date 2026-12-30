@@ -7,8 +7,8 @@ use std::process::ExitCode;
 fn print_usage() {
     eprintln!(
         "usage:\n  \
-         pure-watch wait-event [--timeout SEC] [--interval SEC] [--progress-interval SEC] [--coalesce SEC] [--coalesce-max SEC] [--discord-inbox PATH] [--discord-cursor PATH] [--inbox PATH] [--inbox-cursor PATH] [--events-file PATH] [--events-cursor PATH] [--mail-dir PATH] [--no-mail] [--compact]\n  \
-         pure-watch bridge [--cmd BIN] [--arg ARG]... [--conversation CID] [--model MODEL] [--no-server] [--skip-permissions] [--interval SEC] [--coalesce SEC] [--coalesce-max SEC] [--turn-timeout SEC] [--max-turns N] [--max-restarts N] [--conv-out PATH] [--dry-run] [--discord-inbox PATH] [--discord-cursor PATH] [--inbox PATH] [--inbox-cursor PATH] [--events-file PATH] [--events-cursor PATH] [--mail-dir PATH] [--no-mail] [--compact]\n  \
+         pure-watch wait-event [--timeout SEC] [--interval SEC] [--progress-interval SEC] [--coalesce SEC] [--coalesce-max SEC] [--discord-inbox PATH] [--discord-cursor PATH] [--inbox PATH] [--inbox-cursor PATH] [--events-file PATH] [--events-cursor PATH] [--mail-dir PATH] [--waivers-file PATH] [--no-filter] [--no-mail] [--compact]\n  \
+         pure-watch bridge [--cmd BIN] [--arg ARG]... [--conversation CID] [--model MODEL] [--no-server] [--skip-permissions] [--interval SEC] [--coalesce SEC] [--coalesce-max SEC] [--turn-timeout SEC] [--max-turns N] [--max-restarts N] [--conv-out PATH] [--dry-run] [--discord-inbox PATH] [--discord-cursor PATH] [--inbox PATH] [--inbox-cursor PATH] [--events-file PATH] [--events-cursor PATH] [--mail-dir PATH] [--waivers-file PATH] [--no-filter] [--no-mail] [--compact]\n  \
          pure-watch find-pane-pid <ROOT_PID> [PATTERN]"
     );
 }
@@ -139,6 +139,20 @@ fn parse_common_watch_flag(
         "--mail-cursor" => {
             cfg.mail_cursor = PathBuf::from(need_val()?);
             Ok(Some(next_idx))
+        }
+        "--waivers-file" => {
+            let v = need_val()?;
+            let trimmed = v.trim();
+            cfg.waivers_file = if trimmed.is_empty() {
+                None
+            } else {
+                Some(PathBuf::from(trimmed))
+            };
+            Ok(Some(next_idx))
+        }
+        "--no-filter" | "--raw" if val_opt.is_none() => {
+            cfg.no_filter = true;
+            Ok(Some(idx + 1))
         }
         "--no-mail" if val_opt.is_none() => {
             cfg.no_mail = true;

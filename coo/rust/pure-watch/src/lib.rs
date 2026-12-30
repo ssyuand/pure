@@ -10,6 +10,10 @@ use pure_common::events::{
     CHIEF_EVENTS_CURSOR_REL, CHIEF_EVENTS_DEFAULT_REL, patrol_issues_fnv1a,
     resolve_patrol_fingerprint,
 };
+use pure_common::time::now_ts;
+use pure_common::waivers::{
+    AlertWaiver, load_alert_waivers_from, resolve_alert_waivers_path, today_utc_days,
+};
 use pure_fsm::write_atomic_private;
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
@@ -19,7 +23,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 const MAX_SEEN_IDS: usize = 200;
+const MAX_UNLOGGED_SEEN: usize = 200;
 const MAX_TAIL_READ_BYTES: usize = 1024 * 1024;
+const MAX_LOG_FIELD_CHARS: usize = 64;
+const MAX_LOG_REASON_CHARS: usize = 80;
+const MAX_LOG_MSG_IDS_CHARS: usize = 120;
+/// Cooldown window (6 hours) for repeated `PATROL_ALERT` events containing only
+/// already-seen `unlogged_owner_task` `msg_ids`.
+pub const UNLOGGED_DEDUP_SECS: u64 = 6 * 3600;
 
 fn save_cursor_logged(cur: &JsonlCursor, path: &Path) {
     if let Err(err) = cur.save(path) {
@@ -45,6 +56,8 @@ pub struct WatchConfig {
     pub events_cursor: PathBuf,
     pub mail_dir: PathBuf,
     pub mail_cursor: PathBuf,
+    pub waivers_file: Option<PathBuf>,
+    pub no_filter: bool,
     pub no_mail: bool,
     pub compact: bool,
 }
@@ -84,6 +97,8 @@ impl WatchConfig {
             events_cursor: env_path("CHIEF_EVENTS_CURSOR", h.join(CHIEF_EVENTS_CURSOR_REL)),
             mail_dir: env_path("PROJECT_MAIL_DIR", h.join(".local/share/chief/mail")),
             mail_cursor: env_path("CHIEF_MAIL_CURSOR", log_dir.join("project-mail.cursor")),
+            waivers_file: resolve_alert_waivers_path(),
+            no_filter: false,
             no_mail: false,
             compact: false,
         }
@@ -97,6 +112,7 @@ pub struct JsonlCursor {
     pub offset: u64,
     pub seen_ids: Vec<String>,
     pub last_patrol_fp: String,
+    pub unlogged_seen: BTreeMap<String, u64>,
 }
 
 impl JsonlCursor {
@@ -134,11 +150,25 @@ impl JsonlCursor {
             .and_then(JsonValue::as_str)
             .unwrap_or("")
             .to_string();
+        let mut unlogged_seen = BTreeMap::new();
+        if let Some(map_obj) = obj.get("unlogged_seen").and_then(JsonValue::as_object) {
+            for (k, v) in map_obj {
+                if !k.is_empty()
+                    && let Some(ts) = v.as_f64()
+                    && ts.is_finite()
+                    && ts >= 0.0
+                {
+                    unlogged_seen.insert(k.clone(), ts as u64);
+                }
+            }
+        }
+        cap_unlogged_seen(&mut unlogged_seen);
         Self {
             inode,
             offset,
             seen_ids,
             last_patrol_fp,
+            unlogged_seen,
         }
     }
 
@@ -165,7 +195,28 @@ impl JsonlCursor {
             }
             push_json_str(&mut out, id);
         }
-        out.push_str("]}\n");
+        out.push(']');
+        if !self.unlogged_seen.is_empty() {
+            let mut entries: Vec<(&String, u64)> =
+                self.unlogged_seen.iter().map(|(k, &v)| (k, v)).collect();
+            if entries.len() > MAX_UNLOGGED_SEEN {
+                entries.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(b.0)));
+                let drop_n = entries.len() - MAX_UNLOGGED_SEEN;
+                entries.drain(0..drop_n);
+                entries.sort_by(|a, b| a.0.cmp(b.0));
+            }
+            out.push_str(",\"unlogged_seen\":{");
+            for (idx, (id, ts)) in entries.into_iter().enumerate() {
+                if idx > 0 {
+                    out.push(',');
+                }
+                push_json_str(&mut out, id);
+                out.push(':');
+                out.push_str(&ts.to_string());
+            }
+            out.push('}');
+        }
+        out.push_str("}\n");
         write_atomic_private(path, out.as_bytes()).map_err(io::Error::other)
     }
 
@@ -214,6 +265,213 @@ fn file_sig_from_meta(meta: &fs::Metadata) -> Option<FileSig> {
 fn file_sig(path: &Path) -> Option<FileSig> {
     let meta = fs::metadata(path).ok()?;
     file_sig_from_meta(&meta)
+}
+
+fn file_sig_nofollow(path: &Path) -> Option<FileSig> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    file_sig_from_meta(&meta)
+}
+
+fn sanitize_log_field(s: &str, max_chars: usize) -> String {
+    let mut out = String::with_capacity(s.len().min(max_chars + 3));
+    for (count, ch) in s.chars().enumerate() {
+        if count >= max_chars {
+            out.push_str("...");
+            break;
+        }
+        if ch.is_control() {
+            out.push(' ');
+        } else {
+            out.push(ch);
+        }
+    }
+    out.trim().to_string()
+}
+
+fn cap_unlogged_seen(map: &mut BTreeMap<String, u64>) {
+    if map.len() <= MAX_UNLOGGED_SEEN {
+        return;
+    }
+    let mut entries: Vec<(u64, String)> = map.iter().map(|(k, &ts)| (ts, k.clone())).collect();
+    entries.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    let drop_n = entries.len() - MAX_UNLOGGED_SEEN;
+    for (_, key) in entries.into_iter().take(drop_n) {
+        map.remove(&key);
+    }
+}
+
+fn prune_and_cap_unlogged_seen(map: &mut BTreeMap<String, u64>, now_ts: u64) {
+    map.retain(|_, seen_ts| {
+        *seen_ts <= now_ts.saturating_add(60)
+            && now_ts.saturating_sub(*seen_ts) < UNLOGGED_DEDUP_SECS
+    });
+    cap_unlogged_seen(map);
+}
+
+fn extract_only_unlogged_msg_ids(obj: &BTreeMap<String, JsonValue>) -> Option<Vec<String>> {
+    let arr = obj.get("issues").and_then(JsonValue::as_array)?;
+    if arr.is_empty() {
+        return None;
+    }
+    let mut unique = HashSet::new();
+    let mut out = Vec::new();
+    for issue in arr {
+        let io = issue.as_object()?;
+        if io.get("kind").and_then(JsonValue::as_str) != Some("unlogged_owner_task") {
+            return None;
+        }
+        let ids = io.get("msg_ids").and_then(JsonValue::as_array)?;
+        if ids.is_empty() {
+            return None;
+        }
+        for id_val in ids {
+            let id = id_val.as_str().map(str::trim).filter(|s| !s.is_empty())?;
+            if unique.insert(id.to_string()) {
+                out.push(id.to_string());
+            }
+        }
+    }
+    if out.is_empty() { None } else { Some(out) }
+}
+
+/// Outcome of applying noise pre-filtering to a single `chief-events.jsonl` record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EventFilterDecision {
+    Wake,
+    SuppressSilent,
+    SuppressNotice(String),
+}
+
+/// Applies `SYSTEM_ALERT` waiver suppression and `PATROL_ALERT` dedup/cooldown rules
+/// (exact `last_patrol_fp` dedup always runs; waivers and `unlogged_owner_task` cooldown
+/// are bypassed when `no_filter` is `true`). Always fails open on missing/malformed fields.
+pub fn filter_chief_event(
+    val: &JsonValue,
+    e_cur: &mut JsonlCursor,
+    waivers: &[AlertWaiver],
+    no_filter: bool,
+    today_days: i64,
+    now_ts: u64,
+) -> EventFilterDecision {
+    let Some(obj) = val.as_object() else {
+        return EventFilterDecision::Wake;
+    };
+    let ev_name = obj.get("event").and_then(JsonValue::as_str).unwrap_or("");
+    match ev_name {
+        "SYSTEM_ALERT" => {
+            if no_filter {
+                return EventFilterDecision::Wake;
+            }
+            let key = obj
+                .get("key")
+                .and_then(JsonValue::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            let level = obj
+                .get("level")
+                .and_then(JsonValue::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            if key.is_empty() || level.is_empty() {
+                return EventFilterDecision::Wake;
+            }
+            let source = obj
+                .get("source")
+                .and_then(JsonValue::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            if let Some(w) = waivers
+                .iter()
+                .find(|w| w.matches_alert_with_today(key, source, level, today_days))
+            {
+                let k_safe = sanitize_log_field(key, MAX_LOG_FIELD_CHARS);
+                let s_safe = sanitize_log_field(source, MAX_LOG_FIELD_CHARS);
+                let l_safe = sanitize_log_field(level, 32);
+                let r_safe = sanitize_log_field(&w.reason, MAX_LOG_REASON_CHARS);
+                return EventFilterDecision::SuppressNotice(format!(
+                    "suppressed SYSTEM_ALERT key={k_safe} source={s_safe} level={l_safe} reason={r_safe}"
+                ));
+            }
+            EventFilterDecision::Wake
+        }
+        "PATROL_ALERT" => {
+            let fp = resolve_patrol_fingerprint(obj);
+            if !fp.is_empty() && fp == e_cur.last_patrol_fp {
+                return EventFilterDecision::SuppressSilent;
+            }
+            let is_fp_upgrade = e_cur.last_patrol_fp.len() == 16
+                && fp.len() == 40
+                && e_cur.last_patrol_fp.bytes().all(|b| b.is_ascii_hexdigit())
+                && fp.bytes().all(|b| b.is_ascii_hexdigit());
+            if !no_filter
+                && let Some(msg_ids) = extract_only_unlogged_msg_ids(obj)
+            {
+                prune_and_cap_unlogged_seen(&mut e_cur.unlogged_seen, now_ts);
+                if !is_fp_upgrade
+                    && msg_ids.iter().all(|id| e_cur.unlogged_seen.contains_key(id))
+                {
+                    let joined = sanitize_log_field(&msg_ids.join(","), MAX_LOG_MSG_IDS_CHARS);
+                    return EventFilterDecision::SuppressNotice(format!(
+                        "suppressed PATROL_ALERT unlogged_owner_task msg_ids={joined}"
+                    ));
+                }
+                for id in msg_ids {
+                    e_cur.unlogged_seen.insert(id, now_ts);
+                }
+                cap_unlogged_seen(&mut e_cur.unlogged_seen);
+            }
+            if !fp.is_empty() {
+                e_cur.last_patrol_fp = fp;
+            }
+            EventFilterDecision::Wake
+        }
+        _ => EventFilterDecision::Wake,
+    }
+}
+
+#[derive(Default)]
+struct WaiverCache {
+    path: Option<PathBuf>,
+    sig: Option<FileSig>,
+    waivers: Vec<AlertWaiver>,
+    last_expiry_warn_day: Option<i64>,
+}
+
+impl WaiverCache {
+    fn get(&mut self, path: Option<&Path>, today_days: i64) -> &[AlertWaiver] {
+        let Some(p) = path else {
+            self.path = None;
+            self.sig = None;
+            self.waivers.clear();
+            self.last_expiry_warn_day = None;
+            return &[];
+        };
+        let sig = file_sig_nofollow(p);
+        if self.path.as_deref() != Some(p) || self.sig != sig {
+            let (waivers, warnings) = load_alert_waivers_from(p);
+            for w in warnings {
+                eprintln!("[pure-watch] waiver warning: {}", sanitize_log_field(&w, 200));
+            }
+            self.path = Some(p.to_path_buf());
+            self.sig = sig;
+            self.waivers = waivers;
+            self.last_expiry_warn_day = None;
+        }
+        if self.last_expiry_warn_day != Some(today_days) {
+            for w in &self.waivers {
+                if w.is_expired(today_days) {
+                    let k_safe = sanitize_log_field(&w.key, MAX_LOG_FIELD_CHARS);
+                    let r_safe = sanitize_log_field(&w.reason, MAX_LOG_REASON_CHARS);
+                    eprintln!(
+                        "[pure-watch] waiver expired for key='{k_safe}' (expires_at={}, reason={r_safe}) - alert NOT waived",
+                        w.expires_at
+                    );
+                }
+            }
+            self.last_expiry_warn_day = Some(today_days);
+        }
+        &self.waivers
+    }
 }
 
 /// Scans forward from the current position of `reader` in bounded 64 KiB chunks.
@@ -429,6 +687,7 @@ fn save_mail_seen(path: &Path, ids: &[String]) {
         offset: 0,
         seen_ids: ids[start..].to_vec(),
         last_patrol_fp: String::new(),
+        unlogged_seen: BTreeMap::new(),
     };
     save_cursor_logged(&cur, path);
 }
@@ -695,30 +954,30 @@ pub fn peek_unread_events(cfg: &WatchConfig) -> Vec<String> {
     }
 
     let mut e_cur = JsonlCursor::load(&cfg.events_cursor);
+    let mut waiver_cache = WaiverCache::default();
     loop {
         let (evs, _) = read_jsonl_unread_into(&cfg.events_file, &mut e_cur, "event_id", 1);
         let Some((raw, val)) = evs.into_iter().next() else {
             break;
         };
-        let ev_name = val
-            .as_object()
-            .and_then(|o| o.get("event"))
-            .and_then(JsonValue::as_str)
-            .unwrap_or("");
-        if ev_name == "PATROL_ALERT" {
-            let fp = val
-                .as_object()
-                .map(resolve_patrol_fingerprint)
-                .unwrap_or_default();
-            if !fp.is_empty() && fp == e_cur.last_patrol_fp {
+        let today_days = today_utc_days();
+        let now_u64 = now_ts().floor().max(0.0) as u64;
+        let waivers = if cfg.no_filter {
+            &[]
+        } else {
+            waiver_cache.get(cfg.waivers_file.as_deref(), today_days)
+        };
+        match filter_chief_event(&val, &mut e_cur, waivers, cfg.no_filter, today_days, now_u64) {
+            EventFilterDecision::SuppressSilent => continue,
+            EventFilterDecision::SuppressNotice(msg) => {
+                eprintln!("[pure-watch] {msg}");
                 continue;
             }
-            if !fp.is_empty() {
-                e_cur.last_patrol_fp = fp;
+            EventFilterDecision::Wake => {
+                preview.push(raw);
+                break;
             }
         }
-        preview.push(raw);
-        break;
     }
 
     if !cfg.no_mail {
@@ -758,6 +1017,7 @@ pub fn wait_for_event_staged(
     let mut last_r_sig: Option<FileSig> = None;
     let mut last_e_sig: Option<FileSig> = None;
     let mut last_m_sig: Option<Vec<(String, u64, i128)>> = None;
+    let mut waiver_cache = WaiverCache::default();
     let mut first_pass = true;
 
     loop {
@@ -837,7 +1097,7 @@ pub fn wait_for_event_staged(
             }
         }
 
-        // Priority 0c: chief-events.jsonl (dedup PATROL_ALERT by fingerprint).
+        // Priority 0c: chief-events.jsonl (waivers + PATROL_ALERT dedup/cooldown).
         let e_sig = file_sig(&cfg.events_file);
         if first_pass || e_sig != last_e_sig {
             last_e_sig = e_sig;
@@ -851,31 +1111,40 @@ pub fn wait_for_event_staged(
                     }
                     break;
                 };
-                let ev_name = val
-                    .as_object()
-                    .and_then(|o| o.get("event"))
-                    .and_then(JsonValue::as_str)
-                    .unwrap_or("");
-                if ev_name == "PATROL_ALERT" {
-                    let fp = val
-                        .as_object()
-                        .map(resolve_patrol_fingerprint)
-                        .unwrap_or_default();
-                    if !fp.is_empty() && fp == e_cur.last_patrol_fp {
+                let today_days = today_utc_days();
+                let now_u64 = now_ts().floor().max(0.0) as u64;
+                let waivers = if cfg.no_filter {
+                    &[]
+                } else {
+                    waiver_cache.get(cfg.waivers_file.as_deref(), today_days)
+                };
+                match filter_chief_event(
+                    &val,
+                    &mut e_cur,
+                    waivers,
+                    cfg.no_filter,
+                    today_days,
+                    now_u64,
+                ) {
+                    EventFilterDecision::SuppressSilent => {
                         save_cursor_logged(&e_cur, &cfg.events_cursor);
                         continue;
                     }
-                    if !fp.is_empty() {
-                        e_cur.last_patrol_fp = fp;
+                    EventFilterDecision::SuppressNotice(msg) => {
+                        eprintln!("[pure-watch] {msg}");
+                        save_cursor_logged(&e_cur, &cfg.events_cursor);
+                        continue;
+                    }
+                    EventFilterDecision::Wake => {
+                        return Some(StagedEvent {
+                            payload: raw,
+                            commit: PendingCursor::Jsonl {
+                                path: cfg.events_cursor.clone(),
+                                cursor: e_cur,
+                            },
+                        });
                     }
                 }
-                return Some(StagedEvent {
-                    payload: raw,
-                    commit: PendingCursor::Jsonl {
-                        path: cfg.events_cursor.clone(),
-                        cursor: e_cur,
-                    },
-                });
             }
         }
 
@@ -1081,6 +1350,8 @@ mod tests {
             events_cursor: dir.join("ev.cursor"),
             mail_dir: dir.join("mail"),
             mail_cursor: dir.join("mail.cursor"),
+            waivers_file: None,
+            no_filter: false,
             no_mail: true,
             compact: false,
         };
@@ -1126,6 +1397,8 @@ mod tests {
             events_cursor: dir.join("ev.cursor"),
             mail_dir: dir.join("mail"),
             mail_cursor: dir.join("mail.cursor"),
+            waivers_file: None,
+            no_filter: false,
             no_mail: true,
             compact: false,
         };
@@ -1167,6 +1440,8 @@ mod tests {
             events_cursor: ev_cur.clone(),
             mail_dir: mail_dir.clone(),
             mail_cursor: dir.join("mail.cursor"),
+            waivers_file: None,
+            no_filter: false,
             no_mail: false,
             compact: false,
         };
