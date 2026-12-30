@@ -40,6 +40,8 @@ fn base_cfg(dir: &Path) -> WatchConfig {
         events_cursor: dir.join("chief-events.cursor"),
         mail_dir: dir.join("mail"),
         mail_cursor: dir.join("mail.cursor"),
+        waivers_file: None,
+        no_filter: false,
         no_mail: true,
         compact: false,
     }

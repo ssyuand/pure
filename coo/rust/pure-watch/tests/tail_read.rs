@@ -55,6 +55,7 @@ fn tail_read_skips_corrupt_non_utf8_prefix_past_offset() {
         offset: prefix.len() as u64,
         seen_ids: Vec::new(),
         last_patrol_fp: String::new(),
+        unlogged_seen: Default::default(),
     };
     initial_cur.save(&cur).unwrap();
 
