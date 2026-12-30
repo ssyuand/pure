@@ -269,9 +269,38 @@ fn fmt_compact(n: u64) -> String {
     }
 }
 
+/// Maximum raw UTF-8 bytes allowed when reading the pinned conversation ID file.
+pub const PINNED_CONV_ID_MAX_BYTES: usize = 256;
+
+/// Reads the pinned `chief-conversation-id` file using `O_NOFOLLOW | O_NONBLOCK`,
+/// regular-file verification, and a `256`-byte read cap.
+pub fn read_pinned_conv_id_from(path: &Path) -> Option<String> {
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(pure_common::fs::O_NOFOLLOW | pure_common::fs::O_NONBLOCK);
+    }
+    let file = opts.open(path).ok()?;
+    if !file.metadata().ok()?.file_type().is_file() {
+        return None;
+    }
+    let mut buf = Vec::new();
+    file.take((PINNED_CONV_ID_MAX_BYTES + 1) as u64)
+        .read_to_end(&mut buf)
+        .ok()?;
+    if buf.len() > PINNED_CONV_ID_MAX_BYTES {
+        return None;
+    }
+    let raw = String::from_utf8(buf).ok()?;
+    let trimmed = raw.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
 fn read_pinned_conv_id() -> Option<String> {
     let p = home_dir().join(".local/state/assistant/chief-conversation-id");
-    fs::read_to_string(p).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+    read_pinned_conv_id_from(&p)
 }
 
 fn find_chief_agy_pid(conv_id: Option<&str>) -> (Option<u32>, Option<i32>) {

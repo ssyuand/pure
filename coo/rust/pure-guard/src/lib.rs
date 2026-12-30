@@ -53,8 +53,29 @@ pub fn is_valid_conv_id(cid: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
+/// Maximum raw UTF-8 bytes allowed when reading the pinned conversation ID file.
+pub const PINNED_CONV_ID_MAX_BYTES: usize = 256;
+
+/// Reads and validates the first line of the pinned `chief-conversation-id` file
+/// using `O_NOFOLLOW | O_NONBLOCK`, regular-file verification, and a `256`-byte cap.
 pub fn read_pinned_conv_id(path: &Path) -> Option<String> {
-    let raw = fs::read_to_string(path).ok()?;
+    use std::io::Read;
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    opts.custom_flags(O_NOFOLLOW | O_NONBLOCK);
+    let file = opts.open(path).ok()?;
+    if !file.metadata().ok()?.file_type().is_file() {
+        return None;
+    }
+    let mut buf = Vec::new();
+    file.take((PINNED_CONV_ID_MAX_BYTES + 1) as u64)
+        .read_to_end(&mut buf)
+        .ok()?;
+    if buf.len() > PINNED_CONV_ID_MAX_BYTES {
+        return None;
+    }
+    let raw = String::from_utf8(buf).ok()?;
     let first = raw.lines().next()?.trim();
     is_valid_conv_id(first).then(|| first.to_string())
 }
