@@ -641,12 +641,40 @@ pub fn wait_event_running(proc_root: &Path, uid_filter: Option<u32>, patterns: &
     false
 }
 
-pub fn read_cooldown_ts(path: &Path) -> i64 {
-    let Ok(raw) = fs::read_to_string(path) else {
-        return 0;
-    };
+fn parse_cooldown_ts(raw: &str) -> i64 {
     let digits: String = raw.chars().filter(|c| c.is_ascii_digit()).collect();
     digits.parse::<i64>().unwrap_or(0)
+}
+
+pub fn read_cooldown_ts(path: &Path) -> i64 {
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut flags = pure_common::fs::O_NONBLOCK;
+        if pure_common::fs::current_euid() == 0 {
+            flags |= pure_common::fs::O_NOFOLLOW;
+        }
+        opts.custom_flags(flags);
+    }
+    let Ok(file) = opts.open(path) else {
+        return 0;
+    };
+    let Ok(meta) = file.metadata() else {
+        return 0;
+    };
+    if !meta.file_type().is_file() {
+        return 0;
+    }
+    let mut buf = Vec::new();
+    if file.take(4097).read_to_end(&mut buf).is_err() || buf.len() > 4096 {
+        return 0;
+    }
+    let Ok(raw) = std::str::from_utf8(&buf) else {
+        return 0;
+    };
+    parse_cooldown_ts(raw)
 }
 
 pub fn should_chown_cooldown(euid: u32, target_uid: u32) -> bool {
@@ -699,10 +727,7 @@ pub fn try_claim_auto_arm_cooldown(
     };
     let last = if owner.is_some() {
         pure_common::fs::read_file_nofollow_owned(&real, owner, 4096)?
-            .map(|raw| {
-                let digits: String = raw.chars().filter(|c| c.is_ascii_digit()).collect();
-                digits.parse::<i64>().unwrap_or(0)
-            })
+            .map(|raw| parse_cooldown_ts(&raw))
             .unwrap_or(0)
     } else {
         read_cooldown_ts(&real)

@@ -53,14 +53,17 @@ fn run_as_user(user_name: &str, user_home: &str, user_uid: u32, cmd: &[&str], ti
     let user_e = format!("USER={user_name}");
     if me == user_name {
         let mut args = vec!["-u", "TMUX", "-u", "TMUX_PANE", &home_e, &user_e, "TMUX_TMPDIR=/tmp", &xdg, &dbus];
+        args.push("--");
         args.extend_from_slice(cmd);
         run_cmd_timeout("env", &args, timeout_s)
     } else if current_uid() == 0 {
         let mut args = vec!["-u", user_name, "--", "env", "-u", "TMUX", "-u", "TMUX_PANE", &home_e, &user_e, "TMUX_TMPDIR=/tmp", &xdg, &dbus];
+        args.push("--");
         args.extend_from_slice(cmd);
         run_cmd_timeout("runuser", &args, timeout_s)
     } else {
         let mut args = vec!["-n", "-u", user_name, "--", "env", "-u", "TMUX", "-u", "TMUX_PANE", &home_e, &user_e, "TMUX_TMPDIR=/tmp", &xdg, &dbus];
+        args.push("--");
         args.extend_from_slice(cmd);
         run_cmd_timeout("sudo", &args, timeout_s)
     }
@@ -112,8 +115,8 @@ fn main() -> ExitCode {
             "--selftest" => return ExitCode::from(run_shared_selftest() as u8),
             "--claim-cooldown" => { if let Some(v) = args.get(i + 1) { claim_cooldown_path = Some(v.clone()); i += 1; } else { return ExitCode::from(2); } }
             s if s.starts_with("--claim-cooldown=") => claim_cooldown_path = Some(s["--claim-cooldown=".len()..].into()),
-            "--now" => { if let Some(v) = args.get(i + 1) { claim_now = v.parse::<i64>().ok(); i += 1; } else { return ExitCode::from(2); } }
-            s if s.starts_with("--now=") => claim_now = s["--now=".len()..].parse::<i64>().ok(),
+            "--now" => { if let Some(v) = args.get(i + 1) { claim_now = Some(match v.parse::<i64>() { Ok(n) => n, Err(_) => return ExitCode::from(2) }); i += 1; } else { return ExitCode::from(2); } }
+            s if s.starts_with("--now=") => claim_now = Some(match s["--now=".len()..].parse::<i64>() { Ok(n) => n, Err(_) => return ExitCode::from(2) }),
             "--cooldown-sec" => { if let Some(v) = args.get(i + 1) { claim_cd_sec = match v.parse::<i64>() { Ok(n) => n, Err(_) => return ExitCode::from(2) }; i += 1; } else { return ExitCode::from(2); } }
             s if s.starts_with("--cooldown-sec=") => claim_cd_sec = match s["--cooldown-sec=".len()..].parse::<i64>() { Ok(n) => n, Err(_) => return ExitCode::from(2) },
             "-h" | "--help" => {
@@ -147,7 +150,7 @@ fn main() -> ExitCode {
         return handle_claim_cooldown(Path::new(&cd_path), ts, claim_cd_sec);
     }
 
-    let (user_uid, _user_gid, user_home) = match lookup_user(&user_name) {
+    let (user_uid, user_gid, user_home) = match lookup_user(&user_name) {
         Ok(v) => v,
         Err(e) => {
             eprintln!("[chief-watchdog] ERROR: {e}");
@@ -275,7 +278,23 @@ fn main() -> ExitCode {
                     let cd_sec: i64 = env::var("CHIEF_WATCHDOG_ARM_COOLDOWN_SEC").ok().and_then(|s| s.parse().ok()).unwrap_or(45);
                     let cd_file = PathBuf::from(&user_home).join(".local/state/tmux-ai/last-auto-arm.ts");
                     let now = now_unix_i64();
-                    let last = read_cooldown_ts(&cd_file);
+                    let last = if current_uid() == 0 && user_uid != 0 {
+                        match pure_common::fs::read_file_nofollow_owned(&cd_file, Some((user_uid, user_gid)), 4096) {
+                            Ok(Some(raw)) => raw
+                                .chars()
+                                .filter(|c| c.is_ascii_digit())
+                                .collect::<String>()
+                                .parse::<i64>()
+                                .unwrap_or(0),
+                            Ok(None) => 0,
+                            Err(e) => {
+                                log(&format!("WARNING: refusing unsafe cooldown read {}: {e}", cd_file.display()));
+                                return ExitCode::SUCCESS;
+                            }
+                        }
+                    } else {
+                        read_cooldown_ts(&cd_file)
+                    };
                     if last <= now && now.saturating_sub(last) < cd_sec {
                         log(&format!("SKIPPED_HEAL: cooldown elapsed={}s<{cd_sec}s", now.saturating_sub(last)));
                     } else {

@@ -153,7 +153,7 @@ def _open_nofollow(path: pathlib.Path, flags: int, mode: int, label: str) -> int
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
             raise OSError(errno.EINVAL, f"refusing non-regular file for {label}: {path}")
-    except Exception:
+    except BaseException:
         os.close(fd)
         raise
     return fd

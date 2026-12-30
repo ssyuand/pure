@@ -50,7 +50,7 @@ pub const O_DIRECTORY: c_int = 0x20000;
 #[cfg(all(unix, target_os = "netbsd"))]
 pub const O_DIRECTORY: c_int = 0x200000;
 #[cfg(all(unix, target_os = "openbsd"))]
-pub const O_DIRECTORY: c_int = 0x10000;
+pub const O_DIRECTORY: c_int = 0x20000;
 #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "freebsd", target_os = "netbsd", target_os = "openbsd")), any(target_arch = "aarch64", target_arch = "arm", target_arch = "powerpc", target_arch = "powerpc64", target_arch = "m68k")))]
 pub const O_DIRECTORY: c_int = 0o40000;
 #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "freebsd", target_os = "netbsd", target_os = "openbsd")), not(any(target_arch = "aarch64", target_arch = "arm", target_arch = "powerpc", target_arch = "powerpc64", target_arch = "m68k"))))]
@@ -77,6 +77,11 @@ pub const O_CLOEXEC: c_int = 0x10000;
 #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "freebsd", target_os = "netbsd", target_os = "openbsd"))))]
 pub const O_CLOEXEC: c_int = 0o2000000;
 
+#[cfg(all(unix, any(target_os = "macos", target_os = "ios", target_os = "freebsd")))]
+type ModeT = u16;
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))))]
+type ModeT = u32;
+
 #[cfg(unix)]
 unsafe extern "C" {
     fn flock(fd: c_int, operation: c_int) -> c_int;
@@ -84,7 +89,7 @@ unsafe extern "C" {
     fn geteuid() -> u32;
     fn open(pathname: *const c_char, flags: c_int, ...) -> c_int;
     fn openat(dirfd: c_int, pathname: *const c_char, flags: c_int, ...) -> c_int;
-    fn mkdirat(dirfd: c_int, pathname: *const c_char, mode: u32) -> c_int;
+    fn mkdirat(dirfd: c_int, pathname: *const c_char, mode: ModeT) -> c_int;
     fn renameat(olddirfd: c_int, oldpath: *const c_char, newdirfd: c_int, newpath: *const c_char) -> c_int;
     fn unlinkat(dirfd: c_int, pathname: *const c_char, flags: c_int) -> c_int;
 }
@@ -137,16 +142,27 @@ fn cstring_component(name: &std::ffi::OsStr) -> Result<CString, String> {
     CString::new(name.as_bytes()).map_err(|_| "path component contains NUL byte".to_string())
 }
 
-/// Walks `dir` component-by-component with `openat(..., O_RDONLY | O_NOFOLLOW | O_DIRECTORY | O_CLOEXEC)`
-/// so no symlink ancestor can redirect directory creation, lockfiles, or writes.
-/// When `owner` is `Some((uid, gid))`, intermediate ancestors must be owned by `uid` or root (`0`),
-/// and the final directory must be owned by `uid` (freshly created dirs are `fchown`ed when `euid == 0`).
 #[cfg(unix)]
-pub fn open_dir_nofollow_chain(
+enum ChainError {
+    NotFound(String),
+    Other(String),
+}
+
+#[cfg(unix)]
+impl ChainError {
+    fn into_string(self) -> String {
+        match self {
+            Self::NotFound(s) | Self::Other(s) => s,
+        }
+    }
+}
+
+#[cfg(unix)]
+fn open_dir_nofollow_chain_typed(
     dir: &Path,
     owner: Option<(u32, u32)>,
     create_missing: bool,
-) -> Result<File, String> {
+) -> Result<File, ChainError> {
     let mut is_abs = false;
     let mut normals = Vec::new();
     for comp in dir.components() {
@@ -154,29 +170,42 @@ pub fn open_dir_nofollow_chain(
             Component::RootDir => is_abs = true,
             Component::CurDir => {}
             Component::ParentDir => {
-                return Err(format!("refusing '..' in strict path: {}", dir.display()));
+                return Err(ChainError::Other(format!(
+                    "refusing '..' in strict path: {}",
+                    dir.display()
+                )));
             }
             Component::Normal(c) => normals.push(c),
             Component::Prefix(_) => {
-                return Err(format!("unsupported path prefix: {}", dir.display()));
+                return Err(ChainError::Other(format!(
+                    "unsupported path prefix: {}",
+                    dir.display()
+                )));
             }
         }
+    }
+
+    if owner.is_some() && !is_abs {
+        return Err(ChainError::Other(format!(
+            "refusing relative path with owner constraint: {}",
+            dir.display()
+        )));
     }
 
     let root_c = CString::new(if is_abs { "/" } else { "." }).expect("valid root path");
     let root_fd = unsafe { open(root_c.as_ptr(), O_RDONLY | O_DIRECTORY | O_CLOEXEC) };
     if root_fd < 0 {
-        return Err(format!(
+        return Err(ChainError::Other(format!(
             "open dir {} failed: {}",
             if is_abs { "/" } else { "." },
             std::io::Error::last_os_error()
-        ));
+        )));
     }
     let mut cur = unsafe { File::from_raw_fd(root_fd) };
     let total = normals.len();
     for (idx, name) in normals.into_iter().enumerate() {
         let is_last = idx + 1 == total;
-        let c_name = cstring_component(name)?;
+        let c_name = cstring_component(name).map_err(ChainError::Other)?;
         let flags = O_RDONLY | O_NOFOLLOW | O_DIRECTORY | O_CLOEXEC;
         let mut created = false;
         let next_fd = unsafe { openat(cur.as_raw_fd(), c_name.as_ptr(), flags) };
@@ -191,41 +220,59 @@ pub fn open_dir_nofollow_chain(
                 } else {
                     let mk_err = std::io::Error::last_os_error();
                     if mk_err.kind() != std::io::ErrorKind::AlreadyExists {
-                        return Err(format!(
+                        return Err(ChainError::Other(format!(
                             "mkdir {} in {} failed: {mk_err}",
                             name.to_string_lossy(),
                             dir.display()
-                        ));
+                        )));
                     }
                 }
                 let retry_fd = unsafe { openat(cur.as_raw_fd(), c_name.as_ptr(), flags) };
                 if retry_fd < 0 {
-                    return Err(format!(
+                    return Err(ChainError::Other(format!(
                         "refusing symlink or non-directory ancestor {} in {}: {}",
                         name.to_string_lossy(),
                         dir.display(),
                         std::io::Error::last_os_error()
-                    ));
+                    )));
                 }
                 unsafe { File::from_raw_fd(retry_fd) }
+            } else if err.kind() == std::io::ErrorKind::NotFound {
+                return Err(ChainError::NotFound(format!(
+                    "directory {} not found in {}: {err}",
+                    name.to_string_lossy(),
+                    dir.display()
+                )));
             } else {
-                return Err(format!(
+                return Err(ChainError::Other(format!(
                     "refusing symlink or invalid ancestor {} in {}: {err}",
                     name.to_string_lossy(),
                     dir.display()
-                ));
+                )));
             }
         };
 
-        let meta = next_file
-            .metadata()
-            .map_err(|e| format!("fstat dir {} failed: {e}", name.to_string_lossy()))?;
+        let meta = next_file.metadata().map_err(|e| {
+            ChainError::Other(format!("fstat dir {} failed: {e}", name.to_string_lossy()))
+        })?;
         if !meta.is_dir() {
-            return Err(format!("ancestor path is not a directory: {}", name.to_string_lossy()));
+            return Err(ChainError::Other(format!(
+                "ancestor path is not a directory: {}",
+                name.to_string_lossy()
+            )));
         }
         if let Some((uid, gid)) = owner {
             if created && current_euid() == 0 {
-                fchown_file(&next_file, uid, gid)?;
+                if meta.uid() != 0 || (meta.mode() & 0o7777) != 0o700 || meta.nlink() != 2 {
+                    return Err(ChainError::Other(format!(
+                        "refusing fchown on unexpectedly modified directory {} (uid={}, mode={:#o}, nlink={})",
+                        name.to_string_lossy(),
+                        meta.uid(),
+                        meta.mode() & 0o7777,
+                        meta.nlink()
+                    )));
+                }
+                fchown_file(&next_file, uid, gid).map_err(ChainError::Other)?;
             } else {
                 let actual_uid = meta.uid();
                 let allowed = if is_last {
@@ -234,11 +281,11 @@ pub fn open_dir_nofollow_chain(
                     actual_uid == uid || actual_uid == 0
                 };
                 if !allowed {
-                    return Err(format!(
+                    return Err(ChainError::Other(format!(
                         "owner mismatch on directory {} in {} (actual uid={actual_uid}, expected uid={uid})",
                         name.to_string_lossy(),
                         dir.display()
-                    ));
+                    )));
                 }
             }
         }
@@ -250,16 +297,30 @@ pub fn open_dir_nofollow_chain(
     {
         let meta = cur
             .metadata()
-            .map_err(|e| format!("fstat dir {} failed: {e}", dir.display()))?;
+            .map_err(|e| ChainError::Other(format!("fstat dir {} failed: {e}", dir.display())))?;
         if meta.uid() != uid {
-            return Err(format!(
+            return Err(ChainError::Other(format!(
                 "owner mismatch on directory {} (actual uid={}, expected uid={uid})",
                 dir.display(),
                 meta.uid()
-            ));
+            )));
         }
     }
     Ok(cur)
+}
+
+/// Walks `dir` component-by-component with `openat(..., O_RDONLY | O_NOFOLLOW | O_DIRECTORY | O_CLOEXEC)`
+/// so no symlink ancestor can redirect directory creation, lockfiles, or writes.
+/// When `owner` is `Some((uid, gid))`, relative paths are rejected, intermediate ancestors must be
+/// owned by `uid` or root (`0`), and the final directory must be owned by `uid` (freshly created dirs
+/// are verified and `fchown`ed when `euid == 0`).
+#[cfg(unix)]
+pub fn open_dir_nofollow_chain(
+    dir: &Path,
+    owner: Option<(u32, u32)>,
+    create_missing: bool,
+) -> Result<File, String> {
+    open_dir_nofollow_chain_typed(dir, owner, create_missing).map_err(ChainError::into_string)
 }
 
 #[cfg(unix)]
@@ -284,6 +345,12 @@ fn verify_leaf_nofollow_owned(parent_fd: c_int, leaf_c: &CString, leaf_disp: &st
         .map_err(|e| format!("fstat target {leaf_disp} failed: {e}"))?;
     if !meta.file_type().is_file() {
         return Err(format!("refusing non-regular target: {leaf_disp}"));
+    }
+    if meta.nlink() != 1 {
+        return Err(format!(
+            "refusing hardlinked target {leaf_disp} (nlink={})",
+            meta.nlink()
+        ));
     }
     if meta.uid() != owner_uid {
         return Err(format!(
@@ -326,23 +393,7 @@ pub fn ensure_private_dir_owned(dir: &Path, owner: Option<(u32, u32)>) -> Result
         #[cfg(unix)]
         {
             match fs::DirBuilder::new().mode(0o700).create(&d) {
-                Ok(()) => {
-                    if let Some((uid, gid)) = owner && current_euid() == 0 {
-                        let meta = fs::symlink_metadata(&d)
-                            .map_err(|e| format!("lstat dir {} failed: {e}", d.display()))?;
-                        if !meta.file_type().is_dir() {
-                            return Err(format!("created path is not a directory: {}", d.display()));
-                        }
-                        let mut opts = OpenOptions::new();
-                        opts.read(true).custom_flags(O_NOFOLLOW);
-                        let df = opts.open(&d).map_err(|e| format!("open dir {} failed: {e}", d.display()))?;
-                        let fmeta = df.metadata().map_err(|e| format!("fstat dir {} failed: {e}", d.display()))?;
-                        if !fmeta.is_dir() {
-                            return Err(format!("opened path is not a directory: {}", d.display()));
-                        }
-                        fchown_file(&df, uid, gid)?;
-                    }
-                }
+                Ok(()) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                     let meta = fs::symlink_metadata(&d)
                         .map_err(|le| format!("lstat dir {} failed: {le}", d.display()))?;
@@ -479,10 +530,6 @@ pub fn write_atomic_0600_owned(path: &Path, content: &[u8], owner: Option<(u32, 
     let prefix = real.file_name().and_then(|n| n.to_str()).unwrap_or("tmp");
     let (tmp_path, mut file) = create_unique_temp_0600(&real, false, prefix)?;
     let res: Result<(), String> = (|| {
-        #[cfg(unix)]
-        if let Some((uid, gid)) = owner && current_euid() == 0 {
-            fchown_file(&file, uid, gid)?;
-        }
         file.write_all(content).map_err(|e| format!("write failed: {e}"))?;
         file.sync_all().map_err(|e| format!("fsync failed: {e}"))?;
         drop(file);
@@ -552,14 +599,10 @@ pub fn read_file_nofollow_owned(path: &Path, owner: Option<(u32, u32)>, max_byte
             Some(p) if !p.as_os_str().is_empty() => p,
             _ => Path::new("."),
         };
-        let parent_dir = match open_dir_nofollow_chain(parent, owner, false) {
+        let parent_dir = match open_dir_nofollow_chain_typed(parent, owner, false) {
             Ok(d) => d,
-            Err(e) => {
-                if e.contains("No such file or directory") {
-                    return Ok(None);
-                }
-                return Err(e);
-            }
+            Err(ChainError::NotFound(_)) => return Ok(None),
+            Err(ChainError::Other(e)) => return Err(e),
         };
         let leaf_c = cstring_component(leaf_os)?;
         let fd = unsafe {
@@ -582,6 +625,13 @@ pub fn read_file_nofollow_owned(path: &Path, owner: Option<(u32, u32)>, max_byte
             .map_err(|e| format!("fstat {} failed: {e}", path.display()))?;
         if !meta.file_type().is_file() {
             return Err(format!("refusing non-regular file: {}", path.display()));
+        }
+        if meta.nlink() != 1 {
+            return Err(format!(
+                "refusing hardlinked file {} (nlink={})",
+                path.display(),
+                meta.nlink()
+            ));
         }
         if let Some((uid, _)) = owner
             && meta.uid() != uid
@@ -726,6 +776,12 @@ impl FlockGuard {
             let meta = file.metadata().map_err(|e| format!("fstat lock failed: {e}"))?;
             if !meta.file_type().is_file() {
                 return Err(format!("refusing non-regular lockfile: {lock_name}"));
+            }
+            if meta.nlink() != 1 {
+                return Err(format!(
+                    "refusing hardlinked lockfile {lock_name} (nlink={})",
+                    meta.nlink()
+                ));
             }
             if let Some((uid, gid)) = owner {
                 if created && current_euid() == 0 {

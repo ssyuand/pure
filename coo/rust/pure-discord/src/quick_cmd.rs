@@ -4,8 +4,8 @@ use crate::config::Config;
 use crate::daemon::{HealthTelemetry, reply_lag_percentiles};
 use crate::discord::{KeepAliveTransport, SecretToken, send_message_chunks_opts};
 use pure_common::fs::{
-    O_NOFOLLOW, create_unique_temp_0600, ensure_private_dir_owned, expand_tilde, home_dir,
-    sync_parent_dir,
+    O_NOFOLLOW, O_NONBLOCK, create_unique_temp_0600, ensure_private_dir_owned, expand_tilde,
+    home_dir, sync_parent_dir,
 };
 use pure_common::json::{self, JsonValue};
 use pure_common::time::now_ts;
@@ -49,28 +49,6 @@ const F_GETFL: c_int = 3;
 const F_SETFL: c_int = 4;
 #[cfg(unix)]
 const SIGKILL: c_int = 9;
-#[cfg(all(
-    unix,
-    any(
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd",
-        target_os = "netbsd",
-        target_os = "openbsd"
-    )
-))]
-const O_NONBLOCK: c_int = 0x0004;
-#[cfg(all(
-    unix,
-    not(any(
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd",
-        target_os = "netbsd",
-        target_os = "openbsd"
-    ))
-))]
-const O_NONBLOCK: c_int = 0o4000;
 
 #[cfg(unix)]
 unsafe extern "C" {
