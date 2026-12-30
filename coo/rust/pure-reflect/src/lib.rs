@@ -1723,6 +1723,20 @@ struct PruneEntry {
     tokens: BTreeSet<String>,
 }
 
+fn watchdog_target_id(evidence_ref: &str) -> Option<&str> {
+    let rest = evidence_ref.strip_prefix("watchdog:")?;
+    let target = match rest.rsplit_once(':') {
+        Some((head, tail)) if !tail.is_empty() && tail.bytes().all(|b| b.is_ascii_digit()) => head,
+        _ => rest,
+    }
+    .trim();
+    if target.is_empty() {
+        None
+    } else {
+        Some(target)
+    }
+}
+
 fn bullet_keep_key(e: &PruneEntry) -> (u8, u8, &str, usize, usize, usize) {
     (
         if e.pinned { 1 } else { 0 },
@@ -1861,6 +1875,13 @@ fn plan_prune(
         }
         for ej in entries.iter().skip(i + 1) {
             if pruned_indices.contains(&ej.index) || ej.tokens.len() < 4 {
+                continue;
+            }
+            if let (Some(ti), Some(tj)) = (
+                watchdog_target_id(&ei.r#ref),
+                watchdog_target_id(&ej.r#ref),
+            ) && ti != tj
+            {
                 continue;
             }
             let inter = ei.tokens.intersection(&ej.tokens).count();
