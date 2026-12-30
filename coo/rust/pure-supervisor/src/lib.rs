@@ -305,7 +305,37 @@ fn is_shell_c_wrapper(raw_argv: &[&[u8]]) -> bool {
         return false;
     };
     let base0 = arg_basename_bytes(a0);
-    matches!(base0, b"bash" | b"sh" | b"zsh") && raw_argv.contains(&&b"-c"[..])
+    if !matches!(base0, b"bash" | b"sh" | b"zsh") {
+        return false;
+    }
+    let mut skip_next = false;
+    for &arg in &raw_argv[1..] {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        if arg == b"--" || arg == b"-" || arg.is_empty() {
+            break;
+        }
+        let prefix = arg[0];
+        if prefix != b'-' && prefix != b'+' {
+            // Reached the script/command operand; later `-c` belongs to the script, not the shell.
+            break;
+        }
+        let opts = &arg[1..];
+        for (idx, &b) in opts.iter().enumerate() {
+            if b == b'o' {
+                if idx + 1 == opts.len() {
+                    skip_next = true;
+                }
+                break;
+            }
+            if prefix == b'-' && b == b'c' {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Returns `true` when raw NUL-split `agy` arguments (after the executable token)
@@ -321,10 +351,9 @@ fn is_non_interactive_agy_args(args: &[&[u8]]) -> bool {
         if arg == b"--" {
             break;
         }
-        if matches!(
-            arg,
-            b"--print" | b"-p" | b"--help" | b"-h" | b"--version" | b"-v" | b"-V"
-        ) || arg.starts_with(b"--print=")
+        if matches!(arg, b"--print" | b"--prompt" | b"--help" | b"--version")
+            || arg.starts_with(b"--print=")
+            || arg.starts_with(b"--prompt=")
         {
             return true;
         }
@@ -352,11 +381,32 @@ fn is_non_interactive_agy_args(args: &[&[u8]]) -> bool {
                 | b"--session-id"
                 | b"--resume"
                 | b"--effort"
-                | b"-m"
-                | b"-r"
-                | b"-C"
+                | b"--project"
+                | b"--log-file"
+                | b"--prompt-interactive"
+                | b"--json-schema"
+                | b"--hub-port"
+                | b"--print-timeout"
         ) {
             skip_next = true;
+            continue;
+        }
+        if arg.len() > 1 && arg[0] == b'-' && arg[1] != b'-' {
+            let short = &arg[1..];
+            for (idx, &b) in short.iter().enumerate() {
+                if b == b'=' {
+                    break;
+                }
+                if matches!(b, b'p' | b'h' | b'v' | b'V') {
+                    return true;
+                }
+                if matches!(b, b'm' | b'r' | b'C' | b'i') {
+                    if idx + 1 == short.len() {
+                        skip_next = true;
+                    }
+                    break;
+                }
+            }
             continue;
         }
         if !seen_positional && !arg.is_empty() && !arg.starts_with(b"-") {
@@ -810,5 +860,48 @@ mod tests {
             String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr)
         );
+    }
+
+    #[test]
+    fn is_shell_c_wrapper_parses_options_before_operands() {
+        assert!(is_shell_c_wrapper(&[b"/bin/bash", b"-c", b"echo hi"]));
+        assert!(is_shell_c_wrapper(&[b"/bin/bash", b"-lc", b"echo hi"]));
+        assert!(is_shell_c_wrapper(&[b"/bin/sh", b"-ec", b"echo hi"]));
+        assert!(is_shell_c_wrapper(&[
+            b"/bin/zsh",
+            b"-o",
+            b"pipefail",
+            b"-c",
+            b"echo hi"
+        ]));
+        assert!(is_shell_c_wrapper(&[
+            b"/bin/bash",
+            b"+o",
+            b"errexit",
+            b"-c",
+            b"echo hi"
+        ]));
+
+        assert!(!is_shell_c_wrapper(&[
+            b"/bin/bash",
+            b"/usr/local/bin/agy",
+            b"-c"
+        ]));
+        assert!(!is_shell_c_wrapper(&[
+            b"/bin/bash",
+            b"-o",
+            b"errexit",
+            b"/usr/local/bin/agy",
+            b"-c"
+        ]));
+        assert!(!is_shell_c_wrapper(&[
+            b"/bin/bash",
+            b"--",
+            b"/usr/local/bin/agy",
+            b"-c"
+        ]));
+        assert!(!is_shell_c_wrapper(&[b"/bin/bash", b"-o", b"c", b"script"]));
+        assert!(!is_shell_c_wrapper(&[b"/bin/bash", b"+c", b"script"]));
+        assert!(!is_shell_c_wrapper(&[b"/bin/bash", b"-oc", b"script"]));
     }
 }

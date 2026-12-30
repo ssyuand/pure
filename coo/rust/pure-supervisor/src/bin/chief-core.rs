@@ -133,6 +133,9 @@ fn inject_arm_prompt(
     last_mismatch_log: &mut Option<(String, String, i64)>,
 ) -> Option<&'static str> {
     if wait_event_running(Path::new("/proc"), None, &["pure-watch wait-event", "tmux-ai-engine.py wait-event"]) {
+        // Intentionally retain `last_mismatch_log` across transient `wait-event` recoveries so
+        // flapping restarts do not spam identical logs for the same un-cutover (pinned, active)
+        // pair. It still re-logs on pair change, non-mismatch clear, or after MISMATCH_LOG_DEDUP_SEC.
         return None;
     }
     let pinned = read_pinned_conv_id(conv_file);
@@ -345,6 +348,7 @@ fn main() -> ExitCode {
                 last_agent_pid = Some(cur_pid);
             }
             if wait_event_running(Path::new("/proc"), None, &["pure-watch wait-event", "tmux-ai-engine.py wait-event"]) {
+                // Intentionally keep `last_mismatch_log` here too (see `inject_arm_prompt`).
                 missing_since = None;
             } else {
                 let now = now_unix_i64();
