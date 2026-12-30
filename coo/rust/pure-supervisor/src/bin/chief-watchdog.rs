@@ -1,8 +1,9 @@
 use pure_supervisor::{
-    evaluate_discord_health_warnings, leaf_agent_conv_id, now_unix_i64, pane_safe_for_auto_arm,
-    pane_tree_matches_any, read_cooldown_ts, read_pinned_conv_id, run_cmd_timeout,
-    run_shared_selftest, short_conv_id, should_skip_auto_arm_for_conv_mismatch,
-    try_claim_auto_arm_cooldown, utc_now_iso, wait_event_running,
+    build_run_as_user_env_args, evaluate_discord_health_warnings, leaf_agent_conv_id,
+    now_unix_i64, pane_safe_for_auto_arm, pane_tree_matches_any, read_cooldown_ts,
+    read_pinned_conv_id, run_cmd_timeout, run_shared_selftest, short_conv_id,
+    should_skip_auto_arm_for_conv_mismatch, try_claim_auto_arm_cooldown, utc_now_iso,
+    wait_event_running,
 };
 use std::env;
 use std::path::{Path, PathBuf};
@@ -47,24 +48,20 @@ fn run_as_user(user_name: &str, user_home: &str, user_uid: u32, cmd: &[&str], ti
         Ok(u) => u,
         Err(e) => return (1, String::new(), e),
     };
-    let xdg = format!("XDG_RUNTIME_DIR=/run/user/{user_uid}");
-    let dbus = format!("DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/{user_uid}/bus");
-    let home_e = format!("HOME={user_home}");
-    let user_e = format!("USER={user_name}");
+    let env_args = match build_run_as_user_env_args(user_name, user_home, user_uid, cmd) {
+        Ok(a) => a,
+        Err(e) => return (2, String::new(), e.to_string()),
+    };
+    let env_refs: Vec<&str> = env_args.iter().map(String::as_str).collect();
     if me == user_name {
-        let mut args = vec!["-u", "TMUX", "-u", "TMUX_PANE", &home_e, &user_e, "TMUX_TMPDIR=/tmp", &xdg, &dbus];
-        args.push("--");
-        args.extend_from_slice(cmd);
-        run_cmd_timeout("env", &args, timeout_s)
+        run_cmd_timeout("env", &env_refs, timeout_s)
     } else if current_uid() == 0 {
-        let mut args = vec!["-u", user_name, "--", "env", "-u", "TMUX", "-u", "TMUX_PANE", &home_e, &user_e, "TMUX_TMPDIR=/tmp", &xdg, &dbus];
-        args.push("--");
-        args.extend_from_slice(cmd);
+        let mut args = vec!["-u", user_name, "--", "env"];
+        args.extend_from_slice(&env_refs);
         run_cmd_timeout("runuser", &args, timeout_s)
     } else {
-        let mut args = vec!["-n", "-u", user_name, "--", "env", "-u", "TMUX", "-u", "TMUX_PANE", &home_e, &user_e, "TMUX_TMPDIR=/tmp", &xdg, &dbus];
-        args.push("--");
-        args.extend_from_slice(cmd);
+        let mut args = vec!["-n", "-u", user_name, "--", "env"];
+        args.extend_from_slice(&env_refs);
         run_cmd_timeout("sudo", &args, timeout_s)
     }
 }

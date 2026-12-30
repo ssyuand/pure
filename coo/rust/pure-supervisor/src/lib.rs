@@ -44,6 +44,36 @@ pub fn utc_now_iso() -> String {
     )
 }
 
+/// Builds the argument list passed to `env` when executing a command as `user_name`.
+/// Places `--` immediately after `-u` options (BEFORE `NAME=VALUE` assignments, because GNU `env`
+/// stops option parsing at the first assignment) and rejects empty or option-/assignment-like `cmd[0]`.
+pub fn build_run_as_user_env_args(
+    user_name: &str,
+    user_home: &str,
+    user_uid: u32,
+    cmd: &[&str],
+) -> Result<Vec<String>, &'static str> {
+    if cmd.is_empty() || cmd[0].is_empty() || cmd[0].starts_with('-') || cmd[0].contains('=') {
+        return Err("refusing unsafe cmd[0] in run_as_user");
+    }
+    let mut args = vec![
+        "-u".to_string(),
+        "TMUX".to_string(),
+        "-u".to_string(),
+        "TMUX_PANE".to_string(),
+        "--".to_string(),
+        format!("HOME={user_home}"),
+        format!("USER={user_name}"),
+        "TMUX_TMPDIR=/tmp".to_string(),
+        format!("XDG_RUNTIME_DIR=/run/user/{user_uid}"),
+        format!("DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/{user_uid}/bus"),
+    ];
+    for tok in cmd {
+        args.push((*tok).to_string());
+    }
+    Ok(args)
+}
+
 pub fn run_cmd_timeout(program: &str, args: &[&str], timeout_s: f64) -> (i32, String, String) {
     let mut child = match Command::new(program)
         .args(args)
