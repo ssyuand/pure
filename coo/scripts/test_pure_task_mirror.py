@@ -601,6 +601,192 @@ class TestPureTaskMirror(unittest.TestCase):
         self.assertEqual(st_before.st_size, st_after.st_size)
         self.assertEqual(st_before.st_mtime_ns, st_after.st_mtime_ns)
 
+    def test_mirror_review_symlink_dotdot_escape_rejected(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="pure-tm-r2-esc-") as td:
+            root = pathlib.Path(td)
+            ledger = root / "tasks.jsonl"
+            _write_jsonl(
+                ledger,
+                [
+                    {
+                        "op": "add",
+                        "id": "t-1",
+                        "title": "Escape probe",
+                        "status": "backlog",
+                        "ts": "2026-12-30T00:00:00Z",
+                    }
+                ],
+            )
+            repo = root / "repo"
+            _init_git_repo(repo)
+            outside = root / "outside"
+            deep = outside / "deep"
+            deep.mkdir(parents=True)
+            (repo / "sub").symlink_to(deep)
+
+            escape_dst = repo / "sub" / ".." / "escaped.jsonl"
+            r_esc = _run_cli(
+                [
+                    "mirror",
+                    "--ledger",
+                    str(ledger),
+                    "--dst",
+                    str(escape_dst),
+                    "--repo-dir",
+                    str(repo),
+                    "--commit",
+                ]
+            )
+            self._assert_fail_closed(r_esc, r_esc.stdout + r_esc.stderr)
+            self.assertFalse((outside / "escaped.jsonl").exists())
+            self.assertFalse((repo / "escaped.jsonl").exists())
+            self.assertEqual(_git_commit_count(repo), 0)
+
+    def test_mirror_review_multiline_values_ok_and_dict_key_leak_aborts(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="pure-tm-r2-ml-") as td:
+            root = pathlib.Path(td)
+            ledger = root / "tasks.jsonl"
+            dst = root / "mirror.jsonl"
+            _write_jsonl(
+                ledger,
+                [
+                    {
+                        "op": "add",
+                        "id": "t-ml",
+                        "title": "Multiline values",
+                        "status": "backlog",
+                        "why": "https://example.com/a?key=abc\ndef",
+                        "note": "token=abcdef123\ndef\nSet-Cookie: \nnextline",
+                        "ts": "2026-12-30T00:00:00Z",
+                    }
+                ],
+            )
+            r_ok = _run_cli(["mirror", "--ledger", str(ledger), "--dst", str(dst)])
+            self.assertEqual(r_ok.returncode, 0, r_ok.stdout + r_ok.stderr)
+            parsed = json.loads(dst.read_text(encoding="utf-8").strip())
+            self.assertEqual(parsed["why"], "https://example.com/a?key=[REDACTED]\ndef")
+            self.assertIn("token=[REDACTED]\ndef", parsed["note"])
+            self.assertIn("Set-Cookie: \n[REDACTED]", parsed["note"])
+
+            # Verify direct leak in a JSON dict key fails closed without overwriting dst.
+            sentinel = dst.read_bytes()
+            leak_key = ".".join(("10", "20", "30", "40"))
+            key_ledger = root / "key-leak.jsonl"
+            _write_jsonl(
+                key_ledger,
+                [
+                    {
+                        "op": "add",
+                        "id": "t-key",
+                        "title": "Key leak",
+                        "status": "backlog",
+                        "meta": {leak_key: "val"},
+                        "ts": "2026-12-30T00:00:00Z",
+                    }
+                ],
+            )
+            r_key = _run_cli(["mirror", "--ledger", str(key_ledger), "--dst", str(dst)])
+            self._assert_fail_closed(r_key, r_key.stdout + r_key.stderr)
+            self.assertEqual(dst.read_bytes(), sentinel)
+
+            # Verify redact() idempotence on ?key=[REDACTED] followed by non-whitespace.
+            mod = _load_pure_tasks_module()
+            sample_q = "https://example.com?key=[REDACTED]\\ndef"
+            self.assertEqual(mod.redact(sample_q), sample_q)
+
+    def test_mirror_review_commit_restoring_drifted_file_to_head(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="pure-tm-r2-restore-") as td:
+            root = pathlib.Path(td)
+            ledger = root / "tasks.jsonl"
+            repo = root / "repo"
+            _init_git_repo(repo)
+            dst = repo / "tasks.jsonl"
+            _write_jsonl(
+                ledger,
+                [
+                    {
+                        "op": "add",
+                        "id": "t-1",
+                        "title": "Snapshot v1",
+                        "status": "backlog",
+                        "ts": "2026-12-30T00:00:00Z",
+                    }
+                ],
+            )
+            r1 = _run_cli(["mirror", "--ledger", str(ledger), "--dst", str(dst), "--commit"])
+            self.assertEqual(r1.returncode, 0, r1.stdout + r1.stderr)
+            self.assertIn("committed=true", r1.stdout)
+            self.assertEqual(_git_commit_count(repo), 1)
+            expected = dst.read_bytes()
+
+            # Drift working tree only; mirror restores HEAD content without failing or adding commit.
+            dst.write_bytes(b'{"drifted":true}\n')
+            r2 = _run_cli(["mirror", "--ledger", str(ledger), "--dst", str(dst), "--commit"])
+            self.assertEqual(r2.returncode, 0, r2.stdout + r2.stderr)
+            self.assertIn("changed=true", r2.stdout)
+            self.assertIn("committed=false", r2.stdout)
+            self.assertEqual(dst.read_bytes(), expected)
+            self.assertEqual(_git_commit_count(repo), 1)
+
+    def test_mirror_review_git_dir_target_sym_repo_and_sym_ancestor(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="pure-tm-r2-anc-") as td:
+            root = pathlib.Path(td)
+            ledger = root / "tasks.jsonl"
+            _write_jsonl(
+                ledger,
+                [
+                    {
+                        "op": "add",
+                        "id": "t-1",
+                        "title": "Ancestor probe",
+                        "status": "backlog",
+                        "ts": "2026-12-30T00:00:00Z",
+                    }
+                ],
+            )
+            repo = root / "repo"
+            _init_git_repo(repo)
+
+            # 1) <repo>/.git/tasks.jsonl rejected rc=2.
+            r_gitdir = _run_cli(
+                ["mirror", "--ledger", str(ledger), "--dst", str(repo / ".git" / "tasks.jsonl"), "--commit"]
+            )
+            self._assert_fail_closed(r_gitdir, r_gitdir.stdout + r_gitdir.stderr)
+            self.assertFalse((repo / ".git" / "tasks.jsonl").exists())
+
+            # 2) Auto-discovered symlink repo rejected rc=2 (even when subdir doesn't exist yet).
+            sym_repo = root / "sym-repo"
+            sym_repo.symlink_to(repo)
+            r_symrepo = _run_cli(
+                [
+                    "mirror",
+                    "--ledger",
+                    str(ledger),
+                    "--dst",
+                    str(sym_repo / "new_sub" / "tasks.jsonl"),
+                    "--commit",
+                ]
+            )
+            self._assert_fail_closed(r_symrepo, r_symrepo.stdout + r_symrepo.stderr)
+            self.assertFalse((repo / "new_sub").exists())
+
+            # 3) sym_parent/new_subdir/tasks.jsonl rejected rc=2 without creating dir.
+            real_parent = root / "real-parent"
+            real_parent.mkdir()
+            sym_parent = root / "sym-parent"
+            sym_parent.symlink_to(real_parent)
+            r_symanc = _run_cli(
+                [
+                    "mirror",
+                    "--ledger",
+                    str(ledger),
+                    "--dst",
+                    str(sym_parent / "new_subdir" / "tasks.jsonl"),
+                ]
+            )
+            self._assert_fail_closed(r_symanc, r_symanc.stdout + r_symanc.stderr)
+            self.assertFalse((real_parent / "new_subdir").exists())
+
 
 if __name__ == "__main__":
     unittest.main()
