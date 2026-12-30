@@ -34,6 +34,7 @@ const DEBIAN_DOTFILES: [&str; 4] = [
     "assistant-brief.md",
 ];
 
+#[cfg(target_os = "linux")]
 const USER_SYSTEMD_UNITS: [&str; 13] = [
     "chief-discord.service",
     "tmux-fleet-patrol.service",
@@ -50,6 +51,7 @@ const USER_SYSTEMD_UNITS: [&str; 13] = [
     "pure-reflect.path",
 ];
 
+#[cfg(target_os = "linux")]
 const ENABLE_TIMERS: [&str; 3] = [
     "agy-model-watch.timer",
     "chief-context-backup.timer",
