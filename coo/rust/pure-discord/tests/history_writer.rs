@@ -564,9 +564,9 @@ fn history_redacts_secrets_crossing_embed_truncation_and_in_author_or_filenames(
     let secret_prefix = ["sk", "-proj-"].concat();
     let secret_tail = "0123456789abcdef0123456789";
     let full_secret = format!("{secret_prefix}{secret_tail}");
-    // Place the secret starting at char 790 so 800-char truncation would slice it mid-token.
-    let pad = "x".repeat(790);
-    let desc = format!("{pad}{full_secret}");
+    // Place the secret starting at char 790 (with a space boundary) so 800-char truncation would slice it mid-token.
+    let pad = "x".repeat(789);
+    let desc = format!("{pad} {full_secret}");
     let embeds = json::parse(&format!(r#"[{{"description":"{desc}"}}]"#)).unwrap();
     let summary = extract_embeds_summary(Some(&embeds));
     assert!(
