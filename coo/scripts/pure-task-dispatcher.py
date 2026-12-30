@@ -50,7 +50,7 @@ EVENT_SOURCE = "pure-task-dispatcher"
 NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 CTRL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")
 _REDACT_MARKER_RE = re.compile(r"(\[REDACTED(?::[A-Z_]+|_IP)?\])")
-_SAFE_UNIT_RE = re.compile(r"^[A-Za-z0-9._:@-]{1,120}$")
+_SAFE_UNIT_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._:@-]{0,119}\Z")
 
 
 def _load_pure_tasks():
