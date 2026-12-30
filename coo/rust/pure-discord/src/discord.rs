@@ -38,6 +38,7 @@ pub const MAX_CHUNK_CHARS: usize = 1900;
 pub const DISCORD_HARD_MESSAGE_LIMIT: usize = 2000;
 pub const MAX_ATTACHMENTS: usize = 10;
 pub const MAX_ATTACHMENT_BYTES: u64 = 10 * 1024 * 1024;
+pub const MAX_TOTAL_ATTACHMENT_BYTES: u64 = 25 * 1024 * 1024;
 pub const CHANNEL_TOPIC_MAX_LEN: usize = 1024;
 pub const CHANNEL_TOPIC_MIN_INTERVAL_S: f64 = 300.0;
 const CHANNEL_TOPIC_CST_OFFSET_SECS: i64 = 8 * 3600;
@@ -458,8 +459,7 @@ pub fn infer_attachment_mime(filename: &str) -> &'static str {
     }
 }
 
-/// Safely opens and reads a single regular, non-symlink attachment bounded to `MAX_ATTACHMENT_BYTES`.
-pub fn load_attachment(path: &Path) -> Result<Attachment, DiscordError> {
+fn open_and_stat_attachment(path: &Path) -> Result<(fs::File, u64), DiscordError> {
     if path.as_os_str().is_empty() {
         return Err(DiscordError::InvalidAttachment("empty file path".into()));
     }
@@ -502,19 +502,33 @@ pub fn load_attachment(path: &Path) -> Result<Attachment, DiscordError> {
             meta.len()
         )));
     }
+    Ok((file, meta.len()))
+}
 
-    let mut bytes = Vec::with_capacity(meta.len().min(MAX_ATTACHMENT_BYTES) as usize);
-    file.take(MAX_ATTACHMENT_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|e| {
-            DiscordError::InvalidAttachment(format!(
-                "cannot read attachment '{}': {e}",
-                path.display()
-            ))
-        })?;
-    if bytes.len() as u64 > MAX_ATTACHMENT_BYTES {
+fn read_opened_attachment(
+    path: &Path,
+    file: fs::File,
+    expected_len: u64,
+    remaining_total: u64,
+) -> Result<Attachment, DiscordError> {
+    let cap = MAX_ATTACHMENT_BYTES.min(remaining_total);
+    let mut bytes = Vec::with_capacity(expected_len.min(cap) as usize);
+    file.take(cap + 1).read_to_end(&mut bytes).map_err(|e| {
+        DiscordError::InvalidAttachment(format!(
+            "cannot read attachment '{}': {e}",
+            path.display()
+        ))
+    })?;
+    let read_len = bytes.len() as u64;
+    if read_len > MAX_ATTACHMENT_BYTES {
         return Err(DiscordError::InvalidAttachment(format!(
             "attachment '{}' exceeded {MAX_ATTACHMENT_BYTES} bytes while reading",
+            path.display()
+        )));
+    }
+    if read_len > remaining_total {
+        return Err(DiscordError::InvalidAttachment(format!(
+            "total attachment size exceeded {MAX_TOTAL_ATTACHMENT_BYTES} bytes while reading '{}'",
             path.display()
         )));
     }
@@ -528,7 +542,14 @@ pub fn load_attachment(path: &Path) -> Result<Attachment, DiscordError> {
     })
 }
 
-/// Validates attachment count (`<= MAX_ATTACHMENTS`) and loads every file fail-closed.
+/// Safely opens and reads a single regular, non-symlink attachment bounded to `MAX_ATTACHMENT_BYTES`.
+pub fn load_attachment(path: &Path) -> Result<Attachment, DiscordError> {
+    let (file, meta_len) = open_and_stat_attachment(path)?;
+    read_opened_attachment(path, file, meta_len, MAX_ATTACHMENT_BYTES)
+}
+
+/// Validates attachment count (`<= MAX_ATTACHMENTS`) and cumulative size
+/// (`<= MAX_TOTAL_ATTACHMENT_BYTES`) via pre-read `fstat` before reading any file bodies.
 pub fn load_attachments(paths: &[PathBuf]) -> Result<Vec<Attachment>, DiscordError> {
     if paths.len() > MAX_ATTACHMENTS {
         return Err(DiscordError::InvalidAttachment(format!(
@@ -536,11 +557,58 @@ pub fn load_attachments(paths: &[PathBuf]) -> Result<Vec<Attachment>, DiscordErr
             paths.len()
         )));
     }
-    let mut out = Vec::with_capacity(paths.len());
+    let mut opened = Vec::with_capacity(paths.len());
+    let mut total_meta_bytes: u64 = 0;
     for path in paths {
-        out.push(load_attachment(path)?);
+        let (file, meta_len) = open_and_stat_attachment(path)?;
+        total_meta_bytes = total_meta_bytes
+            .checked_add(meta_len)
+            .ok_or_else(|| DiscordError::InvalidAttachment("total attachment size overflow".into()))?;
+        if total_meta_bytes > MAX_TOTAL_ATTACHMENT_BYTES {
+            return Err(DiscordError::InvalidAttachment(format!(
+                "total attachment size {total_meta_bytes} bytes exceeds {MAX_TOTAL_ATTACHMENT_BYTES} bytes"
+            )));
+        }
+        opened.push((path, file, meta_len));
+    }
+
+    let mut out = Vec::with_capacity(opened.len());
+    let mut total_read_bytes: u64 = 0;
+    for (path, file, meta_len) in opened {
+        let remaining = MAX_TOTAL_ATTACHMENT_BYTES.saturating_sub(total_read_bytes);
+        let att = read_opened_attachment(path, file, meta_len, remaining)?;
+        total_read_bytes = total_read_bytes.saturating_add(att.bytes.len() as u64);
+        out.push(att);
     }
     Ok(out)
+}
+
+fn validate_attachments(attachments: &[Attachment]) -> Result<(), DiscordError> {
+    if attachments.len() > MAX_ATTACHMENTS {
+        return Err(DiscordError::InvalidAttachment(format!(
+            "too many attachments: {} (max {MAX_ATTACHMENTS})",
+            attachments.len()
+        )));
+    }
+    let mut total: u64 = 0;
+    for att in attachments {
+        let len = att.bytes.len() as u64;
+        if len > MAX_ATTACHMENT_BYTES {
+            return Err(DiscordError::InvalidAttachment(format!(
+                "attachment '{}' is {len} bytes (max {MAX_ATTACHMENT_BYTES} bytes)",
+                att.filename
+            )));
+        }
+        total = total
+            .checked_add(len)
+            .ok_or_else(|| DiscordError::InvalidAttachment("total attachment size overflow".into()))?;
+        if total > MAX_TOTAL_ATTACHMENT_BYTES {
+            return Err(DiscordError::InvalidAttachment(format!(
+                "total attachment size {total} bytes exceeds {MAX_TOTAL_ATTACHMENT_BYTES} bytes"
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Builds a Discord `POST /channels/{id}/messages` JSON payload with optional attachments.
@@ -550,12 +618,7 @@ pub fn build_send_payload_with_attachments(
     reply_to: Option<&str>,
     attachments: &[Attachment],
 ) -> Result<String, DiscordError> {
-    if attachments.len() > MAX_ATTACHMENTS {
-        return Err(DiscordError::InvalidAttachment(format!(
-            "too many attachments: {} (max {MAX_ATTACHMENTS})",
-            attachments.len()
-        )));
-    }
+    validate_attachments(attachments)?;
     if attachments.is_empty() {
         return build_send_payload(text, reply_to);
     }
@@ -634,16 +697,42 @@ fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
     !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
 }
 
+fn is_rfc_tchar(b: u8) -> bool {
+    b.is_ascii_alphanumeric()
+        || matches!(
+            b,
+            b'!' | b'#'
+                | b'$'
+                | b'%'
+                | b'&'
+                | b'\''
+                | b'*'
+                | b'+'
+                | b'-'
+                | b'.'
+                | b'^'
+                | b'_'
+                | b'`'
+                | b'|'
+                | b'~'
+        )
+}
+
 fn sanitize_mime_header(raw: &str) -> &str {
-    let trimmed = raw.trim();
-    if trimmed.is_empty()
-        || trimmed
-            .bytes()
-            .any(|b| b < 0x20 || b == 0x7f || b == b'\r' || b == b'\n' || b == b';')
+    const MAX_MIME_PART_LEN: usize = 127;
+    let Some((ty, sub)) = raw.split_once('/') else {
+        return "application/octet-stream";
+    };
+    if ty.is_empty()
+        || sub.is_empty()
+        || ty.len() > MAX_MIME_PART_LEN
+        || sub.len() > MAX_MIME_PART_LEN
+        || !ty.bytes().all(is_rfc_tchar)
+        || !sub.bytes().all(is_rfc_tchar)
     {
         "application/octet-stream"
     } else {
-        trimmed
+        raw
     }
 }
 
@@ -690,12 +779,7 @@ pub fn build_multipart_body(
     attachments: &[Attachment],
 ) -> Result<Vec<u8>, DiscordError> {
     validate_multipart_boundary(boundary)?;
-    if attachments.len() > MAX_ATTACHMENTS {
-        return Err(DiscordError::InvalidAttachment(format!(
-            "too many attachments: {} (max {MAX_ATTACHMENTS})",
-            attachments.len()
-        )));
-    }
+    validate_attachments(attachments)?;
     let needle = boundary.as_bytes();
     if contains_subslice(payload_json.as_bytes(), needle)
         || attachments
@@ -2659,12 +2743,7 @@ pub fn send_message_with_attachments_opts<T: HttpTransport>(
         ),
         None => None,
     };
-    if attachments.len() > MAX_ATTACHMENTS {
-        return Err(DiscordError::InvalidAttachment(format!(
-            "too many attachments: {} (max {MAX_ATTACHMENTS})",
-            attachments.len()
-        )));
-    }
+    validate_attachments(attachments)?;
 
     let redacted = redact_secrets(text);
     let mut chunks = chunk_message(&redacted, MAX_CHUNK_CHARS);
