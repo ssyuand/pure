@@ -848,9 +848,13 @@ pub fn append_jsonl_0600(path: &Path, record: &JsonValue) -> Result<(), String> 
     opts.mode(0o600);
     let mut f = {
         #[cfg(unix)]
-        opts.custom_flags(O_NOFOLLOW);
+        opts.custom_flags(O_NOFOLLOW | O_NONBLOCK);
         opts.open(&real).map_err(|e| format!("open failed: {e}"))?
     };
+    let meta = f.metadata().map_err(|e| format!("fstat failed: {e}"))?;
+    if !meta.file_type().is_file() {
+        return Err(format!("refusing non-regular file: {}", real.display()));
+    }
     #[cfg(unix)]
     let _ = f.set_permissions(fs::Permissions::from_mode(0o600));
     f.write_all(payload.as_bytes()).map_err(|e| format!("write failed: {e}"))?;
