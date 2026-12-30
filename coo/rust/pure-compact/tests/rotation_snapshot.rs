@@ -439,19 +439,13 @@ fn rotate_output_and_compact_status_expose_rotation_telemetry() {
     let fake_tmux = root.join("fake-tmux");
     let pane_text = root.join("pane.txt");
     fs::write(&pane_text, "Ready\n? for shortcuts\n").unwrap();
-    fs::write(
+    pure_compact::write_exec_script(
         &fake_tmux,
-        format!(
+        &format!(
             "#!/bin/sh\ncase \"$*\" in\n  *has-session*) exit 0;;\n  *list-panes*) echo '%1|999999|0'; exit 0;;\n  *capture-pane*) cat '{}'; exit 0;;\nesac\nexit 0\n",
             pane_text.display()
         ),
-    )
-    .unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&fake_tmux, fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    );
 
     let copts = CompactOptions {
         socket: "test-sock".to_string(),
@@ -580,7 +574,6 @@ fn execute_rotate_apply_rejects_symlink_output_path_before_backup() {
     let root = temp_dir("apply-symlink-out");
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
         let decoy = root.join("decoy.txt");
         fs::write(&decoy, "untouched\n").unwrap();
         let link = root.join("handoff-snapshot.md");
@@ -588,8 +581,10 @@ fn execute_rotate_apply_rejects_symlink_output_path_before_backup() {
 
         let marker = root.join("backup-ran");
         let backup = root.join("backup.sh");
-        fs::write(&backup, format!("#!/bin/sh\ntouch '{}'\nexit 0\n", marker.display())).unwrap();
-        fs::set_permissions(&backup, fs::Permissions::from_mode(0o755)).unwrap();
+        pure_compact::write_exec_script(
+            &backup,
+            &format!("#!/bin/sh\ntouch '{}'\nexit 0\n", marker.display()),
+        );
 
         let mut opts = base_opts(
             &root,
