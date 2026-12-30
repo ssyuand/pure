@@ -787,6 +787,30 @@ class TestPureTaskMirror(unittest.TestCase):
             self._assert_fail_closed(r_symanc, r_symanc.stdout + r_symanc.stderr)
             self.assertFalse((real_parent / "new_subdir").exists())
 
+    def test_mirror_preserves_unicode_line_separators(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="pure-tm-r3-sep-") as td:
+            root = pathlib.Path(td)
+            ledger = root / "tasks.jsonl"
+            dst = root / "mirror.jsonl"
+            sample = "a\u2028b\u2029c\u0085d"
+            _write_jsonl(
+                ledger,
+                [
+                    {
+                        "op": "add",
+                        "id": "t-sep",
+                        "title": sample,
+                        "status": "backlog",
+                        "ts": "2026-12-30T00:00:00Z",
+                    }
+                ],
+            )
+            proc = _run_cli(["mirror", "--ledger", str(ledger), "--dst", str(dst)])
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertIn("lines=1", proc.stdout)
+            parsed = json.loads(dst.read_text(encoding="utf-8").strip())
+            self.assertEqual(parsed["title"], sample)
+
 
 if __name__ == "__main__":
     unittest.main()
