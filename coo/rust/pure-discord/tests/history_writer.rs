@@ -1,7 +1,7 @@
 use pure_discord::config::Config;
 use pure_discord::daemon::{
-    InteractionAction, MessageAction, format_history_human, process_interaction_create,
-    process_message_create, read_history_tail,
+    InteractionAction, MessageAction, ReactionAction, format_history_human,
+    process_interaction_create, process_message_create, process_reaction_add, read_history_tail,
 };
 use pure_discord::discord::{
     DiscordError, HttpMethod, HttpResponse, HttpTransport, MAX_CHUNK_CHARS, SecretToken,
@@ -455,6 +455,183 @@ fn history_write_refuses_symlink_without_touching_target_or_failing_delivery() {
     assert_eq!(fs::read_to_string(&decoy).unwrap(), "untouched");
     assert_eq!(fs::metadata(&decoy).unwrap().permissions().mode() & 0o777, 0o644);
     assert!(!cfg.history_file.exists(), "history.jsonl must not be written when lock acquisition fails");
+
+    let _ = fs::remove_dir_all(&cfg.data_dir);
+}
+
+#[test]
+fn reaction_preview_uses_embeds_text_when_content_is_empty() {
+    let cfg = temp_cfg("react-embed", "555666777", "111222333");
+    let bot_embed = json::parse(
+        r#"{"id":"6001","channel_id":"555666777","timestamp":"2026-12-30T04:30:00Z","author":{"id":"999888","username":"Chief","bot":true},"content":"","embeds":[{"title":"Quota","description":"All healthy"}]}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        process_message_create(&cfg, &bot_embed, "999888").unwrap(),
+        MessageAction::IgnoredBot
+    );
+
+    let reaction = json::parse(
+        r#"{"channel_id":"555666777","message_id":"6001","user_id":"111222333","emoji":{"name":"👍"},"member":{"user":{"id":"111222333","username":"syuan","bot":false}}}"#,
+    )
+    .unwrap();
+    match process_reaction_add(&cfg, &reaction, "999888").unwrap() {
+        ReactionAction::Enqueued(rec) => {
+            assert!(
+                rec.content.contains("Quota") && rec.content.contains("All healthy"),
+                "expected embed preview in reaction content, got {:?}",
+                rec.content
+            );
+        }
+        other => panic!("expected Enqueued reaction, got {other:?}"),
+    }
+
+    let _ = fs::remove_dir_all(&cfg.data_dir);
+}
+
+#[test]
+fn rapid_fallback_sends_do_not_collide_and_trim_msg_id() {
+    let cfg = temp_cfg("fallback-seq", "555666777", "111222333");
+    let tok = fake_token();
+    let count = 8usize;
+    let mut responses: Vec<HttpResponse> = (0..count)
+        .map(|_| HttpResponse::simple(200, "{}"))
+        .collect();
+    responses.push(HttpResponse::simple(
+        200,
+        r#"{"id":"  7001  ","channel_id":"555666777","timestamp":"2026-12-30T04:31:00Z","author":{"id":"999888","username":"Chief","bot":true}}"#,
+    ));
+    let tr = MockTransport::new(responses);
+
+    for i in 0..count {
+        send_message_chunks_opts(
+            &cfg,
+            &tok,
+            &tr,
+            &format!("ping {i}"),
+            None,
+            1_798_605_000.0 + i as f64,
+            false,
+        )
+        .unwrap();
+    }
+    let trimmed =
+        send_message_chunks_opts(&cfg, &tok, &tr, "padded id", None, 1_798_605_099.0, false)
+            .unwrap();
+    assert_eq!(trimmed.message_ids, vec!["7001"]);
+
+    let lines = read_history_lines(&cfg.history_file);
+    assert_eq!(
+        lines.len(),
+        count + 1,
+        "every fallback send must get a distinct id (no silent dedup drop)"
+    );
+    let mut seen_ids = std::collections::BTreeSet::new();
+    for line in &lines[..count] {
+        let id = line
+            .as_object()
+            .unwrap()
+            .get("id")
+            .and_then(JsonValue::as_str)
+            .unwrap();
+        assert!(
+            id.starts_with("local_"),
+            "fallback id must start with local_, got {id:?}"
+        );
+        assert!(
+            id.matches('_').count() >= 2,
+            "fallback id must include sequence suffix (local_<ns>_<seq>), got {id:?}"
+        );
+        assert!(seen_ids.insert(id.to_string()), "duplicate fallback id {id:?}");
+    }
+    assert_eq!(
+        lines[count]
+            .as_object()
+            .unwrap()
+            .get("id")
+            .and_then(JsonValue::as_str),
+        Some("7001")
+    );
+
+    let _ = fs::remove_dir_all(&cfg.data_dir);
+}
+
+#[test]
+fn history_redacts_secrets_crossing_embed_truncation_and_in_author_or_filenames() {
+    use pure_discord::store::{HistoryRecord, append_history_record, extract_embeds_summary};
+
+    let cfg = temp_cfg("redact-gaps", "555666777", "111222333");
+    let secret_prefix = ["sk", "-proj-"].concat();
+    let secret_tail = "0123456789abcdef0123456789";
+    let full_secret = format!("{secret_prefix}{secret_tail}");
+    // Place the secret starting at char 790 so 800-char truncation would slice it mid-token.
+    let pad = "x".repeat(790);
+    let desc = format!("{pad}{full_secret}");
+    let embeds = json::parse(&format!(r#"[{{"description":"{desc}"}}]"#)).unwrap();
+    let summary = extract_embeds_summary(Some(&embeds));
+    assert!(
+        !summary.contains(&secret_prefix),
+        "secret prefix crossing char 799 must be redacted BEFORE truncation: {}",
+        &summary[summary.len().saturating_sub(40)..]
+    );
+    assert!(!summary.contains("0123456789"));
+
+    // Author and non-CDN raw attachment filenames must also be redacted.
+    let author_secret = ["sk", "-ant-api03-abcdef0123456789abcdef0123456789"].concat();
+    let file_secret = ["ghp", "_0123456789abcdefghijklmnopqrstuvwxyz"].concat();
+    let rec = HistoryRecord {
+        id: "8001".to_string(),
+        ts: "2026-12-30T04:32:00Z".to_string(),
+        author: format!("user-{author_secret}"),
+        author_id: "111222333".to_string(),
+        is_bot: false,
+        is_webhook: false,
+        channel_id: "555666777".to_string(),
+        content: "hi".to_string(),
+        images: vec![format!("img-{file_secret}.png")],
+        audio: vec![format!("aud-{file_secret}.ogg")],
+        files: vec![format!("doc-{file_secret}.txt")],
+        source: "gateway".to_string(),
+        embeds_text: String::new(),
+    };
+    assert!(append_history_record(&cfg.history_file, &rec).unwrap());
+    let raw = fs::read_to_string(&cfg.history_file).unwrap();
+    assert!(!raw.contains(&author_secret), "author secret leaked into history.jsonl");
+    assert!(!raw.contains(&file_secret), "filename secret leaked into history.jsonl");
+
+    let _ = fs::remove_dir_all(&cfg.data_dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn history_write_refuses_fifo_without_blocking() {
+    use pure_discord::store::{HistoryRecord, append_history_record};
+    use std::process::Command;
+
+    let cfg = temp_cfg("fifo", "555666777", "111222333");
+    let status = Command::new("mkfifo")
+        .arg(&cfg.history_file)
+        .status()
+        .expect("mkfifo must succeed on unix");
+    assert!(status.success());
+
+    let rec = HistoryRecord {
+        id: "9001".to_string(),
+        ts: "2026-12-30T04:33:00Z".to_string(),
+        author: "syuan".to_string(),
+        author_id: "111222333".to_string(),
+        is_bot: false,
+        is_webhook: false,
+        channel_id: "555666777".to_string(),
+        content: "must not block on fifo".to_string(),
+        images: Vec::new(),
+        audio: Vec::new(),
+        files: Vec::new(),
+        source: "gateway".to_string(),
+        embeds_text: String::new(),
+    };
+    let res = append_history_record(&cfg.history_file, &rec);
+    assert!(res.is_err(), "append_history_record must reject FIFO immediately, got {res:?}");
 
     let _ = fs::remove_dir_all(&cfg.data_dir);
 }
