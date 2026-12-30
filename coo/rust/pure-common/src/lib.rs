@@ -7,3 +7,4 @@ pub mod json;
 pub mod sha1;
 pub mod sha256;
 pub mod time;
+pub mod waivers;
