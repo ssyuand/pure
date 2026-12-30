@@ -978,7 +978,7 @@ pub fn write_exec_script(path: &Path, body: &str) {
         // FD on the script inode across another thread's fork/clone (avoids ETXTBSY).
         use std::io::Write;
         let mut child = Command::new("/bin/sh")
-            .args(["-c", "set -e; cat > \"$1\"; chmod 0755 -- \"$1\"", "sh"])
+            .args(["-c", "set -e; cat > \"$1\"; chmod -- 0755 \"$1\"", "sh"])
             .arg(path)
             .stdin(Stdio::piped())
             .spawn()
