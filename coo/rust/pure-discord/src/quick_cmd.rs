@@ -986,13 +986,26 @@ fn quota_singleflight() -> &'static QuotaSingleflight {
 }
 
 fn normalize_singleflight_key(cache_path: &Path) -> PathBuf {
-    if cache_path.is_absolute() {
+    use std::path::Component;
+
+    let abs = if cache_path.is_absolute() {
         cache_path.to_path_buf()
     } else {
         std::env::current_dir()
             .map(|cwd| cwd.join(cache_path))
             .unwrap_or_else(|_| cache_path.to_path_buf())
+    };
+    let mut out = PathBuf::new();
+    for comp in abs.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
     }
+    out
 }
 
 fn check_quota_parent_not_symlink(path: &Path) -> Result<(), String> {
@@ -1581,5 +1594,55 @@ mod singleflight_tests {
         assert!(!marker.exists(), "leader must not spawn when cache is already fresh");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn normalize_singleflight_key_collapses_cur_and_parent_dirs() {
+        let a = normalize_singleflight_key(Path::new("/tmp/foo/./bar/../cache.txt"));
+        let b = normalize_singleflight_key(Path::new("/tmp/foo/cache.txt"));
+        assert_eq!(a, b);
+    }
+
+    #[test]
+    fn singleflight_follower_returns_timeout_when_leader_exceeds_wait() {
+        let sf = Arc::new(QuotaSingleflight::default());
+        let key = PathBuf::from("/tmp/pure-discord-sf-timeout");
+        let leader_started = Arc::new((Mutex::new(false), Condvar::new()));
+        let release_leader = Arc::new((Mutex::new(false), Condvar::new()));
+
+        let sf_leader = Arc::clone(&sf);
+        let key_leader = key.clone();
+        let started_tx = Arc::clone(&leader_started);
+        let release_rx = Arc::clone(&release_leader);
+        let leader = std::thread::spawn(move || {
+            sf_leader.run(&key_leader, Duration::from_secs(2), || {
+                {
+                    let mut flag = started_tx.0.lock().unwrap();
+                    *flag = true;
+                    started_tx.1.notify_all();
+                }
+                let gate = release_rx.0.lock().unwrap();
+                drop(release_rx.1.wait_while(gate, |go| !*go).unwrap());
+                Ok("late-result".to_string())
+            })
+        });
+
+        {
+            let guard = leader_started.0.lock().unwrap();
+            drop(leader_started.1.wait_while(guard, |flag| !*flag).unwrap());
+        }
+
+        let follower_res = sf.run(&key, Duration::from_millis(40), || {
+            Ok("follower-must-not-run".to_string())
+        });
+        assert_eq!(follower_res, Err(RefreshErr::Timeout));
+
+        {
+            let mut go = release_leader.0.lock().unwrap();
+            *go = true;
+            release_leader.1.notify_all();
+        }
+        assert_eq!(leader.join().unwrap().as_deref(), Ok("late-result"));
+        assert!(sf.in_flight.lock().unwrap().is_empty());
     }
 }
