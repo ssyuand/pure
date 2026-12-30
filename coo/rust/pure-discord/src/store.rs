@@ -749,16 +749,19 @@ fn history_tail_contains_id(path: &Path, target_id: &str) -> Result<bool, String
     let mut opts = OpenOptions::new();
     opts.read(true);
     #[cfg(unix)]
-    opts.custom_flags(pure_common::fs::O_NOFOLLOW);
+    opts.custom_flags(pure_common::fs::O_NOFOLLOW | pure_common::fs::O_NONBLOCK);
     let mut file = match opts.open(path) {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         Err(e) => return Err(format!("open history for dedup failed: {e}")),
     };
-    let len = file
+    let meta = file
         .metadata()
-        .map_err(|e| format!("stat history failed: {e}"))?
-        .len();
+        .map_err(|e| format!("stat history failed: {e}"))?;
+    if !meta.file_type().is_file() {
+        return Err("refusing non-regular history path".to_string());
+    }
+    let len = meta.len();
     let start = len.saturating_sub(HISTORY_DEDUP_TAIL_BYTES);
     file.seek(SeekFrom::Start(start))
         .map_err(|e| format!("seek history failed: {e}"))?;
@@ -817,10 +820,17 @@ pub fn append_history_record(path: &Path, record: &HistoryRecord) -> Result<bool
     let mut opts = OpenOptions::new();
     opts.create(true).append(true).write(true);
     #[cfg(unix)]
-    opts.mode(0o600).custom_flags(pure_common::fs::O_NOFOLLOW);
+    opts.mode(0o600)
+        .custom_flags(pure_common::fs::O_NOFOLLOW | pure_common::fs::O_NONBLOCK);
     let mut file = opts
         .open(path)
         .map_err(|e| format!("open history failed: {e}"))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("stat history failed: {e}"))?;
+    if !meta.file_type().is_file() {
+        return Err("refusing non-regular history path".to_string());
+    }
     #[cfg(unix)]
     file.set_permissions(fs::Permissions::from_mode(0o600))
         .map_err(|e| format!("chmod history 0600 failed: {e}"))?;
@@ -1694,6 +1704,81 @@ mod tests {
         assert!(!fired_again);
         assert_eq!(snap_again.state, ChatState::Warn);
 
+        let _ = fs::remove_dir_all(&cfg.data_dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn history_tail_contains_id_refuses_fifo_without_blocking() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let cfg = temp_cfg("fifo-tail");
+        let fifo = cfg.history_file.clone();
+        let st = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("mkfifo");
+        assert!(st.success(), "mkfifo failed");
+
+        let (tx, rx) = mpsc::channel();
+        let fifo_c = fifo.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(history_tail_contains_id(&fifo_c, "msg-1"));
+        });
+        let res = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("history_tail_contains_id blocked on FIFO");
+        let _ = fs::remove_dir_all(&cfg.data_dir);
+        assert!(
+            res.is_err(),
+            "history_tail_contains_id must refuse FIFO, got {res:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn append_history_record_refuses_fifo_with_empty_and_nonempty_id() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let cfg = temp_cfg("fifo-append");
+        let fifo = cfg.history_file.clone();
+        let st = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("mkfifo");
+        assert!(st.success(), "mkfifo failed");
+
+        for id in ["", "msg-fifo-1"] {
+            let rec = HistoryRecord {
+                id: id.to_string(),
+                ts: "2026-12-30T00:00:00Z".to_string(),
+                author: "assistant".to_string(),
+                author_id: "1".to_string(),
+                is_bot: true,
+                is_webhook: false,
+                channel_id: "2".to_string(),
+                content: "hello".to_string(),
+                images: Vec::new(),
+                audio: Vec::new(),
+                files: Vec::new(),
+                source: "outbound".to_string(),
+                embeds_text: String::new(),
+            };
+            let (tx, rx) = mpsc::channel();
+            let fifo_c = fifo.clone();
+            std::thread::spawn(move || {
+                let _ = tx.send(append_history_record(&fifo_c, &rec));
+            });
+            let res = rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("append_history_record blocked on FIFO");
+            assert!(
+                res.is_err(),
+                "append_history_record(id={id:?}) must refuse FIFO, got {res:?}"
+            );
+        }
         let _ = fs::remove_dir_all(&cfg.data_dir);
     }
 }
