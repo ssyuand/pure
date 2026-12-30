@@ -777,7 +777,11 @@ pub fn wait_for_event_staged(
                 if !coalesce.is_zero() {
                     let burst_start = Instant::now();
                     let mut last_msg = burst_start;
-                    let burst_poll = poll.min(Duration::from_millis(120));
+                    let burst_poll = if stop.is_some() {
+                        poll.min(Duration::from_millis(50))
+                    } else {
+                        poll.min(Duration::from_millis(120))
+                    };
                     loop {
                         if stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
                             return None;
@@ -911,7 +915,25 @@ pub fn wait_for_event_staged(
             }
             None => poll,
         };
-        std::thread::sleep(sleep_dur);
+        if let Some(flag) = stop {
+            let sleep_until = Instant::now() + sleep_dur;
+            loop {
+                if flag.load(Ordering::Relaxed) {
+                    return None;
+                }
+                let now = Instant::now();
+                if now >= sleep_until {
+                    break;
+                }
+                std::thread::sleep(
+                    sleep_until
+                        .saturating_duration_since(now)
+                        .min(Duration::from_millis(50)),
+                );
+            }
+        } else {
+            std::thread::sleep(sleep_dur);
+        }
     }
 }
 

@@ -24,7 +24,7 @@ const SIGTERM: c_int = 15;
 
 #[cfg(unix)]
 unsafe extern "C" {
-    fn signal(sig: c_int, handler: usize) -> usize;
+    fn signal(sig: c_int, handler: extern "C" fn(c_int)) -> usize;
 }
 
 static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
@@ -38,9 +38,8 @@ fn install_signal_handlers() {
     STOP_REQUESTED.store(false, Ordering::SeqCst);
     #[cfg(unix)]
     unsafe {
-        let handler = handle_stop_signal as *const () as usize;
-        let _ = signal(SIGTERM, handler);
-        let _ = signal(SIGINT, handler);
+        let _ = signal(SIGTERM, handle_stop_signal);
+        let _ = signal(SIGINT, handle_stop_signal);
     }
 }
 
@@ -93,7 +92,7 @@ pub fn build_child_args(cfg: &BridgeConfig, resume_conv: Option<&str>) -> Vec<St
         "--print=".to_string(),
     ];
     let conv = cfg.conversation.as_deref().or(resume_conv);
-    if let Some(cid) = conv.filter(|s| !s.is_empty()) {
+    if let Some(cid) = conv.filter(|s| is_safe_conv_id(s)) {
         args.push("--conversation".to_string());
         args.push(cid.to_string());
     }
@@ -144,12 +143,18 @@ pub fn format_dry_run_json(cfg: &BridgeConfig, preview: &[String]) -> String {
     out
 }
 
-fn is_safe_conv_id(cid: &str) -> bool {
-    !cid.is_empty()
-        && cid.len() <= 256
-        && cid
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.')
+/// Validates a conversation ID for safe CLI argument passing and file persistence.
+/// Rejects empty strings, leading `-` or `.` (option/path injection), whitespace, and control chars.
+pub fn is_safe_conv_id(cid: &str) -> bool {
+    let bytes = cid.as_bytes();
+    let Some(&first) = bytes.first() else {
+        return false;
+    };
+    cid.len() <= 256
+        && (first.is_ascii_alphanumeric() || first == b'_')
+        && bytes[1..]
+            .iter()
+            .all(|&b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.')
 }
 
 enum ChildLine {
@@ -224,7 +229,7 @@ impl BridgeChild {
         turn_timeout: Duration,
         conv_out: Option<&PathBuf>,
         discovered_conv: &mut Option<String>,
-        persisted_conv: &mut bool,
+        persisted_conv: &mut Option<String>,
     ) -> TurnOutcome {
         let Some(stdin) = self.stdin.as_mut() else {
             return TurnOutcome::ChildClosed("child stdin already closed".to_string());
@@ -340,17 +345,18 @@ fn maybe_record_conv_id(
     cid: &str,
     conv_out: Option<&PathBuf>,
     discovered_conv: &mut Option<String>,
-    persisted_conv: &mut bool,
+    persisted_conv: &mut Option<String>,
 ) {
     if !is_safe_conv_id(cid) {
+        eprintln!("[pure-watch bridge] ignoring unsafe conversation_id from child");
         return;
     }
     *discovered_conv = Some(cid.to_string());
     if let Some(path) = conv_out
-        && !*persisted_conv
+        && persisted_conv.as_deref() != Some(cid)
     {
         match write_atomic_0600(path, format!("{cid}\n").as_bytes()) {
-            Ok(()) => *persisted_conv = true,
+            Ok(()) => *persisted_conv = Some(cid.to_string()),
             Err(err) => eprintln!(
                 "[pure-watch bridge] failed writing conv-out {}: {err}",
                 path.display()
@@ -389,7 +395,7 @@ pub fn run_bridge(cfg: &BridgeConfig) -> ExitCode {
     let turn_timeout = Duration::from_secs_f64(cfg.turn_timeout_s);
     let mut child: Option<BridgeChild> = None;
     let mut discovered_conv: Option<String> = None;
-    let mut persisted_conv = false;
+    let mut persisted_conv: Option<String> = None;
     let mut completed_turns: usize = 0;
     let mut restarts: usize = 0;
 

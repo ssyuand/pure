@@ -1,4 +1,4 @@
-use pure_watch::bridge::{BridgeConfig, run_bridge};
+use pure_watch::bridge::{BridgeConfig, is_safe_conv_id, run_bridge};
 use pure_watch::{WatchConfig, find_pane_tracked_pid, wait_for_event};
 use std::env;
 use std::path::PathBuf;
@@ -236,7 +236,13 @@ fn parse_bridge_args(args: &[String]) -> Result<BridgeConfig, String> {
                 i = next_idx;
             }
             "--conversation" => {
-                cfg.conversation = Some(need_val()?);
+                let v = need_val()?;
+                if !is_safe_conv_id(&v) {
+                    return Err(format!(
+                        "invalid --conversation value '{v}': must start with ASCII alphanumeric or '_' and contain only [A-Za-z0-9._-] (max 256 bytes)"
+                    ));
+                }
+                cfg.conversation = Some(v);
                 i = next_idx;
             }
             "--model" => {
