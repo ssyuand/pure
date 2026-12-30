@@ -368,3 +368,123 @@ fn supervisor_mismatch_log_clarifies_cutover_and_deduplicates_in_core() {
         "chief-core.rs must track last (pinned, active) mismatch log entry"
     );
 }
+
+#[test]
+fn find_leaf_agent_pid_handles_short_flag_clusters_prompt_and_extended_value_flags() {
+    let non_interactive: &[&[u8]] = &[
+        b"/usr/local/bin/agy\0--prompt\0hello\0",
+        b"/usr/local/bin/agy\0--prompt=hello\0",
+        b"/usr/local/bin/agy\0-p=hi\0",
+        b"/usr/local/bin/agy\0-cp\0hi\0",
+        b"/usr/local/bin/agy\0-ch\0",
+        b"/usr/local/bin/agy\0-cv\0",
+        b"/usr/local/bin/agy\0-cV\0",
+        b"/usr/local/bin/agy\0--project\0foo\0usage\0",
+        b"/usr/local/bin/agy\0--log-file\0/tmp/agy.log\0usage\0",
+        b"/usr/local/bin/agy\0--hub-port\08080\0usage\0",
+        b"/usr/local/bin/agy\0--print-timeout\05s\0--print\0hi\0",
+        b"/usr/local/bin/agy\0-mprint\0usage\0",
+        b"/usr/local/bin/agy\0-C/tmp/proj\0usage\0",
+    ];
+    for (idx, cmd) in non_interactive.iter().enumerate() {
+        let proc_root = temp_dir(&format!("ni-cluster-{idx}"));
+        write_proc_node(&proc_root, 10, &[20], b"/usr/local/bin/chief-guard\0", 100);
+        write_proc_node(&proc_root, 20, &[], cmd, 200);
+        let found = find_leaf_agent_pid(&proc_root, 10, "agy");
+        let _ = fs::remove_dir_all(&proc_root);
+        assert_eq!(
+            found,
+            None,
+            "non-interactive cmd {:?} must be excluded",
+            String::from_utf8_lossy(cmd)
+        );
+    }
+
+    let interactive: &[&[u8]] = &[
+        b"/usr/local/bin/agy\0-mprint\0",
+        b"/usr/local/bin/agy\0-rhelp\0",
+        b"/usr/local/bin/agy\0-m=print\0",
+        b"/usr/local/bin/agy\0-cr\0usage\0",
+        b"/usr/local/bin/agy\0-cm\0usage\0",
+        b"/usr/local/bin/agy\0--project\0usage\0",
+        b"/usr/local/bin/agy\0-i\0usage\0",
+        b"/usr/local/bin/agy\0--prompt-interactive\0--print\0",
+        b"/usr/local/bin/agy\0--log-file\0usage\0",
+        b"/usr/local/bin/agy\0--json-schema\0usage\0",
+        b"/usr/local/bin/agy\0--hub-port\0usage\0",
+        b"/usr/local/bin/agy\0--print-timeout\0usage\0",
+    ];
+    for (idx, cmd) in interactive.iter().enumerate() {
+        let proc_root = temp_dir(&format!("int-cluster-{idx}"));
+        write_proc_node(&proc_root, 10, &[20], b"/usr/local/bin/chief-guard\0", 100);
+        write_proc_node(&proc_root, 20, &[], cmd, 200);
+        let found = find_leaf_agent_pid(&proc_root, 10, "agy");
+        let _ = fs::remove_dir_all(&proc_root);
+        assert_eq!(
+            found,
+            Some(20),
+            "interactive cmd {:?} must NOT be excluded",
+            String::from_utf8_lossy(cmd)
+        );
+    }
+}
+
+#[test]
+fn shell_c_wrapper_check_only_inspects_shell_options() {
+    // Non-wrapper: `-c` appears after script argument `/usr/local/bin/agy`.
+    let not_wrappers: &[&[u8]] = &[
+        b"/bin/bash\0/usr/local/bin/agy\0-c\0",
+        b"/bin/sh\0/usr/local/bin/agy\0-c\0",
+        b"/bin/bash\0agy\0-c\0",
+    ];
+    for (idx, cmd) in not_wrappers.iter().enumerate() {
+        let proc_root = temp_dir(&format!("sh-not-wrap-{idx}"));
+        write_proc_node(&proc_root, 10, &[20], b"/usr/local/bin/chief-guard\0", 100);
+        write_proc_node(&proc_root, 20, &[], cmd, 200);
+        let found = find_leaf_agent_pid(&proc_root, 10, "agy");
+        let _ = fs::remove_dir_all(&proc_root);
+        assert_eq!(
+            found,
+            Some(20),
+            "cmd {:?} must NOT be treated as a shell -c wrapper",
+            String::from_utf8_lossy(cmd)
+        );
+    }
+
+    // Actual wrappers: `-c`, `-lc`, `-ec`, `-o pipefail -c`, `+o errexit -c`.
+    let wrappers: &[&[u8]] = &[
+        b"/bin/bash\0-c\0/usr/local/bin/agy --continue\0",
+        b"/bin/bash\0-lc\0/usr/local/bin/agy --continue\0",
+        b"/bin/sh\0-ec\0/usr/local/bin/agy --continue\0",
+        b"/bin/bash\0-o\0pipefail\0-c\0/usr/local/bin/agy --continue\0",
+        b"/bin/bash\0+o\0errexit\0-c\0/usr/local/bin/agy --continue\0",
+        b"/bin/bash\0-lc\0agy\0",
+    ];
+    for (idx, cmd) in wrappers.iter().enumerate() {
+        let proc_root = temp_dir(&format!("sh-wrap-{idx}"));
+        write_proc_node(&proc_root, 10, &[20], b"/usr/local/bin/chief-guard\0", 100);
+        write_proc_node(&proc_root, 20, &[], cmd, 200);
+        let found = find_leaf_agent_pid(&proc_root, 10, "agy");
+        let _ = fs::remove_dir_all(&proc_root);
+        assert_eq!(
+            found,
+            None,
+            "shell wrapper cmd {:?} must be excluded",
+            String::from_utf8_lossy(cmd)
+        );
+    }
+
+    // Also verify leaf_agent_conv_id respects shell option cluster `-lc`.
+    let conv_proc = temp_dir("sh-wrap-conv");
+    write_proc_node(&conv_proc, 10, &[20], b"/usr/local/bin/chief-guard\0", 100);
+    write_proc_node(
+        &conv_proc,
+        20,
+        &[],
+        format!("/bin/bash\0-lc\0agy --conversation {CONV_B}\0").as_bytes(),
+        200,
+    );
+    let cid = leaf_agent_conv_id(&conv_proc, 10);
+    let _ = fs::remove_dir_all(&conv_proc);
+    assert_eq!(cid, None);
+}
