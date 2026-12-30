@@ -382,7 +382,7 @@ fn find_leaf_agent_pid_handles_short_flag_clusters_prompt_and_extended_value_fla
         b"/usr/local/bin/agy\0--project\0foo\0usage\0",
         b"/usr/local/bin/agy\0--log-file\0/tmp/agy.log\0usage\0",
         b"/usr/local/bin/agy\0--hub-port\08080\0usage\0",
-        b"/usr/local/bin/agy\0--print-timeout\05s\0--print\0hi\0",
+        b"/usr/local/bin/agy\0--print-timeout\x005s\0--print\0hi\0",
         b"/usr/local/bin/agy\0-mprint\0usage\0",
         b"/usr/local/bin/agy\0-C/tmp/proj\0usage\0",
     ];
