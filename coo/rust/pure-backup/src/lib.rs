@@ -1158,12 +1158,22 @@ impl LockGuard {
         let mut opts = OpenOptions::new();
         opts.create(true).read(true).write(true);
         #[cfg(unix)]
-        opts.mode(0o600);
+        opts.mode(0o600)
+            .custom_flags(pure_common::fs::O_NOFOLLOW | pure_common::fs::O_NONBLOCK);
         let file = opts
             .open(lock_path)
             .map_err(|e| format!("failed opening lock {}: {e}", lock_path.display()))?;
         #[cfg(unix)]
         {
+            let meta = file
+                .metadata()
+                .map_err(|e| format!("failed stating lock {}: {e}", lock_path.display()))?;
+            if !meta.file_type().is_file() {
+                return Err(format!(
+                    "refusing non-regular lockfile ({})",
+                    lock_path.display()
+                ));
+            }
             let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
             let rc = unsafe { flock(file.as_raw_fd(), LOCK_EX | LOCK_NB) };
             if rc != 0 {

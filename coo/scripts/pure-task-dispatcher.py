@@ -140,12 +140,23 @@ def _stat_ledger(path: pathlib.Path) -> tuple[int, int, int] | None:
 
 def _open_nofollow(path: pathlib.Path, flags: int, mode: int, label: str) -> int:
     _ensure_not_symlink(path, label)
+    nonblock = getattr(os, "O_NONBLOCK", 0)
     try:
-        return os.open(str(path), flags | NOFOLLOW, mode)
+        fd = os.open(str(path), flags | NOFOLLOW | nonblock, mode)
     except OSError as exc:
         if exc.errno == errno.ELOOP:
             raise OSError(errno.ELOOP, f"refusing symlink for {label}: {path}") from exc
+        if exc.errno == errno.ENXIO:
+            raise OSError(errno.EINVAL, f"refusing non-regular file for {label}: {path}") from exc
         raise
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(errno.EINVAL, f"refusing non-regular file for {label}: {path}")
+    except Exception:
+        os.close(fd)
+        raise
+    return fd
 
 
 @contextlib.contextmanager

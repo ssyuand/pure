@@ -551,10 +551,20 @@ fn append_event_jsonl_bounded_unlocked(
     let mut opts = OpenOptions::new();
     opts.create(true).append(true).write(true);
     #[cfg(unix)]
-    opts.mode(0o600);
+    opts.mode(0o600)
+        .custom_flags(pure_common::fs::O_NOFOLLOW | pure_common::fs::O_NONBLOCK);
     let mut file = opts.open(path)?;
     #[cfg(unix)]
-    file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    {
+        if !file.metadata()?.file_type().is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "refusing non-regular events file",
+            )
+            .into());
+        }
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    }
     file.write_all(line.as_bytes())?;
     file.flush()?;
     drop(file);

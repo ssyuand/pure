@@ -757,13 +757,22 @@ fn append_inbox_json_line(path: &Path, json_line: &str) -> Result<(), DaemonErro
     let mut opts = OpenOptions::new();
     opts.create(true).append(true).write(true);
     #[cfg(unix)]
-    opts.mode(0o600);
+    opts.mode(0o600)
+        .custom_flags(pure_common::fs::O_NOFOLLOW | pure_common::fs::O_NONBLOCK);
     let mut file = opts
         .open(path)
         .map_err(|e| DaemonError::Storage(format!("open inbox failed: {e}")))?;
     #[cfg(unix)]
-    file.set_permissions(fs::Permissions::from_mode(0o600))
-        .map_err(|e| DaemonError::Storage(format!("chmod inbox 0600 failed: {e}")))?;
+    {
+        let meta = file
+            .metadata()
+            .map_err(|e| DaemonError::Storage(format!("fstat inbox failed: {e}")))?;
+        if !meta.file_type().is_file() {
+            return Err(DaemonError::Storage("refusing non-regular inbox file".to_string()));
+        }
+        file.set_permissions(fs::Permissions::from_mode(0o600))
+            .map_err(|e| DaemonError::Storage(format!("chmod inbox 0600 failed: {e}")))?;
+    }
     file.write_all(line.as_bytes())
         .map_err(|e| DaemonError::Storage(format!("write inbox failed: {e}")))?;
     file.flush()

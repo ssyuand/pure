@@ -1015,18 +1015,17 @@ fn check_quota_parent_not_symlink(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn read_quota_cache_regular(path: &Path) -> Result<Option<(String, Option<f64>)>, QuotaReadErr> {
-    check_quota_parent_not_symlink(path).map_err(QuotaReadErr::Refused)?;
+fn open_regular_nofollow_nonblock(path: &Path, label: &str) -> Result<Option<(fs::File, fs::Metadata)>, QuotaReadErr> {
     let meta = match fs::symlink_metadata(path) {
         Ok(m) => m,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(err) => return Err(QuotaReadErr::Invalid(sanitize_text(&err.to_string()))),
     };
     if meta.file_type().is_symlink() {
-        return Err(QuotaReadErr::Refused("拒絕存取符號連結".to_string()));
+        return Err(QuotaReadErr::Refused(format!("拒絕存取{label}符號連結")));
     }
     if !meta.file_type().is_file() {
-        return Err(QuotaReadErr::Refused("額度快取非一般檔案".to_string()));
+        return Err(QuotaReadErr::Refused(format!("{label}非一般檔案")));
     }
 
     let mut opts = fs::OpenOptions::new();
@@ -1042,8 +1041,16 @@ fn read_quota_cache_regular(path: &Path) -> Result<Option<(String, Option<f64>)>
         .metadata()
         .map_err(|e| QuotaReadErr::Invalid(sanitize_text(&e.to_string())))?;
     if !fmeta.file_type().is_file() {
-        return Err(QuotaReadErr::Refused("額度快取非一般檔案".to_string()));
+        return Err(QuotaReadErr::Refused(format!("{label}非一般檔案")));
     }
+    Ok(Some((file, fmeta)))
+}
+
+fn read_quota_cache_regular(path: &Path) -> Result<Option<(String, Option<f64>)>, QuotaReadErr> {
+    check_quota_parent_not_symlink(path).map_err(QuotaReadErr::Refused)?;
+    let Some((file, fmeta)) = open_regular_nofollow_nonblock(path, "額度快取")? else {
+        return Ok(None);
+    };
     let mtime_s = fmeta
         .modified()
         .ok()
@@ -1275,21 +1282,15 @@ fn read_text_bounded_with_mtime(
     max_bytes: usize,
     label: &str,
 ) -> Result<Option<(String, Option<f64>)>, String> {
-    let file = match fs::File::open(path) {
-        Ok(f) => f,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            return if fs::symlink_metadata(path).is_ok() {
-                Err(format!("無法讀取{label}：符號連結無效"))
-            } else {
-                Ok(None)
-            };
-        }
-        Err(err) => return Err(sanitize_text(&err.to_string())),
+    let Some((file, meta)) = open_regular_nofollow_nonblock(path, label).map_err(|e| match e {
+        QuotaReadErr::Refused(m) | QuotaReadErr::Invalid(m) => m,
+    })?
+    else {
+        return Ok(None);
     };
-    let mtime_s = file
-        .metadata()
+    let mtime_s = meta
+        .modified()
         .ok()
-        .and_then(|m| m.modified().ok())
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
         .map(|d| d.as_secs_f64());
     let mut buf = Vec::new();
@@ -1305,16 +1306,11 @@ fn read_text_bounded_with_mtime(
 }
 
 fn read_ledger_bounded(path: &Path) -> Result<Option<String>, String> {
-    let file = match fs::File::open(path) {
-        Ok(f) => f,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            return if fs::symlink_metadata(path).is_ok() {
-                Err("無法讀取帳本：符號連結無效".to_string())
-            } else {
-                Ok(None)
-            };
-        }
-        Err(err) => return Err(sanitize_text(&err.to_string())),
+    let Some((file, _meta)) = open_regular_nofollow_nonblock(path, "帳本").map_err(|e| match e {
+        QuotaReadErr::Refused(m) | QuotaReadErr::Invalid(m) => m,
+    })?
+    else {
+        return Ok(None);
     };
     let mut buf = Vec::new();
     file.take((MAX_LEDGER_BYTES + 1) as u64)

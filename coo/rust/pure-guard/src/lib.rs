@@ -105,6 +105,17 @@ pub fn build_child_args(
     args
 }
 
+#[cfg(all(unix, any(target_os = "macos", target_os = "ios", target_os = "freebsd", target_os = "netbsd", target_os = "openbsd")))]
+const O_NOFOLLOW: i32 = 0x0100;
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "freebsd", target_os = "netbsd", target_os = "openbsd")), any(target_arch = "aarch64", target_arch = "arm", target_arch = "powerpc", target_arch = "powerpc64", target_arch = "m68k")))]
+const O_NOFOLLOW: i32 = 0o100000;
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "freebsd", target_os = "netbsd", target_os = "openbsd")), not(any(target_arch = "aarch64", target_arch = "arm", target_arch = "powerpc", target_arch = "powerpc64", target_arch = "m68k"))))]
+const O_NOFOLLOW: i32 = 0o400000;
+#[cfg(all(unix, any(target_os = "macos", target_os = "ios", target_os = "freebsd", target_os = "netbsd", target_os = "openbsd")))]
+const O_NONBLOCK: i32 = 0x0004;
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "freebsd", target_os = "netbsd", target_os = "openbsd"))))]
+const O_NONBLOCK: i32 = 0o4000;
+
 pub struct GuardLock {
     file: File,
 }
@@ -123,10 +134,16 @@ impl GuardLock {
         let mut opts = OpenOptions::new();
         opts.create(true).read(true).write(true);
         #[cfg(unix)]
-        opts.mode(0o600);
+        opts.mode(0o600).custom_flags(O_NOFOLLOW | O_NONBLOCK);
         let file = opts.open(lock_path)?;
         #[cfg(unix)]
         {
+            if !file.metadata()?.file_type().is_file() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "refusing non-regular lockfile",
+                ));
+            }
             let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
             let rc = unsafe { flock(file.as_raw_fd(), LOCK_EX | LOCK_NB) };
             if rc != 0 {
