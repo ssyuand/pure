@@ -599,9 +599,9 @@ pub fn read_file_nofollow_owned(path: &Path, owner: Option<(u32, u32)>, max_byte
         if buf.len() > max_bytes {
             return Err(format!("file exceeds max size ({max_bytes} bytes): {}", path.display()));
         }
-        return String::from_utf8(buf)
+        String::from_utf8(buf)
             .map(Some)
-            .map_err(|e| format!("invalid UTF-8 in {}: {e}", path.display()));
+            .map_err(|e| format!("invalid UTF-8 in {}: {e}", path.display()))
     }
     #[cfg(not(unix))]
     {

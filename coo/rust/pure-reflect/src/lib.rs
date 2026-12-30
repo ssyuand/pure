@@ -2936,9 +2936,11 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let cursor_path = dir.join("reflect.cursor.json");
-        let mut cur = Cursor::default();
-        cur.in_flight = true;
-        cur.in_flight_since = 1_700_000_000.0;
+        let cur = Cursor {
+            in_flight: true,
+            in_flight_since: 1_700_000_000.0,
+            ..Default::default()
+        };
         save_cursor(&cursor_path, &cur).unwrap();
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o555)).unwrap();
 
