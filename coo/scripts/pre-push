@@ -28,6 +28,7 @@ fi
 
 # 2. Deterministic FSM codegen drift gate (fail-closed)
 python3 "$ROOT/coo/scripts/gen-fsm.py" --check
+python3 "$ROOT/coo/scripts/gen-task-fsm.py" --check
 
 # 3. Fast regression eval suite (fail-closed; includes FSM selftest & Rust/Python conformance)
 if [[ -n "${PURE_EVAL_CI:-}" ]]; then

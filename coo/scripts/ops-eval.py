@@ -2131,9 +2131,33 @@ def main() -> int:
             return "FAIL", f"gen-fsm --verify-conformance failed: {(r_conf.stdout + r_conf.stderr).strip()[:160]}"
         return "PASS", f"{r_chk.stdout.strip()} | {r_conf.stdout.strip()}"
 
+    # 37. Deterministic Task Lifecycle FSM + Scheduler v1 codegen drift, selftest, and conformance gate
+    def c_task_fsm_codegen_in_sync():
+        spec = PURE_REPO / "coo/specs/task-fsm.v1.json"
+        script = PURE_REPO / "coo/scripts/gen-task-fsm.py"
+        if not spec.is_file() or not script.is_file():
+            return "FAIL", f"missing {spec} or {script}"
+        r_st = run([sys.executable, str(script), "--selftest"], timeout=20)
+        if r_st.returncode != 0:
+            return "FAIL", f"gen-task-fsm --selftest failed: {(r_st.stdout + r_st.stderr).strip()[:160]}"
+        r_chk = run([sys.executable, str(script), "--check"], timeout=15)
+        if r_chk.returncode != 0:
+            return "FAIL", f"gen-task-fsm --check drift: {(r_chk.stdout + r_chk.stderr).strip()[:160]}"
+        conf_cmd = [sys.executable, str(script), "--verify-conformance"]
+        env_bin_dir = os.environ.get("PURE_BIN_DIR", "").strip()
+        if env_bin_dir:
+            fsm_bin = find_bin("pure-fsm")
+            env_root = pathlib.Path(env_bin_dir).expanduser().resolve()
+            if fsm_bin is not None and fsm_bin.resolve().parent == env_root:
+                conf_cmd.extend(["--pure-fsm-bin", str(fsm_bin)])
+        r_conf = run(conf_cmd, timeout=60)
+        if r_conf.returncode != 0:
+            return "FAIL", f"gen-task-fsm --verify-conformance failed: {(r_conf.stdout + r_conf.stderr).strip()[:160]}"
+        return "PASS", f"{r_chk.stdout.strip()} | {r_conf.stdout.strip()}"
+
     builtin_checks: list[tuple[str, object]] = []
 
-    # 37. README built-in check counts match len(builtin_checks) and active docs drop retired scripts
+    # 38. README built-in check counts match len(builtin_checks) and active docs drop retired scripts
     def c_docs_eval_sync():
         expected = len(builtin_checks)
         with tempfile.TemporaryDirectory(prefix="ops-eval-docs-sync-") as td:
@@ -2239,6 +2263,7 @@ def main() -> int:
         ("guard-docs-valid", c_guard_docs_valid),
         ("llms-txt-in-sync", c_llms_txt_in_sync),
         ("fsm-codegen-in-sync", c_fsm_codegen_in_sync),
+        ("task-fsm-codegen-in-sync", c_task_fsm_codegen_in_sync),
         ("docs-eval-sync", c_docs_eval_sync),
     ])
     for name, fn in builtin_checks:

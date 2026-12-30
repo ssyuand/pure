@@ -72,6 +72,10 @@ jobs:
           python3 coo/scripts/gen-fsm.py --check
           python3 coo/scripts/gen-fsm.py --selftest
           python3 coo/scripts/gen-fsm.py --verify-conformance --pure-fsm-bin ./coo/rust/target/release/pure-fsm
+          python3 coo/scripts/gen-task-fsm.py --check
+          python3 coo/scripts/gen-task-fsm.py --selftest
+          python3 coo/scripts/gen-task-fsm.py --verify-conformance --pure-fsm-bin ./coo/rust/target/release/pure-fsm
+          python3 coo/scripts/test_gen_task_fsm.py
           python3 coo/scripts/ops-eval.py --ci
           python3 coo/scripts/check-test-ratchet.py --selftest
           python3 coo/scripts/check-ci-pins.py --selftest
@@ -139,6 +143,9 @@ jobs:
           python3 coo/scripts/gen-fsm.py --check
           python3 coo/scripts/gen-fsm.py --selftest
           python3 coo/scripts/gen-fsm.py --verify-conformance --pure-fsm-bin ./coo/rust/target/release/pure-fsm
+          python3 coo/scripts/gen-task-fsm.py --check
+          python3 coo/scripts/gen-task-fsm.py --selftest
+          python3 coo/scripts/gen-task-fsm.py --verify-conformance --pure-fsm-bin ./coo/rust/target/release/pure-fsm
 
       - name: Shell syntax (macOS /bin/bash 3.2)
         run: |
