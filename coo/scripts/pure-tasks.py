@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
 """Append-only task commitment ledger (`~/.local/share/chief/tasks.jsonl`).
 
-Zero external dependencies (Python 3 stdlib only). Prevents earlier requests and
-pending decisions from falling out of view across context compactions or busy turns.
+Zero external dependencies (Python 3 stdlib only). Wired to the generated SSOT
+`coo/scripts/task_fsm_spec_gen.py` (6-state FSM, WIP=1 lock across `open` and
+`review`, deterministic dependency/priority/backoff scheduler, lease TTL guards,
+corrupt-tail / trailing-newline fail-closed checks, and secret + private/CGNAT
+IPv4 redaction).
 
 Hard gate: transitioning any task to `done` or `dropped` without non-empty
 `--evidence` fails non-zero. Also enforces a `WIP=1` lock per normalized repo
-(empty/omitted `--repo` defaults to `_default`) when opening tasks.
+(empty/omitted `--repo` defaults to `_default`) across `open` and `review`.
 """
 
 from __future__ import annotations
@@ -14,37 +17,191 @@ from __future__ import annotations
 import argparse
 import contextlib
 import datetime as dt
+import errno
 import fcntl
+import importlib.util
 import json
 import os
 import pathlib
 import re
+import stat
 import sys
+
+
+def _load_spec_gen():
+    spec_path = pathlib.Path(__file__).resolve().with_name("task_fsm_spec_gen.py")
+    if not spec_path.is_file():
+        raise RuntimeError(f"missing generated task FSM spec: {spec_path}")
+    mod_name = "pure_task_fsm_spec_gen"
+    existing = sys.modules.get(mod_name)
+    if existing is not None:
+        return existing
+    spec = importlib.util.spec_from_file_location(mod_name, spec_path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"cannot load generated task FSM spec: {spec_path}")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[mod_name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+_SPEC = _load_spec_gen()
+
+TASK_FSM_SPEC_SHA256: str = _SPEC.TASK_FSM_SPEC_SHA256
+TASK_FSM_VERSION: int = _SPEC.TASK_FSM_VERSION
+TASK_INITIAL_STATE: str = _SPEC.TASK_INITIAL_STATE
+TASK_DEFAULT_PRIORITY: str = _SPEC.TASK_DEFAULT_PRIORITY
+MAX_ATTEMPTS: int = _SPEC.MAX_ATTEMPTS
+BACKOFF_BASE_S: int = _SPEC.BACKOFF_BASE_S
+BACKOFF_MAX_S: int = _SPEC.BACKOFF_MAX_S
+LEASE_TTL_DEFAULT_S: int = _SPEC.LEASE_TTL_DEFAULT_S
+LEASE_TTL_MIN_S: int = _SPEC.LEASE_TTL_MIN_S
+LEASE_TTL_MAX_S: int = _SPEC.LEASE_TTL_MAX_S
+MAX_DEPS: int = _SPEC.MAX_DEPS
+MAX_REJECTED: int = _SPEC.MAX_REJECTED
+TASK_STATES: tuple[str, ...] = _SPEC.TASK_STATES
+ALLOWED_INITIAL_STATES: tuple[str, ...] = _SPEC.ALLOWED_INITIAL_STATES
+TERMINAL_STATES: tuple[str, ...] = _SPEC.TERMINAL_STATES
+EVIDENCE_REQUIRED_STATES: tuple[str, ...] = _SPEC.EVIDENCE_REQUIRED_STATES
+WIP_ACTIVE_STATES: tuple[str, ...] = _SPEC.WIP_ACTIVE_STATES
+DERIVED_STATES: tuple[str, ...] = _SPEC.DERIVED_STATES
+PRIORITIES: dict[str, int] = dict(_SPEC.PRIORITIES)
+PRIORITY_CHOICES: tuple[str, ...] = tuple(sorted(PRIORITIES, key=lambda k: PRIORITIES[k]))
+TASK_TRANSITION_MATRIX: dict[str, frozenset[str]] = _SPEC.TASK_TRANSITION_MATRIX
+TASK_EVENTS: dict[str, dict[str, object]] = _SPEC.TASK_EVENTS
+
+# Backward-compatible aliases used by existing callers/tests.
+ADD_STATUSES = ALLOWED_INITIAL_STATES
+ALL_STATUSES = TASK_STATES
+TERMINAL_EVIDENCE_STATUSES = EVIDENCE_REQUIRED_STATES
 
 DEFAULT_LEDGER = pathlib.Path.home() / ".local/share/chief/tasks.jsonl"
 DEFAULT_REPO = "_default"
 ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,80}$")
-ADD_STATUSES = ("open", "backlog", "blocked_owner")
-ALL_STATUSES = ("open", "backlog", "blocked_owner", "done", "dropped")
-TERMINAL_EVIDENCE_STATUSES = ("done", "dropped")
+MAX_LINE_BYTES = 64 * 1024
+MAX_LEDGER_BYTES = 64 * 1024 * 1024
+MAX_LEDGER_LINES = 100_000
+_MAX_I64 = (1 << 63) - 1
+_MAX_SORT_EPOCH = _MAX_I64
+_RFC3339_RE = re.compile(
+    r"^\d{4}-\d{2}-\d{2}[Tt]\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:[Zz]|[+-]\d{2}:\d{2})$"
+)
 
-SECRET_RES = [
-    re.compile(r"sk-[A-Za-z0-9_-]{16,}"),
-    re.compile(r"gh[pousr]_[A-Za-z0-9]{20,}"),
-    re.compile(r"xox[baprs]-[A-Za-z0-9-]{16,}"),
-    re.compile(r"AIza[0-9A-Za-z_-]{35}"),
-    re.compile(r"AQ\.[A-Za-z0-9._-]{20,}"),
-    re.compile(r"[MN][A-Za-z0-9_-]{23,}\.[A-Za-z0-9_-]{6}\.[A-Za-z0-9_-]{24,}"),
-    re.compile(r"(?i)bearer\s+[A-Za-z0-9._\-]{16,}"),
-    re.compile(r"https://discord(?:app)?\.com/api/webhooks/\d+/[A-Za-z0-9_-]+"),
+_PEM_KEY_RE = re.compile(
+    r"-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----.*?-----END (?:[A-Z0-9 ]+ )?PRIVATE KEY-----",
+    re.DOTALL,
+)
+_HEADER_RES = [
+    (
+        re.compile(r"(?i)(?<![A-Za-z0-9_-])(authorization\s*:\s*digest\s+)(?!\[REDACTED)[^\r\n]+"),
+        r"\1[REDACTED]",
+    ),
+    (
+        re.compile(
+            r"(?i)(?<![A-Za-z0-9_-])(authorization\s*:\s*(?:(?:basic|digest|bearer|bot|token)\s+)?)"
+            r"(?!\[REDACTED|(?:basic|digest|bearer|bot|token)\s+\[REDACTED)[^\s,;\"'\)\]}]+"
+        ),
+        r"\1[REDACTED]",
+    ),
+    (
+        re.compile(
+            r"(?i)(?<![A-Za-z0-9_-])(set-cookie\s*:\s*)(?!\[REDACTED)([^=\s;\r\n]+=[^;\r\n]+|[^;\r\n]+)"
+        ),
+        r"\1[REDACTED]",
+    ),
+    (
+        re.compile(
+            r"(?i)(?<![A-Za-z0-9_-])(cookie\s*:\s*)(?!\[REDACTED)([^ \t\r\n;]+(?:;\s*[^ \t\r\n;]+)*)"
+        ),
+        r"\1[REDACTED]",
+    ),
 ]
+_SECRET_RES = [
+    (
+        re.compile(r"https://(?:ptb\.|canary\.)?discord(?:app)?\.com/api/webhooks/\d+/[A-Za-z0-9_-]+"),
+        "[REDACTED]",
+    ),
+    (
+        re.compile(
+            r"https://(?:ptb\.|canary\.)?discord(?:app)?\.com/api/v\d+/interactions/\d+/[A-Za-z0-9_-]+/callback"
+        ),
+        "[REDACTED]",
+    ),
+    (re.compile(r"(?i)\bbot\s+(?!\[REDACTED)[A-Za-z0-9._\-]{16,}"), "[REDACTED]"),
+    (re.compile(r"(?i)\bbearer\s+(?!\[REDACTED)[^\s,\"'\)\]\};]+"), "[REDACTED]"),
+    (re.compile(r"AIza[0-9A-Za-z_-]{20,}"), "[REDACTED]"),
+    (re.compile(r"sk-[A-Za-z0-9_-]{16,}"), "[REDACTED]"),
+    (re.compile(r"AQ\.[A-Za-z0-9._-]{16,}"), "[REDACTED]"),
+    (re.compile(r"github_pat_[A-Za-z0-9_]{16,}"), "[REDACTED]"),
+    (re.compile(r"gh[pousr]_[A-Za-z0-9]{16,}"), "[REDACTED]"),
+    (re.compile(r"xox[baprs]-[A-Za-z0-9-]{16,}"), "[REDACTED]"),
+    (re.compile(r"[MN][A-Za-z0-9_-]{23,}\.[A-Za-z0-9_-]{6}\.[A-Za-z0-9_-]{24,}"), "[REDACTED]"),
+    (re.compile(r"([?&]key=)[^&\s\"'<>]+"), r"\1[REDACTED]"),
+]
+_SENSITIVE_KV_RE = re.compile(
+    r"(?<![A-Za-z0-9_-])"
+    r"((?:[A-Za-z0-9_-]*[_-])?(?:API[_-]?KEY|TOKEN|SECRET|PASSWORD))"
+    r"(=|:\s*)([^ \t\r\n,;\"')\]}]{6,})",
+    re.IGNORECASE,
+)
+_IPV4_CAND_RE = re.compile(r"(?<![A-Za-z0-9.])(\d+(?:\.\d+)+)(?![A-Za-z0-9.])")
+
+
+def _is_private_or_cgnat_ipv4(token: str) -> bool:
+    parts = token.split(".")
+    if len(parts) != 4:
+        return False
+    octets: list[int] = []
+    for p in parts:
+        if not p or len(p) > 3 or not p.isascii() or not p.isdigit():
+            return False
+        v = int(p)
+        if v > 255:
+            return False
+        octets.append(v)
+    a, b = octets[0], octets[1]
+    return (
+        a == 10
+        or (a == 172 and 16 <= b <= 31)
+        or (a == 192 and b == 168)
+        or (a == 100 and 64 <= b <= 127)
+    )
+
+
+def _redact_kv_match(match: re.Match[str]) -> str:
+    val = match.group(3)
+    if val.startswith("[REDACTED"):
+        return match.group(0)
+    return f"{match.group(1)}{match.group(2)}[REDACTED]"
+
+
+def _redact_ip_match(match: re.Match[str]) -> str:
+    tok = match.group(1)
+    return "[REDACTED_IP]" if _is_private_or_cgnat_ipv4(tok) else tok
 
 
 def redact(text: str) -> str:
-    out = text
-    for rx in SECRET_RES:
-        out = rx.sub("[REDACTED]", out)
+    """Redact credentials, tokens, headers, cookies, webhooks, PEM keys, sensitive KV, and private/CGNAT IPv4."""
+    if not text:
+        return text
+    out = _PEM_KEY_RE.sub("[REDACTED:PRIVATE_KEY]", text)
+    for rx, repl in _HEADER_RES:
+        out = rx.sub(repl, out)
+    for rx, repl in _SECRET_RES:
+        out = rx.sub(repl, out)
+    out = _SENSITIVE_KV_RE.sub(_redact_kv_match, out)
+    out = _IPV4_CAND_RE.sub(_redact_ip_match, out)
     return out
+
+
+def compute_backoff_s(attempts: int) -> int:
+    """Saturating exponential retry backoff capped at BACKOFF_MAX_S."""
+    if attempts <= 0:
+        return 0
+    shift = attempts - 1
+    if shift >= 63:
+        return BACKOFF_MAX_S
+    return min(BACKOFF_BASE_S * (1 << shift), BACKOFF_MAX_S)
 
 
 def utc_now() -> dt.datetime:
@@ -57,17 +214,37 @@ def iso_utc(ts: dt.datetime | None = None) -> str:
 
 def parse_iso_utc(raw: str) -> dt.datetime | None:
     s = (raw or "").strip()
-    if not s:
+    if not s or not _RFC3339_RE.match(s):
         return None
-    if s.endswith("Z"):
+    if s.endswith("Z") or s.endswith("z"):
         s = s[:-1] + "+00:00"
     try:
         parsed = dt.datetime.fromisoformat(s)
         if parsed.tzinfo is None:
-            parsed = parsed.replace(tzinfo=dt.timezone.utc)
+            return None
         return parsed.astimezone(dt.timezone.utc)
     except ValueError:
         return None
+
+
+def parse_now_epoch(raw: str | None) -> int:
+    if raw is None or not str(raw).strip():
+        return int(utc_now().timestamp())
+    s = str(raw).strip()
+    if s.isascii() and s.isdigit():
+        ep = int(s)
+    else:
+        parsed = parse_iso_utc(s)
+        if parsed is None:
+            raise ValueError(f"invalid --now value '{raw}' (expected epoch seconds or RFC3339 UTC)")
+        ep = int(parsed.timestamp())
+    if ep < 0 or ep > _MAX_I64:
+        raise ValueError(f"--now timestamp out of range: '{raw}'")
+    try:
+        dt.datetime.fromtimestamp(ep, tz=dt.timezone.utc)
+    except (OverflowError, OSError, ValueError) as exc:
+        raise ValueError(f"--now timestamp out of range: '{raw}'") from exc
+    return ep
 
 
 def resolve_ledger(cli_ledger: str | None) -> pathlib.Path:
@@ -79,53 +256,11 @@ def resolve_ledger(cli_ledger: str | None) -> pathlib.Path:
     return DEFAULT_LEDGER
 
 
-def replay_ledger(ledger: pathlib.Path) -> dict[str, dict]:
-    tasks: dict[str, dict] = {}
-    if not ledger.is_symlink() and not ledger.is_file():
-        return tasks
-    nofollow = getattr(os, "O_NOFOLLOW", 0)
-    fd = os.open(str(ledger), os.O_RDONLY | nofollow)
-    with os.fdopen(fd, "r", encoding="utf-8") as f:
-        for line in f:
-            s = line.strip()
-            if not s:
-                continue
-            try:
-                ev = json.loads(s)
-            except json.JSONDecodeError:
-                continue
-            if not isinstance(ev, dict):
-                continue
-            tid = str(ev.get("id") or "").strip()
-            if not tid:
-                continue
-            op = ev.get("op")
-            ts = str(ev.get("ts") or "")
-            if op == "add":
-                tasks[tid] = {
-                    "id": tid,
-                    "title": str(ev.get("title") or ""),
-                    "status": str(ev.get("status") or "open"),
-                    "src_msg": str(ev.get("src_msg") or ""),
-                    "repo": str(ev.get("repo") or ""),
-                    "evidence": str(ev.get("evidence") or ""),
-                    "note": str(ev.get("note") or ""),
-                    "created_ts": ts,
-                    "updated_ts": ts,
-                }
-            elif op == "set" and tid in tasks:
-                rec = tasks[tid]
-                new_status = str(ev["status"]) if ev.get("status") else rec["status"]
-                rec["status"] = new_status
-                if "evidence" in ev and ev.get("evidence"):
-                    rec["evidence"] = str(ev["evidence"])
-                elif new_status in ADD_STATUSES:
-                    rec["evidence"] = ""
-                if ev.get("note"):
-                    rec["note"] = str(ev["note"])
-                if ts:
-                    rec["updated_ts"] = ts
-    return tasks
+def validate_id(tid: str) -> str:
+    clean = (tid or "").strip()
+    if not ID_RE.match(clean):
+        raise ValueError(f"invalid task id '{tid}' (expected [A-Za-z0-9._-]{{1,80}})")
+    return clean
 
 
 def normalize_repo(repo: str | None) -> str:
@@ -133,41 +268,570 @@ def normalize_repo(repo: str | None) -> str:
     return clean.lower() if clean else DEFAULT_REPO
 
 
-def find_open_conflict(tasks: dict[str, dict], repo: str, exclude_id: str) -> str | None:
+def parse_depends_on_args(values: list[str] | None, owner_id: str) -> list[str] | None:
+    if values is None:
+        return None
+    deps: list[str] = []
+    seen: set[str] = set()
+    for raw in values:
+        for part in str(raw).split(","):
+            clean = part.strip()
+            if not clean:
+                continue
+            dep_id = validate_id(clean)
+            if dep_id == owner_id:
+                raise ValueError(f"self dependency on task '{owner_id}'")
+            if dep_id not in seen:
+                seen.add(dep_id)
+                deps.append(dep_id)
+    if len(deps) > MAX_DEPS:
+        raise ValueError(f"too many dependencies: {len(deps)} > {MAX_DEPS}")
+    return deps
+
+
+def _no_dup_keys_hook(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    obj: dict[str, object] = {}
+    for k, v in pairs:
+        if k in obj:
+            raise ValueError(f"duplicate object key '{k}'")
+        obj[k] = v
+    return obj
+
+
+def _is_strict_int(val: object) -> bool:
+    return isinstance(val, int) and not isinstance(val, bool)
+
+
+def _push_rejected_capped(items: list[str], reason: str) -> None:
+    clean = redact(reason.strip())
+    if not clean:
+        return
+    items.append(clean)
+    if len(items) > MAX_REJECTED:
+        del items[: len(items) - MAX_REJECTED]
+
+
+def _empty_diagnostics() -> dict[str, list]:
+    return {
+        "corrupt_lines": [],
+        "clock_skew": [],
+        "illegal_transitions": [],
+        "missing_evidence": [],
+    }
+
+
+def _reject_json_constant(token: str) -> None:
+    raise ValueError(f"invalid JSON constant '{token}'")
+
+
+def _parse_retry_after_field(
+    ev: dict[str, object],
+    tid: str,
+    line_no: int,
+    diag: dict[str, list],
+) -> tuple[bool, int | None, bool]:
+    def _parse_one(key: str, val: object) -> tuple[int | None, bool]:
+        if val is None:
+            return (None, False)
+        if _is_strict_int(val) and 0 <= val <= _MAX_I64:
+            return (int(val), False)
+        if isinstance(val, str):
+            if val == "":
+                return (None, False)
+            parsed = parse_iso_utc(val)
+            if parsed is not None:
+                ep = int(parsed.timestamp())
+                if 0 <= ep <= _MAX_I64:
+                    return (ep, False)
+        diag["clock_skew"].append(redact(f"{tid}:line {line_no}: malformed '{key}' (holding retry_wait)"))
+        return (None, True)
+
+    has_ra = "retry_after" in ev
+    has_nra = "next_retry_at" in ev
+    if not has_ra and not has_nra:
+        return (False, None, False)
+    ra_pair = _parse_one("retry_after", ev["retry_after"]) if has_ra else (None, False)
+    nra_pair = _parse_one("next_retry_at", ev["next_retry_at"]) if has_nra else (None, False)
+    val, bad = ra_pair if has_ra else nra_pair
+    return (True, val, bad)
+
+
+def _parse_opt_u64(
+    ev: dict[str, object],
+    key: str,
+    tid: str,
+    line_no: int,
+    diag: dict[str, list],
+    *,
+    flag_clock_skew: bool = False,
+) -> tuple[bool, int | None, bool]:
+    if key not in ev:
+        return (False, None, False)
+    val = ev[key]
+    if val is None:
+        return (True, None, False)
+    if _is_strict_int(val) and 0 <= val <= _MAX_I64:
+        return (True, int(val), False)
+    msg = redact(f"line {line_no}: field '{key}' must be non-negative int64 or null")
+    diag["corrupt_lines"].append(msg)
+    if flag_clock_skew:
+        diag["clock_skew"].append(redact(f"{tid}:{msg}"))
+    return (True, None, True)
+
+
+def _parse_opt_u32(
+    ev: dict[str, object],
+    key: str,
+    line_no: int,
+    diag: dict[str, list],
+) -> tuple[bool, int | None]:
+    if key not in ev:
+        return (False, None)
+    val = ev[key]
+    if val is None:
+        return (True, 0)
+    if _is_strict_int(val) and 0 <= val <= 0xFFFFFFFF:
+        return (True, int(val))
+    diag["corrupt_lines"].append(redact(f"line {line_no}: field '{key}' must be uint32 or null"))
+    return (False, None)
+
+
+def _parse_deps_field(
+    ev: dict[str, object],
+    tid: str,
+    line_no: int,
+    diag: dict[str, list],
+) -> list[str] | None:
+    if "depends_on" not in ev:
+        return None
+    val = ev["depends_on"]
+    if val is None:
+        return []
+    if not isinstance(val, list):
+        diag["corrupt_lines"].append(redact(f"line {line_no}: field 'depends_on' must be array or null"))
+        return None
+    if len(val) > MAX_DEPS:
+        diag["corrupt_lines"].append(redact(f"line {line_no}: too many dependencies ({len(val)} > {MAX_DEPS})"))
+        return None
+    out: list[str] = []
+    ok = True
+    for item in val:
+        if not isinstance(item, str) or not ID_RE.match(item):
+            diag["corrupt_lines"].append(redact(f"line {line_no}: invalid dependency id"))
+            ok = False
+        elif item == tid:
+            diag["corrupt_lines"].append(redact(f"line {line_no}: self dependency on task '{tid}'"))
+            ok = False
+        else:
+            out.append(item)
+    return out if ok else None
+
+
+def _parse_rejected_field(
+    ev: dict[str, object],
+    line_no: int,
+    diag: dict[str, list],
+) -> list[str] | None:
+    if "rejected" not in ev:
+        return None
+    val = ev["rejected"]
+    if val is None:
+        return []
+    if not isinstance(val, list):
+        diag["corrupt_lines"].append(redact(f"line {line_no}: field 'rejected' must be array or null"))
+        return None
+    out: list[str] = []
+    for item in val:
+        if not isinstance(item, str):
+            diag["corrupt_lines"].append(redact(f"line {line_no}: rejected entry must be string"))
+            return None
+        _push_rejected_capped(out, item)
+    return out
+
+
+def _parse_opt_str(
+    ev: dict[str, object],
+    key: str,
+    line_no: int,
+    diag: dict[str, list],
+) -> str | None:
+    if key not in ev:
+        return None
+    val = ev[key]
+    if val is None:
+        return ""
+    if isinstance(val, str):
+        return val
+    diag["corrupt_lines"].append(redact(f"line {line_no}: field '{key}' must be string or null"))
+    return None
+
+
+def _ensure_regular_or_absent(path: pathlib.Path) -> None:
+    try:
+        st = os.lstat(str(path))
+    except FileNotFoundError:
+        return
+    if stat.S_ISLNK(st.st_mode):
+        raise OSError(errno.ELOOP, f"refusing symlink path: {redact(str(path))}")
+    if not stat.S_ISREG(st.st_mode):
+        raise OSError(errno.EINVAL, f"refusing non-regular path: {redact(str(path))}")
+
+
+def replay_ledger_detailed(ledger: pathlib.Path) -> tuple[dict[str, dict], dict[str, list]]:
+    """Replay JSONL ledger strictly, returning (tasks, diagnostics).
+
+    Refuses symlinks via O_NOFOLLOW (raises OSError(ELOOP)) and non-regular
+    files (FIFOs, devices, dirs) via O_NONBLOCK + fstat S_ISREG (raises
+    OSError(EINVAL)). Checks trailing newline, line/file size caps, JSON
+    validity, duplicate keys, schema types, illegal transitions, missing
+    evidence, and malformed timestamps.
+    """
+    tasks: dict[str, dict] = {}
+    diag = _empty_diagnostics()
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    nonblock = getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(str(ledger), os.O_RDONLY | nofollow | nonblock)
+    except FileNotFoundError:
+        return tasks, diag
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(errno.EINVAL, f"refusing non-regular ledger: {redact(str(ledger))}")
+        if st.st_size > MAX_LEDGER_BYTES:
+            diag["corrupt_lines"].append(redact(f"ledger exceeds max size ({MAX_LEDGER_BYTES} bytes)"))
+            return tasks, diag
+        with os.fdopen(fd, "rb") as f:
+            fd = -1
+            raw = f.read(MAX_LEDGER_BYTES + 1)
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    if len(raw) > MAX_LEDGER_BYTES:
+        diag["corrupt_lines"].append(redact(f"ledger exceeds max size ({MAX_LEDGER_BYTES} bytes)"))
+        return tasks, diag
+    if raw and not raw.endswith(b"\n"):
+        diag["corrupt_lines"].append("missing trailing newline (possible truncated tail)")
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        diag["corrupt_lines"].append(redact(f"invalid UTF-8 sequence: {exc}"))
+        return tasks, diag
+
+    lines = (text[:-1] if text.endswith("\n") else text).split("\n")
+    for line_no, line in enumerate(lines, start=1):
+        if line_no > MAX_LEDGER_LINES:
+            diag["corrupt_lines"].append(f"line limit exceeded (max={MAX_LEDGER_LINES})")
+            break
+        if len(line.encode("utf-8")) > MAX_LINE_BYTES:
+            diag["corrupt_lines"].append(f"line {line_no}: exceeds {MAX_LINE_BYTES} bytes")
+            continue
+        s = line.strip()
+        if not s:
+            continue
+        try:
+            ev = json.loads(
+                s,
+                object_pairs_hook=_no_dup_keys_hook,
+                parse_constant=_reject_json_constant,
+            )
+        except (json.JSONDecodeError, ValueError) as exc:
+            diag["corrupt_lines"].append(redact(f"line {line_no}: invalid JSON: {exc}"))
+            continue
+        if not isinstance(ev, dict):
+            diag["corrupt_lines"].append(f"line {line_no}: expected JSON object")
+            continue
+        op = ev.get("op")
+        raw_id = ev.get("id")
+        tid = raw_id.strip() if isinstance(raw_id, str) else ""
+        if not ID_RE.match(tid):
+            diag["corrupt_lines"].append(redact(f"line {line_no}: invalid task id"))
+            continue
+        ts_opt = _parse_opt_str(ev, "ts", line_no, diag)
+        ts = ts_opt or ""
+
+        if op == "add":
+            if tid in tasks:
+                diag["corrupt_lines"].append(redact(f"line {line_no}: duplicate task id '{tid}'"))
+                continue
+            raw_status = ev.get("status", TASK_INITIAL_STATE)
+            if not isinstance(raw_status, str) or raw_status not in TASK_STATES:
+                diag["corrupt_lines"].append(redact(f"line {line_no}: invalid status"))
+                continue
+            if raw_status not in ALLOWED_INITIAL_STATES:
+                diag["corrupt_lines"].append(redact(f"line {line_no}: invalid initial status '{raw_status}'"))
+                continue
+            raw_prio = ev.get("priority")
+            if raw_prio is None:
+                priority = TASK_DEFAULT_PRIORITY
+            elif isinstance(raw_prio, str) and raw_prio in PRIORITIES:
+                priority = raw_prio
+            else:
+                diag["corrupt_lines"].append(redact(f"line {line_no}: invalid priority"))
+                continue
+            deps = _parse_deps_field(ev, tid, line_no, diag)
+            rej = _parse_rejected_field(ev, line_no, diag)
+            _, att_opt = _parse_opt_u32(ev, "attempts", line_no, diag)
+            _, lease_until, lease_bad = _parse_opt_u64(
+                ev, "lease_until", tid, line_no, diag, flag_clock_skew=True
+            )
+            _, retry_after, retry_bad = _parse_retry_after_field(ev, tid, line_no, diag)
+            owner_raw = _parse_opt_str(ev, "owner", line_no, diag)
+            owner = owner_raw if owner_raw else None
+            evidence = _parse_opt_str(ev, "evidence", line_no, diag) or ""
+            if raw_status in EVIDENCE_REQUIRED_STATES and not evidence.strip():
+                diag["missing_evidence"].append(f"{tid}:{raw_status}")
+            tasks[tid] = {
+                "id": tid,
+                "title": _parse_opt_str(ev, "title", line_no, diag) or "",
+                "status": raw_status,
+                "src_msg": _parse_opt_str(ev, "src_msg", line_no, diag) or "",
+                "repo": _parse_opt_str(ev, "repo", line_no, diag) or "",
+                "priority": priority,
+                "depends_on": deps if deps is not None else [],
+                "attempts": att_opt if att_opt is not None else 0,
+                "owner": owner,
+                "lease_until": lease_until,
+                "lease_invalid": lease_bad,
+                "retry_after": retry_after,
+                "retry_after_invalid": retry_bad,
+                "evidence": evidence,
+                "note": _parse_opt_str(ev, "note", line_no, diag) or "",
+                "why": _parse_opt_str(ev, "why", line_no, diag) or "",
+                "falsification": _parse_opt_str(ev, "falsification", line_no, diag) or "",
+                "rejected": rej if rej is not None else [],
+                "created_ts": ts,
+                "updated_ts": ts,
+            }
+        elif op == "set":
+            if tid not in tasks:
+                diag["corrupt_lines"].append(redact(f"line {line_no}: unknown task id '{tid}'"))
+                continue
+            rec = tasks[tid]
+            prev = rec["status"]
+            raw_status = ev.get("status")
+            if raw_status is None:
+                new_status = prev
+            elif isinstance(raw_status, str) and raw_status in TASK_STATES:
+                new_status = raw_status
+            else:
+                diag["corrupt_lines"].append(redact(f"line {line_no}: invalid status"))
+                continue
+            if new_status != prev and new_status not in TASK_TRANSITION_MATRIX.get(prev, frozenset()):
+                diag["illegal_transitions"].append(f"{tid}:{prev}->{new_status}")
+            rec["status"] = new_status
+            ev_str = _parse_opt_str(ev, "evidence", line_no, diag)
+            if ev_str is not None and ev_str.strip():
+                rec["evidence"] = ev_str
+            elif new_status in ALLOWED_INITIAL_STATES:
+                rec["evidence"] = ""
+            if new_status in EVIDENCE_REQUIRED_STATES and not str(rec.get("evidence") or "").strip():
+                diag["missing_evidence"].append(f"{tid}:{new_status}")
+            note_val = _parse_opt_str(ev, "note", line_no, diag)
+            if note_val:
+                rec["note"] = note_val
+            why_val = _parse_opt_str(ev, "why", line_no, diag)
+            if why_val is not None:
+                rec["why"] = why_val
+            fals_val = _parse_opt_str(ev, "falsification", line_no, diag)
+            if fals_val is not None:
+                rec["falsification"] = fals_val
+            if "priority" in ev:
+                p_val = ev["priority"]
+                if isinstance(p_val, str) and p_val in PRIORITIES:
+                    rec["priority"] = p_val
+                else:
+                    diag["corrupt_lines"].append(redact(f"line {line_no}: invalid priority"))
+            deps = _parse_deps_field(ev, tid, line_no, diag)
+            if deps is not None:
+                rec["depends_on"] = deps
+            has_att, att_opt = _parse_opt_u32(ev, "attempts", line_no, diag)
+            if has_att and att_opt is not None:
+                rec["attempts"] = att_opt
+            owner_raw = _parse_opt_str(ev, "owner", line_no, diag)
+            if owner_raw is not None:
+                rec["owner"] = owner_raw if owner_raw else None
+            has_lease, lease_opt, lease_bad = _parse_opt_u64(
+                ev, "lease_until", tid, line_no, diag, flag_clock_skew=True
+            )
+            if has_lease:
+                rec["lease_until"] = lease_opt
+                rec["lease_invalid"] = lease_bad
+            has_retry, retry_opt, retry_bad = _parse_retry_after_field(ev, tid, line_no, diag)
+            if has_retry:
+                rec["retry_after"] = retry_opt
+                rec["retry_after_invalid"] = retry_bad
+            rej = _parse_rejected_field(ev, line_no, diag)
+            if rej is not None:
+                rec["rejected"] = rej
+            if ts:
+                rec["updated_ts"] = ts
+        else:
+            diag["corrupt_lines"].append(redact(f"line {line_no}: unknown op '{op}'"))
+    return tasks, diag
+
+
+def replay_ledger(ledger: pathlib.Path) -> dict[str, dict]:
+    tasks, _ = replay_ledger_detailed(ledger)
+    return tasks
+
+
+def detect_cycles(tasks: dict[str, dict]) -> set[str]:
+    """Iterative O(V+E) 3-color cycle detector matching task_fsm.rs.
+
+    Marks every task that lies on or transitively depends on a dependency cycle.
+    """
+    # 0 = unvisited, 1 = visiting, 2 = safe, 3 = in cycle or reaches cycle
+    color: dict[str, int] = {}
+    for start in sorted(tasks):
+        if color.get(start, 0) != 0:
+            continue
+        stack: list[list] = [[start, 0]]
+        color[start] = 1
+        while stack:
+            frame = stack[-1]
+            node = frame[0]
+            idx = frame[1]
+            deps = tasks[node].get("depends_on") or []
+            if idx < len(deps):
+                dep = deps[idx]
+                frame[1] = idx + 1
+                if dep not in tasks:
+                    continue
+                dep_color = color.get(dep, 0)
+                if dep_color == 0:
+                    color[dep] = 1
+                    stack.append([dep, 0])
+                elif dep_color in (1, 3):
+                    for sn, _ in reversed(stack):
+                        if color.get(sn, 0) == 3:
+                            break
+                        color[sn] = 3
+            else:
+                if color.get(node, 0) == 1:
+                    color[node] = 2
+                stack.pop()
+    return {tid for tid, c in color.items() if c == 3}
+
+
+def find_wip_conflict(tasks: dict[str, dict], repo: str, exclude_id: str) -> str | None:
     norm = normalize_repo(repo)
     for other_id in sorted(tasks):
         if other_id == exclude_id:
             continue
         rec = tasks[other_id]
-        if rec.get("status") == "open" and normalize_repo(rec.get("repo")) == norm:
+        if rec.get("status") in WIP_ACTIVE_STATES and normalize_repo(rec.get("repo")) == norm:
             return other_id
     return None
 
 
+find_open_conflict = find_wip_conflict
+
+
+def pick_next_ready(
+    tasks: dict[str, dict],
+    now_epoch_s: int,
+    repo_filter: str | None = None,
+) -> dict:
+    """Deterministic next-task scheduler matching task_fsm.rs::pick_next_ready."""
+    cycles = detect_cycles(tasks)
+    wip_locked_repos = sorted({
+        normalize_repo(rec.get("repo"))
+        for rec in tasks.values()
+        if rec.get("status") in WIP_ACTIVE_STATES
+    })
+    wip_locked_set = set(wip_locked_repos)
+    norm_filter = normalize_repo(repo_filter) if repo_filter and repo_filter.strip() else None
+
+    derived: dict[str, str] = {}
+    best_key: tuple[int, int, str] | None = None
+    best_id: str | None = None
+
+    for tid in sorted(tasks):
+        rec = tasks[tid]
+        if rec.get("status") != "backlog":
+            continue
+        if tid in cycles:
+            derived[tid] = "blocked_cycle"
+            continue
+        deps = rec.get("depends_on") or []
+        dep_blocked = any(
+            (dep not in tasks) or tasks[dep].get("status") != "done"
+            for dep in deps
+        )
+        if dep_blocked:
+            derived[tid] = "blocked_dep"
+            continue
+        if rec.get("retry_after_invalid"):
+            derived[tid] = "retry_wait"
+            continue
+        ra = rec.get("retry_after")
+        if ra is not None and now_epoch_s < ra:
+            derived[tid] = "retry_wait"
+            continue
+        derived[tid] = "ready"
+
+        repo_norm = normalize_repo(rec.get("repo"))
+        if repo_norm in wip_locked_set:
+            continue
+        if norm_filter is not None and repo_norm != norm_filter:
+            continue
+        created_dt = parse_iso_utc(str(rec.get("created_ts") or ""))
+        epoch = int(created_dt.timestamp()) if created_dt is not None else _MAX_SORT_EPOCH
+        prio_rank = PRIORITIES.get(str(rec.get("priority") or TASK_DEFAULT_PRIORITY), PRIORITIES[TASK_DEFAULT_PRIORITY])
+        key = (prio_rank, epoch, tid)
+        if best_key is None or key < best_key:
+            best_key = key
+            best_id = tid
+
+    return {
+        "next_ready": best_id,
+        "derived": derived,
+        "wip_locked_repos": wip_locked_repos,
+        "cycles": sorted(cycles),
+    }
+
+
 @contextlib.contextmanager
 def _ledger_lock(ledger: pathlib.Path):
+    _ensure_regular_or_absent(ledger)
+    created_dirs: list[pathlib.Path] = []
+    cur = ledger.parent
+    while not cur.exists() and cur != cur.parent:
+        created_dirs.append(cur)
+        cur = cur.parent
     ledger.parent.mkdir(parents=True, exist_ok=True)
-    try:
-        os.chmod(ledger.parent, 0o700)
-    except OSError:
-        pass
+    for d in created_dirs:
+        try:
+            os.chmod(d, 0o700)
+        except OSError:
+            pass
     lock_path = ledger.with_suffix(ledger.suffix + ".lock")
     nofollow = getattr(os, "O_NOFOLLOW", 0)
-    fd_lock = os.open(str(lock_path), os.O_CREAT | os.O_RDWR | nofollow, 0o600)
+    nonblock = getattr(os, "O_NONBLOCK", 0)
+    fd_lock = os.open(str(lock_path), os.O_CREAT | os.O_RDWR | nofollow | nonblock, 0o600)
+    locked = False
     try:
+        if not stat.S_ISREG(os.fstat(fd_lock).st_mode):
+            raise OSError(errno.EINVAL, f"refusing non-regular lockfile: {redact(str(lock_path))}")
         fcntl.flock(fd_lock, fcntl.LOCK_EX)
+        locked = True
         os.fchmod(fd_lock, 0o600)
         yield
     finally:
-        fcntl.flock(fd_lock, fcntl.LOCK_UN)
+        if locked:
+            fcntl.flock(fd_lock, fcntl.LOCK_UN)
         os.close(fd_lock)
 
 
 def _append_event_unlocked(ledger: pathlib.Path, event: dict) -> None:
     line = json.dumps(event, ensure_ascii=False, separators=(",", ":")) + "\n"
     nofollow = getattr(os, "O_NOFOLLOW", 0)
-    fd = os.open(str(ledger), os.O_CREAT | os.O_APPEND | os.O_WRONLY | nofollow, 0o600)
+    nonblock = getattr(os, "O_NONBLOCK", 0)
+    fd = os.open(str(ledger), os.O_CREAT | os.O_APPEND | os.O_WRONLY | nofollow | nonblock, 0o600)
     try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError(errno.EINVAL, f"refusing non-regular ledger: {redact(str(ledger))}")
         os.fchmod(fd, 0o600)
         data = memoryview(line.encode("utf-8"))
         total = 0
@@ -186,11 +850,54 @@ def append_event(ledger: pathlib.Path, event: dict) -> None:
         _append_event_unlocked(ledger, event)
 
 
-def validate_id(tid: str) -> str:
-    clean = (tid or "").strip()
-    if not ID_RE.match(clean):
-        raise ValueError(f"invalid task id '{tid}' (expected [A-Za-z0-9._-]{{1,80}})")
-    return clean
+def _fail_if_corrupt(diag: dict[str, list]) -> bool:
+    if diag["corrupt_lines"]:
+        first = diag["corrupt_lines"][0]
+        print(
+            f"error: refusing append to corrupt ledger ({len(diag['corrupt_lines'])} issue(s)): {first} "
+            "| fix=inspect with 'pure-tasks.py check' and repair tail before retrying",
+            file=sys.stderr,
+        )
+        return True
+    return False
+
+
+def _check_transition_allowed(event_name: str, from_status: str, target_status: str) -> str | None:
+    spec = TASK_EVENTS.get(event_name)
+    if spec is None:
+        return f"unknown event '{event_name}'"
+    allowed_from = spec.get("allowed_from") or []
+    allowed_to = spec.get("allowed_to") or []
+    if from_status not in allowed_from:
+        return f"invalid task event '{event_name}' from state '{from_status}'"
+    if target_status not in allowed_to:
+        return f"invalid target state '{target_status}' for event '{event_name}'"
+    if target_status not in TASK_TRANSITION_MATRIX.get(from_status, frozenset()):
+        return f"invalid task transition: {from_status} -> {target_status}"
+    return None
+
+
+def _attach_optional_meta(ev: dict, args: argparse.Namespace) -> None:
+    event_id = redact((getattr(args, "event_id", "") or "").strip())
+    if event_id:
+        ev["event_id"] = event_id
+
+
+def _validate_cycle_free(tasks: dict[str, dict], tid: str, deps: list[str]) -> str | None:
+    sim = {k: {"depends_on": list(v.get("depends_on") or [])} for k, v in tasks.items()}
+    sim[tid] = {"depends_on": list(deps)}
+    cycles = detect_cycles(sim)
+    if tid in cycles:
+        return f"dependency cycle detected involving '{tid}' (cycle set: {','.join(sorted(cycles))})"
+    return None
+
+
+def _resolve_now_or_error(raw: str | None) -> int | None:
+    try:
+        return parse_now_epoch(raw)
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return None
 
 
 def age_hours(ts_raw: str, now: dt.datetime) -> float | None:
@@ -210,10 +917,18 @@ def fmt_age(hours: float | None) -> str:
     return f"{hours / 24.0:.1f}d"
 
 
+def _strip_internal(rec: dict) -> dict:
+    return {k: v for k, v in rec.items() if k not in ("lease_invalid", "retry_after_invalid")}
+
+
+# --- CLI handlers ---
+
+
 def cmd_add(args: argparse.Namespace) -> int:
     ledger = resolve_ledger(args.ledger)
     try:
         tid = validate_id(args.id)
+        deps = parse_depends_on_args(args.depends_on, tid)
     except ValueError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
@@ -221,9 +936,20 @@ def cmd_add(args: argparse.Namespace) -> int:
     if not title:
         print("error: --title must be non-empty", file=sys.stderr)
         return 2
-    repo = (args.repo or "").strip()
+    now_ep = _resolve_now_or_error(args.now)
+    if now_ep is None:
+        return 2
+    repo = redact((args.repo or "").strip())
+    src_msg = redact((args.src_msg or "").strip())
+    why = redact((args.why or "").strip())
+    falsification = redact((args.falsification or "").strip())
+    note = redact((args.note or "").strip())
+    priority = args.priority
+
     with _ledger_lock(ledger):
-        tasks = replay_ledger(ledger)
+        tasks, diag = replay_ledger_detailed(ledger)
+        if _fail_if_corrupt(diag):
+            return 2
         if tid in tasks:
             cur_status = tasks[tid]["status"]
             print(
@@ -232,25 +958,40 @@ def cmd_add(args: argparse.Namespace) -> int:
                 file=sys.stderr,
             )
             return 1
-        if args.status == "open":
+        if deps:
+            cyc_err = _validate_cycle_free(tasks, tid, deps)
+            if cyc_err:
+                print(f"error: {cyc_err}", file=sys.stderr)
+                return 2
+        if args.status in WIP_ACTIVE_STATES:
             norm_repo = normalize_repo(repo)
-            conflict = find_open_conflict(tasks, norm_repo, tid)
+            conflict = find_wip_conflict(tasks, norm_repo, tid)
             if conflict is not None:
                 print(
-                    f"error: WIP=1 lock: repo '{norm_repo}' already has open task '{conflict}' "
-                    "| fix=use --status backlog or close the open task first",
+                    f"error: WIP=1 lock: repo '{norm_repo}' already has active task '{conflict}' "
+                    "| fix=use --status backlog or close the active task first",
                     file=sys.stderr,
                 )
                 return 2
-        ev = {
+        ts_str = iso_utc(dt.datetime.fromtimestamp(now_ep, tz=dt.timezone.utc))
+        ev: dict = {
             "op": "add",
             "id": tid,
             "title": title,
             "status": args.status,
-            "src_msg": (args.src_msg or "").strip(),
+            "src_msg": src_msg,
             "repo": repo,
-            "ts": iso_utc(),
+            "priority": priority,
+            "depends_on": deps or [],
+            "ts": ts_str,
         }
+        if why:
+            ev["why"] = why
+        if falsification:
+            ev["falsification"] = falsification
+        if note:
+            ev["note"] = note
+        _attach_optional_meta(ev, args)
         _append_event_unlocked(ledger, ev)
     print(f"ADDED {tid} status={args.status}")
     return 0
@@ -260,15 +1001,20 @@ def cmd_set(args: argparse.Namespace) -> int:
     ledger = resolve_ledger(args.ledger)
     try:
         tid = validate_id(args.id)
+        deps = parse_depends_on_args(args.depends_on, tid)
     except ValueError as exc:
         print(f"error: {exc}", file=sys.stderr)
+        return 2
+    now_ep = _resolve_now_or_error(args.now)
+    if now_ep is None:
         return 2
     status = args.status
     evidence = redact((args.evidence or "").strip())
     note = redact((args.note or "").strip())
+    why = redact(args.why.strip()) if args.why is not None else None
+    falsification = redact(args.falsification.strip()) if args.falsification is not None else None
 
-    # Hard gate: terminal transitions MUST supply non-empty evidence.
-    if status in TERMINAL_EVIDENCE_STATUSES and not evidence:
+    if status in EVIDENCE_REQUIRED_STATES and not evidence:
         print(
             f"error: status '{status}' requires non-empty --evidence "
             "| fix=pass --evidence '<sha|cmd|msg_id>'",
@@ -277,47 +1023,600 @@ def cmd_set(args: argparse.Namespace) -> int:
         return 2
 
     with _ledger_lock(ledger):
-        tasks = replay_ledger(ledger)
+        tasks, diag = replay_ledger_detailed(ledger)
+        if _fail_if_corrupt(diag):
+            return 2
         if tid not in tasks:
             print(f"error: task '{tid}' not found | fix=run 'add --id {tid} --title ...' first", file=sys.stderr)
             return 1
-        if status == "open":
-            norm_repo = normalize_repo(tasks[tid].get("repo"))
-            conflict = find_open_conflict(tasks, norm_repo, tid)
+        rec = tasks[tid]
+        prev = rec["status"]
+        if status != prev and status not in TASK_TRANSITION_MATRIX.get(prev, frozenset()):
+            print(f"error: invalid task transition: {prev} -> {status}", file=sys.stderr)
+            return 2
+        if deps is not None:
+            cyc_err = _validate_cycle_free(tasks, tid, deps)
+            if cyc_err:
+                print(f"error: {cyc_err}", file=sys.stderr)
+                return 2
+        if status in WIP_ACTIVE_STATES:
+            norm_repo = normalize_repo(rec.get("repo"))
+            conflict = find_wip_conflict(tasks, norm_repo, tid)
             if conflict is not None:
                 print(
-                    f"error: WIP=1 lock: repo '{norm_repo}' already has open task '{conflict}' "
-                    "| fix=use --status backlog or close the open task first",
+                    f"error: WIP=1 lock: repo '{norm_repo}' already has active task '{conflict}' "
+                    "| fix=use --status backlog or close the active task first",
                     file=sys.stderr,
                 )
                 return 2
 
-        ev: dict = {"op": "set", "id": tid, "status": status, "ts": iso_utc()}
+        ts_str = iso_utc(dt.datetime.fromtimestamp(now_ep, tz=dt.timezone.utc))
+        ev: dict = {"op": "set", "id": tid, "status": status, "ts": ts_str}
         if evidence:
             ev["evidence"] = evidence
         if note:
             ev["note"] = note
+        if why is not None:
+            ev["why"] = why
+        if falsification is not None:
+            ev["falsification"] = falsification
+        if args.priority is not None:
+            ev["priority"] = args.priority
+        if deps is not None:
+            ev["depends_on"] = deps
+        if prev in TERMINAL_STATES and status in ALLOWED_INITIAL_STATES:
+            ev["evidence"] = ""
+            ev["owner"] = None
+            ev["lease_until"] = None
+            ev["retry_after"] = None
+            ev["attempts"] = 0
+        elif prev == "blocked_owner" and status in ("backlog", "open"):
+            ev["attempts"] = 0
+            ev["retry_after"] = None
+            if status != "open":
+                ev["owner"] = None
+                ev["lease_until"] = None
+        elif status in TERMINAL_STATES or status == "blocked_owner":
+            ev["owner"] = None
+            ev["lease_until"] = None
+            ev["retry_after"] = None
+        elif status != "open":
+            ev["owner"] = None
+            ev["lease_until"] = None
+        _attach_optional_meta(ev, args)
         _append_event_unlocked(ledger, ev)
     print(f"SET {tid} status={status}")
     return 0
 
 
+def cmd_claim(args: argparse.Namespace) -> int:
+    ledger = resolve_ledger(args.ledger)
+    try:
+        tid = validate_id(args.id)
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    owner = redact((args.owner or "").strip())
+    if not owner:
+        print("error: --owner must be non-empty", file=sys.stderr)
+        return 2
+    ttl = args.ttl
+    if ttl < LEASE_TTL_MIN_S or ttl > LEASE_TTL_MAX_S:
+        print(
+            f"error: lease_ttl_s {ttl} out of bounds [{LEASE_TTL_MIN_S}, {LEASE_TTL_MAX_S}]",
+            file=sys.stderr,
+        )
+        return 2
+    now_ep = _resolve_now_or_error(args.now)
+    if now_ep is None:
+        return 2
+    note = redact((args.note or "").strip())
+
+    with _ledger_lock(ledger):
+        tasks, diag = replay_ledger_detailed(ledger)
+        if _fail_if_corrupt(diag):
+            return 2
+        if tid not in tasks:
+            print(f"error: task '{tid}' not found", file=sys.stderr)
+            return 1
+        rec = tasks[tid]
+        err = _check_transition_allowed("claim", rec["status"], "open")
+        if err:
+            print(f"error: {err}", file=sys.stderr)
+            return 2
+        norm_repo = normalize_repo(rec.get("repo"))
+        conflict = find_wip_conflict(tasks, norm_repo, tid)
+        if conflict is not None:
+            print(f"error: WIP=1 lock: repo '{norm_repo}' already has active task '{conflict}'", file=sys.stderr)
+            return 2
+        cur_owner = rec.get("owner")
+        cur_lease = rec.get("lease_until")
+        if (
+            rec["status"] == "open"
+            and cur_owner
+            and cur_owner != owner
+            and cur_lease is not None
+            and cur_lease > now_ep
+        ):
+            print(
+                f"error: task '{tid}' already leased by '{cur_owner}' until {cur_lease}",
+                file=sys.stderr,
+            )
+            return 2
+        lease_until = now_ep + ttl
+        ev: dict = {
+            "op": "set",
+            "event": "claim",
+            "id": tid,
+            "status": "open",
+            "owner": owner,
+            "lease_until": lease_until,
+            "retry_after": None,
+            "ts": iso_utc(dt.datetime.fromtimestamp(now_ep, tz=dt.timezone.utc)),
+        }
+        if note:
+            ev["note"] = note
+        _attach_optional_meta(ev, args)
+        _append_event_unlocked(ledger, ev)
+    print(f"CLAIMED {tid} owner={owner} lease_until={lease_until}")
+    return 0
+
+
+def cmd_promote(args: argparse.Namespace) -> int:
+    ledger = resolve_ledger(args.ledger)
+    try:
+        tid = validate_id(args.id)
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    now_ep = _resolve_now_or_error(args.now)
+    if now_ep is None:
+        return 2
+    note = redact((args.note or "").strip())
+
+    with _ledger_lock(ledger):
+        tasks, diag = replay_ledger_detailed(ledger)
+        if _fail_if_corrupt(diag):
+            return 2
+        if tid not in tasks:
+            print(f"error: task '{tid}' not found", file=sys.stderr)
+            return 1
+        rec = tasks[tid]
+        err = _check_transition_allowed("promote", rec["status"], "open")
+        if err:
+            print(f"error: {err}", file=sys.stderr)
+            return 2
+        norm_repo = normalize_repo(rec.get("repo"))
+        conflict = find_wip_conflict(tasks, norm_repo, tid)
+        if conflict is not None:
+            print(f"error: WIP=1 lock: repo '{norm_repo}' already has active task '{conflict}'", file=sys.stderr)
+            return 2
+        ev: dict = {
+            "op": "set",
+            "event": "promote",
+            "id": tid,
+            "status": "open",
+            "ts": iso_utc(dt.datetime.fromtimestamp(now_ep, tz=dt.timezone.utc)),
+        }
+        if note:
+            ev["note"] = note
+        _attach_optional_meta(ev, args)
+        _append_event_unlocked(ledger, ev)
+    print(f"PROMOTED {tid} status=open")
+    return 0
+
+
+def cmd_submit_review(args: argparse.Namespace) -> int:
+    ledger = resolve_ledger(args.ledger)
+    try:
+        tid = validate_id(args.id)
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    now_ep = _resolve_now_or_error(args.now)
+    if now_ep is None:
+        return 2
+    note = redact((args.note or "").strip())
+
+    with _ledger_lock(ledger):
+        tasks, diag = replay_ledger_detailed(ledger)
+        if _fail_if_corrupt(diag):
+            return 2
+        if tid not in tasks:
+            print(f"error: task '{tid}' not found", file=sys.stderr)
+            return 1
+        rec = tasks[tid]
+        err = _check_transition_allowed("submit_review", rec["status"], "review")
+        if err:
+            print(f"error: {err}", file=sys.stderr)
+            return 2
+        norm_repo = normalize_repo(rec.get("repo"))
+        conflict = find_wip_conflict(tasks, norm_repo, tid)
+        if conflict is not None:
+            print(f"error: WIP=1 lock: repo '{norm_repo}' already has active task '{conflict}'", file=sys.stderr)
+            return 2
+        ev: dict = {
+            "op": "set",
+            "event": "submit_review",
+            "id": tid,
+            "status": "review",
+            "owner": None,
+            "lease_until": None,
+            "ts": iso_utc(dt.datetime.fromtimestamp(now_ep, tz=dt.timezone.utc)),
+        }
+        if note:
+            ev["note"] = note
+        _attach_optional_meta(ev, args)
+        _append_event_unlocked(ledger, ev)
+    print(f"REVIEW {tid} status=review")
+    return 0
+
+
+def _cmd_terminal_event(args: argparse.Namespace, event_name: str, target_status: str, label: str) -> int:
+    ledger = resolve_ledger(args.ledger)
+    try:
+        tid = validate_id(args.id)
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    evidence = redact((args.evidence or "").strip())
+    if not evidence:
+        print(
+            f"error: event '{event_name}' requires non-empty --evidence "
+            "| fix=pass --evidence '<sha|cmd|pr|msg_id>'",
+            file=sys.stderr,
+        )
+        return 2
+    now_ep = _resolve_now_or_error(args.now)
+    if now_ep is None:
+        return 2
+    note = redact((args.note or "").strip())
+
+    with _ledger_lock(ledger):
+        tasks, diag = replay_ledger_detailed(ledger)
+        if _fail_if_corrupt(diag):
+            return 2
+        if tid not in tasks:
+            print(f"error: task '{tid}' not found", file=sys.stderr)
+            return 1
+        rec = tasks[tid]
+        err = _check_transition_allowed(event_name, rec["status"], target_status)
+        if err:
+            print(f"error: {err}", file=sys.stderr)
+            return 2
+        ev: dict = {
+            "op": "set",
+            "event": event_name,
+            "id": tid,
+            "status": target_status,
+            "evidence": evidence,
+            "owner": None,
+            "lease_until": None,
+            "retry_after": None,
+            "ts": iso_utc(dt.datetime.fromtimestamp(now_ep, tz=dt.timezone.utc)),
+        }
+        if note:
+            ev["note"] = note
+        _attach_optional_meta(ev, args)
+        _append_event_unlocked(ledger, ev)
+    print(f"{label} {tid} status={target_status}")
+    return 0
+
+
+def cmd_approve(args: argparse.Namespace) -> int:
+    return _cmd_terminal_event(args, "approve", "done", "APPROVED")
+
+
+def cmd_complete(args: argparse.Namespace) -> int:
+    return _cmd_terminal_event(args, "complete", "done", "COMPLETED")
+
+
+def cmd_drop(args: argparse.Namespace) -> int:
+    return _cmd_terminal_event(args, "drop", "dropped", "DROPPED")
+
+
+def cmd_reject(args: argparse.Namespace) -> int:
+    ledger = resolve_ledger(args.ledger)
+    try:
+        tid = validate_id(args.id)
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    now_ep = _resolve_now_or_error(args.now)
+    if now_ep is None:
+        return 2
+    reason = redact((args.reason or "").strip())
+    note = redact((args.note or "").strip())
+
+    with _ledger_lock(ledger):
+        tasks, diag = replay_ledger_detailed(ledger)
+        if _fail_if_corrupt(diag):
+            return 2
+        if tid not in tasks:
+            print(f"error: task '{tid}' not found", file=sys.stderr)
+            return 1
+        rec = tasks[tid]
+        next_attempts = min(int(rec.get("attempts") or 0) + 1, 0xFFFFFFFF)
+        target = "blocked_owner" if next_attempts >= MAX_ATTEMPTS else "backlog"
+        err = _check_transition_allowed("reject", rec["status"], target)
+        if err:
+            print(f"error: {err}", file=sys.stderr)
+            return 2
+        rejected = list(rec.get("rejected") or [])
+        if reason:
+            _push_rejected_capped(rejected, reason)
+        retry_after = None if target == "blocked_owner" else now_ep + compute_backoff_s(next_attempts)
+        ev: dict = {
+            "op": "set",
+            "event": "reject",
+            "id": tid,
+            "status": target,
+            "attempts": next_attempts,
+            "owner": None,
+            "lease_until": None,
+            "retry_after": retry_after,
+            "rejected": rejected,
+            "ts": iso_utc(dt.datetime.fromtimestamp(now_ep, tz=dt.timezone.utc)),
+        }
+        if note:
+            ev["note"] = note
+        _attach_optional_meta(ev, args)
+        _append_event_unlocked(ledger, ev)
+    print(f"REJECTED {tid} status={target} attempts={next_attempts}")
+    return 0
+
+
+def cmd_block_owner(args: argparse.Namespace) -> int:
+    ledger = resolve_ledger(args.ledger)
+    try:
+        tid = validate_id(args.id)
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    now_ep = _resolve_now_or_error(args.now)
+    if now_ep is None:
+        return 2
+    reason = redact((args.reason or "").strip())
+    note = redact((args.note or "").strip()) or reason
+
+    with _ledger_lock(ledger):
+        tasks, diag = replay_ledger_detailed(ledger)
+        if _fail_if_corrupt(diag):
+            return 2
+        if tid not in tasks:
+            print(f"error: task '{tid}' not found", file=sys.stderr)
+            return 1
+        rec = tasks[tid]
+        err = _check_transition_allowed("block_owner", rec["status"], "blocked_owner")
+        if err:
+            print(f"error: {err}", file=sys.stderr)
+            return 2
+        ev: dict = {
+            "op": "set",
+            "event": "block_owner",
+            "id": tid,
+            "status": "blocked_owner",
+            "owner": None,
+            "lease_until": None,
+            "retry_after": None,
+            "ts": iso_utc(dt.datetime.fromtimestamp(now_ep, tz=dt.timezone.utc)),
+        }
+        if note:
+            ev["note"] = note
+        _attach_optional_meta(ev, args)
+        _append_event_unlocked(ledger, ev)
+    print(f"BLOCKED_OWNER {tid} status=blocked_owner")
+    return 0
+
+
+def cmd_unblock(args: argparse.Namespace) -> int:
+    ledger = resolve_ledger(args.ledger)
+    try:
+        tid = validate_id(args.id)
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    now_ep = _resolve_now_or_error(args.now)
+    if now_ep is None:
+        return 2
+    target = args.to
+    note = redact((args.note or "").strip())
+
+    with _ledger_lock(ledger):
+        tasks, diag = replay_ledger_detailed(ledger)
+        if _fail_if_corrupt(diag):
+            return 2
+        if tid not in tasks:
+            print(f"error: task '{tid}' not found", file=sys.stderr)
+            return 1
+        rec = tasks[tid]
+        err = _check_transition_allowed("unblock", rec["status"], target)
+        if err:
+            print(f"error: {err}", file=sys.stderr)
+            return 2
+        if target in WIP_ACTIVE_STATES:
+            norm_repo = normalize_repo(rec.get("repo"))
+            conflict = find_wip_conflict(tasks, norm_repo, tid)
+            if conflict is not None:
+                print(f"error: WIP=1 lock: repo '{norm_repo}' already has active task '{conflict}'", file=sys.stderr)
+                return 2
+        ev: dict = {
+            "op": "set",
+            "event": "unblock",
+            "id": tid,
+            "status": target,
+            "attempts": 0,
+            "retry_after": None,
+            "ts": iso_utc(dt.datetime.fromtimestamp(now_ep, tz=dt.timezone.utc)),
+        }
+        if note:
+            ev["note"] = note
+        _attach_optional_meta(ev, args)
+        _append_event_unlocked(ledger, ev)
+    print(f"UNBLOCKED {tid} status={target}")
+    return 0
+
+
+def cmd_reopen(args: argparse.Namespace) -> int:
+    ledger = resolve_ledger(args.ledger)
+    try:
+        tid = validate_id(args.id)
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    now_ep = _resolve_now_or_error(args.now)
+    if now_ep is None:
+        return 2
+    target = args.to
+    reason = redact((args.reason or "").strip())
+    note = redact((args.note or "").strip()) or reason
+
+    with _ledger_lock(ledger):
+        tasks, diag = replay_ledger_detailed(ledger)
+        if _fail_if_corrupt(diag):
+            return 2
+        if tid not in tasks:
+            print(f"error: task '{tid}' not found", file=sys.stderr)
+            return 1
+        rec = tasks[tid]
+        err = _check_transition_allowed("reopen", rec["status"], target)
+        if err:
+            print(f"error: {err}", file=sys.stderr)
+            return 2
+        if target in WIP_ACTIVE_STATES:
+            norm_repo = normalize_repo(rec.get("repo"))
+            conflict = find_wip_conflict(tasks, norm_repo, tid)
+            if conflict is not None:
+                print(f"error: WIP=1 lock: repo '{norm_repo}' already has active task '{conflict}'", file=sys.stderr)
+                return 2
+        ev: dict = {
+            "op": "set",
+            "event": "reopen",
+            "id": tid,
+            "status": target,
+            "evidence": "",
+            "owner": None,
+            "lease_until": None,
+            "retry_after": None,
+            "attempts": 0,
+            "ts": iso_utc(dt.datetime.fromtimestamp(now_ep, tz=dt.timezone.utc)),
+        }
+        if note:
+            ev["note"] = note
+        _attach_optional_meta(ev, args)
+        _append_event_unlocked(ledger, ev)
+    print(f"REOPENED {tid} status={target}")
+    return 0
+
+
+def cmd_expire_lease(args: argparse.Namespace) -> int:
+    ledger = resolve_ledger(args.ledger)
+    try:
+        tid = validate_id(args.id)
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    now_ep = _resolve_now_or_error(args.now)
+    if now_ep is None:
+        return 2
+    note = redact((args.note or "").strip())
+
+    with _ledger_lock(ledger):
+        tasks, diag = replay_ledger_detailed(ledger)
+        if _fail_if_corrupt(diag):
+            return 2
+        if tid not in tasks:
+            print(f"error: task '{tid}' not found", file=sys.stderr)
+            return 1
+        rec = tasks[tid]
+        if rec["status"] != "open":
+            print(f"error: invalid task event 'expire_lease' from state '{rec['status']}'", file=sys.stderr)
+            return 2
+        lease_until = rec.get("lease_until")
+        if lease_until is None:
+            print(f"error: task '{tid}' has no active lease", file=sys.stderr)
+            return 2
+        if now_ep < lease_until:
+            print(f"error: lease not expired: lease_until={lease_until} > now={now_ep}", file=sys.stderr)
+            return 2
+        next_attempts = min(int(rec.get("attempts") or 0) + 1, 0xFFFFFFFF)
+        target = "blocked_owner" if next_attempts >= MAX_ATTEMPTS else "backlog"
+        retry_after = None if target == "blocked_owner" else now_ep + compute_backoff_s(next_attempts)
+        ev: dict = {
+            "op": "set",
+            "event": "expire_lease",
+            "id": tid,
+            "status": target,
+            "attempts": next_attempts,
+            "owner": None,
+            "lease_until": None,
+            "retry_after": retry_after,
+            "ts": iso_utc(dt.datetime.fromtimestamp(now_ep, tz=dt.timezone.utc)),
+        }
+        if note:
+            ev["note"] = note
+        _attach_optional_meta(ev, args)
+        _append_event_unlocked(ledger, ev)
+    print(f"LEASE_EXPIRED {tid} status={target} attempts={next_attempts}")
+    return 0
+
+
+def cmd_next(args: argparse.Namespace) -> int:
+    ledger = resolve_ledger(args.ledger)
+    now_ep = _resolve_now_or_error(args.now)
+    if now_ep is None:
+        return 2
+    tasks, _ = replay_ledger_detailed(ledger)
+    dec = pick_next_ready(tasks, now_ep, repo_filter=args.repo)
+    next_id = dec["next_ready"]
+    payload = {
+        "next_ready": next_id,
+        "task": _strip_internal(tasks[next_id]) if next_id and next_id in tasks else None,
+        "derived": dec["derived"],
+        "wip_locked_repos": dec["wip_locked_repos"],
+        "cycles": dec["cycles"],
+    }
+    if args.json:
+        print(json.dumps(payload, ensure_ascii=False))
+        return 0
+    if not next_id:
+        print("NEXT NONE")
+        return 0
+    rec = tasks[next_id]
+    print(f"NEXT {next_id} priority={rec['priority']} repo={normalize_repo(rec.get('repo'))} title={rec['title']}")
+    return 0
+
+
 def cmd_list(args: argparse.Namespace) -> int:
     ledger = resolve_ledger(args.ledger)
-    tasks = replay_ledger(ledger)
+    tasks, _ = replay_ledger_detailed(ledger)
     now = utc_now()
     show_all = bool(args.all)
     rows = []
     for rec in tasks.values():
-        if not show_all and rec["status"] not in ADD_STATUSES:
+        if not show_all and rec["status"] in TERMINAL_STATES:
             continue
-        item = dict(rec)
+        item = _strip_internal(rec)
         ah = age_hours(rec.get("updated_ts") or rec.get("created_ts") or "", now)
         item["age_hours"] = round(ah, 2) if ah is not None else None
         rows.append(item)
 
-    status_rank = {"open": 0, "backlog": 1, "blocked_owner": 2, "done": 3, "dropped": 4}
-    rows.sort(key=lambda r: (status_rank.get(r["status"], 9), r["created_ts"], r["id"]))
+    status_rank = {
+        "open": 0,
+        "review": 1,
+        "backlog": 2,
+        "blocked_owner": 3,
+        "done": 4,
+        "dropped": 5,
+    }
+    rows.sort(
+        key=lambda r: (
+            status_rank.get(r["status"], 9),
+            PRIORITIES.get(str(r.get("priority") or TASK_DEFAULT_PRIORITY), 9),
+            r["created_ts"],
+            r["id"],
+        )
+    )
 
     if args.json:
         print(json.dumps(rows, ensure_ascii=False, indent=2))
@@ -330,21 +1629,31 @@ def cmd_list(args: argparse.Namespace) -> int:
         repo_s = f" [{r['repo']}]" if r.get("repo") else ""
         src_s = f" src={r['src_msg']}" if r.get("src_msg") else ""
         ev_s = f" evidence={r['evidence']}" if r.get("evidence") else ""
-        print(f"- {r['status']} ({age_s}) {r['id']}{repo_s}: {r['title']}{src_s}{ev_s}")
+        prio_s = f" ({r['priority']})" if r.get("priority") and r["priority"] != TASK_DEFAULT_PRIORITY else ""
+        print(f"- {r['status']} ({age_s}){prio_s} {r['id']}{repo_s}: {r['title']}{src_s}{ev_s}")
     print(f"TOTAL {len(rows)}")
     return 0
 
 
 def cmd_check(args: argparse.Namespace) -> int:
     ledger = resolve_ledger(args.ledger)
-    tasks = replay_ledger(ledger)
-    now = utc_now()
+    now_ep = _resolve_now_or_error(args.now)
+    if now_ep is None:
+        return 2
+    now = dt.datetime.fromtimestamp(now_ep, tz=dt.timezone.utc)
+    tasks, diag = replay_ledger_detailed(ledger)
     stale_open: list[dict] = []
     backlog_count = 0
     blocked_count = 0
     open_count = 0
-    open_by_repo: dict[str, list[str]] = {}
+    review_count = 0
+    wip_by_repo: dict[str, list[str]] = {}
     missing_src: list[str] = []
+    expired_leases: list[dict] = []
+    clock_skew: list[str] = list(diag["clock_skew"])
+    corrupt_lines: list[str] = list(diag["corrupt_lines"])
+    illegal_transitions: list[str] = list(diag["illegal_transitions"])
+    missing_evidence: list[str] = list(diag["missing_evidence"])
 
     inbox_ids: set[str] = set()
     inbox_checked = False
@@ -364,40 +1673,65 @@ def cmd_check(args: argparse.Namespace) -> int:
                         inbox_ids.add(str(rec["id"]).strip())
             inbox_checked = True
 
-    missing_evidence: list[str] = []
     for rec in tasks.values():
+        tid = rec["id"]
         st = rec["status"]
         if st == "blocked_owner":
             blocked_count += 1
         elif st == "backlog":
             backlog_count += 1
+        elif st == "review":
+            review_count += 1
+            wip_by_repo.setdefault(normalize_repo(rec.get("repo")), []).append(tid)
         elif st == "open":
             open_count += 1
-            open_by_repo.setdefault(normalize_repo(rec.get("repo")), []).append(rec["id"])
+            wip_by_repo.setdefault(normalize_repo(rec.get("repo")), []).append(tid)
             ah = age_hours(rec.get("updated_ts") or rec.get("created_ts") or "", now)
             if ah is not None and ah >= args.stale_hours:
-                stale_open.append({"id": rec["id"], "age_hours": round(ah, 2), "title": rec["title"]})
-        elif st in TERMINAL_EVIDENCE_STATUSES:
+                stale_open.append({"id": tid, "age_hours": round(ah, 2), "title": rec["title"]})
+        elif st in EVIDENCE_REQUIRED_STATES:
             if not str(rec.get("evidence") or "").strip():
-                missing_evidence.append(f"{rec['id']}:{st}")
-        if st in ADD_STATUSES and inbox_checked and rec.get("src_msg"):
+                entry = f"{tid}:{st}"
+                if entry not in missing_evidence:
+                    missing_evidence.append(entry)
+
+        if st not in TERMINAL_STATES and inbox_checked and rec.get("src_msg"):
             if str(rec["src_msg"]).strip() not in inbox_ids:
-                missing_src.append(f"{rec['id']}:{rec['src_msg']}")
+                missing_src.append(f"{tid}:{rec['src_msg']}")
+
+        lease_until = rec.get("lease_until")
+        if lease_until is not None:
+            if lease_until > now_ep + LEASE_TTL_MAX_S:
+                clock_skew.append(f"{tid}:lease_until={lease_until} exceeds max TTL horizon")
+            elif st == "open" and lease_until <= now_ep:
+                expired_leases.append({"id": tid, "owner": rec.get("owner"), "lease_until": lease_until})
+
+        retry_after = rec.get("retry_after")
+        if retry_after is not None and retry_after > now_ep + BACKOFF_MAX_S:
+            clock_skew.append(f"{tid}:retry_after={retry_after} exceeds max backoff horizon")
 
     wip_violations = [
         {"repo": repo_name, "ids": sorted(ids)}
-        for repo_name, ids in sorted(open_by_repo.items())
+        for repo_name, ids in sorted(wip_by_repo.items())
         if len(ids) > 1
     ]
+    dep_cycles = sorted(detect_cycles(tasks))
+
     ok = (
         len(stale_open) == 0
         and len(missing_src) == 0
         and len(missing_evidence) == 0
         and len(wip_violations) == 0
+        and len(dep_cycles) == 0
+        and len(corrupt_lines) == 0
+        and len(expired_leases) == 0
+        and len(clock_skew) == 0
+        and len(illegal_transitions) == 0
     )
     summary = {
         "ok": ok,
         "open": open_count,
+        "review": review_count,
         "backlog": backlog_count,
         "blocked_owner": blocked_count,
         "stale_hours_threshold": args.stale_hours,
@@ -406,15 +1740,23 @@ def cmd_check(args: argparse.Namespace) -> int:
         "missing_src_msg": missing_src,
         "missing_evidence": missing_evidence,
         "wip_violations": wip_violations,
+        "dep_cycles": dep_cycles,
+        "corrupt_lines": corrupt_lines,
+        "expired_leases": expired_leases,
+        "clock_skew": clock_skew,
+        "illegal_transitions": illegal_transitions,
     }
     if args.json:
         print(json.dumps(summary, ensure_ascii=False))
     else:
         tag = "PASS" if ok else "FAIL"
         print(
-            f"TASKS_CHECK {tag} open={open_count} backlog={backlog_count} blocked_owner={blocked_count} "
-            f"stale_open={len(stale_open)} missing_src={len(missing_src)} "
-            f"missing_evidence={len(missing_evidence)} wip_violations={len(wip_violations)}"
+            f"TASKS_CHECK {tag} open={open_count} review={review_count} backlog={backlog_count} "
+            f"blocked_owner={blocked_count} stale_open={len(stale_open)} missing_src={len(missing_src)} "
+            f"missing_evidence={len(missing_evidence)} wip_violations={len(wip_violations)} "
+            f"dep_cycles={len(dep_cycles)} corrupt_lines={len(corrupt_lines)} "
+            f"expired_leases={len(expired_leases)} clock_skew={len(clock_skew)} "
+            f"illegal_transitions={len(illegal_transitions)}"
         )
         for item in stale_open:
             print(f"  STALE {item['id']} ({item['age_hours']}h): {item['title']}")
@@ -424,7 +1766,24 @@ def cmd_check(args: argparse.Namespace) -> int:
             print(f"  MISSING_EVIDENCE {me}")
         for v in wip_violations:
             print(f"  WIP_VIOLATION {v['repo']}: {','.join(v['ids'])}")
+        for c in dep_cycles:
+            print(f"  DEP_CYCLE {c}")
+        for cl in corrupt_lines:
+            print(f"  CORRUPT_LINE {cl}")
+        for el in expired_leases:
+            print(f"  EXPIRED_LEASE {el['id']} owner={el.get('owner')} lease_until={el['lease_until']}")
+        for cs in clock_skew:
+            print(f"  CLOCK_SKEW {cs}")
+        for it in illegal_transitions:
+            print(f"  ILLEGAL_TRANSITION {it}")
     return 0 if ok else 1
+
+
+def _add_common_event_args(p: argparse.ArgumentParser) -> None:
+    p.add_argument("--id", required=True)
+    p.add_argument("--note", default="")
+    p.add_argument("--event-id", default="")
+    p.add_argument("--now", default=None, help="Override UTC wall clock (epoch seconds or RFC3339)")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -432,7 +1791,7 @@ def build_parser() -> argparse.ArgumentParser:
     common.add_argument("--ledger", help="Override ledger JSONL path (default: ~/.local/share/chief/tasks.jsonl)")
 
     parser = argparse.ArgumentParser(
-        description="Append-only task commitment ledger (zero-dep stdlib)",
+        description="Append-only task commitment ledger (zero-dep stdlib, FSM v1)",
         parents=[common],
     )
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -442,26 +1801,100 @@ def build_parser() -> argparse.ArgumentParser:
     p_add.add_argument("--title", required=True)
     p_add.add_argument("--src-msg", default="")
     p_add.add_argument("--repo", default="")
-    p_add.add_argument("--status", choices=ADD_STATUSES, default="open")
+    p_add.add_argument("--status", choices=ALLOWED_INITIAL_STATES, default="open")
+    p_add.add_argument("--priority", choices=PRIORITY_CHOICES, default=TASK_DEFAULT_PRIORITY)
+    p_add.add_argument("--depends-on", action="append", default=None)
+    p_add.add_argument("--why", default="")
+    p_add.add_argument("--falsification", default="")
+    p_add.add_argument("--note", default="")
+    p_add.add_argument("--event-id", default="")
+    p_add.add_argument("--now", default=None)
     p_add.set_defaults(func=cmd_add)
 
     p_set = sub.add_parser("set", parents=[common], help="Update task status (done/dropped require --evidence)")
     p_set.add_argument("--id", required=True)
-    p_set.add_argument("--status", choices=ALL_STATUSES, required=True)
+    p_set.add_argument("--status", choices=TASK_STATES, required=True)
     p_set.add_argument("--evidence", default="")
     p_set.add_argument("--note", default="")
+    p_set.add_argument("--priority", choices=PRIORITY_CHOICES, default=None)
+    p_set.add_argument("--depends-on", action="append", default=None)
+    p_set.add_argument("--why", default=None)
+    p_set.add_argument("--falsification", default=None)
+    p_set.add_argument("--event-id", default="")
+    p_set.add_argument("--now", default=None)
     p_set.set_defaults(func=cmd_set)
+
+    p_claim = sub.add_parser("claim", parents=[common], help="Claim a task with an expiring lease")
+    _add_common_event_args(p_claim)
+    p_claim.add_argument("--owner", required=True)
+    p_claim.add_argument("--ttl", type=int, default=LEASE_TTL_DEFAULT_S)
+    p_claim.set_defaults(func=cmd_claim)
+
+    p_promo = sub.add_parser("promote", parents=[common], help="Promote a backlog task to open")
+    _add_common_event_args(p_promo)
+    p_promo.set_defaults(func=cmd_promote)
+
+    p_subrev = sub.add_parser("submit-review", parents=[common], help="Move an open task into review")
+    _add_common_event_args(p_subrev)
+    p_subrev.set_defaults(func=cmd_submit_review)
+
+    p_app = sub.add_parser("approve", parents=[common], help="Approve a task in review (requires --evidence)")
+    _add_common_event_args(p_app)
+    p_app.add_argument("--evidence", default="")
+    p_app.set_defaults(func=cmd_approve)
+
+    p_rej = sub.add_parser("reject", parents=[common], help="Reject a task in review (backoff -> blocked_owner)")
+    _add_common_event_args(p_rej)
+    p_rej.add_argument("--reason", default="")
+    p_rej.set_defaults(func=cmd_reject)
+
+    p_blk = sub.add_parser("block-owner", parents=[common], help="Block task awaiting owner decision")
+    _add_common_event_args(p_blk)
+    p_blk.add_argument("--reason", default="")
+    p_blk.set_defaults(func=cmd_block_owner)
+
+    p_unblk = sub.add_parser("unblock", parents=[common], help="Unblock task (resets attempts=0, retry_after=None)")
+    _add_common_event_args(p_unblk)
+    p_unblk.add_argument("--to", choices=("backlog", "open"), default="backlog")
+    p_unblk.set_defaults(func=cmd_unblock)
+
+    p_comp = sub.add_parser("complete", parents=[common], help="Complete a task to done (requires --evidence)")
+    _add_common_event_args(p_comp)
+    p_comp.add_argument("--evidence", default="")
+    p_comp.set_defaults(func=cmd_complete)
+
+    p_drop = sub.add_parser("drop", parents=[common], help="Drop a task (requires --evidence)")
+    _add_common_event_args(p_drop)
+    p_drop.add_argument("--evidence", default="")
+    p_drop.set_defaults(func=cmd_drop)
+
+    p_reopen = sub.add_parser("reopen", parents=[common], help="Reopen a done/dropped task (clears evidence)")
+    _add_common_event_args(p_reopen)
+    p_reopen.add_argument("--to", choices=ALLOWED_INITIAL_STATES, default="backlog")
+    p_reopen.add_argument("--reason", default="")
+    p_reopen.set_defaults(func=cmd_reopen)
+
+    p_exp = sub.add_parser("expire-lease", parents=[common], help="Expire an overdue task lease")
+    _add_common_event_args(p_exp)
+    p_exp.set_defaults(func=cmd_expire_lease)
+
+    p_next = sub.add_parser("next", parents=[common], help="Select next deterministic ready task")
+    p_next.add_argument("--repo", default="")
+    p_next.add_argument("--now", default=None)
+    p_next.add_argument("--json", action="store_true")
+    p_next.set_defaults(func=cmd_next)
 
     p_list = sub.add_parser("list", parents=[common], help="List replayed task states")
     grp = p_list.add_mutually_exclusive_group()
-    grp.add_argument("--open", action="store_true", help="Show open, backlog, and blocked_owner items (default)")
+    grp.add_argument("--open", action="store_true", help="Show non-terminal items (default)")
     grp.add_argument("--all", action="store_true", help="Show all items including done/dropped")
     p_list.add_argument("--json", action="store_true")
     p_list.set_defaults(func=cmd_list)
 
-    p_chk = sub.add_parser("check", parents=[common], help="Flag stale open items and optional missing src_msg refs")
+    p_chk = sub.add_parser("check", parents=[common], help="Check ledger integrity, leases, cycles, WIP, and clock skew")
     p_chk.add_argument("--stale-hours", type=float, default=2.0)
     p_chk.add_argument("--inbox", default="")
+    p_chk.add_argument("--now", default=None)
     p_chk.add_argument("--json", action="store_true")
     p_chk.set_defaults(func=cmd_check)
 
@@ -470,7 +1903,11 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main() -> int:
     args = build_parser().parse_args()
-    return args.func(args)
+    try:
+        return args.func(args)
+    except OSError as exc:
+        print(f"error: {redact(str(exc))}", file=sys.stderr)
+        return 2
 
 
 if __name__ == "__main__":
