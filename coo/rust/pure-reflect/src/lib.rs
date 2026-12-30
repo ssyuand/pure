@@ -1228,6 +1228,13 @@ impl Drop for InFlightGuard {
     }
 }
 
+/// Formats an actionable warning when `process_signals` defers insights due to cap.
+pub fn format_cap_warning(bullets: usize, cap: usize, dropped: u64) -> String {
+    format!(
+        "WARN: pure-reflect insights cap reached ({bullets}/{cap}); dropped {dropped} learning(s) to deferred_cap. Run `pure-reflect prune --dry-run` to review/archive entries."
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn process_signals(
     signals_path: &Path,
@@ -1595,6 +1602,13 @@ pub fn process_signals(
     obj_insert_num(&mut stats, "cursor_epoch", cursor.epoch as f64);
     obj_insert_num(&mut stats, "insights_bullets", bullet_count as f64);
     obj_insert_num(&mut stats, "insights_cap", insights_cap as f64);
+    if capped > 0 {
+        obj_insert_str(
+            &mut stats,
+            "cap_warning",
+            format_cap_warning(bullet_count, insights_cap, capped),
+        );
+    }
     Ok(JsonValue::Object(stats))
 }
 

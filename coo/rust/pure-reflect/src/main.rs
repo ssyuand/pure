@@ -165,7 +165,16 @@ fn main() {
                 epoch,
                 None,
             ) {
-                Ok(v) => println!("{}", to_json_compact(&v)),
+                Ok(v) => {
+                    if let Some(warn) = v
+                        .as_object()
+                        .and_then(|o| o.get("cap_warning"))
+                        .and_then(JsonValue::as_str)
+                    {
+                        eprintln!("{warn}");
+                    }
+                    println!("{}", to_json_compact(&v));
+                }
                 Err(e) => {
                     print_err_json(&e);
                     std::process::exit(1);
