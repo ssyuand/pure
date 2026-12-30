@@ -19,8 +19,9 @@ use crate::gateway::{
 use crate::json::{JsonValue, push_json_f64, push_json_str, safe_ts};
 use crate::lock::FileLock;
 use crate::store::{
-    PresenceState, STUCK_WORKING_TIMEOUT_S, check_stale_working_state, now_unix_secs,
-    read_presence_or_default, read_snapshot_or_default, reconcile_presence,
+    HistoryRecord, PresenceState, STUCK_WORKING_TIMEOUT_S, check_stale_working_state,
+    extract_embeds_summary, now_unix_secs, read_presence_or_default, read_snapshot_or_default,
+    reconcile_presence, record_history_best_effort,
 };
 use crate::ws::{build_heartbeat_payload, build_presence_payload};
 use pure_fsm::{ChatState, ModelCheckReport, redact_secrets, verify_model, write_atomic_private};
@@ -340,7 +341,9 @@ pub fn process_interaction_create<T: HttpTransport>(
     }
 
     let author = extract_interaction_author(member_obj, user_obj);
-    let ts = format!("{:.3}", now_unix_secs());
+    let now_ts = now_unix_secs();
+    let ts = format!("{:.3}", now_ts);
+    let hist_ts = pure_common::time::utc_now_iso(now_ts);
     let cb_url = format!("{DISCORD_API_BASE}/interactions/{ix_id}/{ix_token}/callback");
 
     if ix_type == 5 {
@@ -400,6 +403,24 @@ pub fn process_interaction_create<T: HttpTransport>(
         }
         line.push_str("}}");
         append_inbox_json_line(&cfg.inbox_file, &line)?;
+        record_history_best_effort(
+            &cfg.history_file,
+            &HistoryRecord {
+                id: record.id.clone(),
+                ts: hist_ts,
+                author: record.author.clone(),
+                author_id: user_id.to_string(),
+                is_bot: false,
+                is_webhook: false,
+                channel_id: ev_ch.to_string(),
+                content: record.content.clone(),
+                images: Vec::new(),
+                audio: Vec::new(),
+                files: Vec::new(),
+                source: "interaction".to_string(),
+                embeds_text: String::new(),
+            },
+        );
         return Ok(InteractionAction::Enqueued(record));
     }
 
@@ -452,6 +473,24 @@ pub fn process_interaction_create<T: HttpTransport>(
         files: Vec::new(),
     };
     append_inbox_record(&cfg.inbox_file, &record)?;
+    record_history_best_effort(
+        &cfg.history_file,
+        &HistoryRecord {
+            id: record.id.clone(),
+            ts: hist_ts,
+            author: record.author.clone(),
+            author_id: user_id.to_string(),
+            is_bot: false,
+            is_webhook: false,
+            channel_id: ev_ch.to_string(),
+            content: record.content.clone(),
+            images: Vec::new(),
+            audio: Vec::new(),
+            files: Vec::new(),
+            source: "interaction".to_string(),
+            embeds_text: String::new(),
+        },
+    );
     Ok(InteractionAction::Enqueued(record))
 }
 
@@ -794,39 +833,31 @@ pub fn process_message_create(
         return Ok(MessageAction::IgnoredChannel);
     }
 
-    // 2. Anti-loop webhook guard.
-    if let Some(wh) = obj.get("webhook_id") {
-        let is_webhook = match wh {
-            JsonValue::Null => false,
-            JsonValue::String(s) => !s.trim().is_empty(),
-            _ => true,
-        };
-        if is_webhook {
-            return Ok(MessageAction::IgnoredWebhook);
-        }
-    }
-
-    // 3. Anti-loop bot & self-message guard.
+    // 2. Classify webhook / bot / self before ACL so #chief bot/webhook traffic
+    // is still recorded in history.jsonl (while never enqueuing to inbox.jsonl).
+    let is_webhook = obj.get("webhook_id").is_some_and(|wh| match wh {
+        JsonValue::Null => false,
+        JsonValue::String(s) => !s.trim().is_empty(),
+        _ => true,
+    });
     let author_obj = obj.get("author").and_then(JsonValue::as_object);
-    let is_bot = author_obj
-        .and_then(|a| a.get("bot"))
-        .and_then(JsonValue::as_bool)
-        .unwrap_or(false);
     let author_id = author_obj
         .and_then(|a| a.get("id"))
         .and_then(JsonValue::as_str)
         .map(str::trim)
         .unwrap_or("");
-    if is_bot || (!bot_user_id.trim().is_empty() && author_id == bot_user_id.trim()) {
-        return Ok(MessageAction::IgnoredBot);
-    }
+    let is_bot = author_obj
+        .and_then(|a| a.get("bot"))
+        .and_then(JsonValue::as_bool)
+        .unwrap_or(false)
+        || (!bot_user_id.trim().is_empty() && author_id == bot_user_id.trim());
 
-    // 4. Fail-closed authorization guard (matches chief-discord.py).
-    if !cfg.is_authorized_user(author_id) {
+    // 3. Fail-closed authorization guard for non-bot, non-webhook users (matches chief-discord.py).
+    if !is_webhook && !is_bot && !cfg.is_authorized_user(author_id) {
         return Ok(MessageAction::IgnoredUnallowedUser);
     }
 
-    // 5. Extract fields & attachments.
+    // 4. Extract fields & attachments.
     let id = obj
         .get("id")
         .and_then(JsonValue::as_str)
@@ -839,7 +870,12 @@ pub fn process_message_create(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string)
-        .unwrap_or_else(|| format!("{:.3}", now_unix_secs()));
+        .unwrap_or_else(|| pure_common::time::utc_now_iso(now_unix_secs()));
+    let default_author = if is_bot || is_webhook {
+        "unknown"
+    } else {
+        "syuan"
+    };
     let author = author_obj
         .and_then(|a| {
             a.get("global_name")
@@ -853,13 +889,14 @@ pub fn process_message_create(
                         .filter(|s| !s.is_empty())
                 })
         })
-        .unwrap_or("syuan")
+        .unwrap_or(default_author)
         .to_string();
     let content = obj
         .get("content")
         .and_then(JsonValue::as_str)
         .unwrap_or("")
         .to_string();
+    let embeds_text = extract_embeds_summary(obj.get("embeds"));
 
     let mut images = Vec::new();
     let mut audio = Vec::new();
@@ -891,6 +928,40 @@ pub fn process_message_create(
                 }
             }
         }
+    }
+
+    let has_body = !content.trim().is_empty()
+        || !embeds_text.is_empty()
+        || !images.is_empty()
+        || !audio.is_empty()
+        || !files.is_empty();
+    if has_body {
+        record_history_best_effort(
+            &cfg.history_file,
+            &HistoryRecord {
+                id: id.clone(),
+                ts: ts.clone(),
+                author: author.clone(),
+                author_id: author_id.to_string(),
+                is_bot,
+                is_webhook,
+                channel_id: msg_ch.to_string(),
+                content: content.clone(),
+                images: images.clone(),
+                audio: audio.clone(),
+                files: files.clone(),
+                source: "gateway".to_string(),
+                embeds_text,
+            },
+        );
+    }
+
+    // 5. Anti-loop webhook & bot guards (recorded above, NEVER enqueued to inbox.jsonl).
+    if is_webhook {
+        return Ok(MessageAction::IgnoredWebhook);
+    }
+    if is_bot {
+        return Ok(MessageAction::IgnoredBot);
     }
 
     if content.trim().is_empty() && images.is_empty() && audio.is_empty() && files.is_empty() {

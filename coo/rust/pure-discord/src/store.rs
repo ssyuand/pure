@@ -4,15 +4,17 @@
 use crate::config::Config;
 use crate::json::{self, JsonValue, push_json_f64, push_json_str, safe_ts};
 use crate::lock::FileLock;
+use pure_common::fs::FlockGuard;
+use pure_common::json::to_json_compact;
 use pure_fsm::{
     CHAT_STATE_ACTIVE_TASKS_MAX, CHAT_STATE_HISTORY_MAX, CHAT_STATE_SEEN_EVENT_IDS_MAX,
     CHAT_STATE_VERSION, ChatSnapshot, ChatState, FsmError, HistoryEntry, TaskEntry,
-    TransitionEvent, compute_transition, sanitize_event_id, sanitize_message_id, sanitize_reason,
-    sanitize_task_id, write_atomic_private, write_snapshot_atomic,
+    TransitionEvent, compute_transition, redact_secrets, sanitize_event_id, sanitize_message_id,
+    sanitize_reason, sanitize_task_id, write_atomic_private, write_snapshot_atomic,
 };
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::str::FromStr;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -559,6 +561,275 @@ fn append_event_jsonl_bounded_unlocked(
 
     let _ = rotate_events_if_needed(path, keep_lines, trigger_lines, trigger_bytes)?;
     Ok(())
+}
+
+pub const HISTORY_DEDUP_TAIL_BYTES: u64 = 64 * 1024;
+const HISTORY_EMBED_MAX_CHARS: usize = 800;
+const HISTORY_EMBED_MAX_COUNT: usize = 5;
+const HISTORY_EMBED_MAX_FIELDS: usize = 10;
+
+/// Append-only Discord `#chief` conversation record matching the legacy
+/// `chief-discord.py` `history.jsonl` schema (12 required keys + optional `embeds_text`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HistoryRecord {
+    pub id: String,
+    pub ts: String,
+    pub author: String,
+    pub author_id: String,
+    pub is_bot: bool,
+    pub is_webhook: bool,
+    pub channel_id: String,
+    pub content: String,
+    pub images: Vec<String>,
+    pub audio: Vec<String>,
+    pub files: Vec<String>,
+    pub source: String,
+    pub embeds_text: String,
+}
+
+impl HistoryRecord {
+    pub fn to_json_value(&self) -> JsonValue {
+        let mut map = BTreeMap::new();
+        map.insert("id".to_string(), JsonValue::String(self.id.clone()));
+        map.insert("ts".to_string(), JsonValue::String(self.ts.clone()));
+        map.insert("author".to_string(), JsonValue::String(self.author.clone()));
+        map.insert(
+            "author_id".to_string(),
+            JsonValue::String(self.author_id.clone()),
+        );
+        map.insert("is_bot".to_string(), JsonValue::Bool(self.is_bot));
+        map.insert("is_webhook".to_string(), JsonValue::Bool(self.is_webhook));
+        map.insert(
+            "channel_id".to_string(),
+            JsonValue::String(self.channel_id.clone()),
+        );
+        map.insert(
+            "content".to_string(),
+            JsonValue::String(redact_secrets(&self.content)),
+        );
+        map.insert(
+            "images".to_string(),
+            JsonValue::Array(
+                self.images
+                    .iter()
+                    .map(|s| JsonValue::String(s.clone()))
+                    .collect(),
+            ),
+        );
+        map.insert(
+            "audio".to_string(),
+            JsonValue::Array(
+                self.audio
+                    .iter()
+                    .map(|s| JsonValue::String(s.clone()))
+                    .collect(),
+            ),
+        );
+        map.insert(
+            "files".to_string(),
+            JsonValue::Array(
+                self.files
+                    .iter()
+                    .map(|s| JsonValue::String(s.clone()))
+                    .collect(),
+            ),
+        );
+        map.insert("source".to_string(), JsonValue::String(self.source.clone()));
+        if !self.embeds_text.is_empty() {
+            map.insert(
+                "embeds_text".to_string(),
+                JsonValue::String(redact_secrets(&self.embeds_text)),
+            );
+        }
+        JsonValue::Object(map)
+    }
+}
+
+fn collapse_ws_trim(raw: &str) -> String {
+    raw.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Extracts a compact single-line summary from Discord message `embeds`, matching
+/// `chief-discord.py`'s `extract_embeds_summary`.
+pub fn extract_embeds_summary(embeds: Option<&JsonValue>) -> String {
+    let Some(items) = embeds.and_then(JsonValue::as_array) else {
+        return String::new();
+    };
+    let mut chunks = Vec::new();
+    for emb in items.iter().take(HISTORY_EMBED_MAX_COUNT) {
+        let Some(obj) = emb.as_object() else {
+            continue;
+        };
+        let mut parts = Vec::new();
+        if let Some(t) = obj
+            .get("title")
+            .and_then(JsonValue::as_str)
+            .map(collapse_ws_trim)
+            .filter(|s| !s.is_empty())
+        {
+            parts.push(t);
+        }
+        if let Some(d) = obj
+            .get("description")
+            .and_then(JsonValue::as_str)
+            .map(collapse_ws_trim)
+            .filter(|s| !s.is_empty())
+        {
+            parts.push(d);
+        }
+        if let Some(fields) = obj.get("fields").and_then(JsonValue::as_array) {
+            for fld in fields.iter().take(HISTORY_EMBED_MAX_FIELDS) {
+                let Some(fobj) = fld.as_object() else {
+                    continue;
+                };
+                let name = fobj
+                    .get("name")
+                    .and_then(JsonValue::as_str)
+                    .map(collapse_ws_trim)
+                    .unwrap_or_default();
+                let value = fobj
+                    .get("value")
+                    .and_then(JsonValue::as_str)
+                    .map(collapse_ws_trim)
+                    .unwrap_or_default();
+                if !name.is_empty() && !value.is_empty() {
+                    parts.push(format!("{name}: {value}"));
+                } else if !name.is_empty() {
+                    parts.push(name);
+                } else if !value.is_empty() {
+                    parts.push(value);
+                }
+            }
+        }
+        if let Some(ft) = obj
+            .get("footer")
+            .and_then(JsonValue::as_object)
+            .and_then(|f| f.get("text"))
+            .and_then(JsonValue::as_str)
+            .map(collapse_ws_trim)
+            .filter(|s| !s.is_empty())
+        {
+            parts.push(ft);
+        }
+        if !parts.is_empty() {
+            chunks.push(parts.join(" | "));
+        }
+    }
+    if chunks.is_empty() {
+        return String::new();
+    }
+    let summary = chunks.join(" || ");
+    let mut chars = summary.chars();
+    let prefix: String = chars.by_ref().take(HISTORY_EMBED_MAX_CHARS).collect();
+    if chars.next().is_some() {
+        let trimmed: String = prefix
+            .chars()
+            .take(HISTORY_EMBED_MAX_CHARS.saturating_sub(1))
+            .collect();
+        format!("{}…", trimmed.trim_end())
+    } else {
+        prefix
+    }
+}
+
+fn history_tail_contains_id(path: &Path, target_id: &str) -> Result<bool, String> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    opts.custom_flags(pure_common::fs::O_NOFOLLOW);
+    let mut file = match opts.open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(format!("open history for dedup failed: {e}")),
+    };
+    let len = file
+        .metadata()
+        .map_err(|e| format!("stat history failed: {e}"))?
+        .len();
+    let start = len.saturating_sub(HISTORY_DEDUP_TAIL_BYTES);
+    file.seek(SeekFrom::Start(start))
+        .map_err(|e| format!("seek history failed: {e}"))?;
+    let mut buf = Vec::new();
+    file.read_to_end(&mut buf)
+        .map_err(|e| format!("read history tail failed: {e}"))?;
+    let raw = String::from_utf8_lossy(&buf);
+    let mut lines = raw.lines();
+    if start > 0 {
+        let _ = lines.next();
+    }
+    for line in lines {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Ok(val) = json::parse(trimmed)
+            && val
+                .as_object()
+                .and_then(|o| o.get("id"))
+                .and_then(JsonValue::as_str)
+                .map(str::trim)
+                == Some(target_id)
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Appends one sanitized `HistoryRecord` to `history.jsonl` with:
+/// - strict symlink refusal on both `path` and `<path>.lock` (`O_NOFOLLOW`, no target chmod)
+/// - cross-process `flock(LOCK_EX)` via `pure_common::fs::FlockGuard`
+/// - tail deduplication by `id` (prevents duplicate Gateway echo / replay entries)
+/// - mode `0600` + `sync_data()` (`fsync`).
+///
+/// Returns `Ok(true)` when appended, `Ok(false)` when deduplicated.
+pub fn append_history_record(path: &Path, record: &HistoryRecord) -> Result<bool, String> {
+    if let Ok(meta) = fs::symlink_metadata(path)
+        && meta.file_type().is_symlink()
+    {
+        return Err("refusing symlink history path".to_string());
+    }
+    ensure_private_parent(path).map_err(|e| format!("history mkdir failed: {e}"))?;
+    let lock_path = crate::lock::lock_path_for(path);
+    let _guard = FlockGuard::acquire(&lock_path, true)?;
+
+    let target_id = record.id.trim();
+    if !target_id.is_empty() && history_tail_contains_id(path, target_id)? {
+        return Ok(false);
+    }
+
+    let mut payload = to_json_compact(&record.to_json_value());
+    payload.push('\n');
+
+    let mut opts = OpenOptions::new();
+    opts.create(true).append(true).write(true);
+    #[cfg(unix)]
+    opts.mode(0o600).custom_flags(pure_common::fs::O_NOFOLLOW);
+    let mut file = opts
+        .open(path)
+        .map_err(|e| format!("open history failed: {e}"))?;
+    #[cfg(unix)]
+    file.set_permissions(fs::Permissions::from_mode(0o600))
+        .map_err(|e| format!("chmod history 0600 failed: {e}"))?;
+    file.write_all(payload.as_bytes())
+        .map_err(|e| format!("write history failed: {e}"))?;
+    file.flush()
+        .map_err(|e| format!("flush history failed: {e}"))?;
+    file.sync_data()
+        .map_err(|e| format!("fsync history failed: {e}"))?;
+    Ok(true)
+}
+
+/// Writes `record` to `history.jsonl` and logs a redacted warning on failure
+/// without interrupting message delivery.
+pub fn record_history_best_effort(path: &Path, record: &HistoryRecord) {
+    if let Err(err) = append_history_record(path, record) {
+        eprintln!(
+            "warning: history write failed ({}): {}",
+            path.display(),
+            redact_secrets(&err)
+        );
+    }
 }
 
 fn try_read_valid_presence(path: &Path) -> Option<PresenceState> {

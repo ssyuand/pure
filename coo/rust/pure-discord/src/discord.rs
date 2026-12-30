@@ -13,7 +13,8 @@ use crate::gateway::{GatewayScheme, GatewayStream, GatewayUrl};
 use crate::json::{self, JsonValue, push_json_f64, push_json_str, safe_ts};
 use crate::lock::FileLock;
 use crate::store::{
-    TopicState, collapse_whitespace_truncate, read_topic_state, settle_state_on_send_at,
+    HistoryRecord, TopicState, collapse_whitespace_truncate, extract_embeds_summary,
+    read_topic_state, record_history_best_effort, settle_state_on_send_at,
     write_topic_state_unlocked,
 };
 use pure_fsm::{ChatSnapshot, ChatState, redact_secrets, write_atomic_private};
@@ -2205,15 +2206,77 @@ pub fn send_message_chunks_opts<T: HttpTransport>(
         };
         let payload = build_send_payload(chunk, chunk_reply)?;
         let resp = discord_post(transport, &url, token, &payload)?;
-        let msg_id = json::parse(&resp.body)
-            .ok()
-            .and_then(|v| {
-                v.as_object()
-                    .and_then(|m| m.get("id"))
-                    .and_then(JsonValue::as_str)
-                    .map(str::to_string)
-            })
+        let parsed_resp = json::parse(&resp.body).ok();
+        let resp_obj = parsed_resp.as_ref().and_then(JsonValue::as_object);
+        let msg_id = resp_obj
+            .and_then(|m| m.get("id"))
+            .and_then(JsonValue::as_str)
+            .map(str::to_string)
             .unwrap_or_default();
+        let hist_id = if msg_id.trim().is_empty() {
+            format!("local_{}", pure_common::time::now_ns())
+        } else {
+            msg_id.clone()
+        };
+        let hist_ts = resp_obj
+            .and_then(|m| m.get("timestamp"))
+            .and_then(JsonValue::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| pure_common::time::utc_now_iso(now_ts));
+        let resp_author = resp_obj.and_then(|m| m.get("author")).and_then(JsonValue::as_object);
+        let hist_author = resp_author
+            .and_then(|a| {
+                a.get("global_name")
+                    .and_then(JsonValue::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| {
+                        a.get("username")
+                            .and_then(JsonValue::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                    })
+            })
+            .unwrap_or("Chief")
+            .to_string();
+        let hist_author_id = resp_author
+            .and_then(|a| a.get("id"))
+            .and_then(JsonValue::as_str)
+            .map(str::trim)
+            .unwrap_or("")
+            .to_string();
+        let hist_is_bot = resp_author
+            .and_then(|a| a.get("bot"))
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(true);
+        let hist_is_webhook = resp_obj
+            .and_then(|m| m.get("webhook_id"))
+            .is_some_and(|wh| match wh {
+                JsonValue::Null => false,
+                JsonValue::String(s) => !s.trim().is_empty(),
+                _ => true,
+            });
+        let hist_embeds = extract_embeds_summary(resp_obj.and_then(|m| m.get("embeds")));
+        record_history_best_effort(
+            &cfg.history_file,
+            &HistoryRecord {
+                id: hist_id,
+                ts: hist_ts,
+                author: hist_author,
+                author_id: hist_author_id,
+                is_bot: hist_is_bot,
+                is_webhook: hist_is_webhook,
+                channel_id: channel_id.clone(),
+                content: chunk.clone(),
+                images: Vec::new(),
+                audio: Vec::new(),
+                files: Vec::new(),
+                source: "send".to_string(),
+                embeds_text: hist_embeds,
+            },
+        );
         message_ids.push(msg_id);
     }
 
