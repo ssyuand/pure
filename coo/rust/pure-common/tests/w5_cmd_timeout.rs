@@ -52,7 +52,7 @@ fn run_cmd_timeout_captures_large_stdout_and_stderr_without_deadlock() {
         "sh",
         &[
             "-c",
-            "dd if=/dev/zero bs=1024 count=200 2>/dev/null; dd if=/dev/zero bs=1024 count=200 2>/dev/null >&2",
+            "dd if=/dev/zero bs=1024 count=200 2>/dev/null; (dd if=/dev/zero bs=1024 count=200 2>/dev/null) >&2",
         ],
         None,
         Duration::from_secs(5),
