@@ -66,7 +66,7 @@ fn main() {
             while i < rest.len() {
                 let t = &rest[i];
                 if t == "-h" || t == "--help" {
-                    eprintln!("usage: pure-reflect emit --kind K --evidence-ref R --summary S [--root-cause C] [--one-line-rule L] [--source SRC] [--target insights|agents_md] [--signals P]");
+                    eprintln!("usage: pure-reflect emit --kind K --evidence-ref R --summary S [--root-cause C] [--one-line-rule L] [--source SRC] [--target insights|agents_md|observe_only] [--signals P]");
                     return;
                 }
                 let parsed = (|| -> Result<bool, String> {

@@ -26,7 +26,7 @@ pub const ALLOWED_KINDS: [&str; 4] = [
     "rule_delta",
     "repeat_failure",
 ];
-pub const ALLOWED_TARGETS: [&str; 2] = ["insights", "agents_md"];
+pub const ALLOWED_TARGETS: [&str; 3] = ["insights", "agents_md", "observe_only"];
 pub const SELF_SOURCE: &str = "pure-reflect";
 pub const DEDUP_WINDOW_S: f64 = 86_400.0;
 pub const IN_FLIGHT_STALE_S: f64 = 300.0;
@@ -1457,16 +1457,25 @@ pub fn process_signals(
             continue;
         }
         let raw_target = obj_str_any(ev, "target");
-        let target = if raw_target.trim().is_empty() {
+        let parsed_target = if raw_target.trim().is_empty() {
             "insights".to_string()
         } else {
             raw_target.trim().to_string()
         };
-        if !ALLOWED_TARGETS.contains(&target.as_str()) {
+        if !ALLOWED_TARGETS.contains(&parsed_target.as_str()) {
             rejected += 1;
-            emit_reject("invalid_target", &[("target", clean_text(&target, 40))])?;
+            emit_reject("invalid_target", &[("target", clean_text(&parsed_target, 40))])?;
             continue;
         }
+        // Keep transient pure-watchdog repeat_failure alerts out of INSIGHTS.local.md even for legacy queued signals.
+        let target = if raw_source == "pure-watchdog"
+            && kind == "repeat_failure"
+            && parsed_target == "insights"
+        {
+            "observe_only".to_string()
+        } else {
+            parsed_target
+        };
 
         let ev_ref = obj_str_any(ev, "evidence_ref");
         let ev_sum = obj_str_any(ev, "summary");
@@ -1524,10 +1533,12 @@ pub fn process_signals(
         obj_insert_str(&mut prop, "one_line_rule", &clean_rule);
         obj_insert_str(&mut prop, "source", &clean_source);
 
-        if target == "agents_md" {
+        if target == "agents_md" || target == "observe_only" {
             obj_insert_str(&mut prop, "status", "proposed");
             append_jsonl_0600(proposals_path, &JsonValue::Object(prop))?;
-            if let Some(ce_path) = chief_events_path {
+            if target == "agents_md"
+                && let Some(ce_path) = chief_events_path
+            {
                 let title: String = if !clean_rule.is_empty() {
                     &clean_rule
                 } else {

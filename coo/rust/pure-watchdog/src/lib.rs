@@ -299,7 +299,7 @@ pub fn emit_learn_signal(
     rec.insert("root_cause".to_string(), JsonValue::String(safe_reason));
     rec.insert("source".to_string(), JsonValue::String("pure-watchdog".to_string()));
     rec.insert("summary".to_string(), JsonValue::String(summary));
-    rec.insert("target".to_string(), JsonValue::String("insights".to_string()));
+    rec.insert("target".to_string(), JsonValue::String("observe_only".to_string()));
     rec.insert("ts".to_string(), JsonValue::String(ts_iso));
 
     match append_jsonl_0600(path, &JsonValue::Object(rec)) {
@@ -1504,6 +1504,11 @@ mod tests {
         let learn_txt = fs::read_to_string(&learn_log).unwrap();
         assert!(learn_txt.contains("\"kind\":\"repeat_failure\""), "missing kind: {learn_txt}");
         assert!(learn_txt.contains("\"source\":\"pure-watchdog\""), "missing source: {learn_txt}");
+        assert!(
+            learn_txt.contains("\"target\":\"observe_only\""),
+            "watchdog repeat_failure must not target insights: {learn_txt}"
+        );
+        assert!(!learn_txt.contains("\"target\":\"insights\""), "must not target insights: {learn_txt}");
         assert!(!learn_txt.contains(&fake_sk), "secret leaked: {learn_txt}");
 
         // Real run #2: bridge now returns id=11; notify_alert_cmd=false must emit chief_events ONLY (not alert_cmd).
