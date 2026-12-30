@@ -821,10 +821,41 @@ impl CheckSummary {
     }
 }
 
-fn load_state(path: &Path) -> (BTreeMap<String, TargetState>, BTreeMap<String, BridgeState>) {
+/// Maximum raw UTF-8 bytes allowed when reading `watchdog-state.json`.
+pub const MAX_STATE_BYTES: usize = 1024 * 1024;
+
+/// Reads `watchdog-state.json` using `O_NOFOLLOW | O_NONBLOCK`, regular-file
+/// verification, and a `1 MiB` read cap. Callers that intentionally support a
+/// symlinked state path (like `run_check`) resolve it first via `resolve_real_path`.
+pub fn load_state(path: &Path) -> (BTreeMap<String, TargetState>, BTreeMap<String, BridgeState>) {
     let mut targets = BTreeMap::new();
     let mut bridges = BTreeMap::new();
-    let Ok(raw) = fs::read_to_string(path) else {
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(pure_common::fs::O_NOFOLLOW | pure_common::fs::O_NONBLOCK);
+    }
+    let Ok(file) = opts.open(path) else {
+        return (targets, bridges);
+    };
+    let Ok(meta) = file.metadata() else {
+        return (targets, bridges);
+    };
+    if !meta.file_type().is_file() {
+        return (targets, bridges);
+    }
+    let mut buf = Vec::new();
+    if file
+        .take((MAX_STATE_BYTES + 1) as u64)
+        .read_to_end(&mut buf)
+        .is_err()
+        || buf.len() > MAX_STATE_BYTES
+    {
+        return (targets, bridges);
+    }
+    let Ok(raw) = String::from_utf8(buf) else {
         return (targets, bridges);
     };
     let Ok(val) = json::parse(&raw) else {
