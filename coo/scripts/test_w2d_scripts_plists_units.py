@@ -188,6 +188,13 @@ class TestTrackedSystemdUnits(unittest.TestCase):
                 )
                 self.assertIn("TimeoutStartSec=90s", txt, f"{name} missing TimeoutStartSec=90s")
 
+    def test_patrol_and_proactive_oneshot_units_have_timeout_start_sec(self) -> None:
+        for name in ("tmux-fleet-patrol.service", "chief-proactive.service"):
+            p = DEBIAN_DIR / name
+            self.assertTrue(p.is_file(), f"missing tracked unit: {p}")
+            txt = p.read_text(encoding="utf-8")
+            self.assertIn("TimeoutStartSec=90s", txt, f"{name} missing TimeoutStartSec=90s")
+
 
 class TestP2Hardening(unittest.TestCase):
     def test_agy_safe_trailing_settings_and_json_timeout(self) -> None:
