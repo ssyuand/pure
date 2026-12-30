@@ -24,7 +24,7 @@ fn find_leaf_agent_pid_handles_truncated_stat_ending_with_paren() {
     fs::create_dir_all(&root_task).unwrap();
     fs::create_dir_all(&child_dir).unwrap();
     fs::write(root_task.join("children"), "101").unwrap();
-    fs::write(child_dir.join("cmdline"), b"/usr/bin/agy\0--print\0hi\0").unwrap();
+    fs::write(child_dir.join("cmdline"), b"/usr/bin/agy\0--continue\0").unwrap();
     // Truncated stat right after closing ')' (len == rp + 1).
     fs::write(child_dir.join("stat"), "101 (agy)").unwrap();
 
