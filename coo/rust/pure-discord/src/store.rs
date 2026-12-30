@@ -592,7 +592,10 @@ impl HistoryRecord {
         let mut map = BTreeMap::new();
         map.insert("id".to_string(), JsonValue::String(self.id.clone()));
         map.insert("ts".to_string(), JsonValue::String(self.ts.clone()));
-        map.insert("author".to_string(), JsonValue::String(self.author.clone()));
+        map.insert(
+            "author".to_string(),
+            JsonValue::String(redact_secrets(&self.author)),
+        );
         map.insert(
             "author_id".to_string(),
             JsonValue::String(self.author_id.clone()),
@@ -612,7 +615,7 @@ impl HistoryRecord {
             JsonValue::Array(
                 self.images
                     .iter()
-                    .map(|s| JsonValue::String(s.clone()))
+                    .map(|s| JsonValue::String(redact_secrets(s)))
                     .collect(),
             ),
         );
@@ -621,7 +624,7 @@ impl HistoryRecord {
             JsonValue::Array(
                 self.audio
                     .iter()
-                    .map(|s| JsonValue::String(s.clone()))
+                    .map(|s| JsonValue::String(redact_secrets(s)))
                     .collect(),
             ),
         );
@@ -630,7 +633,7 @@ impl HistoryRecord {
             JsonValue::Array(
                 self.files
                     .iter()
-                    .map(|s| JsonValue::String(s.clone()))
+                    .map(|s| JsonValue::String(redact_secrets(s)))
                     .collect(),
             ),
         );
@@ -718,7 +721,7 @@ pub fn extract_embeds_summary(embeds: Option<&JsonValue>) -> String {
     if chunks.is_empty() {
         return String::new();
     }
-    let summary = chunks.join(" || ");
+    let summary = redact_secrets(&chunks.join(" || "));
     let mut chars = summary.chars();
     let prefix: String = chars.by_ref().take(HISTORY_EMBED_MAX_CHARS).collect();
     if chars.next().is_some() {
@@ -785,9 +788,9 @@ fn history_tail_contains_id(path: &Path, target_id: &str) -> Result<bool, String
 /// Returns `Ok(true)` when appended, `Ok(false)` when deduplicated.
 pub fn append_history_record(path: &Path, record: &HistoryRecord) -> Result<bool, String> {
     if let Ok(meta) = fs::symlink_metadata(path)
-        && meta.file_type().is_symlink()
+        && !meta.file_type().is_file()
     {
-        return Err("refusing symlink history path".to_string());
+        return Err("refusing non-regular history path".to_string());
     }
     ensure_private_parent(path).map_err(|e| format!("history mkdir failed: {e}"))?;
     let lock_path = crate::lock::lock_path_for(path);

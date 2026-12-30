@@ -517,9 +517,15 @@ fn lookup_history_preview(history_file: &Path, target_mid: &str, max_lines: usiz
         let text = obj
             .get("content")
             .and_then(JsonValue::as_str)
-            .or_else(|| obj.get("embeds_text").and_then(JsonValue::as_str))
-            .unwrap_or("")
-            .trim();
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                obj.get("embeds_text")
+                    .and_then(JsonValue::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+            .unwrap_or("");
         if text.is_empty() {
             return String::new();
         }

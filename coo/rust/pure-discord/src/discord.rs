@@ -2211,10 +2211,12 @@ pub fn send_message_chunks_opts<T: HttpTransport>(
         let msg_id = resp_obj
             .and_then(|m| m.get("id"))
             .and_then(JsonValue::as_str)
-            .map(str::to_string)
+            .map(|s| s.trim().to_string())
             .unwrap_or_default();
-        let hist_id = if msg_id.trim().is_empty() {
-            format!("local_{}", pure_common::time::now_ns())
+        let hist_id = if msg_id.is_empty() {
+            static LOCAL_HISTORY_SEQ: AtomicU64 = AtomicU64::new(0);
+            let seq = LOCAL_HISTORY_SEQ.fetch_add(1, Ordering::Relaxed);
+            format!("local_{}_{seq}", pure_common::time::now_ns())
         } else {
             msg_id.clone()
         };
