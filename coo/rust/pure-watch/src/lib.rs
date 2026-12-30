@@ -2,6 +2,7 @@
 //! worker `REPORT`, `chief-events.jsonl`, `PROJECT_MAIL`) and fast `/proc`
 //! descendant PID tracker replacing `chief-core`'s per-2s `python3` fork.
 
+pub mod bridge;
 pub use pure_common::json;
 
 use json::{JsonValue, push_json_str, push_json_value};
@@ -14,6 +15,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 const MAX_SEEN_IDS: usize = 200;
@@ -233,30 +235,26 @@ fn skip_to_newline<R: io::Read>(reader: &mut R) -> Option<u64> {
     }
 }
 
-/// Reads complete `\n`-terminated unread JSON lines from `path`, deduplicating by `id_field`,
-/// handling inode rotation/truncation, seeking directly to the cursor offset in bounded chunks,
-/// skipping complete oversized (`> 1 MiB`) lines without stalling subsequent events, logging
-/// corrupt JSON lines and cursor save failures to stderr, and advancing `cursor_path` atomically
-/// (`0600`). Returns `(raw_json_line, parsed_value)` pairs.
-pub fn read_persistent_jsonl_unread(
+/// Reads complete `\n`-terminated unread JSON lines into an in-memory `JsonlCursor`,
+/// returning `(records, dirty)`. Never writes to disk.
+fn read_jsonl_unread_into(
     path: &Path,
-    cursor_path: &Path,
+    cur: &mut JsonlCursor,
     id_field: &str,
     max_records: usize,
-) -> Vec<(String, JsonValue)> {
+) -> (Vec<(String, JsonValue)>, bool) {
     use std::io::{Read, Seek, SeekFrom};
 
     let Ok(mut file) = fs::File::open(path) else {
-        return Vec::new();
+        return (Vec::new(), false);
     };
     let Ok(meta) = file.metadata() else {
-        return Vec::new();
+        return (Vec::new(), false);
     };
     let Some(sig) = file_sig_from_meta(&meta) else {
-        return Vec::new();
+        return (Vec::new(), false);
     };
 
-    let mut cur = JsonlCursor::load(cursor_path);
     let same_inode = cur.inode == Some(sig.inode);
     let truncated = same_inode && cur.offset > sig.size;
     let start_offset = if same_inode && cur.offset <= sig.size {
@@ -267,9 +265,9 @@ pub fn read_persistent_jsonl_unread(
     if start_offset == sig.size {
         if truncated {
             cur.offset = 0;
-            save_cursor_logged(&cur, cursor_path);
+            return (Vec::new(), true);
         }
-        return Vec::new();
+        return (Vec::new(), false);
     }
 
     let mut out = Vec::new();
@@ -367,6 +365,24 @@ pub fn read_persistent_jsonl_unread(
     if dirty {
         cur.inode = Some(sig.inode);
         cur.offset = cur_offset;
+    }
+    (out, dirty)
+}
+
+/// Reads complete `\n`-terminated unread JSON lines from `path`, deduplicating by `id_field`,
+/// handling inode rotation/truncation, seeking directly to the cursor offset in bounded chunks,
+/// skipping complete oversized (`> 1 MiB`) lines without stalling subsequent events, logging
+/// corrupt JSON lines and cursor save failures to stderr, and advancing `cursor_path` atomically
+/// (`0600`). Returns `(raw_json_line, parsed_value)` pairs.
+pub fn read_persistent_jsonl_unread(
+    path: &Path,
+    cursor_path: &Path,
+    id_field: &str,
+    max_records: usize,
+) -> Vec<(String, JsonValue)> {
+    let mut cur = JsonlCursor::load(cursor_path);
+    let (out, dirty) = read_jsonl_unread_into(path, &mut cur, id_field, max_records);
+    if dirty {
         save_cursor_logged(&cur, cursor_path);
     }
     out
@@ -627,11 +643,104 @@ fn format_report_event(rec_line: &str) -> String {
     out
 }
 
-/// Runs the local event-watching loop, returning `Some(json_line)` on event
-/// or `None` on timeout (`rc=124`).
-pub fn wait_for_event(cfg: &WatchConfig) -> Option<String> {
-    let start = Instant::now();
-    let deadline = start + Duration::from_secs_f64(cfg.timeout_s.max(0.1));
+/// A deferred cursor update produced by `wait_for_event_staged` so callers such as
+/// `bridge` only advance on-disk cursors after downstream delivery succeeds.
+#[derive(Debug, Clone)]
+pub enum PendingCursor {
+    Jsonl { path: PathBuf, cursor: JsonlCursor },
+    Mail { path: PathBuf, seen_ids: Vec<String> },
+}
+
+impl PendingCursor {
+    pub fn commit(&self) {
+        match self {
+            Self::Jsonl { path, cursor } => save_cursor_logged(cursor, path),
+            Self::Mail { path, seen_ids } => save_mail_seen(path, seen_ids),
+        }
+    }
+}
+
+/// An event batch paired with the cursor update that marks it consumed.
+#[derive(Debug, Clone)]
+pub struct StagedEvent {
+    pub payload: String,
+    pub commit: PendingCursor,
+}
+
+impl StagedEvent {
+    pub fn commit(&self) {
+        self.commit.commit();
+    }
+}
+
+/// Non-mutating peek of currently unread events across all configured sources (for `--dry-run`).
+pub fn peek_unread_events(cfg: &WatchConfig) -> Vec<String> {
+    let mut preview = Vec::new();
+
+    let mut d_cur = JsonlCursor::load(&cfg.discord_cursor);
+    let (d_recs, _) = read_jsonl_unread_into(&cfg.discord_inbox, &mut d_cur, "id", 0);
+    if !d_recs.is_empty() {
+        let batch: Vec<String> = d_recs.into_iter().map(|(raw, _)| raw).collect();
+        preview.push(if cfg.compact {
+            format_discord_batch_compact(&batch)
+        } else {
+            format_discord_batch(&batch)
+        });
+    }
+
+    let mut r_cur = JsonlCursor::load(&cfg.report_cursor);
+    let (r_recs, _) = read_jsonl_unread_into(&cfg.report_inbox, &mut r_cur, "id", 1);
+    if let Some((raw, _)) = r_recs.into_iter().next() {
+        preview.push(format_report_event(&raw));
+    }
+
+    let mut e_cur = JsonlCursor::load(&cfg.events_cursor);
+    loop {
+        let (evs, _) = read_jsonl_unread_into(&cfg.events_file, &mut e_cur, "event_id", 1);
+        let Some((raw, val)) = evs.into_iter().next() else {
+            break;
+        };
+        let ev_name = val
+            .as_object()
+            .and_then(|o| o.get("event"))
+            .and_then(JsonValue::as_str)
+            .unwrap_or("");
+        if ev_name == "PATROL_ALERT" {
+            let fp = val
+                .as_object()
+                .map(resolve_patrol_fingerprint)
+                .unwrap_or_default();
+            if !fp.is_empty() && fp == e_cur.last_patrol_fp {
+                continue;
+            }
+            if !fp.is_empty() {
+                e_cur.last_patrol_fp = fp;
+            }
+        }
+        preview.push(raw);
+        break;
+    }
+
+    if !cfg.no_mail {
+        let seen_mail_ids = load_mail_seen(&cfg.mail_cursor);
+        let prev_set: HashSet<&str> = seen_mail_ids.iter().map(String::as_str).collect();
+        let (by_proj, total, ids) = scan_project_mail_unread(&cfg.mail_dir);
+        if ids.iter().any(|id| !prev_set.contains(id.as_str())) {
+            preview.push(format_project_mail_event(&by_proj, total));
+        }
+    }
+
+    preview
+}
+
+/// Runs the local event-watching loop without committing the returned event's cursor.
+/// Duplicate `PATROL_ALERT` entries and vanished mail IDs are still persisted immediately
+/// so subsequent polls do not spin on already-suppressed records.
+pub fn wait_for_event_staged(
+    cfg: &WatchConfig,
+    deadline: Option<Instant>,
+    stop: Option<&AtomicBool>,
+) -> Option<StagedEvent> {
     let poll = Duration::from_secs_f64(cfg.interval_s.max(0.05));
     let coalesce = Duration::from_secs_f64(cfg.coalesce_s.max(0.0));
     let coalesce_max = if cfg.coalesce_max_s > 0.0 {
@@ -652,11 +761,17 @@ pub fn wait_for_event(cfg: &WatchConfig) -> Option<String> {
     let mut first_pass = true;
 
     loop {
+        if stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
+            return None;
+        }
+
         // Priority 0a: Discord inbox with burst coalescing.
         let d_sig = file_sig(&cfg.discord_inbox);
         if first_pass || d_sig != last_d_sig {
             last_d_sig = d_sig;
-            let initial = read_persistent_jsonl_unread(&cfg.discord_inbox, &cfg.discord_cursor, "id", 0);
+            let mut d_cur = JsonlCursor::load(&cfg.discord_cursor);
+            let (initial, d_dirty) =
+                read_jsonl_unread_into(&cfg.discord_inbox, &mut d_cur, "id", 0);
             if !initial.is_empty() {
                 let mut batch: Vec<String> = initial.into_iter().map(|(raw, _)| raw).collect();
                 if !coalesce.is_zero() {
@@ -664,6 +779,9 @@ pub fn wait_for_event(cfg: &WatchConfig) -> Option<String> {
                     let mut last_msg = burst_start;
                     let burst_poll = poll.min(Duration::from_millis(120));
                     loop {
+                        if stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
+                            return None;
+                        }
                         let now = Instant::now();
                         if now.duration_since(last_msg) >= coalesce
                             || now.duration_since(burst_start) >= coalesce_max
@@ -671,23 +789,28 @@ pub fn wait_for_event(cfg: &WatchConfig) -> Option<String> {
                             break;
                         }
                         std::thread::sleep(burst_poll);
-                        let more = read_persistent_jsonl_unread(
-                            &cfg.discord_inbox,
-                            &cfg.discord_cursor,
-                            "id",
-                            0,
-                        );
+                        let (more, _) =
+                            read_jsonl_unread_into(&cfg.discord_inbox, &mut d_cur, "id", 0);
                         if !more.is_empty() {
                             batch.extend(more.into_iter().map(|(raw, _)| raw));
                             last_msg = Instant::now();
                         }
                     }
                 }
-                return Some(if cfg.compact {
+                let payload = if cfg.compact {
                     format_discord_batch_compact(&batch)
                 } else {
                     format_discord_batch(&batch)
+                };
+                return Some(StagedEvent {
+                    payload,
+                    commit: PendingCursor::Jsonl {
+                        path: cfg.discord_cursor.clone(),
+                        cursor: d_cur,
+                    },
                 });
+            } else if d_dirty {
+                save_cursor_logged(&d_cur, &cfg.discord_cursor);
             }
         }
 
@@ -695,9 +818,18 @@ pub fn wait_for_event(cfg: &WatchConfig) -> Option<String> {
         let r_sig = file_sig(&cfg.report_inbox);
         if first_pass || r_sig != last_r_sig {
             last_r_sig = r_sig;
-            let recs = read_persistent_jsonl_unread(&cfg.report_inbox, &cfg.report_cursor, "id", 1);
+            let mut r_cur = JsonlCursor::load(&cfg.report_cursor);
+            let (recs, r_dirty) = read_jsonl_unread_into(&cfg.report_inbox, &mut r_cur, "id", 1);
             if let Some((raw, _)) = recs.into_iter().next() {
-                return Some(format_report_event(&raw));
+                return Some(StagedEvent {
+                    payload: format_report_event(&raw),
+                    commit: PendingCursor::Jsonl {
+                        path: cfg.report_cursor.clone(),
+                        cursor: r_cur,
+                    },
+                });
+            } else if r_dirty {
+                save_cursor_logged(&r_cur, &cfg.report_cursor);
             }
         }
 
@@ -705,14 +837,14 @@ pub fn wait_for_event(cfg: &WatchConfig) -> Option<String> {
         let e_sig = file_sig(&cfg.events_file);
         if first_pass || e_sig != last_e_sig {
             last_e_sig = e_sig;
+            let mut e_cur = JsonlCursor::load(&cfg.events_cursor);
             loop {
-                let evs = read_persistent_jsonl_unread(
-                    &cfg.events_file,
-                    &cfg.events_cursor,
-                    "event_id",
-                    1,
-                );
+                let (evs, e_dirty) =
+                    read_jsonl_unread_into(&cfg.events_file, &mut e_cur, "event_id", 1);
                 let Some((raw, val)) = evs.into_iter().next() else {
+                    if e_dirty {
+                        save_cursor_logged(&e_cur, &cfg.events_cursor);
+                    }
                     break;
                 };
                 let ev_name = val
@@ -725,16 +857,21 @@ pub fn wait_for_event(cfg: &WatchConfig) -> Option<String> {
                         .as_object()
                         .map(resolve_patrol_fingerprint)
                         .unwrap_or_default();
-                    let mut cur = JsonlCursor::load(&cfg.events_cursor);
-                    if !fp.is_empty() && fp == cur.last_patrol_fp {
+                    if !fp.is_empty() && fp == e_cur.last_patrol_fp {
+                        save_cursor_logged(&e_cur, &cfg.events_cursor);
                         continue;
                     }
                     if !fp.is_empty() {
-                        cur.last_patrol_fp = fp;
-                        save_cursor_logged(&cur, &cfg.events_cursor);
+                        e_cur.last_patrol_fp = fp;
                     }
                 }
-                return Some(raw);
+                return Some(StagedEvent {
+                    payload: raw,
+                    commit: PendingCursor::Jsonl {
+                        path: cfg.events_cursor.clone(),
+                        cursor: e_cur,
+                    },
+                });
             }
         }
 
@@ -748,9 +885,13 @@ pub fn wait_for_event(cfg: &WatchConfig) -> Option<String> {
                 let has_new = ids.iter().any(|id| !prev_set.contains(id.as_str()));
                 let merged = merge_mail_seen(&seen_mail_ids, &ids);
                 if has_new {
-                    seen_mail_ids = merged;
-                    save_mail_seen(&cfg.mail_cursor, &seen_mail_ids);
-                    return Some(format_project_mail_event(&by_proj, total));
+                    return Some(StagedEvent {
+                        payload: format_project_mail_event(&by_proj, total),
+                        commit: PendingCursor::Mail {
+                            path: cfg.mail_cursor.clone(),
+                            seen_ids: merged,
+                        },
+                    });
                 }
                 if merged != seen_mail_ids {
                     seen_mail_ids = merged;
@@ -760,13 +901,27 @@ pub fn wait_for_event(cfg: &WatchConfig) -> Option<String> {
         }
 
         first_pass = false;
-        let now = Instant::now();
-        if now >= deadline {
-            return None;
-        }
-        let rem = deadline.saturating_duration_since(now);
-        std::thread::sleep(poll.min(rem));
+        let sleep_dur = match deadline {
+            Some(dl) => {
+                let now = Instant::now();
+                if now >= dl {
+                    return None;
+                }
+                poll.min(dl.saturating_duration_since(now))
+            }
+            None => poll,
+        };
+        std::thread::sleep(sleep_dur);
     }
+}
+
+/// Runs the local event-watching loop, returning `Some(json_line)` on event
+/// or `None` on timeout (`rc=124`).
+pub fn wait_for_event(cfg: &WatchConfig) -> Option<String> {
+    let deadline = Instant::now() + Duration::from_secs_f64(cfg.timeout_s.max(0.1));
+    let ev = wait_for_event_staged(cfg, Some(deadline), None)?;
+    ev.commit();
+    Some(ev.payload)
 }
 
 /// Checks whether a process `argv` matches `pattern` (supporting `(^|/)<name>$` exact basename
