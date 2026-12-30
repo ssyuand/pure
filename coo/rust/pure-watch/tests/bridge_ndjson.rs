@@ -580,8 +580,8 @@ fn turn_timeout_kills_hung_child_without_blocking_on_reader_join() {
 pid_file = os.environ["TEST_CHILD_PID"]
 with open(pid_file, "w") as f:
     f.write(str(os.getpid()))
-# Spawn a short grandchild holding stdout open to prove bridge does not hang on reader join.
-subprocess.Popen([sys.executable, "-c", "import time; time.sleep(1.5)"])
+# Spawn a grandchild holding stdout open (stderr detached) to prove bridge does not hang on reader join.
+subprocess.Popen([sys.executable, "-c", "import time; time.sleep(4.0)"], stderr=subprocess.DEVNULL)
 sys.stdout.write(json.dumps({"event": "init", "conversation_id": "conv-hang-01"}) + "\n")
 sys.stdout.flush()
 _ = sys.stdin.readline()
@@ -633,6 +633,9 @@ time.sleep(30)
     // Hung child must be killed and reaped (not alive / not zombie).
     #[cfg(target_os = "linux")]
     {
+        if !child_pid_file.exists() {
+            std::thread::sleep(Duration::from_millis(100));
+        }
         let child_pid: i32 = fs::read_to_string(&child_pid_file)
             .unwrap()
             .trim()
@@ -731,6 +734,7 @@ fn cli_validation_rejects_invalid_and_huge_turn_timeouts() {
 
 #[test]
 fn arg_builder_uses_attached_print_equals_and_exact_ordering() {
+    let dir = temp_dir("arg-builder");
     let out = Command::new(bin())
         .args([
             "bridge",
@@ -747,6 +751,12 @@ fn arg_builder_uses_attached_print_equals_and_exact_ordering() {
             "--extra",
             "--arg",
             "val",
+            "--discord-inbox",
+            dir.join("discord.jsonl").to_str().unwrap(),
+            "--inbox",
+            dir.join("rep.jsonl").to_str().unwrap(),
+            "--events-file",
+            dir.join("ev.jsonl").to_str().unwrap(),
             "--no-mail",
         ])
         .output()
@@ -787,4 +797,384 @@ fn arg_builder_uses_attached_print_equals_and_exact_ordering() {
             "val",
         ]
     );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn format_user_turn_ndjson_escapes_control_chars_and_utf8() {
+    let mut raw = String::from("line1\nline2\r\t\"quoted\"\\slash\u{0000}\u{001f} 中文🚀");
+    raw.push('\u{0008}');
+    let line = pure_watch::bridge::format_user_turn_ndjson(&raw);
+    assert!(line.ends_with('\n'), "must end with single newline");
+    let body = line.strip_suffix('\n').unwrap();
+    assert!(!body.contains('\n'), "must stay single-line NDJSON: {body:?}");
+    assert!(!body.contains('\r'), "must escape CR: {body:?}");
+    let parsed = json::parse(body).expect("escaped NDJSON must parse cleanly");
+    let content = parsed
+        .as_object()
+        .unwrap()
+        .get("message")
+        .and_then(JsonValue::as_object)
+        .unwrap()
+        .get("content")
+        .and_then(JsonValue::as_str)
+        .unwrap();
+    assert_eq!(content, raw);
+}
+
+#[test]
+fn malformed_non_json_stdout_line_is_ignored_without_dropping_turn() {
+    let dir = temp_dir("malformed-stdout");
+    let inbox = dir.join("discord.jsonl");
+    let cursor = dir.join("discord.cursor");
+    let recv_log = dir.join("recv.jsonl");
+
+    let script = write_script(
+        &dir,
+        "noisy_agy.py",
+        r#"import json, os, sys
+recv_log = os.environ["TEST_RECV_LOG"]
+sys.stdout.write("WARN: stray non-json startup banner\n")
+sys.stdout.write(json.dumps({"event": "init", "conversation_id": "conv-noisy-01"}) + "\n")
+sys.stdout.flush()
+line = sys.stdin.readline().strip()
+with open(recv_log, "a") as f:
+    f.write(line + "\n")
+sys.stdout.write("{not valid json at all\n")
+sys.stdout.write(json.dumps({"event": "result", "result": {"status": "SUCCESS", "response": "ok"}}) + "\n")
+sys.stdout.flush()
+"#,
+    );
+
+    append_line(&inbox, r#"{"id":"n1","content":"survive noise"}"#);
+
+    let out = Command::new(bin())
+        .env("TEST_RECV_LOG", &recv_log)
+        .args([
+            "bridge",
+            "--cmd",
+            script.to_str().unwrap(),
+            "--max-turns",
+            "1",
+            "--interval",
+            "0.05",
+            "--coalesce",
+            "0.0",
+            "--turn-timeout",
+            "5",
+            "--discord-inbox",
+            inbox.to_str().unwrap(),
+            "--discord-cursor",
+            cursor.to_str().unwrap(),
+            "--inbox",
+            dir.join("rep.jsonl").to_str().unwrap(),
+            "--events-file",
+            dir.join("ev.jsonl").to_str().unwrap(),
+            "--no-mail",
+        ])
+        .output()
+        .unwrap();
+
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "expected exit 0, stderr: {stderr}");
+    assert!(stderr.contains("non-JSON"), "expected non-JSON warning in stderr: {stderr}");
+    let recv = fs::read_to_string(&recv_log).unwrap();
+    assert!(recv.contains("survive noise"), "got recv: {recv}");
+    assert!(cursor.exists(), "cursor must advance after valid result");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn unsafe_conversation_id_rejected_and_restart_passes_and_refreshes_conv_out() {
+    // 1) CLI --conversation rejects empty, leading '-' / '.', whitespace, and control chars.
+    for bad in ["", "-evil", "--danger", ".hidden", "has space", "bad\nid", "bad/slash"] {
+        let out = Command::new(bin())
+            .args(["bridge", "--dry-run", "--conversation", bad, "--no-mail"])
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success(),
+            "expected --conversation {bad:?} to be rejected, stdout={}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        assert!(
+            stderr.contains("conversation"),
+            "expected conversation validation error for {bad:?}, got stderr={stderr}"
+        );
+    }
+
+    // 2) Child-emitted unsafe conversation_id is ignored (never written to conv-out, never passed on restart).
+    let dir_bad = temp_dir("bad-child-conv");
+    let inbox_bad = dir_bad.join("discord.jsonl");
+    let conv_bad = dir_bad.join("conv.id");
+    let argv_log_bad = dir_bad.join("argv.log");
+    let attempts_bad = dir_bad.join("attempts.txt");
+
+    let bad_script = write_script(
+        &dir_bad,
+        "bad_conv_agy.py",
+        r#"import json, os, sys
+argv_log, attempts_path = os.environ["TEST_ARGV_LOG"], os.environ["TEST_ATTEMPTS"]
+with open(argv_log, "a") as f:
+    f.write(json.dumps(sys.argv[1:]) + "\n")
+n = int(open(attempts_path).read().strip() or "0") if os.path.exists(attempts_path) else 0
+n += 1
+with open(attempts_path, "w") as f:
+    f.write(str(n))
+bad_cid = "-evil-flag" if n == 1 else ".dot-evil"
+sys.stdout.write(json.dumps({"event": "init", "conversation_id": bad_cid}) + "\n")
+sys.stdout.flush()
+_ = sys.stdin.readline()
+if n == 1:
+    sys.exit(1)
+sys.stdout.write(json.dumps({"event": "result", "result": {"status": "SUCCESS"}}) + "\n")
+sys.stdout.flush()
+"#,
+    );
+    append_line(&inbox_bad, r#"{"id":"b1","content":"check bad conv"}"#);
+
+    let out_bad = Command::new(bin())
+        .env("TEST_ARGV_LOG", &argv_log_bad)
+        .env("TEST_ATTEMPTS", &attempts_bad)
+        .args([
+            "bridge",
+            "--cmd",
+            bad_script.to_str().unwrap(),
+            "--conv-out",
+            conv_bad.to_str().unwrap(),
+            "--max-turns",
+            "1",
+            "--max-restarts",
+            "2",
+            "--interval",
+            "0.05",
+            "--coalesce",
+            "0.0",
+            "--turn-timeout",
+            "5",
+            "--discord-inbox",
+            inbox_bad.to_str().unwrap(),
+            "--inbox",
+            dir_bad.join("rep.jsonl").to_str().unwrap(),
+            "--events-file",
+            dir_bad.join("ev.jsonl").to_str().unwrap(),
+            "--no-mail",
+        ])
+        .output()
+        .unwrap();
+    assert!(out_bad.status.success(), "stderr: {}", String::from_utf8_lossy(&out_bad.stderr));
+    assert!(!conv_bad.exists(), "unsafe child conversation_id must never be persisted");
+    let argv_lines = fs::read_to_string(&argv_log_bad).unwrap();
+    assert!(!argv_lines.contains("--conversation"), "unsafe conversation_id must never be passed on restart: {argv_lines}");
+    let _ = fs::remove_dir_all(&dir_bad);
+
+    // 3) Valid conversation_id is passed as --conversation <id> on restart, and conv-out refreshes when new cid is emitted.
+    let dir_ok = temp_dir("refresh-conv");
+    let inbox_ok = dir_ok.join("discord.jsonl");
+    let conv_ok = dir_ok.join("conv.id");
+    let argv_log_ok = dir_ok.join("argv.log");
+    let attempts_ok = dir_ok.join("attempts.txt");
+
+    let ok_script = write_script(
+        &dir_ok,
+        "refresh_conv_agy.py",
+        r#"import json, os, sys
+argv_log, attempts_path = os.environ["TEST_ARGV_LOG"], os.environ["TEST_ATTEMPTS"]
+with open(argv_log, "a") as f:
+    f.write(json.dumps(sys.argv[1:]) + "\n")
+n = int(open(attempts_path).read().strip() or "0") if os.path.exists(attempts_path) else 0
+n += 1
+with open(attempts_path, "w") as f:
+    f.write(str(n))
+cid = "conv_init_001" if n == 1 else "conv_rotated_002"
+sys.stdout.write(json.dumps({"event": "init", "conversation_id": cid}) + "\n")
+sys.stdout.flush()
+_ = sys.stdin.readline()
+if n == 1:
+    sys.exit(1)
+sys.stdout.write(json.dumps({"event": "result", "result": {"status": "SUCCESS"}}) + "\n")
+sys.stdout.flush()
+"#,
+    );
+    append_line(&inbox_ok, r#"{"id":"r1","content":"rotate conv"}"#);
+
+    let out_ok = Command::new(bin())
+        .env("TEST_ARGV_LOG", &argv_log_ok)
+        .env("TEST_ATTEMPTS", &attempts_ok)
+        .args([
+            "bridge",
+            "--cmd",
+            ok_script.to_str().unwrap(),
+            "--conv-out",
+            conv_ok.to_str().unwrap(),
+            "--max-turns",
+            "1",
+            "--max-restarts",
+            "2",
+            "--interval",
+            "0.05",
+            "--coalesce",
+            "0.0",
+            "--turn-timeout",
+            "5",
+            "--discord-inbox",
+            inbox_ok.to_str().unwrap(),
+            "--inbox",
+            dir_ok.join("rep.jsonl").to_str().unwrap(),
+            "--events-file",
+            dir_ok.join("ev.jsonl").to_str().unwrap(),
+            "--no-mail",
+        ])
+        .output()
+        .unwrap();
+    assert!(out_ok.status.success(), "stderr: {}", String::from_utf8_lossy(&out_ok.stderr));
+    let argvs: Vec<String> = fs::read_to_string(&argv_log_ok)
+        .unwrap()
+        .lines()
+        .map(ToString::to_string)
+        .collect();
+    assert_eq!(argvs.len(), 2, "expected 2 spawns, got {argvs:?}");
+    assert!(
+        argvs[1].contains("\"--conversation\", \"conv_init_001\""),
+        "restart must resume discovered conversation_id: {}",
+        argvs[1]
+    );
+    assert_eq!(
+        fs::read_to_string(&conv_ok).unwrap().trim(),
+        "conv_rotated_002",
+        "conv-out must refresh when restarted child emits a new conversation_id"
+    );
+    let _ = fs::remove_dir_all(&dir_ok);
+}
+
+#[test]
+#[cfg(unix)]
+fn sigterm_shuts_down_gracefully_with_large_interval_without_zombie() {
+    unsafe extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    const SIGTERM: i32 = 15;
+
+    let dir = temp_dir("sigterm");
+    let inbox = dir.join("discord.jsonl");
+    let cursor = dir.join("discord.cursor");
+    let child_pid_file = dir.join("child.pid");
+    let recv_log = dir.join("recv.jsonl");
+
+    let script = write_script(
+        &dir,
+        "idle_agy.py",
+        r#"import json, os, sys
+with open(os.environ["TEST_CHILD_PID"], "w") as f:
+    f.write(str(os.getpid()))
+sys.stdout.write(json.dumps({"event": "init", "conversation_id": "conv-sig-01"}) + "\n")
+sys.stdout.flush()
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    with open(os.environ["TEST_RECV_LOG"], "a") as f:
+        f.write(line + "\n")
+    sys.stdout.write(json.dumps({"event": "result", "result": {"status": "SUCCESS"}}) + "\n")
+    sys.stdout.flush()
+"#,
+    );
+
+    append_line(&inbox, r#"{"id":"s1","content":"turn before sigterm"}"#);
+
+    let bridge = Command::new(bin())
+        .env("TEST_CHILD_PID", &child_pid_file)
+        .env("TEST_RECV_LOG", &recv_log)
+        .args([
+            "bridge",
+            "--cmd",
+            script.to_str().unwrap(),
+            "--interval",
+            "10",
+            "--coalesce",
+            "0.0",
+            "--turn-timeout",
+            "5",
+            "--discord-inbox",
+            inbox.to_str().unwrap(),
+            "--discord-cursor",
+            cursor.to_str().unwrap(),
+            "--inbox",
+            dir.join("rep.jsonl").to_str().unwrap(),
+            "--events-file",
+            dir.join("ev.jsonl").to_str().unwrap(),
+            "--no-mail",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    // Wait for turn 1 to complete so bridge is now sleeping in wait_for_event_staged with --interval 10.
+    wait_for_lines(&recv_log, 1, Duration::from_secs(5));
+    std::thread::sleep(Duration::from_millis(120));
+
+    let bridge_pid = bridge.id() as i32;
+    let t0 = Instant::now();
+    assert_eq!(unsafe { kill(bridge_pid, SIGTERM) }, 0);
+    let out = bridge.wait_with_output().unwrap();
+    let elapsed = t0.elapsed();
+
+    assert!(
+        out.status.success(),
+        "expected graceful exit 0 on SIGTERM, got {:?}\nstderr: {}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "SIGTERM should interrupt 10s interval sleep promptly; elapsed={elapsed:?}"
+    );
+
+    #[cfg(target_os = "linux")]
+    {
+        let child_pid: i32 = fs::read_to_string(&child_pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let proc_stat = PathBuf::from(format!("/proc/{child_pid}/stat"));
+        if let Ok(stat_txt) = fs::read_to_string(&proc_stat) {
+            let state = stat_txt
+                .rfind(')')
+                .and_then(|rp| stat_txt.get(rp + 2..rp + 3));
+            assert_ne!(state, Some("Z"), "child {child_pid} left as zombie: {stat_txt}");
+            panic!("child {child_pid} still alive after SIGTERM: {stat_txt}");
+        }
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cli_validation_rejects_out_of_bounds_interval_and_coalesce_flags() {
+    for (flag, bad_vals) in [
+        ("--interval", ["nan", "inf", "0.01", "-1", "86401"]),
+        ("--coalesce", ["nan", "inf", "-0.1", "86401", "1e20"]),
+        ("--coalesce-max", ["nan", "inf", "-0.1", "86401", "1e20"]),
+    ] {
+        for bad in bad_vals {
+            let out = Command::new(bin())
+                .args(["bridge", "--dry-run", flag, bad, "--no-mail"])
+                .output()
+                .unwrap();
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                !out.status.success(),
+                "expected {flag} {bad} to be rejected, stdout={}",
+                String::from_utf8_lossy(&out.stdout)
+            );
+            assert!(
+                stderr.contains(flag),
+                "expected {flag} validation error for {bad}, got stderr={stderr}"
+            );
+        }
+    }
 }
