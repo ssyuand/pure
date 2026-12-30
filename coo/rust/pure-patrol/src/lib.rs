@@ -5,7 +5,7 @@ pub use pure_common::sha1;
 
 use json::{JsonValue, to_json_compact, to_json_pretty};
 use pure_common::events::{CHIEF_EVENTS_CURSOR_REL, CHIEF_EVENTS_DEFAULT_REL, append_chief_event};
-use pure_fsm::write_atomic_private;
+use pure_fsm::{redact_secrets, write_atomic_private};
 use sha1::sha1_hex;
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
@@ -1180,11 +1180,22 @@ pub fn run_patrol_check(opts: &PatrolOptions) -> (i32, JsonValue) {
     }
 
     if issues.is_empty() {
-        if !opts.no_write && opts.state_file.is_file() {
-            let _ = write_atomic_private(&opts.state_file, br#"{"sig":"","ts":0}"#);
+        let mut state_write_err: Option<String> = None;
+        if !opts.no_write && opts.state_file.is_file()
+            && let Err(err) = write_atomic_private(&opts.state_file, br#"{"sig":"","ts":0}"#)
+        {
+            let redacted = redact_secrets(&err.to_string());
+            eprintln!(
+                "WARN: pure-patrol failed clearing state {}: {redacted}",
+                opts.state_file.display()
+            );
+            state_write_err = Some(redacted);
         }
         let mut out = BTreeMap::new();
         out.insert("ok".to_string(), JsonValue::Bool(true));
+        if let Some(err) = state_write_err {
+            out.insert("state_write_error".to_string(), JsonValue::String(err));
+        }
         out.insert("issues".to_string(), JsonValue::Array(Vec::new()));
         return (0, JsonValue::Object(out));
     }
@@ -1216,6 +1227,7 @@ pub fn run_patrol_check(opts: &PatrolOptions) -> (i32, JsonValue) {
     let epoch_i64 = now as i64;
     let event_id = format_patrol_event_id(&sig, epoch_i64);
     let mut write_err: Option<String> = None;
+    let mut state_write_err: Option<String> = None;
     if !opts.no_write {
         let mut ev = BTreeMap::new();
         ev.insert("event".to_string(), JsonValue::String("PATROL_ALERT".to_string()));
@@ -1229,7 +1241,16 @@ pub fn run_patrol_check(opts: &PatrolOptions) -> (i32, JsonValue) {
                 let mut st = BTreeMap::new();
                 st.insert("sig".to_string(), JsonValue::String(sig));
                 st.insert("ts".to_string(), JsonValue::Number(now));
-                let _ = write_atomic_private(&opts.state_file, to_json_compact(&JsonValue::Object(st)).as_bytes());
+                if let Err(err) =
+                    write_atomic_private(&opts.state_file, to_json_compact(&JsonValue::Object(st)).as_bytes())
+                {
+                    let redacted = redact_secrets(&err.to_string());
+                    eprintln!(
+                        "WARN: pure-patrol failed writing state {}: {redacted}",
+                        opts.state_file.display()
+                    );
+                    state_write_err = Some(redacted);
+                }
             }
             Err(err) => {
                 eprintln!(
@@ -1246,6 +1267,9 @@ pub fn run_patrol_check(opts: &PatrolOptions) -> (i32, JsonValue) {
     out.insert("emitted".to_string(), JsonValue::Bool(!opts.no_write && write_err.is_none()));
     if let Some(err) = write_err {
         out.insert("error".to_string(), JsonValue::String(err));
+    }
+    if let Some(err) = state_write_err {
+        out.insert("state_write_error".to_string(), JsonValue::String(err));
     }
     out.insert("event_id".to_string(), JsonValue::String(event_id));
     out.insert("issues".to_string(), JsonValue::Array(issues));
@@ -1458,13 +1482,23 @@ pub fn run_proactive_pulse(opts: &PulseOptions) -> JsonValue {
     let eo = ev_or_meta.as_object().unwrap();
     let ts_iso = eo.get("ts").and_then(JsonValue::as_str).unwrap_or("").to_string();
     let mut write_err: Option<String> = None;
+    let mut state_write_err: Option<String> = None;
     if !opts.no_write {
         match append_chief_event(&opts.events_file, &ev_or_meta) {
             Ok(()) => {
                 let mut st = BTreeMap::new();
                 st.insert("last_pulse_ts".to_string(), JsonValue::Number(now));
                 st.insert("ts".to_string(), JsonValue::String(ts_iso.clone()));
-                let _ = write_atomic_private(&opts.state_file, to_json_compact(&JsonValue::Object(st)).as_bytes());
+                if let Err(err) =
+                    write_atomic_private(&opts.state_file, to_json_compact(&JsonValue::Object(st)).as_bytes())
+                {
+                    let redacted = redact_secrets(&err.to_string());
+                    eprintln!(
+                        "WARN: pure-patrol failed writing pulse state {}: {redacted}",
+                        opts.state_file.display()
+                    );
+                    state_write_err = Some(redacted);
+                }
             }
             Err(err) => {
                 eprintln!(
@@ -1481,6 +1515,9 @@ pub fn run_proactive_pulse(opts: &PulseOptions) -> JsonValue {
     out.insert("reason".to_string(), JsonValue::String(reason.to_string()));
     if let Some(err) = write_err {
         out.insert("error".to_string(), JsonValue::String(err));
+    }
+    if let Some(err) = state_write_err {
+        out.insert("state_write_error".to_string(), JsonValue::String(err));
     }
     out.insert("ts".to_string(), JsonValue::String(ts_iso));
     out.insert("hour_tpe".to_string(), eo.get("hour_tpe").cloned().unwrap_or(JsonValue::Null));

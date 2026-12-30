@@ -1215,16 +1215,32 @@ struct InFlightGuard {
     committed: bool,
 }
 
-impl Drop for InFlightGuard {
-    fn drop(&mut self) {
-        if !self.committed {
-            let mut live = load_cursor(&self.cursor_path);
-            if live.in_flight {
-                live.in_flight = false;
-                live.in_flight_since = 0.0;
-                let _ = save_cursor(&self.cursor_path, &live);
+impl InFlightGuard {
+    fn clear_now(&mut self) -> Option<String> {
+        if self.committed {
+            return None;
+        }
+        self.committed = true;
+        let mut live = load_cursor(&self.cursor_path);
+        if live.in_flight {
+            live.in_flight = false;
+            live.in_flight_since = 0.0;
+            if let Err(err) = save_cursor(&self.cursor_path, &live) {
+                let msg = redact_secrets(&err);
+                eprintln!(
+                    "WARN: pure-reflect failed clearing in_flight cursor {}: {msg}",
+                    self.cursor_path.display()
+                );
+                return Some(msg);
             }
         }
+        None
+    }
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        let _ = self.clear_now();
     }
 }
 
@@ -1402,6 +1418,9 @@ pub fn process_signals(
         obj_insert_bool(&mut stats, "discarded", true);
         obj_insert_num(&mut stats, "cursor_epoch", live_cursor.epoch as f64);
         obj_insert_num(&mut stats, "cursor_offset", offset as f64);
+        if let Some(err) = flight.clear_now() {
+            obj_insert_str(&mut stats, "cursor_write_error", err);
+        }
         return Ok(JsonValue::Object(stats));
     }
 
@@ -2900,5 +2919,40 @@ mod tests {
         let s = p.to_string_lossy();
         assert!(s.ends_with("/docs/INSIGHTS.local.md"), "got {s}");
         assert!(!s.contains("/rules/"), "must not write to always-loaded rules/: {s}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn in_flight_guard_surfaces_cursor_write_error_on_readonly_dir() {
+        use std::os::unix::fs::PermissionsExt;
+
+        if pure_common::fs::current_euid() == 0 {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "pure-reflect-w4-cursor-err-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let cursor_path = dir.join("reflect.cursor.json");
+        let mut cur = Cursor::default();
+        cur.in_flight = true;
+        cur.in_flight_since = 1_700_000_000.0;
+        save_cursor(&cursor_path, &cur).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o555)).unwrap();
+
+        let mut guard = InFlightGuard {
+            cursor_path,
+            committed: false,
+        };
+        let err = guard.clear_now();
+        let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o755));
+        let _ = fs::remove_dir_all(&dir);
+
+        assert!(
+            err.as_deref().is_some_and(|s| !s.is_empty()),
+            "expected non-empty cursor_write_error when cursor dir is read-only, got {err:?}"
+        );
     }
 }
