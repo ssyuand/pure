@@ -1,5 +1,6 @@
 //! Shared zero-dependency primitives for the unified Pure Rust workspace.
 
+pub mod cmd;
 pub mod events;
 pub mod fs;
 pub mod json;

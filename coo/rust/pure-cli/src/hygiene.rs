@@ -10,7 +10,9 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::time::Duration;
+
+const GIT_TIMEOUT: Duration = Duration::from_secs(15);
 
 pub const PATTERN_COUNT: usize = 17;
 
@@ -505,18 +507,26 @@ fn parse_tracked_symlinks(ls_files_s_output: &str) -> Vec<String> {
     symlinks
 }
 
-fn git_output(cwd: Option<&Path>, args: &[&str]) -> Result<String, String> {
-    let mut cmd = Command::new("git");
-    cmd.args(args);
-    if let Some(dir) = cwd {
-        cmd.current_dir(dir);
+fn git_output_with(
+    program: &str,
+    cwd: Option<&Path>,
+    args: &[&str],
+    timeout: Duration,
+) -> Result<String, String> {
+    let out = pure_common::cmd::run_cmd_timeout(program, args, cwd, timeout)
+        .map_err(|e| format!("git failed: {e}"))?;
+    if out.timed_out {
+        return Err(format!("git timed out after {:.2}s", timeout.as_secs_f64()));
     }
-    let out = cmd.output().map_err(|e| format!("git failed: {e}"))?;
-    if !out.status.success() {
+    if !out.status.is_some_and(|s| s.success()) {
         let stderr = String::from_utf8_lossy(&out.stderr);
         return Err(stderr.trim().to_string());
     }
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+fn git_output(cwd: Option<&Path>, args: &[&str]) -> Result<String, String> {
+    git_output_with("git", cwd, args, GIT_TIMEOUT)
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -834,5 +844,42 @@ mod tests {
                 assert!(!should_skip_matcher(cat, "llms-full.txt"), "cat {cat} must scan llms-full.txt");
             }
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn git_output_enforces_timeout_and_null_stdin() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::Instant;
+
+        let dir = temp_dir("git-timeout");
+        let slow_git = dir.join("fake-git-slow");
+        fs::write(&slow_git, "#!/bin/sh\nsleep 10\n").unwrap();
+        fs::set_permissions(&slow_git, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let start = Instant::now();
+        let err = git_output_with(
+            slow_git.to_str().unwrap(),
+            Some(&dir),
+            &["ls-files"],
+            Duration::from_millis(200),
+        )
+        .unwrap_err();
+        assert!(err.contains("timed out"), "unexpected error: {err}");
+        assert!(start.elapsed() < Duration::from_secs(3));
+
+        let cat_git = dir.join("fake-git-cat");
+        fs::write(&cat_git, "#!/bin/sh\ncat\nprintf 'ok-eof\\n'\n").unwrap();
+        fs::set_permissions(&cat_git, fs::Permissions::from_mode(0o755)).unwrap();
+        let out = git_output_with(
+            cat_git.to_str().unwrap(),
+            Some(&dir),
+            &["rev-parse"],
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        assert_eq!(out, "ok-eof\n");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

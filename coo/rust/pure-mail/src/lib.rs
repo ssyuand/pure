@@ -11,8 +11,9 @@ use std::env;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+const GIT_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[cfg(unix)]
 use std::ffi::c_int;
@@ -253,16 +254,14 @@ fn sanitize_slug(raw: &str) -> Option<String> {
     }
 }
 
-pub fn detect_sender(cwd: Option<&Path>) -> String {
-    let mut cmd = Command::new("git");
-    cmd.args(["rev-parse", "--show-toplevel"])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    if let Some(d) = cwd {
-        cmd.current_dir(d);
-    }
-    if let Ok(out) = cmd.output()
-        && out.status.success()
+fn detect_sender_with(program: &str, cwd: Option<&Path>, timeout: Duration) -> String {
+    if let Ok(out) = pure_common::cmd::run_cmd_timeout(
+        program,
+        &["rev-parse", "--show-toplevel"],
+        cwd,
+        timeout,
+    ) && !out.timed_out
+        && out.status.is_some_and(|s| s.success())
     {
         let top = String::from_utf8_lossy(&out.stdout).trim().to_string();
         if !top.is_empty()
@@ -283,6 +282,10 @@ pub fn detect_sender(cwd: Option<&Path>) -> String {
         return slug;
     }
     DEFAULT_SENDER.to_string()
+}
+
+pub fn detect_sender(cwd: Option<&Path>) -> String {
+    detect_sender_with("git", cwd, GIT_TIMEOUT)
 }
 
 pub fn now_epoch_secs() -> i64 {
@@ -1115,6 +1118,46 @@ mod tests {
         let benign = "status green, 12 tests passed";
         let rec_ok = cmd_send(&base, "pure", benign, Some("hermes"), None).unwrap();
         assert_eq!(rec_ok.body, benign);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn detect_sender_enforces_timeout_and_null_stdin() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::Instant;
+
+        let dir = env::temp_dir().join(format!(
+            "pure-mail-git-timeout-{}-{}",
+            std::process::id(),
+            random_hex_8()
+        ));
+        let repo_dir = dir.join("fallback-proj");
+        fs::create_dir_all(&repo_dir).unwrap();
+
+        let slow_git = dir.join("fake-git-slow");
+        fs::write(&slow_git, "#!/bin/sh\nsleep 10\n").unwrap();
+        fs::set_permissions(&slow_git, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let start = Instant::now();
+        let slug = detect_sender_with(
+            slow_git.to_str().unwrap(),
+            Some(&repo_dir),
+            Duration::from_millis(200),
+        );
+        assert_eq!(slug, "fallback-proj");
+        assert!(start.elapsed() < Duration::from_secs(3));
+
+        let cat_git = dir.join("fake-git-cat");
+        fs::write(&cat_git, "#!/bin/sh\ncat\nprintf '/tmp/real-repo\\n'\n").unwrap();
+        fs::set_permissions(&cat_git, fs::Permissions::from_mode(0o755)).unwrap();
+        let slug2 = detect_sender_with(
+            cat_git.to_str().unwrap(),
+            Some(&repo_dir),
+            Duration::from_secs(2),
+        );
+        assert_eq!(slug2, "real-repo");
 
         let _ = fs::remove_dir_all(&dir);
     }
