@@ -971,28 +971,31 @@ pub fn execute_auto_compact(opts: &CompactOptions) -> (i32, CompactStatus) {
     (if disk_ok { 0 } else { 1 }, status)
 }
 
-fn write_exec_script(path: &Path, body: &str) {
+pub fn write_exec_script(path: &Path, body: &str) {
     #[cfg(unix)]
     {
         // Write and chmod in a child process so this process never holds a writable
         // FD on the script inode across another thread's fork/clone (avoids ETXTBSY).
         use std::io::Write;
         let mut child = Command::new("/bin/sh")
-            .args(["-c", "set -e; cat > \"$1\"; chmod 0755 \"$1\"", "sh"])
+            .args(["-c", "set -e; cat > \"$1\"; chmod 0755 -- \"$1\"", "sh"])
             .arg(path)
             .stdin(Stdio::piped())
             .spawn()
             .unwrap();
-        child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(body.as_bytes())
-            .unwrap();
+        let write_res = {
+            let mut s = child.stdin.take().unwrap();
+            s.write_all(body.as_bytes())
+        };
         let status = child.wait().unwrap();
         assert!(
             status.success(),
-            "write_exec_script failed for {}: {status}",
+            "write_exec_script failed for {}: {status} (write_res={write_res:?})",
+            path.display()
+        );
+        assert!(
+            write_res.is_ok(),
+            "write_exec_script stdin write failed for {}: {write_res:?}",
             path.display()
         );
     }
@@ -1581,6 +1584,20 @@ mod tests {
 
     #[test]
     fn write_exec_script_handles_special_path_and_mode() {
+        if env::var("PURE_WES_CHILD").as_deref() == Ok("dash") {
+            let rel = Path::new("-dash-script.sh");
+            write_exec_script(rel, "#!/bin/sh\necho dash-ok\n");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = fs::metadata(rel).unwrap().permissions().mode() & 0o777;
+                assert_eq!(mode, 0o755);
+            }
+            let (rc, out, err) = run_cmd_timeout("./-dash-script.sh", &[], 5.0);
+            assert_eq!(rc, 0, "err={err:?}");
+            assert_eq!(out.trim(), "dash-ok");
+            return;
+        }
         let root = env::temp_dir().join(format!("pure-compact-wes-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         let dir = root.join("dir with 'quote'");
@@ -1596,6 +1613,21 @@ mod tests {
         let (rc, out, err) = run_cmd_timeout(script.to_str().unwrap(), &[], 5.0);
         assert_eq!(rc, 0, "err={err:?}");
         assert_eq!(out.trim(), "ready");
+
+        // Leading-`-` relative path in an isolated child cwd (avoids mutating process CWD).
+        let exe = env::current_exe().unwrap();
+        let out_dash = Command::new(exe)
+            .args(["--exact", "tests::write_exec_script_handles_special_path_and_mode"])
+            .current_dir(&root)
+            .env("PURE_WES_CHILD", "dash")
+            .output()
+            .unwrap();
+        assert!(
+            out_dash.status.success(),
+            "dash child failed:\nstdout={}\nstderr={}",
+            String::from_utf8_lossy(&out_dash.stdout),
+            String::from_utf8_lossy(&out_dash.stderr)
+        );
         let _ = fs::remove_dir_all(&root);
     }
 }

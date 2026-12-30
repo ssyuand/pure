@@ -1283,15 +1283,9 @@ mod tests {
         fs::write(&conv_file, "conv-apply-1\n").unwrap();
         let out_path = root.join("handoff/snapshot.md");
         let bad_backup = root.join("bad-backup");
-        fs::write(&bad_backup, "#!/bin/sh\necho fail >&2\nexit 3\n").unwrap();
+        crate::write_exec_script(&bad_backup, "#!/bin/sh\necho fail >&2\nexit 3\n");
         let good_backup = root.join("good-backup");
-        fs::write(&good_backup, "#!/bin/sh\nexit 0\n").unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&bad_backup, fs::Permissions::from_mode(0o755)).unwrap();
-            fs::set_permissions(&good_backup, fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        crate::write_exec_script(&good_backup, "#!/bin/sh\nexit 0\n");
 
         let make = |backup_bin: PathBuf| RotateOptions {
             home_dir: root.clone(),
