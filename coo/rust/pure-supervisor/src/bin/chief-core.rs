@@ -35,6 +35,22 @@ extern "C" fn on_stop(_sig: i32) {
 }
 
 const DEFAULT_ARM_PROMPT: &str = "Auto-arm after boot/resurrection: immediately arm your background Discord hook via ~/.local/bin/pure-watch wait-event --timeout 21600 --interval 0.05 --coalesce 0.35 --coalesce-max 1.0, process any unread messages if present, and stay silent if the inbox is empty.";
+const MISMATCH_LOG_DEDUP_SEC: i64 = 600;
+
+fn should_log_conv_mismatch(
+    last_mismatch_log: Option<(&str, &str, i64)>,
+    pinned: &str,
+    active: &str,
+    now: i64,
+    dedup_sec: i64,
+) -> bool {
+    match last_mismatch_log {
+        Some((lp, la, lts)) if lp == pinned && la == active => {
+            now < lts || now.saturating_sub(lts) >= dedup_sec
+        }
+        _ => true,
+    }
+}
 
 fn home_dir() -> PathBuf {
     env::var("HOME")
@@ -114,26 +130,31 @@ fn inject_arm_prompt(
     cd_file: &Path,
     cd_sec: i64,
     prompt: &str,
-    log_mismatch: bool,
+    last_mismatch_log: &mut Option<(String, String, i64)>,
 ) -> Option<&'static str> {
     if wait_event_running(Path::new("/proc"), None, &["pure-watch wait-event", "tmux-ai-engine.py wait-event"]) {
         return None;
     }
     let pinned = read_pinned_conv_id(conv_file);
     let active = leaf_agent_conv_id(Path::new("/proc"), pane_pid);
+    let now = now_unix_i64();
     if should_skip_auto_arm_for_conv_mismatch(pinned.as_deref(), active.as_deref()) {
-        if log_mismatch
-            && let (Some(p), Some(a)) = (pinned.as_deref(), active.as_deref())
-        {
-            log_info(&format!(
-                "SKIP auto-arm: conv_mismatch pinned={} active={}",
-                short_conv_id(p),
-                short_conv_id(a)
-            ));
+        if let (Some(p), Some(a)) = (pinned.as_deref(), active.as_deref()) {
+            let prev = last_mismatch_log
+                .as_ref()
+                .map(|(lp, la, lts)| (lp.as_str(), la.as_str(), *lts));
+            if should_log_conv_mismatch(prev, p, a, now, MISMATCH_LOG_DEDUP_SEC) {
+                log_info(&format!(
+                    "SKIP auto-arm: conv_mismatch pinned={} active={} (pane awaits cutover; auto-arm paused)",
+                    short_conv_id(p),
+                    short_conv_id(a)
+                ));
+                *last_mismatch_log = Some((p.to_string(), a.to_string(), now));
+            }
         }
         return Some("conv_mismatch");
     }
-    let now = now_unix_i64();
+    *last_mismatch_log = None;
     let last = read_cooldown_ts(cd_file);
     if last <= now && now.saturating_sub(last) < cd_sec {
         return Some("cooldown");
@@ -274,6 +295,7 @@ fn main() -> ExitCode {
     let mut last_agent_pid: Option<u32> = None;
     let mut missing_since: Option<i64> = None;
     let mut last_skip_log = 0i64;
+    let mut last_mismatch_log: Option<(String, String, i64)> = None;
 
     loop {
         if STOP_REQUESTED.load(Ordering::SeqCst) {
@@ -317,7 +339,7 @@ fn main() -> ExitCode {
                         &cd_file,
                         arm_cooldown,
                         &arm_prompt,
-                        true,
+                        &mut last_mismatch_log,
                     );
                 }
                 last_agent_pid = Some(cur_pid);
@@ -339,12 +361,10 @@ fn main() -> ExitCode {
                             &cd_file,
                             arm_cooldown,
                             &arm_prompt,
-                            should_log,
+                            &mut last_mismatch_log,
                         ) {
                             None => missing_since = None,
-                            Some("conv_mismatch") if should_log => {
-                                last_skip_log = now;
-                            }
+                            Some("conv_mismatch") => {}
                             Some(reason) if should_log => {
                                 log_info(&format!("auto-heal deferred (reason={reason})"));
                                 last_skip_log = now;
@@ -363,5 +383,50 @@ fn main() -> ExitCode {
             }
             std::thread::sleep(Duration::from_millis(200));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn should_log_conv_mismatch_deduplicates_per_pair_and_window() {
+        assert!(should_log_conv_mismatch(None, "aaa", "bbb", 1000, 600));
+        assert!(!should_log_conv_mismatch(
+            Some(("aaa", "bbb", 1000)),
+            "aaa",
+            "bbb",
+            1599,
+            600
+        ));
+        assert!(should_log_conv_mismatch(
+            Some(("aaa", "bbb", 1000)),
+            "aaa",
+            "bbb",
+            1600,
+            600
+        ));
+        assert!(should_log_conv_mismatch(
+            Some(("aaa", "bbb", 1000)),
+            "ccc",
+            "bbb",
+            1005,
+            600
+        ));
+        assert!(should_log_conv_mismatch(
+            Some(("aaa", "bbb", 1000)),
+            "aaa",
+            "ddd",
+            1005,
+            600
+        ));
+        assert!(should_log_conv_mismatch(
+            Some(("aaa", "bbb", 1000)),
+            "aaa",
+            "bbb",
+            999,
+            600
+        ));
     }
 }

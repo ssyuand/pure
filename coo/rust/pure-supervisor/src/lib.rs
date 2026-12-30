@@ -4,6 +4,7 @@ pub use pure_common::fs::{FlockGuard, ensure_private_dir_owned, resolve_lock_pat
 pub use pure_common::json;
 
 use json::JsonValue;
+use std::cmp::Reverse;
 use std::collections::{BTreeSet, VecDeque};
 use std::fs;
 use std::io::Read;
@@ -284,43 +285,153 @@ fn read_stat_starttime(proc_root: &Path, pid: u32) -> u64 {
         .unwrap_or(0)
 }
 
-/// Finds newest descendant PID matching leaf executable basename `target_name` (e.g. `"agy"`),
-/// skipping `agy-safe` and `bash/sh/zsh -c` wrappers.
+fn split_cmdline_raw(raw: &[u8]) -> Vec<&[u8]> {
+    let mut argv: Vec<&[u8]> = raw.split(|&b| b == 0).collect();
+    while argv.last().is_some_and(|a| a.is_empty()) {
+        argv.pop();
+    }
+    argv
+}
+
+fn arg_basename_bytes(arg: &[u8]) -> &[u8] {
+    match arg.iter().rposition(|&b| b == b'/') {
+        Some(i) => &arg[i + 1..],
+        None => arg,
+    }
+}
+
+fn is_shell_c_wrapper(raw_argv: &[&[u8]]) -> bool {
+    let Some(a0) = raw_argv.first() else {
+        return false;
+    };
+    let base0 = arg_basename_bytes(a0);
+    matches!(base0, b"bash" | b"sh" | b"zsh") && raw_argv.contains(&&b"-c"[..])
+}
+
+/// Returns `true` when raw NUL-split `agy` arguments (after the executable token)
+/// represent a non-interactive CLI subcommand or flag. Stops scanning at `--`.
+fn is_non_interactive_agy_args(args: &[&[u8]]) -> bool {
+    let mut skip_next = false;
+    let mut seen_positional = false;
+    for &arg in args {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        if arg == b"--" {
+            break;
+        }
+        if matches!(
+            arg,
+            b"--print" | b"-p" | b"--help" | b"-h" | b"--version" | b"-v" | b"-V"
+        ) || arg.starts_with(b"--print=")
+        {
+            return true;
+        }
+        if matches!(
+            arg,
+            b"--conversation"
+                | b"--model"
+                | b"--cwd"
+                | b"--add-dir"
+                | b"--permission-mode"
+                | b"--mode"
+                | b"--agent"
+                | b"--max-turns"
+                | b"--timeout"
+                | b"--format"
+                | b"--output-format"
+                | b"--input-format"
+                | b"--mcp-config"
+                | b"--system-prompt"
+                | b"--append-system-prompt"
+                | b"--allowed-tools"
+                | b"--disallowed-tools"
+                | b"--settings"
+                | b"--setting-sources"
+                | b"--session-id"
+                | b"--resume"
+                | b"--effort"
+                | b"-m"
+                | b"-r"
+                | b"-C"
+        ) {
+            skip_next = true;
+            continue;
+        }
+        if !seen_positional && !arg.is_empty() && !arg.starts_with(b"-") {
+            seen_positional = true;
+            if matches!(
+                arg,
+                b"usage"
+                    | b"help"
+                    | b"version"
+                    | b"mcp"
+                    | b"remote-control"
+                    | b"plugin"
+                    | b"server"
+                    | b"acp"
+            ) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn match_target_arg_start(raw_argv: &[&[u8]], target_name: &[u8]) -> Option<usize> {
+    if is_shell_c_wrapper(raw_argv) {
+        return None;
+    }
+    let a0 = raw_argv.first()?;
+    let base0 = arg_basename_bytes(a0);
+    if base0 == target_name {
+        return Some(1);
+    }
+    if base0 != b"agy-safe"
+        && let Some(a1) = raw_argv.get(1)
+        && arg_basename_bytes(a1) == target_name
+    {
+        return Some(2);
+    }
+    None
+}
+
+/// Finds the shallowest interactive descendant PID matching leaf executable basename `target_name`
+/// (e.g. `"agy"`), breaking same-depth ties by newest `starttime`. Skips `agy-safe`, `bash/sh/zsh -c`
+/// wrappers, non-interactive `agy` CLI subcommands/flags, and descendants below a matching agent.
 pub fn find_leaf_agent_pid(proc_root: &Path, root_pid: u32, target_name: &str) -> Option<u32> {
-    let mut stack = vec![root_pid];
+    let target_bytes = target_name.as_bytes();
+    let mut queue = VecDeque::from([(root_pid, 0usize)]);
     let mut seen = BTreeSet::new();
-    let mut matches: Vec<(u64, u32)> = Vec::new();
-    while let Some(pid) = stack.pop() {
+    let mut best: Option<(usize, Reverse<u64>, Reverse<u32>)> = None;
+    while let Some((pid, depth)) = queue.pop_front() {
         if !seen.insert(pid) {
             continue;
         }
-        if pid != root_pid {
-            let argv = read_cmdline_argv(proc_root, pid);
-            if let Some(a0) = argv.first() {
-                let base0 = Path::new(a0).file_name().and_then(|n| n.to_str()).unwrap_or("");
-                let is_shell_c = matches!(base0, "bash" | "sh" | "zsh") && argv.iter().any(|a| a == "-c");
-                if !is_shell_c {
-                    let mut hit = base0 == target_name;
-                    if !hit && base0 != "agy-safe"
-                        && let Some(a1) = argv.get(1)
-                    {
-                        let base1 = Path::new(a1).file_name().and_then(|n| n.to_str()).unwrap_or("");
-                        hit = base1 == target_name;
-                    }
-                    if hit {
-                        matches.push((read_stat_starttime(proc_root, pid), pid));
-                    }
+        if pid != root_pid
+            && let Ok(raw) = fs::read(proc_root.join(pid.to_string()).join("cmdline"))
+        {
+            let raw_argv = split_cmdline_raw(&raw);
+            if let Some(arg_start) = match_target_arg_start(&raw_argv, target_bytes) {
+                if target_bytes == b"agy" && is_non_interactive_agy_args(&raw_argv[arg_start..]) {
+                    continue;
                 }
+                let start = read_stat_starttime(proc_root, pid);
+                let key = (depth, Reverse(start), Reverse(pid));
+                if best.is_none_or(|bk| key < bk) {
+                    best = Some(key);
+                }
+                continue;
             }
         }
         for child in read_child_pids(proc_root, pid) {
             if !seen.contains(&child) {
-                stack.push(child);
+                queue.push_back((child, depth + 1));
             }
         }
     }
-    matches.sort();
-    matches.last().map(|(_, p)| *p)
+    best.map(|(_, _, Reverse(p))| p)
 }
 
 /// Validates a pinned/active conversation ID (mirrors `pure-guard::is_valid_conv_id`).
@@ -367,52 +478,61 @@ pub fn parse_conv_id_from_cmdline(raw: &[u8]) -> Option<String> {
     None
 }
 
-/// Returns `Some(true)` for `agy`, `Some(false)` for `agy-safe`, or `None` for non-agent/shell wrappers.
-fn agy_argv_kind(argv: &[String]) -> Option<bool> {
-    let a0 = argv.first()?;
-    let base0 = Path::new(a0).file_name().and_then(|n| n.to_str()).unwrap_or("");
-    if matches!(base0, "bash" | "sh" | "zsh") && argv.iter().any(|a| a == "-c") {
+/// Returns `Some((true, arg_start))` for `agy`, `Some((false, arg_start))` for `agy-safe`,
+/// or `None` for non-agent/shell wrappers.
+fn agy_argv_kind_with_arg_start(raw_argv: &[&[u8]]) -> Option<(bool, usize)> {
+    if is_shell_c_wrapper(raw_argv) {
         return None;
     }
-    if base0 == "agy" {
-        return Some(true);
+    let a0 = raw_argv.first()?;
+    let base0 = arg_basename_bytes(a0);
+    if base0 == b"agy" {
+        return Some((true, 1));
     }
-    if base0 == "agy-safe" {
-        return Some(false);
+    if base0 == b"agy-safe" {
+        return Some((false, 1));
     }
-    if let Some(a1) = argv.get(1) {
-        let base1 = Path::new(a1).file_name().and_then(|n| n.to_str()).unwrap_or("");
-        if base1 == "agy" {
-            return Some(true);
+    if let Some(a1) = raw_argv.get(1) {
+        let base1 = arg_basename_bytes(a1);
+        if base1 == b"agy" {
+            return Some((true, 2));
         }
-        if base1 == "agy-safe" {
-            return Some(false);
+        if base1 == b"agy-safe" {
+            return Some((false, 2));
         }
     }
     None
 }
 
-/// Walks descendants of `pane_pid` under `proc_root` to find the leaf `agy`/`agy-safe`
-/// process carrying a valid `--conversation` ID. Guards against cyclic child links.
+/// Walks descendants of `pane_pid` under `proc_root` to find the shallowest interactive `agy`
+/// (falling back to `agy-safe`) carrying a valid `--conversation` ID. Ignores non-interactive
+/// `agy` CLI subcommands/flags, descendants below an interactive `agy`, and cyclic child links.
 pub fn leaf_agent_conv_id(proc_root: &Path, pane_pid: u32) -> Option<String> {
     let mut queue = VecDeque::from([(pane_pid, 0usize)]);
     let mut seen = BTreeSet::new();
-    let mut matches: Vec<((usize, u64, bool, u32), String)> = Vec::new();
+    let mut best_key: Option<(bool, Reverse<usize>, u64, u32)> = None;
+    let mut best_cid: Option<String> = None;
     while let Some((pid, depth)) = queue.pop_front() {
         if !seen.insert(pid) {
             continue;
         }
         if let Ok(raw) = fs::read(proc_root.join(pid.to_string()).join("cmdline")) {
-            let argv: Vec<String> = raw
-                .split(|&b| b == 0)
-                .filter(|s| !s.is_empty())
-                .map(|s| String::from_utf8_lossy(s).into_owned())
-                .collect();
-            if let Some(is_agy) = agy_argv_kind(&argv)
-                && let Some(cid) = parse_conv_id_from_cmdline(&raw)
-            {
-                let start = read_stat_starttime(proc_root, pid);
-                matches.push(((depth, start, is_agy, pid), cid));
+            let raw_argv = split_cmdline_raw(&raw);
+            if let Some((is_agy, arg_start)) = agy_argv_kind_with_arg_start(&raw_argv) {
+                if is_agy && is_non_interactive_agy_args(&raw_argv[arg_start..]) {
+                    continue;
+                }
+                if let Some(cid) = parse_conv_id_from_cmdline(&raw) {
+                    let start = read_stat_starttime(proc_root, pid);
+                    let key = (is_agy, Reverse(depth), start, pid);
+                    if best_key.is_none_or(|bk| key > bk) {
+                        best_key = Some(key);
+                        best_cid = Some(cid);
+                    }
+                }
+                if is_agy {
+                    continue;
+                }
             }
         }
         for child in read_child_pids(proc_root, pid) {
@@ -421,8 +541,7 @@ pub fn leaf_agent_conv_id(proc_root: &Path, pane_pid: u32) -> Option<String> {
             }
         }
     }
-    matches.sort_by_key(|a| a.0);
-    matches.pop().map(|(_, cid)| cid)
+    best_cid
 }
 
 /// Returns `true` only when both pinned and active conversation IDs are present and differ.

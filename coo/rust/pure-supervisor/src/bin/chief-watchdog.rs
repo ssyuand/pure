@@ -250,7 +250,7 @@ fn main() -> ExitCode {
                     if should_skip_auto_arm_for_conv_mismatch(pinned.as_deref(), active.as_deref()) {
                         if let (Some(p), Some(a)) = (pinned.as_deref(), active.as_deref()) {
                             log(&format!(
-                                "SKIP auto-arm: conv_mismatch pinned={} active={}",
+                                "SKIP auto-arm: conv_mismatch pinned={} active={} (pane awaits cutover; auto-arm paused)",
                                 short_conv_id(p),
                                 short_conv_id(a)
                             ));
@@ -276,7 +276,7 @@ fn main() -> ExitCode {
                             if should_skip_auto_arm_for_conv_mismatch(pinned.as_deref(), active.as_deref()) {
                                 if let (Some(p), Some(a)) = (pinned.as_deref(), active.as_deref()) {
                                     log(&format!(
-                                        "SKIP auto-arm: conv_mismatch pinned={} active={}",
+                                        "SKIP auto-arm: conv_mismatch pinned={} active={} (pane awaits cutover; auto-arm paused)",
                                         short_conv_id(p),
                                         short_conv_id(a)
                                     ));
