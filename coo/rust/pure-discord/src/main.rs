@@ -7,9 +7,9 @@ use pure_discord::daemon::{
 };
 use pure_discord::discord::{
     CHANNEL_TOPIC_MIN_INTERVAL_S, KeepAliveTransport, MAX_CHUNK_CHARS, build_send_payload,
-    chunk_message, format_emojis_list_json, load_bot_token, resolve_reaction_token,
-    send_message_chunks_opts, send_reactions, sync_guild_emojis, sync_channel_topic_if_due,
-    validate_snowflake_id,
+    build_send_payload_with_attachments, chunk_message, format_emojis_list_json, load_attachments,
+    load_bot_token, resolve_reaction_token, send_message_with_attachments_opts, send_reactions,
+    sync_channel_topic_if_due, sync_guild_emojis, validate_snowflake_id,
 };
 use pure_discord::store::{
     apply_status, now_unix_secs, read_snapshot_or_default, reconcile_presence,
@@ -21,6 +21,7 @@ use std::io::{self, Read};
 use std::io::Write;
 #[cfg(test)]
 use std::path::Path;
+use std::path::PathBuf;
 use std::process::ExitCode;
 #[cfg(test)]
 use std::process::{Command as ProcCommand, Stdio};
@@ -175,7 +176,7 @@ fn print_usage() {
          pure-discord reconcile\n  \
          pure-discord verify\n  \
          pure-discord health [--json]\n  \
-         pure-discord send [--reply-to ID] [--react EMOJI]... [--no-react] [--no-settle] [--dry-run] (<TEXT...> | --stdin)\n  \
+         pure-discord send [--reply-to ID] [--react EMOJI]... [--no-react] [--no-settle] [--file PATH]... [--dry-run] ([<TEXT...> | --stdin])\n  \
          pure-discord react <MSG_ID> <EMOJI> [EMOJI...]\n  \
          pure-discord emojis [list|sync]\n  \
          pure-discord typing-stop\n  \
@@ -208,6 +209,7 @@ enum Command {
         use_stdin: bool,
         no_settle: bool,
         dry_run: bool,
+        files: Vec<PathBuf>,
         text: String,
     },
     React {
@@ -348,6 +350,7 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
             let mut use_stdin = false;
             let mut no_settle = false;
             let mut dry_run = false;
+            let mut files: Vec<PathBuf> = Vec::new();
             let mut positional: Vec<String> = Vec::new();
             let mut i = 0;
             while i < rest.len() {
@@ -378,6 +381,21 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
                     resolve_reaction_token(val, 0).map_err(|e| e.to_string())?;
                     react_emojis.push(val.to_string());
                     i += 1;
+                } else if arg == "--file" {
+                    let Some(val) = rest.get(i + 1) else {
+                        return Err("--file requires a path".to_string());
+                    };
+                    if val.is_empty() {
+                        return Err("--file requires a non-empty path".to_string());
+                    }
+                    files.push(PathBuf::from(val));
+                    i += 2;
+                } else if let Some(val) = arg.strip_prefix("--file=") {
+                    if val.is_empty() {
+                        return Err("--file requires a non-empty path".to_string());
+                    }
+                    files.push(PathBuf::from(val));
+                    i += 1;
                 } else if arg == "--no-react" {
                     no_react = true;
                     i += 1;
@@ -395,7 +413,7 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
                     break;
                 } else if arg.starts_with('-') {
                     return Err(format!(
-                        "unknown send flag '{arg}' (expected [--reply-to ID] [--react EMOJI] [--no-react] [--no-settle] [--dry-run] [--stdin])"
+                        "unknown send flag '{arg}' (expected [--reply-to ID] [--react EMOJI] [--no-react] [--no-settle] [--file PATH] [--dry-run] [--stdin])"
                     ));
                 } else {
                     positional.push(arg.to_string());
@@ -408,8 +426,8 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
             if use_stdin && !positional.is_empty() {
                 return Err("--stdin and positional TEXT are mutually exclusive".to_string());
             }
-            if !use_stdin && positional.is_empty() {
-                return Err("send requires <TEXT...> or --stdin".to_string());
+            if !use_stdin && positional.is_empty() && files.is_empty() {
+                return Err("send requires <TEXT...>, --stdin, or --file <PATH>".to_string());
             }
             Ok(Command::Send {
                 reply_to,
@@ -418,6 +436,7 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
                 use_stdin,
                 no_settle,
                 dry_run,
+                files,
                 text: positional.join(" "),
             })
         }
@@ -689,10 +708,18 @@ fn main() -> ExitCode {
             use_stdin,
             no_settle,
             dry_run,
+            files,
             text,
         } => {
             let effective_react =
                 resolve_send_react_tokens(reply_to.as_deref(), &react_emojis, no_settle, no_react);
+            let attachments = match load_attachments(&files) {
+                Ok(a) => a,
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    return ExitCode::from(1);
+                }
+            };
             let message_text = if use_stdin {
                 let mut buf = String::new();
                 if let Err(err) = io::stdin().read_to_string(&mut buf) {
@@ -735,15 +762,29 @@ fn main() -> ExitCode {
 
             if dry_run {
                 let redacted = redact_secrets(&message_text);
-                let chunks = chunk_message(&redacted, MAX_CHUNK_CHARS);
+                let mut chunks = chunk_message(&redacted, MAX_CHUNK_CHARS);
                 if chunks.is_empty() {
-                    eprintln!("error: message content is empty");
-                    return ExitCode::from(1);
+                    if attachments.is_empty() {
+                        eprintln!("error: message content is empty");
+                        return ExitCode::from(1);
+                    }
+                    chunks.push(String::new());
                 }
-                let mut payloads = Vec::with_capacity(chunks.len());
+                let total_chunks = chunks.len();
+                let mut payloads = Vec::with_capacity(total_chunks);
                 for (idx, chunk) in chunks.iter().enumerate() {
                     let r = if idx == 0 { reply_to.as_deref() } else { None };
-                    match build_send_payload(chunk, r) {
+                    let chunk_atts = if idx + 1 == total_chunks {
+                        attachments.as_slice()
+                    } else {
+                        &[]
+                    };
+                    let built = if chunk_atts.is_empty() {
+                        build_send_payload(chunk, r)
+                    } else {
+                        build_send_payload_with_attachments(chunk, r, chunk_atts)
+                    };
+                    match built {
                         Ok(p) => payloads.push(p),
                         Err(err) => {
                             eprintln!("error: {err}");
@@ -764,8 +805,27 @@ fn main() -> ExitCode {
                 } else {
                     String::new()
                 };
+                let files_field = if !attachments.is_empty() {
+                    let mut buf = String::from(",\"files\":[");
+                    for (idx, att) in attachments.iter().enumerate() {
+                        if idx > 0 {
+                            buf.push(',');
+                        }
+                        buf.push_str("{\"filename\":");
+                        pure_discord::json::push_json_str(&mut buf, &att.filename);
+                        buf.push_str(",\"size\":");
+                        buf.push_str(&att.bytes.len().to_string());
+                        buf.push_str(",\"mime\":");
+                        pure_discord::json::push_json_str(&mut buf, &att.mime_type);
+                        buf.push('}');
+                    }
+                    buf.push(']');
+                    buf
+                } else {
+                    String::new()
+                };
                 let base_json = format!(
-                    "{{\"ok\":true,\"dry_run\":true,\"chunks\":{},\"payloads\":[{}]{react_field}}}",
+                    "{{\"ok\":true,\"dry_run\":true,\"chunks\":{},\"payloads\":[{}]{react_field}{files_field}}}",
                     payloads.len(),
                     payloads.join(",")
                 );
@@ -781,12 +841,13 @@ fn main() -> ExitCode {
             if no_settle {
                 mark_no_settle_window(&cfg.data_dir, DEFAULT_NO_SETTLE_GUARD_SECS, now_unix_secs());
             }
-            match send_message_chunks_opts(
+            match send_message_with_attachments_opts(
                 &cfg,
                 &token,
                 &transport,
                 &message_text,
                 reply_to.as_deref(),
+                &attachments,
                 now_unix_secs(),
                 !no_settle,
             ) {
@@ -1042,6 +1103,7 @@ mod tests {
                 use_stdin: false,
                 no_settle: false,
                 dry_run: false,
+                files: vec![],
                 text: "hello world".to_string(),
             }
         );
@@ -1063,6 +1125,7 @@ mod tests {
                 use_stdin: false,
                 no_settle: false,
                 dry_run: false,
+                files: vec![],
                 text: "done".to_string(),
             }
         );
@@ -1075,6 +1138,7 @@ mod tests {
                 use_stdin: true,
                 no_settle: false,
                 dry_run: true,
+                files: vec![],
                 text: String::new(),
             }
         );
@@ -1087,6 +1151,7 @@ mod tests {
                 use_stdin: false,
                 no_settle: true,
                 dry_run: false,
+                files: vec![],
                 text: "alert".to_string(),
             }
         );
@@ -1099,6 +1164,7 @@ mod tests {
                 use_stdin: false,
                 no_settle: false,
                 dry_run: false,
+                files: vec![],
                 text: "plain".to_string(),
             }
         );

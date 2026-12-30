@@ -9,6 +9,7 @@
 //! temp files, `Debug`/`Display` output, or error messages.
 
 use crate::config::{Config, non_empty_env, read_kv_key};
+use crate::crypto::fill_random_bytes;
 use crate::gateway::{GatewayScheme, GatewayStream, GatewayUrl};
 use crate::json::{self, JsonValue, push_json_f64, push_json_str, safe_ts};
 use crate::lock::FileLock;
@@ -21,7 +22,7 @@ use pure_fsm::{ChatSnapshot, ChatState, redact_secrets, write_atomic_private};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering, compiler_fence};
@@ -35,11 +36,17 @@ pub const DISCORD_API_BASE: &str = "https://discord.com/api/v10";
 pub const DISCORD_USER_AGENT: &str = "DiscordBot (https://github.com/ssyuand/pure, 1.0)";
 pub const MAX_CHUNK_CHARS: usize = 1900;
 pub const DISCORD_HARD_MESSAGE_LIMIT: usize = 2000;
+pub const MAX_ATTACHMENTS: usize = 10;
+pub const MAX_ATTACHMENT_BYTES: u64 = 10 * 1024 * 1024;
 pub const CHANNEL_TOPIC_MAX_LEN: usize = 1024;
 pub const CHANNEL_TOPIC_MIN_INTERVAL_S: f64 = 300.0;
 const CHANNEL_TOPIC_CST_OFFSET_SECS: i64 = 8 * 3600;
 const MAX_TOPIC_UNIX_SECS: f64 = 253_402_300_799.0; // 9999-12-31T23:59:59Z
 const DEFAULT_HTTP_TIMEOUT_SECS: u64 = 15;
+const MULTIPART_HTTP_TIMEOUT_SECS: u64 = 60;
+const FALLBACK_ATTACHMENT_NAME: &str = "attachment.bin";
+const MAX_MULTIPART_BOUNDARY_LEN: usize = 70;
+const MAX_BOUNDARY_ATTEMPTS: usize = 8;
 
 pub const REACTION_MOODS: [(&str, &[&str]); 12] = [
     (
@@ -226,6 +233,7 @@ pub enum DiscordError {
     InvalidMessageId(String),
     InvalidReaction(String),
     InvalidLabel(String),
+    InvalidAttachment(String),
     EmptyMessage,
     MessageTooLong { len: usize, max: usize },
     InvalidUrl(String),
@@ -248,6 +256,7 @@ impl fmt::Display for DiscordError {
             DiscordError::InvalidMessageId(m) => write!(f, "invalid message_id: {m}"),
             DiscordError::InvalidReaction(m) => write!(f, "invalid reaction: {m}"),
             DiscordError::InvalidLabel(m) => write!(f, "invalid UI label: {m}"),
+            DiscordError::InvalidAttachment(m) => write!(f, "invalid attachment: {m}"),
             DiscordError::EmptyMessage => write!(f, "message content is empty"),
             DiscordError::MessageTooLong { len, max } => {
                 write!(f, "message length {len} exceeds maximum {max} chars")
@@ -391,6 +400,337 @@ pub fn build_send_payload(text: &str, reply_to: Option<&str>) -> Result<String, 
     }
     out.push('}');
     Ok(out)
+}
+
+/// Validated file attachment ready for Discord multipart upload.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Attachment {
+    pub filename: String,
+    pub mime_type: String,
+    pub bytes: Vec<u8>,
+}
+
+fn sanitize_header_filename(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| !c.is_control() && !matches!(c, '\r' | '\n' | '"' | '\\' | ';'))
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+        FALLBACK_ATTACHMENT_NAME.to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Extracts basename and strips CR/LF, quotes, backslashes, semicolons, and control chars.
+/// Falls back to `"attachment.bin"` when nothing safe remains.
+pub fn sanitize_attachment_filename(path: &Path) -> String {
+    let Some(base) = path.file_name() else {
+        return FALLBACK_ATTACHMENT_NAME.to_string();
+    };
+    sanitize_header_filename(&base.to_string_lossy())
+}
+
+/// Derives MIME `Content-Type` from the lowercase file extension.
+pub fn infer_attachment_mime(filename: &str) -> &'static str {
+    let ext = filename
+        .rsplit_once('.')
+        .map(|(_, e)| e.to_ascii_lowercase());
+    match ext.as_deref() {
+        Some("png") => "image/png",
+        Some("jpg" | "jpeg") => "image/jpeg",
+        Some("gif") => "image/gif",
+        Some("webp") => "image/webp",
+        Some("txt" | "log") => "text/plain",
+        Some("json") => "application/json",
+        Some("md") => "text/markdown",
+        Some("pdf") => "application/pdf",
+        Some("ogg") => "audio/ogg",
+        Some("mp3") => "audio/mpeg",
+        Some("wav") => "audio/wav",
+        _ => "application/octet-stream",
+    }
+}
+
+/// Safely opens and reads a single regular, non-symlink attachment bounded to `MAX_ATTACHMENT_BYTES`.
+pub fn load_attachment(path: &Path) -> Result<Attachment, DiscordError> {
+    if path.as_os_str().is_empty() {
+        return Err(DiscordError::InvalidAttachment("empty file path".into()));
+    }
+    #[cfg(not(unix))]
+    {
+        let sym_meta = fs::symlink_metadata(path).map_err(|e| {
+            DiscordError::InvalidAttachment(format!("cannot stat attachment '{}': {e}", path.display()))
+        })?;
+        if sym_meta.file_type().is_symlink() {
+            return Err(DiscordError::InvalidAttachment(format!(
+                "symlinks are not allowed: '{}'",
+                path.display()
+            )));
+        }
+    }
+
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    opts.custom_flags(pure_common::fs::O_NOFOLLOW | pure_common::fs::O_NONBLOCK);
+    let file = opts.open(path).map_err(|e| {
+        DiscordError::InvalidAttachment(format!("cannot open attachment '{}': {e}", path.display()))
+    })?;
+    let meta = file.metadata().map_err(|e| {
+        DiscordError::InvalidAttachment(format!(
+            "cannot inspect attachment '{}': {e}",
+            path.display()
+        ))
+    })?;
+    if !meta.is_file() {
+        return Err(DiscordError::InvalidAttachment(format!(
+            "attachment is not a regular file: '{}'",
+            path.display()
+        )));
+    }
+    if meta.len() > MAX_ATTACHMENT_BYTES {
+        return Err(DiscordError::InvalidAttachment(format!(
+            "attachment '{}' is {} bytes (max {MAX_ATTACHMENT_BYTES} bytes)",
+            path.display(),
+            meta.len()
+        )));
+    }
+
+    let mut bytes = Vec::with_capacity(meta.len().min(MAX_ATTACHMENT_BYTES) as usize);
+    file.take(MAX_ATTACHMENT_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| {
+            DiscordError::InvalidAttachment(format!(
+                "cannot read attachment '{}': {e}",
+                path.display()
+            ))
+        })?;
+    if bytes.len() as u64 > MAX_ATTACHMENT_BYTES {
+        return Err(DiscordError::InvalidAttachment(format!(
+            "attachment '{}' exceeded {MAX_ATTACHMENT_BYTES} bytes while reading",
+            path.display()
+        )));
+    }
+
+    let filename = sanitize_attachment_filename(path);
+    let mime_type = infer_attachment_mime(&filename).to_string();
+    Ok(Attachment {
+        filename,
+        mime_type,
+        bytes,
+    })
+}
+
+/// Validates attachment count (`<= MAX_ATTACHMENTS`) and loads every file fail-closed.
+pub fn load_attachments(paths: &[PathBuf]) -> Result<Vec<Attachment>, DiscordError> {
+    if paths.len() > MAX_ATTACHMENTS {
+        return Err(DiscordError::InvalidAttachment(format!(
+            "too many attachments: {} (max {MAX_ATTACHMENTS})",
+            paths.len()
+        )));
+    }
+    let mut out = Vec::with_capacity(paths.len());
+    for path in paths {
+        out.push(load_attachment(path)?);
+    }
+    Ok(out)
+}
+
+/// Builds a Discord `POST /channels/{id}/messages` JSON payload with optional attachments.
+/// Omits `"content"` when `text` is empty/whitespace and `attachments` is non-empty.
+pub fn build_send_payload_with_attachments(
+    text: &str,
+    reply_to: Option<&str>,
+    attachments: &[Attachment],
+) -> Result<String, DiscordError> {
+    if attachments.len() > MAX_ATTACHMENTS {
+        return Err(DiscordError::InvalidAttachment(format!(
+            "too many attachments: {} (max {MAX_ATTACHMENTS})",
+            attachments.len()
+        )));
+    }
+    if attachments.is_empty() {
+        return build_send_payload(text, reply_to);
+    }
+
+    let valid_reply = match reply_to {
+        Some(raw) => Some(
+            validate_snowflake_id(raw)
+                .map_err(|_| DiscordError::InvalidReplyTo(raw.to_string()))?,
+        ),
+        None => None,
+    };
+
+    let redacted = redact_secrets(text);
+    let content = redacted.trim();
+    if !content.is_empty() {
+        let char_len = content.chars().count();
+        if char_len > DISCORD_HARD_MESSAGE_LIMIT {
+            return Err(DiscordError::MessageTooLong {
+                len: char_len,
+                max: DISCORD_HARD_MESSAGE_LIMIT,
+            });
+        }
+    }
+
+    let mut out = String::with_capacity(content.len() + attachments.len() * 64 + 128);
+    out.push('{');
+    let mut need_comma = false;
+    if !content.is_empty() {
+        out.push_str("\"content\":");
+        push_json_str(&mut out, content);
+        need_comma = true;
+    }
+    if let Some(ref mid) = valid_reply {
+        if need_comma {
+            out.push(',');
+        }
+        out.push_str("\"message_reference\":{\"message_id\":");
+        push_json_str(&mut out, mid);
+        out.push_str(",\"fail_if_not_exists\":false},\"allowed_mentions\":{\"replied_user\":false}");
+        need_comma = true;
+    }
+    if need_comma {
+        out.push(',');
+    }
+    out.push_str("\"attachments\":[");
+    for (idx, att) in attachments.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        let safe_name = sanitize_header_filename(&att.filename);
+        out.push_str("{\"id\":");
+        out.push_str(&idx.to_string());
+        out.push_str(",\"filename\":");
+        push_json_str(&mut out, &safe_name);
+        out.push('}');
+    }
+    out.push_str("]}");
+    Ok(out)
+}
+
+fn validate_multipart_boundary(boundary: &str) -> Result<(), DiscordError> {
+    if boundary.is_empty()
+        || boundary.len() > MAX_MULTIPART_BOUNDARY_LEN
+        || !boundary
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err(DiscordError::InvalidAttachment(
+            "invalid multipart boundary".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+fn sanitize_mime_header(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed
+            .bytes()
+            .any(|b| b < 0x20 || b == 0x7f || b == b'\r' || b == b'\n' || b == b';')
+    {
+        "application/octet-stream"
+    } else {
+        trimmed
+    }
+}
+
+/// Generates a CSPRNG RFC 7578 multipart boundary using only safe ASCII characters.
+pub fn generate_multipart_boundary() -> Result<String, DiscordError> {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut rand = [0u8; 16];
+    fill_random_bytes(&mut rand)
+        .map_err(|e| DiscordError::Transport(format!("failed generating boundary entropy: {e}")))?;
+    let mut out = String::with_capacity(19 + rand.len() * 2);
+    out.push_str("PureDiscordBoundary");
+    for b in rand {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    Ok(out)
+}
+
+fn generate_safe_multipart_boundary(
+    payload_json: &str,
+    attachments: &[Attachment],
+) -> Result<String, DiscordError> {
+    for _ in 0..MAX_BOUNDARY_ATTEMPTS {
+        let candidate = generate_multipart_boundary()?;
+        let needle = candidate.as_bytes();
+        let collides = contains_subslice(payload_json.as_bytes(), needle)
+            || attachments
+                .iter()
+                .any(|att| contains_subslice(&att.bytes, needle));
+        if !collides {
+            return Ok(candidate);
+        }
+    }
+    Err(DiscordError::Transport(
+        "failed to generate collision-free multipart boundary".into(),
+    ))
+}
+
+/// Encodes `payload_json` and raw attachment bytes into an RFC 7578 `multipart/form-data` body.
+/// Preserves raw binary attachment bytes verbatim and sanitizes every `filename`/`Content-Type` header.
+pub fn build_multipart_body(
+    boundary: &str,
+    payload_json: &str,
+    attachments: &[Attachment],
+) -> Result<Vec<u8>, DiscordError> {
+    validate_multipart_boundary(boundary)?;
+    if attachments.len() > MAX_ATTACHMENTS {
+        return Err(DiscordError::InvalidAttachment(format!(
+            "too many attachments: {} (max {MAX_ATTACHMENTS})",
+            attachments.len()
+        )));
+    }
+    let needle = boundary.as_bytes();
+    if contains_subslice(payload_json.as_bytes(), needle)
+        || attachments
+            .iter()
+            .any(|att| contains_subslice(&att.bytes, needle))
+    {
+        return Err(DiscordError::InvalidAttachment(
+            "multipart boundary collides with body content".into(),
+        ));
+    }
+
+    let extra_bytes: usize = attachments.iter().map(|a| a.bytes.len() + 192).sum();
+    let mut body = Vec::with_capacity(payload_json.len() + extra_bytes + 256);
+
+    body.extend_from_slice(b"--");
+    body.extend_from_slice(needle);
+    body.extend_from_slice(b"\r\nContent-Disposition: form-data; name=\"payload_json\"\r\nContent-Type: application/json\r\n\r\n");
+    body.extend_from_slice(payload_json.as_bytes());
+    body.extend_from_slice(b"\r\n");
+
+    for (idx, att) in attachments.iter().enumerate() {
+        let safe_name = sanitize_header_filename(&att.filename);
+        let safe_mime = sanitize_mime_header(&att.mime_type);
+        body.extend_from_slice(b"--");
+        body.extend_from_slice(needle);
+        body.extend_from_slice(b"\r\nContent-Disposition: form-data; name=\"files[");
+        body.extend_from_slice(idx.to_string().as_bytes());
+        body.extend_from_slice(b"]\"; filename=\"");
+        body.extend_from_slice(safe_name.as_bytes());
+        body.extend_from_slice(b"\"\r\nContent-Type: ");
+        body.extend_from_slice(safe_mime.as_bytes());
+        body.extend_from_slice(b"\r\n\r\n");
+        body.extend_from_slice(&att.bytes);
+        body.extend_from_slice(b"\r\n");
+    }
+
+    body.extend_from_slice(b"--");
+    body.extend_from_slice(needle);
+    body.extend_from_slice(b"--\r\n");
+    Ok(body)
 }
 
 fn topic_base_for_state(state: ChatState) -> &'static str {
@@ -937,6 +1277,21 @@ pub trait HttpTransport {
         timeout_secs: u64,
     ) -> Result<HttpResponse, DiscordError>;
 
+    /// Sends a raw RFC 7578 `multipart/form-data` payload.
+    fn request_multipart(
+        &self,
+        _method: HttpMethod,
+        _url: &str,
+        _token: &SecretToken,
+        _boundary: &str,
+        _body: &[u8],
+        _timeout_secs: u64,
+    ) -> Result<HttpResponse, DiscordError> {
+        Err(DiscordError::Transport(
+            "multipart upload not supported by this transport".into(),
+        ))
+    }
+
     /// Optional hook to reap idle/exited persistent transport children.
     fn reap_if_stale(&self) {}
 }
@@ -951,6 +1306,18 @@ impl<T: HttpTransport> HttpTransport for Arc<T> {
         timeout_secs: u64,
     ) -> Result<HttpResponse, DiscordError> {
         (**self).request(method, url, token, json_body, timeout_secs)
+    }
+
+    fn request_multipart(
+        &self,
+        method: HttpMethod,
+        url: &str,
+        token: &SecretToken,
+        boundary: &str,
+        body: &[u8],
+        timeout_secs: u64,
+    ) -> Result<HttpResponse, DiscordError> {
+        (**self).request_multipart(method, url, token, boundary, body, timeout_secs)
     }
 
     fn reap_if_stale(&self) {
@@ -1194,7 +1561,7 @@ fn parse_ratelimit_headers(header_text: &str, body_text: &str) -> RateLimitHeade
     rl
 }
 
-/// RAII private (`0600`) temp file holding ONLY the redacted JSON body (never the bot token).
+/// RAII private (`0600`) temp file holding ONLY the request body (never the bot token).
 struct TempBodyFile {
     path: PathBuf,
 }
@@ -1203,12 +1570,16 @@ static TEMP_BODY_SEQ: AtomicU64 = AtomicU64::new(0);
 
 impl TempBodyFile {
     fn create(bytes: &[u8]) -> Result<Self, DiscordError> {
+        Self::create_with_ext(bytes, "json")
+    }
+
+    fn create_with_ext(bytes: &[u8], ext: &str) -> Result<Self, DiscordError> {
         let seq = TEMP_BODY_SEQ.fetch_add(1, Ordering::Relaxed);
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos());
         let path = std::env::temp_dir().join(format!(
-            "pure-discord-body-{}-{seq}-{nanos}.json",
+            "pure-discord-body-{}-{seq}-{nanos}.{ext}",
             std::process::id()
         ));
         let mut opts = OpenOptions::new();
@@ -1312,19 +1683,79 @@ impl CurlTransport {
         Ok(args)
     }
 
-    fn build_stdin_headers(method: HttpMethod, token: &SecretToken, has_body: bool) -> ZeroizingBytes {
-        let mut buf = Vec::with_capacity(token.expose().len() + 128);
+    fn build_stdin_headers(
+        method: HttpMethod,
+        token: &SecretToken,
+        content_type: Option<&str>,
+    ) -> ZeroizingBytes {
+        let mut buf = Vec::with_capacity(token.expose().len() + 160);
         buf.extend_from_slice(b"Authorization: Bot ");
         buf.extend_from_slice(token.expose().as_bytes());
         buf.extend_from_slice(b"\nUser-Agent: ");
         buf.extend_from_slice(DISCORD_USER_AGENT.as_bytes());
         buf.extend_from_slice(b"\nExpect:\n");
-        if has_body {
-            buf.extend_from_slice(b"Content-Type: application/json\n");
+        if let Some(ct) = content_type {
+            buf.extend_from_slice(b"Content-Type: ");
+            buf.extend_from_slice(ct.as_bytes());
+            buf.push(b'\n');
         } else if !matches!(method, HttpMethod::Get | HttpMethod::Delete) {
             buf.extend_from_slice(b"Content-Length: 0\n");
         }
         ZeroizingBytes(buf)
+    }
+
+    fn execute_curl(
+        &self,
+        method: HttpMethod,
+        url: &str,
+        token: &SecretToken,
+        body_tmp: Option<&TempBodyFile>,
+        content_type: Option<&str>,
+        timeout_secs: u64,
+    ) -> Result<HttpResponse, DiscordError> {
+        let args = self.build_curl_args(
+            method,
+            url,
+            body_tmp.map(|t| t.path.as_path()),
+            timeout_secs,
+        )?;
+        let stdin_headers = Self::build_stdin_headers(method, token, content_type);
+
+        let mut child = Command::new("curl")
+            .args(&args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| DiscordError::Transport(format!("failed to spawn curl: {e}")))?;
+
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(&stdin_headers.0).map_err(|e| {
+                DiscordError::Transport(scrub_secret(
+                    &format!("failed writing headers to curl stdin: {e}"),
+                    Some(token),
+                ))
+            })?;
+        }
+
+        let output = child.wait_with_output().map_err(|e| {
+            DiscordError::Transport(scrub_secret(
+                &format!("failed waiting for curl: {e}"),
+                Some(token),
+            ))
+        })?;
+
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let clean = scrub_secret(stderr.trim(), Some(token));
+            return Err(DiscordError::Transport(format!(
+                "curl exited with {}: {}",
+                output.status,
+                clean.chars().take(240).collect::<String>()
+            )));
+        }
+
+        parse_curl_output(&output.stdout)
     }
 }
 
@@ -1921,6 +2352,34 @@ impl HttpTransport for KeepAliveTransport {
         Ok(resp)
     }
 
+    fn request_multipart(
+        &self,
+        method: HttpMethod,
+        url: &str,
+        token: &SecretToken,
+        boundary: &str,
+        body: &[u8],
+        timeout_secs: u64,
+    ) -> Result<HttpResponse, DiscordError> {
+        let _ = parse_http_url(url, self.require_https)?;
+        let route = rate_limit_route_key(method, url);
+        let wait_s = self.ratelimit.check_wait_s(&route, now_unix_f64());
+        if wait_s > 0.0 {
+            std::thread::sleep(Duration::from_secs_f64(wait_s.min(5.0)));
+        }
+        let resp = self
+            .fallback
+            .request_multipart(method, url, token, boundary, body, timeout_secs)?;
+        self.ratelimit.record_response(
+            &route,
+            resp.status,
+            &resp.ratelimit,
+            &resp.body,
+            now_unix_f64(),
+        );
+        Ok(resp)
+    }
+
     fn reap_if_stale(&self) {
         let _ = KeepAliveTransport::reap_if_stale(self);
     }
@@ -1939,49 +2398,23 @@ impl HttpTransport for CurlTransport {
             Some(payload) => Some(TempBodyFile::create(payload.as_bytes())?),
             None => None,
         };
-        let args = self.build_curl_args(
-            method,
-            url,
-            body_tmp.as_ref().map(|t| t.path.as_path()),
-            timeout_secs,
-        )?;
-        let stdin_headers = Self::build_stdin_headers(method, token, json_body.is_some());
+        let ct = json_body.map(|_| "application/json");
+        self.execute_curl(method, url, token, body_tmp.as_ref(), ct, timeout_secs)
+    }
 
-        let mut child = Command::new("curl")
-            .args(&args)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| DiscordError::Transport(format!("failed to spawn curl: {e}")))?;
-
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin.write_all(&stdin_headers.0).map_err(|e| {
-                DiscordError::Transport(scrub_secret(
-                    &format!("failed writing headers to curl stdin: {e}"),
-                    Some(token),
-                ))
-            })?;
-        }
-
-        let output = child.wait_with_output().map_err(|e| {
-            DiscordError::Transport(scrub_secret(
-                &format!("failed waiting for curl: {e}"),
-                Some(token),
-            ))
-        })?;
-
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            let clean = scrub_secret(stderr.trim(), Some(token));
-            return Err(DiscordError::Transport(format!(
-                "curl exited with {}: {}",
-                output.status,
-                clean.chars().take(240).collect::<String>()
-            )));
-        }
-
-        parse_curl_output(&output.stdout)
+    fn request_multipart(
+        &self,
+        method: HttpMethod,
+        url: &str,
+        token: &SecretToken,
+        boundary: &str,
+        body: &[u8],
+        timeout_secs: u64,
+    ) -> Result<HttpResponse, DiscordError> {
+        validate_multipart_boundary(boundary)?;
+        let body_tmp = TempBodyFile::create_with_ext(body, "multipart")?;
+        let ct = format!("multipart/form-data; boundary={boundary}");
+        self.execute_curl(method, url, token, Some(&body_tmp), Some(&ct), timeout_secs)
     }
 }
 
@@ -2130,6 +2563,7 @@ pub struct SendResult {
     pub message_ids: Vec<String>,
     pub reply_to: Option<String>,
     pub settled: bool,
+    pub files: Vec<String>,
 }
 
 impl SendResult {
@@ -2149,6 +2583,16 @@ impl SendResult {
         if let Some(ref rid) = self.reply_to {
             out.push_str(",\"reply_to\":");
             push_json_str(&mut out, rid);
+        }
+        if !self.files.is_empty() {
+            out.push_str(",\"files\":[");
+            for (idx, fname) in self.files.iter().enumerate() {
+                if idx > 0 {
+                    out.push(',');
+                }
+                push_json_str(&mut out, fname);
+            }
+            out.push(']');
         }
         out.push('}');
         out
@@ -2179,6 +2623,23 @@ pub fn send_message_chunks_opts<T: HttpTransport>(
     now_ts: f64,
     settle: bool,
 ) -> Result<SendResult, DiscordError> {
+    send_message_with_attachments_opts(cfg, token, transport, text, reply_to, &[], now_ts, settle)
+}
+
+/// Sends chunked text and/or up to `MAX_ATTACHMENTS` files via Discord REST v10.
+/// Attachments are uploaded via `multipart/form-data` on the final chunk (or as a
+/// standalone attachment-only message when `text` is empty).
+#[allow(clippy::too_many_arguments)]
+pub fn send_message_with_attachments_opts<T: HttpTransport>(
+    cfg: &Config,
+    token: &SecretToken,
+    transport: &T,
+    text: &str,
+    reply_to: Option<&str>,
+    attachments: &[Attachment],
+    now_ts: f64,
+    settle: bool,
+) -> Result<SendResult, DiscordError> {
     let channel_id = validate_snowflake_id(&cfg.channel_id)
         .map_err(|_| DiscordError::InvalidChannelId(cfg.channel_id.clone()))?;
     let valid_reply = match reply_to {
@@ -2188,15 +2649,26 @@ pub fn send_message_chunks_opts<T: HttpTransport>(
         ),
         None => None,
     };
+    if attachments.len() > MAX_ATTACHMENTS {
+        return Err(DiscordError::InvalidAttachment(format!(
+            "too many attachments: {} (max {MAX_ATTACHMENTS})",
+            attachments.len()
+        )));
+    }
 
     let redacted = redact_secrets(text);
-    let chunks = chunk_message(&redacted, MAX_CHUNK_CHARS);
+    let mut chunks = chunk_message(&redacted, MAX_CHUNK_CHARS);
     if chunks.is_empty() {
-        return Err(DiscordError::EmptyMessage);
+        if attachments.is_empty() {
+            return Err(DiscordError::EmptyMessage);
+        }
+        chunks.push(String::new());
     }
 
     let url = format!("{DISCORD_API_BASE}/channels/{channel_id}/messages");
-    let mut message_ids = Vec::with_capacity(chunks.len());
+    let total_chunks = chunks.len();
+    let mut message_ids = Vec::with_capacity(total_chunks);
+    let mut recorded_files: Vec<String> = Vec::with_capacity(attachments.len());
 
     for (idx, chunk) in chunks.iter().enumerate() {
         let chunk_reply = if idx == 0 {
@@ -2204,8 +2676,29 @@ pub fn send_message_chunks_opts<T: HttpTransport>(
         } else {
             None
         };
-        let payload = build_send_payload(chunk, chunk_reply)?;
-        let resp = discord_post(transport, &url, token, &payload)?;
+        let chunk_attachments: &[Attachment] = if idx + 1 == total_chunks {
+            attachments
+        } else {
+            &[]
+        };
+        let resp = if chunk_attachments.is_empty() {
+            let payload = build_send_payload(chunk, chunk_reply)?;
+            discord_post(transport, &url, token, &payload)?
+        } else {
+            let payload_json =
+                build_send_payload_with_attachments(chunk, chunk_reply, chunk_attachments)?;
+            let boundary = generate_safe_multipart_boundary(&payload_json, chunk_attachments)?;
+            let body = build_multipart_body(&boundary, &payload_json, chunk_attachments)?;
+            let raw = transport.request_multipart(
+                HttpMethod::Post,
+                &url,
+                token,
+                &boundary,
+                &body,
+                MULTIPART_HTTP_TIMEOUT_SECS,
+            )?;
+            check_http_success(raw, token)?
+        };
         let parsed_resp = json::parse(&resp.body).ok();
         let resp_obj = parsed_resp.as_ref().and_then(JsonValue::as_object);
         let msg_id = resp_obj
@@ -2261,6 +2754,13 @@ pub fn send_message_chunks_opts<T: HttpTransport>(
                 _ => true,
             });
         let hist_embeds = extract_embeds_summary(resp_obj.and_then(|m| m.get("embeds")));
+        let hist_files: Vec<String> = chunk_attachments
+            .iter()
+            .map(|a| sanitize_header_filename(&a.filename))
+            .collect();
+        if !hist_files.is_empty() {
+            recorded_files.extend(hist_files.iter().cloned());
+        }
         record_history_best_effort(
             &cfg.history_file,
             &HistoryRecord {
@@ -2274,7 +2774,7 @@ pub fn send_message_chunks_opts<T: HttpTransport>(
                 content: chunk.clone(),
                 images: Vec::new(),
                 audio: Vec::new(),
-                files: Vec::new(),
+                files: hist_files,
                 source: "send".to_string(),
                 embeds_text: hist_embeds,
             },
@@ -2290,10 +2790,11 @@ pub fn send_message_chunks_opts<T: HttpTransport>(
     };
 
     Ok(SendResult {
-        chunks: chunks.len(),
+        chunks: total_chunks,
         message_ids,
         reply_to: valid_reply,
         settled,
+        files: recorded_files,
     })
 }
 
@@ -3061,7 +3562,6 @@ mod tests {
     use pure_fsm::TaskEntry;
     use std::cell::RefCell;
     use std::collections::BTreeMap;
-    use std::io::Read as _;
     use std::net::TcpListener;
     use std::thread;
 
@@ -3642,6 +4142,80 @@ mod tests {
             }
             other => panic!("expected DiscordError::Http, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn curl_transport_multipart_loopback_preserves_raw_bytes_and_hides_token() {
+        let tok = fake_token();
+        let png: Vec<u8> = vec![
+            0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0xFF, 0x0D, 0x0A, 0x00,
+        ];
+        let att = Attachment {
+            filename: "shot.png".to_string(),
+            mime_type: "image/png".to_string(),
+            bytes: png.clone(),
+        };
+        let payload_json =
+            build_send_payload_with_attachments("hi", None, std::slice::from_ref(&att)).unwrap();
+        let boundary = generate_safe_multipart_boundary(&payload_json, std::slice::from_ref(&att)).unwrap();
+        let multipart = build_multipart_body(&boundary, &payload_json, std::slice::from_ref(&att)).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let expected_len = multipart.len();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut raw = Vec::new();
+            let mut chunk = [0u8; 4096];
+            loop {
+                let n = stream.read(&mut chunk).unwrap();
+                if n == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&chunk[..n]);
+                if let Some((hdr_end, sep_len)) = find_header_end(&raw)
+                    && raw.len() >= hdr_end + sep_len + expected_len
+                {
+                    break;
+                }
+            }
+            let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 13\r\n\r\n{\"id\":\"8888\"}";
+            stream.write_all(resp.as_bytes()).unwrap();
+            raw
+        });
+
+        let loop_transport = CurlTransport::allow_loopback_http_for_test();
+        let url = format!("http://127.0.0.1:{}/channels/1/messages", addr.port());
+        let resp = loop_transport
+            .request_multipart(HttpMethod::Post, &url, &tok, &boundary, &multipart, 10)
+            .unwrap();
+        let raw_req = server.join().unwrap();
+
+        assert_eq!(resp.status, 200);
+        assert_eq!(resp.body, "{\"id\":\"8888\"}");
+        let (hdr_end, sep_len) = find_header_end(&raw_req).expect("HTTP request headers");
+        let hdr_text = String::from_utf8_lossy(&raw_req[..hdr_end]);
+        assert!(hdr_text.contains(&format!("Authorization: Bot {}", tok.expose())));
+        assert!(hdr_text.to_ascii_lowercase().contains(&format!(
+            "content-type: multipart/form-data; boundary={}",
+            boundary.to_ascii_lowercase()
+        )));
+        let req_body = &raw_req[hdr_end + sep_len..];
+        assert_eq!(req_body, multipart.as_slice());
+        assert!(contains_subslice(req_body, &png));
+
+        // Negative: invalid boundary rejected before spawning curl or writing temp file.
+        assert!(matches!(
+            loop_transport.request_multipart(
+                HttpMethod::Post,
+                &url,
+                &tok,
+                "bad\r\nboundary",
+                &multipart,
+                10,
+            ),
+            Err(DiscordError::InvalidAttachment(_))
+        ));
     }
 
     #[test]
