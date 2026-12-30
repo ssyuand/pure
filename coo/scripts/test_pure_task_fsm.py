@@ -900,6 +900,45 @@ class TestPureTaskFsm(unittest.TestCase):
                 self.assertEqual(r_nan.returncode, 1, f"{bad_const}: {r_nan.stdout}")
                 self.assertGreaterEqual(len(json.loads(r_nan.stdout)["corrupt_lines"]), 1)
 
+    def test_dispatcher_safe_unit_re_rejects_leading_special_chars(self) -> None:
+        import importlib.util
+
+        disp_path = REPO_ROOT / "coo/scripts/pure-task-dispatcher.py"
+        spec = importlib.util.spec_from_file_location("pure_task_dispatcher_unit_re", disp_path)
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        for bad in (
+            "-foo.service",
+            "--help",
+            ".hidden.service",
+            ":colon.service",
+            "@at.service",
+            "",
+            "a" * 121,
+            "pure-task-wakeup-123.service\n",
+        ):
+            self.assertIsNone(mod._SAFE_UNIT_RE.match(bad), f"must reject unit {bad!r}")
+
+        for good in (
+            "pure-task-wakeup-123-abcd1234.service",
+            "foo_bar@baz:1.timer",
+            "_underscore.service",
+            "a",
+            "a" * 120,
+        ):
+            self.assertIsNotNone(mod._SAFE_UNIT_RE.match(good), f"must accept unit {good!r}")
+
+        with tempfile.TemporaryDirectory(prefix="pure-task-disp-unit-") as td:
+            state = pathlib.Path(td) / "state.json"
+            state.write_text(
+                json.dumps({"version": 1, "last_emitted": {}, "wakeup_unit": "-foo.service"}),
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError):
+                mod._read_state(state)
+
 
 if __name__ == "__main__":
     unittest.main()
