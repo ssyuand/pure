@@ -654,11 +654,11 @@ pub fn should_chown_cooldown(euid: u32, target_uid: u32) -> bool {
 }
 
 fn resolve_cooldown_target(path: &Path, owner: Option<(u32, u32)>) -> Result<std::path::PathBuf, String> {
-    if owner.is_some() && pure_common::fs::current_euid() == 0 {
+    if owner.is_some() {
         if let Ok(meta) = fs::symlink_metadata(path)
             && meta.file_type().is_symlink()
         {
-            return Err(format!("refusing symlink cooldown path as root: {}", path.display()));
+            return Err(format!("refusing symlink cooldown path: {}", path.display()));
         }
         return Ok(path.to_path_buf());
     }
@@ -674,10 +674,11 @@ pub fn try_write_cooldown_ts_atomic_0600(
     if let Some(parent) = real.parent() && !parent.as_os_str().is_empty() {
         ensure_private_dir_owned(parent, owner)?;
     }
-    let guard = FlockGuard::acquire(&resolve_lock_path(&real), true)?;
-    if let Some((uid, gid)) = owner && pure_common::fs::current_euid() == 0 {
-        guard.fchown(uid, gid)?;
-    }
+    let _guard = if owner.is_some() {
+        FlockGuard::acquire_nofollow_owned(&real, true, owner)?
+    } else {
+        FlockGuard::acquire(&resolve_lock_path(&real), true)?
+    };
     write_atomic_0600_owned(&real, format!("{ts}\n").as_bytes(), owner)
 }
 
@@ -691,11 +692,21 @@ pub fn try_claim_auto_arm_cooldown(
     if let Some(parent) = real.parent() && !parent.as_os_str().is_empty() {
         ensure_private_dir_owned(parent, owner)?;
     }
-    let guard = FlockGuard::acquire(&resolve_lock_path(&real), true)?;
-    if let Some((uid, gid)) = owner && pure_common::fs::current_euid() == 0 {
-        guard.fchown(uid, gid)?;
-    }
-    let last = read_cooldown_ts(&real);
+    let _guard = if owner.is_some() {
+        FlockGuard::acquire_nofollow_owned(&real, true, owner)?
+    } else {
+        FlockGuard::acquire(&resolve_lock_path(&real), true)?
+    };
+    let last = if owner.is_some() {
+        pure_common::fs::read_file_nofollow_owned(&real, owner, 4096)?
+            .map(|raw| {
+                let digits: String = raw.chars().filter(|c| c.is_ascii_digit()).collect();
+                digits.parse::<i64>().unwrap_or(0)
+            })
+            .unwrap_or(0)
+    } else {
+        read_cooldown_ts(&real)
+    };
     if last <= now && now.saturating_sub(last) < cd_sec {
         return Ok(false);
     }

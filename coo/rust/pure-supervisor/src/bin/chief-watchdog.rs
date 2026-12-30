@@ -1,9 +1,8 @@
 use pure_supervisor::{
     evaluate_discord_health_warnings, leaf_agent_conv_id, now_unix_i64, pane_safe_for_auto_arm,
     pane_tree_matches_any, read_cooldown_ts, read_pinned_conv_id, run_cmd_timeout,
-    run_shared_selftest, short_conv_id, should_chown_cooldown,
-    should_skip_auto_arm_for_conv_mismatch, try_claim_auto_arm_cooldown, utc_now_iso,
-    wait_event_running,
+    run_shared_selftest, short_conv_id, should_skip_auto_arm_for_conv_mismatch,
+    try_claim_auto_arm_cooldown, utc_now_iso, wait_event_running,
 };
 use std::env;
 use std::path::{Path, PathBuf};
@@ -101,6 +100,9 @@ fn main() -> ExitCode {
         },
     };
     let mut stop_file_opt: Option<String> = None;
+    let mut claim_cooldown_path: Option<String> = None;
+    let mut claim_now: Option<i64> = None;
+    let mut claim_cd_sec: i64 = 45;
     let mut dry_run = false;
     let mut skip_discord = false;
 
@@ -108,6 +110,12 @@ fn main() -> ExitCode {
     while i < args.len() {
         match args[i].as_str() {
             "--selftest" => return ExitCode::from(run_shared_selftest() as u8),
+            "--claim-cooldown" => { if let Some(v) = args.get(i + 1) { claim_cooldown_path = Some(v.clone()); i += 1; } else { return ExitCode::from(2); } }
+            s if s.starts_with("--claim-cooldown=") => claim_cooldown_path = Some(s["--claim-cooldown=".len()..].into()),
+            "--now" => { if let Some(v) = args.get(i + 1) { claim_now = v.parse::<i64>().ok(); i += 1; } else { return ExitCode::from(2); } }
+            s if s.starts_with("--now=") => claim_now = s["--now=".len()..].parse::<i64>().ok(),
+            "--cooldown-sec" => { if let Some(v) = args.get(i + 1) { claim_cd_sec = match v.parse::<i64>() { Ok(n) => n, Err(_) => return ExitCode::from(2) }; i += 1; } else { return ExitCode::from(2); } }
+            s if s.starts_with("--cooldown-sec=") => claim_cd_sec = match s["--cooldown-sec=".len()..].parse::<i64>() { Ok(n) => n, Err(_) => return ExitCode::from(2) },
             "-h" | "--help" => {
                 println!("Usage: chief-watchdog [--service NAME] [--socket NAME] [--session NAME] [--user USER] [--stop-file PATH] [--cmd-pattern REGEX] [--dry-run] [--skip-discord] [--selftest]");
                 return ExitCode::SUCCESS;
@@ -134,7 +142,12 @@ fn main() -> ExitCode {
         i += 1;
     }
 
-    let (user_uid, user_gid, user_home) = match lookup_user(&user_name) {
+    if let Some(cd_path) = claim_cooldown_path {
+        let ts = claim_now.unwrap_or_else(now_unix_i64);
+        return handle_claim_cooldown(Path::new(&cd_path), ts, claim_cd_sec);
+    }
+
+    let (user_uid, _user_gid, user_home) = match lookup_user(&user_name) {
         Ok(v) => v,
         Err(e) => {
             eprintln!("[chief-watchdog] ERROR: {e}");
@@ -288,12 +301,26 @@ fn main() -> ExitCode {
                             let (_, cap, _) = run_as_user(&user_name, &user_home, user_uid, &["tmux", "-L", &sock, "capture-pane", "-p", "-t", pane_id], 5.0);
                             match pane_safe_for_auto_arm("for shortcuts", &cap) {
                                 Ok(()) => {
-                                    let owner = if should_chown_cooldown(pure_common::fs::current_euid(), user_uid) {
-                                        Some((user_uid, user_gid))
+                                    let claim_res = if current_uid() == 0 && user_uid != 0 {
+                                        match env::current_exe() {
+                                            Ok(exe) => {
+                                                let self_exe = exe.to_string_lossy().into_owned();
+                                                let cd_s = cd_file.to_string_lossy().into_owned();
+                                                let now_s = now.to_string();
+                                                let cd_sec_s = cd_sec.to_string();
+                                                let (rc, _out, err) = run_as_user(&user_name, &user_home, user_uid, &[&self_exe, "--claim-cooldown", &cd_s, "--now", &now_s, "--cooldown-sec", &cd_sec_s], 5.0);
+                                                match rc {
+                                                    0 => Ok(true),
+                                                    10 => Ok(false),
+                                                    _ => Err(format!("user-context cooldown claim failed (rc={rc}): {}", err.trim())),
+                                                }
+                                            }
+                                            Err(e) => Err(format!("resolve current_exe failed: {e}")),
+                                        }
                                     } else {
-                                        None
+                                        try_claim_auto_arm_cooldown(&cd_file, now, cd_sec, None)
                                     };
-                                    match try_claim_auto_arm_cooldown(&cd_file, now, cd_sec, owner) {
+                                    match claim_res {
                                         Ok(false) => {
                                             log(&format!("SKIPPED_HEAL: cooldown active for {}", cd_file.display()));
                                         }
@@ -320,4 +347,15 @@ fn main() -> ExitCode {
     }
 
     ExitCode::SUCCESS
+}
+
+fn handle_claim_cooldown(cd_file: &Path, now: i64, cd_sec: i64) -> ExitCode {
+    match try_claim_auto_arm_cooldown(cd_file, now, cd_sec, None) {
+        Ok(true) => ExitCode::SUCCESS,
+        Ok(false) => ExitCode::from(10),
+        Err(e) => {
+            eprintln!("[chief-watchdog] ERROR: {e}");
+            ExitCode::from(1)
+        }
+    }
 }
