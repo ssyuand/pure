@@ -522,11 +522,70 @@ fn is_valid_conv_id(cid: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
+/// Maximum raw UTF-8 bytes allowed when reading the pinned conversation ID file.
+pub const PINNED_CONV_ID_MAX_BYTES: usize = 256;
+
+/// Reads and validates the first line of the pinned `chief-conversation-id` file
+/// using `O_NOFOLLOW | O_NONBLOCK`, regular-file verification, size cap (`256` bytes),
+/// and full ancestor/hardlink/owner checks when `owner` is `Some((uid, gid))`.
+pub fn read_pinned_conv_id_owned(
+    path: &Path,
+    owner: Option<(u32, u32)>,
+) -> Result<Option<String>, String> {
+    let raw_opt = if owner.is_some() {
+        pure_common::fs::read_file_nofollow_owned(path, owner, PINNED_CONV_ID_MAX_BYTES)?
+    } else {
+        let mut opts = fs::OpenOptions::new();
+        opts.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.custom_flags(pure_common::fs::O_NOFOLLOW | pure_common::fs::O_NONBLOCK);
+        }
+        let file = match opts.open(path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => {
+                return Err(format!(
+                    "refusing unsafe pinned conv id {}: {e}",
+                    path.display()
+                ));
+            }
+        };
+        let meta = file
+            .metadata()
+            .map_err(|e| format!("fstat {} failed: {e}", path.display()))?;
+        if !meta.file_type().is_file() {
+            return Err(format!("refusing non-regular file: {}", path.display()));
+        }
+        let mut buf = Vec::new();
+        file.take((PINNED_CONV_ID_MAX_BYTES + 1) as u64)
+            .read_to_end(&mut buf)
+            .map_err(|e| format!("read {} failed: {e}", path.display()))?;
+        if buf.len() > PINNED_CONV_ID_MAX_BYTES {
+            return Err(format!(
+                "file exceeds max size ({PINNED_CONV_ID_MAX_BYTES} bytes): {}",
+                path.display()
+            ));
+        }
+        Some(
+            String::from_utf8(buf)
+                .map_err(|e| format!("invalid UTF-8 in {}: {e}", path.display()))?,
+        )
+    };
+    let Some(raw) = raw_opt else {
+        return Ok(None);
+    };
+    let Some(first) = raw.lines().next() else {
+        return Ok(None);
+    };
+    let trimmed = first.trim();
+    Ok(is_valid_conv_id(trimmed).then(|| trimmed.to_string()))
+}
+
 /// Reads and validates the first line of the pinned `chief-conversation-id` file.
 pub fn read_pinned_conv_id(path: &Path) -> Option<String> {
-    let raw = fs::read_to_string(path).ok()?;
-    let first = raw.lines().next()?.trim();
-    is_valid_conv_id(first).then(|| first.to_string())
+    read_pinned_conv_id_owned(path, None).ok().flatten()
 }
 
 /// Returns a UTF-8-safe short prefix (at most 8 chars) for logging conversation IDs.

@@ -1,7 +1,7 @@
 use pure_supervisor::{
     build_run_as_user_env_args, evaluate_discord_health_warnings, leaf_agent_conv_id,
     now_unix_i64, pane_safe_for_auto_arm, pane_tree_matches_any, read_cooldown_ts,
-    read_pinned_conv_id, run_cmd_timeout, run_shared_selftest, short_conv_id,
+    read_pinned_conv_id_owned, run_cmd_timeout, run_shared_selftest, short_conv_id,
     should_skip_auto_arm_for_conv_mismatch, try_claim_auto_arm_cooldown, utc_now_iso,
     wait_event_running,
 };
@@ -254,7 +254,17 @@ fn main() -> ExitCode {
                             .unwrap_or_else(|_| PathBuf::from(&user_home).join(".local/state/assistant"));
                         state_dir.join("chief-conversation-id")
                     });
-                let pinned = read_pinned_conv_id(&conv_file);
+                let conv_owner = (current_uid() == 0 && user_uid != 0).then_some((user_uid, user_gid));
+                let pinned = match read_pinned_conv_id_owned(&conv_file, conv_owner) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        log(&format!(
+                            "WARNING: refusing unsafe pinned conv id {}: {e}",
+                            conv_file.display()
+                        ));
+                        return ExitCode::SUCCESS;
+                    }
+                };
                 let mut conv_checked = false;
                 let mut conv_mismatched = false;
                 if let Some(pid) = active_pane_pid {
