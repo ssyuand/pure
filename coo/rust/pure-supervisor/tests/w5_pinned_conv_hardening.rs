@@ -101,6 +101,16 @@ fn read_pinned_conv_id_rejects_symlink_fifo_oversize_and_wrong_owner() {
         "relative path with owner must be rejected"
     );
 
+    // Hardlink (st_nlink > 1) rejected when owner is specified
+    let hardlink = dir.join("conv-hardlink");
+    fs::hard_link(&valid, &hardlink).unwrap();
+    let hl_err = read_pinned_conv_id_owned(&hardlink, Some((uid, gid)))
+        .expect_err("owned read must reject hardlinked conv id file");
+    assert!(
+        hl_err.contains("hardlink"),
+        "expected hardlink rejection error, got: {hl_err}"
+    );
+
     let _ = fs::remove_dir_all(&dir);
 }
 

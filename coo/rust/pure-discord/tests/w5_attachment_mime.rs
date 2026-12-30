@@ -149,3 +149,49 @@ fn multipart_mime_header_strictly_validates_rfc_type_subtype() {
         );
     }
 }
+
+#[test]
+fn multipart_mime_enforces_127_vs_128_byte_per_part_boundary() {
+    let t127 = "a".repeat(127);
+    let s127 = "b".repeat(127);
+    let t128 = "a".repeat(128);
+    let s128 = "b".repeat(128);
+
+    for ok_mime in [
+        format!("{t127}/png"),
+        format!("image/{s127}"),
+        format!("{t127}/{s127}"),
+    ] {
+        let att = Attachment {
+            filename: "f.bin".into(),
+            mime_type: ok_mime.clone(),
+            bytes: b"x".to_vec(),
+        };
+        let body = build_multipart_body("PureDiscordTestBound99", "{}", &[att]).unwrap();
+        let text = String::from_utf8_lossy(&body);
+        assert!(
+            text.contains(&format!("Content-Type: {ok_mime}\r\n")),
+            "127-byte MIME part must be accepted: len={}",
+            ok_mime.len()
+        );
+    }
+
+    for bad_mime in [
+        format!("{t128}/png"),
+        format!("image/{s128}"),
+        format!("{t128}/{s128}"),
+    ] {
+        let att = Attachment {
+            filename: "f.bin".into(),
+            mime_type: bad_mime.clone(),
+            bytes: b"x".to_vec(),
+        };
+        let body = build_multipart_body("PureDiscordTestBound99", "{}", &[att]).unwrap();
+        let text = String::from_utf8_lossy(&body);
+        assert!(
+            text.contains("Content-Type: application/octet-stream\r\n"),
+            "128-byte MIME part must fall back to application/octet-stream: len={}",
+            bad_mime.len()
+        );
+    }
+}
