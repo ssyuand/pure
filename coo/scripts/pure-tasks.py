@@ -1852,7 +1852,7 @@ def _find_mirror_leak(serialized: str, *, home_re: re.Pattern[str] | None = None
         return "truncated_pem_header"
     if not serialized:
         return None
-    for line in serialized.splitlines():
+    for line in (serialized[:-1] if serialized.endswith("\n") else serialized).split("\n"):
         s = line.strip()
         if not s:
             continue
