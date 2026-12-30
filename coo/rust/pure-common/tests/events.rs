@@ -228,3 +228,24 @@ fn resolve_patrol_fingerprint_whitespace_only_falls_back_to_fnv1a() {
     assert_eq!(resolved.len(), 16);
     assert_eq!(resolved, expected);
 }
+
+#[test]
+fn parse_task_ready_and_task_lease_expired_variants() {
+    let tr = r#"{"event":"TASK_READY","event_id":"task-ready:pure:t-1:2:1798538400","epoch":1798538400,"source":"pure-task-dispatcher","ts":"2026-12-29T10:00:00Z","repo":"pure","task_id":"t-1","title":"Ship PR3","backlog_count":2,"priority":"p0","attempts":0,"ready_count":1}"#;
+    let e_tr = ChiefEventEnvelope::parse_line(tr).unwrap();
+    assert_eq!(e_tr.event, ChiefEventKind::TaskReady);
+    assert_eq!(e_tr.event.as_str(), "TASK_READY");
+    assert_eq!(ChiefEventKind::parse("TASK_READY"), Some(ChiefEventKind::TaskReady));
+    assert_eq!(e_tr.source.as_deref(), Some("pure-task-dispatcher"));
+    assert_eq!(e_tr.epoch, Some(1_798_538_400));
+
+    let le = r#"{"event":"TASK_LEASE_EXPIRED","event_id":"task-lease-expired:pure:t-2:1798538400:1798538405","epoch":1798538405,"source":"pure-task-dispatcher","ts":"2026-12-29T10:00:05Z","repo":"pure","task_id":"t-2","title":"Stalled","lease_until":1798538400,"attempts":1}"#;
+    let e_le = ChiefEventEnvelope::parse_line(le).unwrap();
+    assert_eq!(e_le.event, ChiefEventKind::TaskLeaseExpired);
+    assert_eq!(e_le.event.as_str(), "TASK_LEASE_EXPIRED");
+    assert_eq!(
+        ChiefEventKind::parse("TASK_LEASE_EXPIRED"),
+        Some(ChiefEventKind::TaskLeaseExpired)
+    );
+    assert_eq!(e_le.epoch, Some(1_798_538_405));
+}

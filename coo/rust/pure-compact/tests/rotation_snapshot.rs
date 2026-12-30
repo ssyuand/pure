@@ -603,3 +603,48 @@ fn execute_rotate_apply_rejects_symlink_output_path_before_backup() {
     }
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn snapshot_tracks_review_status_separately_and_orders_before_open() {
+    let root = temp_dir("review-status");
+    let tasks = root.join("tasks.jsonl");
+    let body = [
+        r#"{"op":"add","id":"t-back","status":"backlog","repo":"pure","title":"Queued"}"#,
+        r#"{"op":"add","id":"t-open","status":"open","repo":"pure","title":"Active"}"#,
+        r#"{"op":"add","id":"t-rev","status":"backlog","repo":"pure","title":"Pending review"}"#,
+        r#"{"op":"set","id":"t-rev","status":"open"}"#,
+        r#"{"op":"set","id":"t-rev","status":"review"}"#,
+        r#"{"op":"add","id":"t-blk","status":"blocked_owner","repo":"app","title":"Need owner"}"#,
+        r#"{"op":"add","id":"t-done","status":"open","repo":"pure","title":"Finished"}"#,
+        r#"{"op":"set","id":"t-done","status":"done","evidence":"ok"}"#,
+    ]
+    .join("\n")
+        + "\n";
+    fs::write(&tasks, body).unwrap();
+
+    let out_path = root.join("handoff-snapshot.md");
+    let mut opts = base_opts(
+        &root,
+        &root.join("no-repo"),
+        &root.join("missing-dead-ends.md"),
+        &out_path,
+    );
+    opts.tasks_path = tasks;
+
+    let rep = build_rotate_snapshot(&opts);
+    assert!(
+        rep.snapshot.contains("## Open Tasks (open=2 review=1 blocked_owner=1)"),
+        "unexpected header in snapshot:\n{}",
+        rep.snapshot
+    );
+    assert!(rep.snapshot.contains("[review] t-rev (pure): Pending review"));
+    assert!(!rep.snapshot.contains("t-done"));
+
+    let i_blk = rep.snapshot.find("[blocked_owner] t-blk").unwrap();
+    let i_rev = rep.snapshot.find("[review] t-rev").unwrap();
+    let i_open = rep.snapshot.find("[open] t-open").unwrap();
+    let i_back = rep.snapshot.find("[backlog] t-back").unwrap();
+    assert!(i_blk < i_rev && i_rev < i_open && i_open < i_back);
+
+    let _ = fs::remove_dir_all(&root);
+}

@@ -493,3 +493,45 @@ fn render_status_sanitizes_health_state() {
     assert!(out.contains("READY"), "out={out}");
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn render_tasks_and_status_include_review_and_non_default_priority() {
+    let dir = temp_dir("review-prio");
+    let ledger = dir.join("tasks.jsonl");
+    let lines = [
+        r#"{"op":"add","id":"r1","title":"Check PR 3","status":"backlog","repo":"pure","priority":"p2","ts":"2026-12-29T01:00:00Z"}"#,
+        r#"{"op":"set","id":"r1","status":"open","ts":"2026-12-29T01:05:00Z"}"#,
+        r#"{"op":"set","id":"r1","status":"review","priority":"p1","ts":"2026-12-29T01:10:00Z"}"#,
+        r#"{"op":"add","id":"b-p0","title":"Hotfix now","status":"backlog","repo":"pure","priority":"p0","ts":"2026-12-29T02:00:00Z"}"#,
+        r#"{"op":"add","id":"b-p2","title":"Normal item","status":"backlog","repo":"pure","priority":"p2","ts":"2026-12-29T03:00:00Z"}"#,
+        r#"{"op":"add","id":"k-p3","title":"Low priority ask","status":"blocked_owner","repo":"","priority":"p3","ts":"2026-12-29T04:00:00Z"}"#,
+    ];
+    fs::write(&ledger, lines.join("\n") + "\n").unwrap();
+
+    let out = render_tasks(&ledger);
+    assert!(!out.contains("目前無執行中任務。"), "review holds WIP: {out}");
+    assert!(out.contains("待審查（1 件）"), "out={out}");
+    assert!(out.contains("• [p1] Check PR 3（pure）"), "out={out}");
+    assert!(out.contains("• [p0] Hotfix now（pure）"), "out={out}");
+    assert!(out.contains("• Normal item（pure）"), "out={out}");
+    assert!(!out.contains("[p2]"), "default p2 must stay hidden: {out}");
+    assert!(out.contains("• [p3] Low priority ask"), "out={out}");
+
+    let i_rev = out.find("待審查（1 件）").unwrap();
+    let i_back = out.find("排隊中（2 件）").unwrap();
+    let i_blk = out.find("等你決定（1 件）").unwrap();
+    assert!(i_rev < i_back && i_back < i_blk);
+
+    let lint_issues = pure_reply_lint::lint_text(&out, "quick_cmd_task_review");
+    assert!(lint_issues.is_empty(), "lint issues: {lint_issues:?}\nout={out}");
+
+    let mut health = HealthTelemetry::new(1000.0);
+    health.state = "READY".to_string();
+    let st_out = render_status(&health, &ledger);
+    assert!(st_out.contains("進行中 0"), "st_out={st_out}");
+    assert!(st_out.contains("待審查 1"), "st_out={st_out}");
+    assert!(st_out.contains("排隊 2"), "st_out={st_out}");
+    assert!(st_out.contains("等你決定 1"), "st_out={st_out}");
+
+    let _ = fs::remove_dir_all(&dir);
+}
