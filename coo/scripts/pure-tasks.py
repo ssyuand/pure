@@ -140,7 +140,7 @@ _SECRET_RES = [
     (re.compile(r"gh[pousr]_[A-Za-z0-9]{16,}"), "[REDACTED]"),
     (re.compile(r"xox[baprs]-[A-Za-z0-9-]{16,}"), "[REDACTED]"),
     (re.compile(r"[MN][A-Za-z0-9_-]{23,}\.[A-Za-z0-9_-]{6}\.[A-Za-z0-9_-]{24,}"), "[REDACTED]"),
-    (re.compile(r"([?&]key=)[^&\s\"'<>]+"), r"\1[REDACTED]"),
+    (re.compile(r"([?&]key=)(?!\[REDACTED)[^&\s\"'<>]+"), r"\1[REDACTED]"),
 ]
 _SENSITIVE_KV_RE = re.compile(
     r"(?<![A-Za-z0-9_-])"
@@ -1820,13 +1820,53 @@ def _sanitize_value(val: object, *, home_re: re.Pattern[str] | None = None) -> o
     return val
 
 
+def _scan_value_for_leak(val: object, *, home_re: re.Pattern[str] | None) -> str | None:
+    if isinstance(val, str):
+        if _PEM_BEGIN_RE.search(val):
+            return "truncated_pem_header"
+        if redact(val) != val:
+            return "unredacted_secret_or_ip"
+        if home_re is not None and home_re.search(val):
+            return "unredacted_home_path"
+        return None
+    if isinstance(val, list):
+        for item in val:
+            found = _scan_value_for_leak(item, home_re=home_re)
+            if found is not None:
+                return found
+        return None
+    if isinstance(val, dict):
+        for k, v in val.items():
+            found = _scan_value_for_leak(k, home_re=home_re)
+            if found is not None:
+                return found
+            found = _scan_value_for_leak(v, home_re=home_re)
+            if found is not None:
+                return found
+        return None
+    return None
+
+
 def _find_mirror_leak(serialized: str, *, home_re: re.Pattern[str] | None = None) -> str | None:
     if _PEM_BEGIN_RE.search(serialized):
         return "truncated_pem_header"
-    if redact(serialized) != serialized:
-        return "unredacted_secret_or_ip"
-    if home_re is not None and home_re.search(serialized):
-        return "unredacted_home_path"
+    if not serialized:
+        return None
+    for line in serialized.splitlines():
+        s = line.strip()
+        if not s:
+            continue
+        try:
+            obj = json.loads(
+                s,
+                object_pairs_hook=_no_dup_keys_hook,
+                parse_constant=_reject_json_constant,
+            )
+        except (json.JSONDecodeError, ValueError):
+            return "invalid_serialized_jsonl"
+        found = _scan_value_for_leak(obj, home_re=home_re)
+        if found is not None:
+            return found
     return None
 
 
@@ -1834,14 +1874,19 @@ def _validate_dst_path(dst: pathlib.Path) -> None:
     if dst.name in ("", ".", ".."):
         raise OSError(errno.EINVAL, f"invalid mirror destination filename: {redact(str(dst))}")
     _ensure_regular_or_absent(dst)
-    try:
-        pst = os.lstat(str(dst.parent))
-    except FileNotFoundError:
-        return
+    cur = dst.parent
+    while True:
+        try:
+            pst = os.lstat(str(cur))
+            break
+        except FileNotFoundError:
+            if cur == cur.parent:
+                return
+            cur = cur.parent
     if stat.S_ISLNK(pst.st_mode):
-        raise OSError(errno.ELOOP, f"refusing symlink parent directory: {redact(str(dst.parent))}")
+        raise OSError(errno.ELOOP, f"refusing symlink parent directory: {redact(str(cur))}")
     if not stat.S_ISDIR(pst.st_mode):
-        raise OSError(errno.ENOTDIR, f"mirror parent path is not a directory: {redact(str(dst.parent))}")
+        raise OSError(errno.ENOTDIR, f"mirror parent path is not a directory: {redact(str(cur))}")
 
 
 def _sha256_regular_file(path: pathlib.Path) -> str | None:
@@ -1913,16 +1958,14 @@ def _atomic_write_0600(dst: pathlib.Path, data: bytes) -> None:
 
 
 def _resolve_git_mirror_target(dst: pathlib.Path, repo_dir_arg: str | None) -> tuple[pathlib.Path, str]:
+    if ".." in dst.parts:
+        raise ValueError(f"--dst must not contain '..' segments with --commit: {redact(str(dst))}")
     dst_abs = pathlib.Path(os.path.abspath(str(dst)))
     if repo_dir_arg and repo_dir_arg.strip():
-        repo_abs = pathlib.Path(os.path.abspath(str(pathlib.Path(repo_dir_arg).expanduser())))
-        st = os.lstat(str(repo_abs))
-        if stat.S_ISLNK(st.st_mode):
-            raise OSError(errno.ELOOP, f"refusing symlink repo-dir: {redact(str(repo_abs))}")
-        if not stat.S_ISDIR(st.st_mode):
-            raise ValueError(f"--repo-dir is not a directory: {redact(str(repo_abs))}")
-        if not (repo_abs / ".git").exists():
-            raise ValueError(f"--repo-dir does not contain .git: {redact(str(repo_abs))}")
+        raw_repo = pathlib.Path(repo_dir_arg).expanduser()
+        if ".." in raw_repo.parts:
+            raise ValueError(f"--repo-dir must not contain '..' segments: {redact(str(raw_repo))}")
+        repo_abs = pathlib.Path(os.path.abspath(str(raw_repo)))
     else:
         repo_abs = None
         cur = dst_abs.parent
@@ -1936,12 +1979,36 @@ def _resolve_git_mirror_target(dst: pathlib.Path, repo_dir_arg: str | None) -> t
         if repo_abs is None:
             raise ValueError("cannot locate git repo containing --dst (missing .git)")
 
+    st = os.lstat(str(repo_abs))
+    if stat.S_ISLNK(st.st_mode):
+        raise OSError(errno.ELOOP, f"refusing symlink repo-dir: {redact(str(repo_abs))}")
+    if not stat.S_ISDIR(st.st_mode):
+        raise ValueError(f"--repo-dir is not a directory: {redact(str(repo_abs))}")
+    if not (repo_abs / ".git").exists():
+        raise ValueError(f"--repo-dir does not contain .git: {redact(str(repo_abs))}")
+
+    repo_real = repo_abs.resolve(strict=True)
+    # Validate raw dst against repo_real BEFORE relying on lexical relative_to.
+    dst_parent_real = dst.parent.resolve(strict=False)
+    try:
+        dst_parent_real.relative_to(repo_real)
+    except ValueError as exc:
+        raise ValueError(f"--dst escapes --repo-dir after symlink resolution: {redact(str(dst))}") from exc
+    if os.path.lexists(str(dst)):
+        dst_real = dst.resolve(strict=False)
+        try:
+            dst_real.relative_to(repo_real)
+        except ValueError as exc:
+            raise ValueError(f"--dst escapes --repo-dir after symlink resolution: {redact(str(dst))}") from exc
+
     try:
         rel_path = dst_abs.relative_to(repo_abs)
     except ValueError as exc:
         raise ValueError(f"--dst escapes --repo-dir: {redact(str(dst_abs))}") from exc
     if not rel_path.parts or ".." in rel_path.parts:
         raise ValueError(f"--dst escapes --repo-dir: {redact(str(dst_abs))}")
+    if ".git" in rel_path.parts:
+        raise ValueError(f"--dst must not target .git directory: {redact(str(dst_abs))}")
 
     cur = repo_abs
     for part in rel_path.parts:
@@ -1953,16 +2020,10 @@ def _resolve_git_mirror_target(dst: pathlib.Path, repo_dir_arg: str | None) -> t
         if stat.S_ISLNK(cst.st_mode):
             raise OSError(errno.ELOOP, f"refusing symlink path inside repo-dir: {redact(str(cur))}")
 
-    repo_real = repo_abs.resolve(strict=True)
-    dst_parent_real = dst_abs.parent.resolve(strict=False)
-    try:
-        dst_parent_real.relative_to(repo_real)
-    except ValueError as exc:
-        raise ValueError(f"--dst escapes --repo-dir after symlink resolution: {redact(str(dst_abs))}") from exc
     return repo_real, rel_path.as_posix()
 
 
-def _git_commit_mirror(repo_dir: pathlib.Path, rel: str, sha12: str) -> None:
+def _git_commit_mirror(repo_dir: pathlib.Path, rel: str, sha12: str) -> bool:
     add_proc = subprocess.run(
         ["git", "-C", str(repo_dir), "add", "--", rel],
         stdin=subprocess.DEVNULL,
@@ -1974,6 +2035,19 @@ def _git_commit_mirror(repo_dir: pathlib.Path, rel: str, sha12: str) -> None:
     if add_proc.returncode != 0:
         detail = redact((add_proc.stderr or add_proc.stdout).strip())
         raise RuntimeError(f"git add failed (rc={add_proc.returncode}): {detail}")
+    diff_proc = subprocess.run(
+        ["git", "-C", str(repo_dir), "diff", "--cached", "--quiet", "--", rel],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=20,
+        check=False,
+    )
+    if diff_proc.returncode == 0:
+        return False
+    if diff_proc.returncode != 1:
+        detail = redact((diff_proc.stderr or diff_proc.stdout).strip())
+        raise RuntimeError(f"git diff --cached failed (rc={diff_proc.returncode}): {detail}")
     commit_proc = subprocess.run(
         ["git", "-C", str(repo_dir), "commit", "-m", f"chore(tasks): mirror snapshot {sha12}", "--", rel],
         stdin=subprocess.DEVNULL,
@@ -1985,6 +2059,7 @@ def _git_commit_mirror(repo_dir: pathlib.Path, rel: str, sha12: str) -> None:
     if commit_proc.returncode != 0:
         detail = redact((commit_proc.stderr or commit_proc.stdout).strip())
         raise RuntimeError(f"git commit failed (rc={commit_proc.returncode}): {detail}")
+    return True
 
 
 def _emit_mirror_result(
@@ -2044,6 +2119,8 @@ def cmd_mirror(args: argparse.Namespace) -> int:
         except ValueError as exc:
             print(f"error: {redact(str(exc))}", file=sys.stderr)
             return 2
+        dst = repo_dir / rel_dst
+        _validate_dst_path(dst)
 
     try:
         raw = _read_ledger_bytes_strict(ledger)
@@ -2108,11 +2185,10 @@ def cmd_mirror(args: argparse.Namespace) -> int:
         _atomic_write_0600(dst, data)
         if args.commit and repo_dir is not None:
             try:
-                _git_commit_mirror(repo_dir, rel_dst, sha256[:12])
+                committed = _git_commit_mirror(repo_dir, rel_dst, sha256[:12])
             except (RuntimeError, subprocess.TimeoutExpired) as exc:
                 print(f"error: {redact(str(exc))}", file=sys.stderr)
                 return 2
-            committed = True
 
     _emit_mirror_result(
         as_json=args.json,
