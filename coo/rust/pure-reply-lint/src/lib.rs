@@ -355,7 +355,173 @@ pub const RULES: &[(&str, &[&str])] = &[
             "let me know if I should",
         ],
     ),
+    ("ai_cliche", &["溫馨提醒", "貼心提醒"]),
 ];
+
+/// Paired AI-template constructions: `(canonical_label, prefix, suffix, max_char_gap)`.
+pub const AI_TEMPLATE_PAIRS: &[(&str, &str, &str, usize)] = &[
+    ("具備將…轉化為…", "具備將", "轉化為", 24),
+    ("不是…而是…", "不是", "而是", 24),
+    ("無論…皆…", "無論", "皆", 20),
+];
+
+/// Patronizing / lecturing cues forbidden inside short parenthetical asides (`（...）` / `(...)`).
+pub const PATRONIZING_PAREN_CUES: &[&str] = &[
+    "別擔心",
+    "不用擔心",
+    "這很正常",
+    "沒關係",
+    "小提醒",
+    "白話來說",
+    "簡單來說",
+    "換句話說",
+    "意思就是",
+    "也就是說",
+];
+
+/// Maximum trimmed char length for a parenthetical span inspected for patronizing cues.
+pub const PATRONIZING_PAREN_MAX_CHARS: usize = 40;
+
+fn is_sentence_break(ch: char) -> bool {
+    matches!(ch, '。' | '！' | '？' | '；' | '\n')
+}
+
+fn clause_matches_pair(
+    clause: &[char],
+    prefix: &[char],
+    suffix: &[char],
+    max_gap: usize,
+) -> bool {
+    if prefix.is_empty() || suffix.is_empty() || clause.len() < prefix.len() + suffix.len() {
+        return false;
+    }
+    for i in 0..=clause.len() - prefix.len() {
+        if !clause[i..].starts_with(prefix) {
+            continue;
+        }
+        let after_prefix = i + prefix.len();
+        if after_prefix + suffix.len() > clause.len() {
+            break;
+        }
+        let max_suffix_start = after_prefix
+            .saturating_add(max_gap)
+            .min(clause.len() - suffix.len());
+        if (after_prefix..=max_suffix_start).any(|j| clause[j..].starts_with(suffix)) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Finds paired AI-template constructions within the same CJK sentence clause.
+/// Expects URLs already stripped by caller (`strip_urls`).
+/// Why: compacting whitespace/evasion chars catches CJK space & Cf evasion while sentence splitting
+/// prevents false positives across unrelated sentences.
+fn find_ai_template_pairs(no_url_line: &str) -> Vec<&'static str> {
+    let compact = strip_whitespace_and_cf(no_url_line);
+    let clauses: Vec<Vec<char>> = compact
+        .split(is_sentence_break)
+        .filter(|c| !c.is_empty())
+        .map(|c| c.chars().collect())
+        .collect();
+    if clauses.is_empty() {
+        return Vec::new();
+    }
+    let mut matched = Vec::new();
+    for &(label, prefix, suffix, max_gap) in AI_TEMPLATE_PAIRS {
+        let prefix_chars: Vec<char> = prefix.chars().collect();
+        let suffix_chars: Vec<char> = suffix.chars().collect();
+        if clauses
+            .iter()
+            .any(|clause| clause_matches_pair(clause, &prefix_chars, &suffix_chars, max_gap))
+        {
+            matched.push(label);
+        }
+    }
+    matched
+}
+
+/// Extracts matched parenthetical spans (`（...）` and `(...)`) safely on UTF-8 boundaries.
+/// Why: runs three O(n) stack passes — unified LIFO (mixed-width), strict fullwidth `（...）`,
+/// and strict halfwidth `(...)` — and deduplicates `(start, end)` spans so stray or unclosed
+/// opposite-width delimiters cannot prematurely truncate an enclosing parenthetical.
+fn extract_parenthetical_spans(line: &str) -> Vec<&str> {
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    let mut seen: std::collections::BTreeSet<(usize, usize)> = std::collections::BTreeSet::new();
+
+    let mut push_range = |start: usize, end: usize| {
+        if start <= end && seen.insert((start, end)) {
+            ranges.push((start, end));
+        }
+    };
+
+    // Pass (a): unified LIFO stack (`(`/`（` <-> nearest `)`/`）`).
+    let mut stack: Vec<usize> = Vec::new();
+    for (byte_idx, ch) in line.char_indices() {
+        match ch {
+            '(' | '（' => stack.push(byte_idx + ch.len_utf8()),
+            ')' | '）' => {
+                if let Some(start) = stack.pop() {
+                    push_range(start, byte_idx);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Pass (b): strict fullwidth `（` <-> `）` stack (immune to stray `)` or unclosed `(` inside).
+    stack.clear();
+    for (byte_idx, ch) in line.char_indices() {
+        match ch {
+            '（' => stack.push(byte_idx + ch.len_utf8()),
+            '）' => {
+                if let Some(start) = stack.pop() {
+                    push_range(start, byte_idx);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Pass (c): strict halfwidth `(` <-> `)` stack (symmetric).
+    stack.clear();
+    for (byte_idx, ch) in line.char_indices() {
+        match ch {
+            '(' => stack.push(byte_idx + ch.len_utf8()),
+            ')' => {
+                if let Some(start) = stack.pop() {
+                    push_range(start, byte_idx);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    ranges
+        .into_iter()
+        .map(|(start, end)| &line[start..end])
+        .collect()
+}
+
+/// Finds patronizing parenthetical cues in short parenthetical spans.
+/// Expects URLs already stripped by caller (`strip_urls`).
+/// Why: measures length AFTER `strip_whitespace_and_cf` so space/Cf padding cannot evade the 40-char cap.
+fn find_patronizing_parentheticals(no_url_line: &str) -> Vec<&'static str> {
+    let mut matched = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for span in extract_parenthetical_spans(no_url_line) {
+        let compact = strip_whitespace_and_cf(span);
+        if compact.is_empty() || compact.chars().count() > PATRONIZING_PAREN_MAX_CHARS {
+            continue;
+        }
+        for &cue in PATRONIZING_PAREN_CUES {
+            if compact.contains(cue) && seen.insert(cue) {
+                matched.push(cue);
+            }
+        }
+    }
+    matched
+}
 
 /// High-precision Simplified-Chinese-only characters (explicitly excludes valid
 /// Traditional Chinese chars such as 系台里面干于后准升布注云才只范划回制表斗谷松冲托克借理格增品御栖摔霉痒挂).
@@ -385,23 +551,45 @@ fn is_sc_only_char(ch: char) -> bool {
     !ch.is_ascii() && SC_ONLY_CHARS.contains(ch)
 }
 
+fn find_earliest_url_scheme(s: &str) -> Option<usize> {
+    // Why: ASCII-only lowercasing preserves UTF-8 byte offsets 1:1 while matching `is_url_like`.
+    let lower = s.to_ascii_lowercase();
+    ["http://", "https://", "file://"]
+        .into_iter()
+        .filter_map(|scheme| lower.find(scheme))
+        .min()
+}
+
 fn strip_urls(line: &str) -> String {
     let mut out = String::with_capacity(line.len());
     let mut rest = line;
-    while let Some(pos) = rest.find("http://").or_else(|| rest.find("https://")) {
-        // Choose earliest scheme match.
-        let p_http = rest.find("http://");
-        let p_https = rest.find("https://");
-        let start = match (p_http, p_https) {
-            (Some(a), Some(b)) => a.min(b),
-            (Some(a), None) => a,
-            (None, Some(b)) => b,
-            (None, None) => pos,
-        };
+    while let Some(start) = find_earliest_url_scheme(rest) {
         out.push_str(&rest[..start]);
         let after = &rest[start..];
+        // Why: stop on fullwidth CJK closing/clause delimiters (keep `（`/`(` excluded so
+        // URLs like `https://example.com/x_（別擔心）` stay 0-FP) so trailing CJK prose is never swallowed.
         let end = after
-            .find(|c: char| c.is_whitespace() || matches!(c, ')' | ']' | '>' | '"' | '\''))
+            .find(|c: char| {
+                c.is_whitespace()
+                    || matches!(
+                        c,
+                        ')' | ']'
+                            | '>'
+                            | '"'
+                            | '\''
+                            | '）'
+                            | '，'
+                            | '。'
+                            | '；'
+                            | '！'
+                            | '？'
+                            | '、'
+                            | '」'
+                            | '』'
+                            | '】'
+                            | '》'
+                    )
+            })
             .unwrap_or(after.len());
         out.push(' ');
         rest = &after[end..];
@@ -410,10 +598,9 @@ fn strip_urls(line: &str) -> String {
     out
 }
 
-fn find_sc_only_chars(cleaned_line: &str) -> String {
-    let no_url = strip_urls(cleaned_line);
+fn find_sc_only_chars(no_url_line: &str) -> String {
     let mut found = String::new();
-    for ch in no_url.chars() {
+    for ch in no_url_line.chars() {
         if is_sc_only_char(ch) && !found.contains(ch) {
             found.push(ch);
         }
@@ -824,6 +1011,7 @@ pub fn fix_hint(category: &str) -> &'static str {
         "backticked_url" => "use bare URL or [label](url)",
         "markdown_table" => "use natural sentences or compact bullet list",
         "simplified_chinese" => "rewrite in Traditional Chinese (keep SC only in code/URLs)",
+        "ai_cliche" => "replace AI template phrasing with direct factual prose",
         _ => "revise line to match AGENTS.md §1",
     }
 }
@@ -938,15 +1126,27 @@ pub fn lint_text_with_banned(text: &str, path: &str, banned: &[BannedTerm]) -> V
         {
             hits.push(format_finding(path, lineno, "markdown_table", "pipe table"));
         }
-        let line_chars: Vec<char> = cleaned.chars().collect();
+        let no_url = strip_urls(&cleaned);
+        let no_url_chars: Vec<char> = no_url.chars().collect();
         for &(category, terms) in RULES {
             for &term in terms {
-                if term_matches(&cleaned, &line_chars, term) {
+                if term_matches(&no_url, &no_url_chars, term) {
                     hits.push(format_finding(path, lineno, category, term));
                 }
             }
         }
-        let sc_hits = find_sc_only_chars(&cleaned);
+        for label in find_ai_template_pairs(&no_url) {
+            hits.push(format_finding(path, lineno, "ai_cliche", label));
+        }
+        for cue in find_patronizing_parentheticals(&no_url) {
+            hits.push(format_finding(
+                path,
+                lineno,
+                "ai_cliche",
+                &format!("patronizing_parenthetical({cue})"),
+            ));
+        }
+        let sc_hits = find_sc_only_chars(&no_url);
         if !sc_hits.is_empty() {
             hits.push(format_finding(path, lineno, "simplified_chinese", &sc_hits));
         }
@@ -1083,7 +1283,8 @@ pub fn run_selftest() -> i32 {
         "You\u{2019}re absolutely right. Let me know if you need anything. ",
         "說得太對 絕殺 零副作用 永不 徹底 去睡 記得休息 先去休息 ",
         "要順手打成 哪邊怪怪的 要不要我幫你 跟我說一聲我就 ",
-        "Want me to push? Should I go ahead? Let me know if I should.\n",
+        "Want me to push? Should I go ahead? Let me know if I should. ",
+        "溫馨提醒 貼心提醒\n",
     );
     let extra_hits = lint_text_with_banned(extra, "extra.md", &[]);
     let mut covered = std::collections::BTreeSet::new();
@@ -1116,6 +1317,37 @@ pub fn run_selftest() -> i32 {
         return 1;
     }
 
+    let ai_clean = concat!(
+        "預設模型已鎖定（預設 Gemini Neon (XHigh)），測試全過（58/58 PASS）。\n",
+        "這不是網路問題。無論如何先停掉。\n",
+        "這不是主要問題。後面而是另一件事。\n",
+        "這沒關係，先看 log；規則禁用 `不是…而是…`。\n",
+    );
+    if !lint_text_with_banned(ai_clean, "ai_clean.md", &[]).is_empty() {
+        eprintln!("FAIL: ai_cliche clean sample flagged");
+        return 1;
+    }
+    let ai_bad = concat!(
+        "具備將複雜需求轉化為穩定系統\n",
+        "這不是功能問題，而是架構債\n",
+        "無論白天或深夜皆穩定運行\n",
+        "設定好了（別擔心，這很正常）\n",
+        "已處理 (白話來說就是重啟)\n",
+    );
+    let expected_ai_bad = vec![
+        format_finding("ai_bad.md", 1, "ai_cliche", "具備將…轉化為…"),
+        format_finding("ai_bad.md", 2, "ai_cliche", "不是…而是…"),
+        format_finding("ai_bad.md", 3, "ai_cliche", "無論…皆…"),
+        format_finding("ai_bad.md", 4, "ai_cliche", "patronizing_parenthetical(別擔心)"),
+        format_finding("ai_bad.md", 4, "ai_cliche", "patronizing_parenthetical(這很正常)"),
+        format_finding("ai_bad.md", 5, "ai_cliche", "patronizing_parenthetical(白話來說)"),
+    ];
+    let got_ai_bad = lint_text_with_banned(ai_bad, "ai_bad.md", &[]);
+    if got_ai_bad != expected_ai_bad {
+        eprintln!("FAIL: ai_cliche mismatch got={got_ai_bad:?} exp={expected_ai_bad:?}");
+        return 1;
+    }
+
     let dir = std::env::temp_dir().join(format!("reply-lint-st-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     if fs::create_dir_all(&dir).is_err() {
@@ -1134,8 +1366,8 @@ pub fn run_selftest() -> i32 {
     }
 
     println!(
-        "SELFTEST_OK positive=4 negative={} cli_files=2",
-        got_bad.len() + extra_hits.len()
+        "SELFTEST_OK positive=5 negative={} cli_files=2",
+        got_bad.len() + extra_hits.len() + got_ai_bad.len()
     );
     0
 }
@@ -1253,6 +1485,7 @@ mod tests {
             "backticked_url",
             "markdown_table",
             "simplified_chinese",
+            "ai_cliche",
         ];
         for cat in all_cats {
             let hint = fix_hint(cat);
@@ -1476,5 +1709,33 @@ mod tests {
         );
         // Positive: `2100\n%` must not trigger `100%`.
         assert!(lint_text_with_banned("up to 2100\n% peak\n", "ok.md", &banned).is_empty());
+    }
+
+    #[test]
+    fn ai_cliche_helpers_respect_boundaries_and_utf8_safety() {
+        assert_eq!(find_ai_template_pairs("這不是問題，而是設定"), vec!["不是…而是…"]);
+        assert!(find_ai_template_pairs("這不是問題。後面而是設定").is_empty());
+        assert_eq!(
+            extract_parenthetical_spans("預設（Gemini (XHigh)）"),
+            vec!["XHigh", "Gemini (XHigh)"]
+        );
+        assert!(extract_parenthetical_spans("（未閉合").is_empty());
+        assert_eq!(
+            find_patronizing_parentheticals("好了（別 擔 心）"),
+            vec!["別擔心"]
+        );
+        assert!(find_patronizing_parentheticals("這沒關係，先修").is_empty());
+        assert_eq!(
+            find_patronizing_parentheticals("好了（詳見 a) 別擔心）"),
+            vec!["別擔心"]
+        );
+        assert_eq!(
+            strip_urls("見「https://example.com」溫馨提醒"),
+            "見「 」溫馨提醒"
+        );
+        assert_eq!(
+            strip_urls("參考 file:///tmp/溫馨提醒.md，貼心提醒"),
+            "參考  ，貼心提醒"
+        );
     }
 }
