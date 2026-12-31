@@ -16,6 +16,11 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const BRIDGE_SEEN_IDS_MAX: usize = 200;
 const ALERT_TEXT_MAX_LEN: usize = 400;
+/// Default per-target `heal_cmd` wall-clock timeout in seconds.
+pub const DEFAULT_HEAL_TIMEOUT_S: f64 = 30.0;
+/// Hard upper bound for per-target `heal_timeout_s` (stays under systemd
+/// `TimeoutStartSec=150s` so a guarded heal cannot starve the oneshot unit).
+pub const MAX_HEAL_TIMEOUT_S: f64 = 120.0;
 const FORBIDDEN_DIRECT_CHAT_PATTERNS: &[&str] = &[
     "pure-discord",
     "chief-discord",
@@ -47,6 +52,16 @@ pub fn default_config_path() -> PathBuf {
 
 pub fn default_state_path() -> PathBuf {
     expand_tilde("~/.local/state/pure/watchdog-state.json")
+}
+
+/// Resolves optional per-target `"heal_timeout_s"`. Positive finite values are
+/// clamped to `1.0..=MAX_HEAL_TIMEOUT_S`; missing or invalid values fall back to
+/// `DEFAULT_HEAL_TIMEOUT_S`.
+pub fn resolve_heal_timeout_s(target: &BTreeMap<String, JsonValue>) -> f64 {
+    match target.get("heal_timeout_s").and_then(JsonValue::as_f64) {
+        Some(v) if v.is_finite() && v > 0.0 => v.clamp(1.0, MAX_HEAL_TIMEOUT_S),
+        _ => DEFAULT_HEAL_TIMEOUT_S,
+    }
 }
 
 /// Runs a command with a hard wall-clock timeout and piped stdout/stderr.
@@ -1097,7 +1112,9 @@ pub fn run_check(config_path: &Path, state_path: &Path, dry_run: bool) -> Result
             );
 
             if should_heal && !dry_run {
-                let (hrc, _hout, herr) = run_cmd_timeout("bash", &["-c", heal_cmd], 30.0, &[]);
+                let heal_timeout_s = resolve_heal_timeout_s(t_obj);
+                let (hrc, _hout, herr) =
+                    run_cmd_timeout("bash", &["-c", heal_cmd], heal_timeout_s, &[]);
                 summary.healed += 1;
                 if hrc != 0 {
                     let _ = emit_chief_alert(
@@ -1350,9 +1367,105 @@ pub fn run_check(config_path: &Path, state_path: &Path, dry_run: bool) -> Result
     Ok(summary)
 }
 
+/// Fast offline self-test exercising heal timeout resolution, FSM transitions,
+/// bridge alert filtering, and direct-chat guardrails.
+pub fn run_selftest() -> i32 {
+    // 1. resolve_heal_timeout_s: default, valid, clamps, and invalid fallbacks.
+    let empty = BTreeMap::new();
+    if resolve_heal_timeout_s(&empty) != DEFAULT_HEAL_TIMEOUT_S {
+        eprintln!("FAIL: resolve_heal_timeout_s missing fallback");
+        return 1;
+    }
+    let mk_target = |v: JsonValue| {
+        let mut m = BTreeMap::new();
+        m.insert("heal_timeout_s".to_string(), v);
+        m
+    };
+    for (input, expected) in [
+        (JsonValue::Number(5.0), 5.0),
+        (JsonValue::Number(90.0), 90.0),
+        (JsonValue::Number(120.0), 120.0),
+        (JsonValue::Number(0.5), 1.0),
+        (JsonValue::Number(999.0), MAX_HEAL_TIMEOUT_S),
+        (JsonValue::Number(0.0), DEFAULT_HEAL_TIMEOUT_S),
+        (JsonValue::Number(-5.0), DEFAULT_HEAL_TIMEOUT_S),
+        (JsonValue::Number(f64::NAN), DEFAULT_HEAL_TIMEOUT_S),
+        (JsonValue::String("90".to_string()), DEFAULT_HEAL_TIMEOUT_S),
+        (JsonValue::Bool(true), DEFAULT_HEAL_TIMEOUT_S),
+        (JsonValue::Null, DEFAULT_HEAL_TIMEOUT_S),
+    ] {
+        let got = resolve_heal_timeout_s(&mk_target(input.clone()));
+        if got != expected {
+            eprintln!("FAIL: resolve_heal_timeout_s({input:?})={got} != {expected}");
+            return 1;
+        }
+    }
+
+    // 2. Target FSM debounce -> HEALING -> ALERTING -> RECOVERED -> HEALTHY.
+    let mut st = TargetState::default();
+    let (h1, a1) = step_target_fsm(&mut st, false, "err1", 2, 300.0, 900.0, true, 100.0);
+    if st.state != "SUSPECT" || h1 || a1 {
+        eprintln!("FAIL: fsm suspect transition");
+        return 1;
+    }
+    let (h2, a2) = step_target_fsm(&mut st, false, "err2", 2, 300.0, 900.0, true, 110.0);
+    if st.state != "HEALING" || !h2 || a2 {
+        eprintln!("FAIL: fsm healing transition");
+        return 1;
+    }
+    let (h3, a3) = step_target_fsm(&mut st, false, "err3", 2, 300.0, 900.0, true, 120.0);
+    if st.state != "ALERTING" || h3 || !a3 {
+        eprintln!("FAIL: fsm alerting transition");
+        return 1;
+    }
+    let (h4, a4) = step_target_fsm(&mut st, true, "ok", 2, 300.0, 900.0, true, 130.0);
+    if st.state != "RECOVERED" || h4 || a4 {
+        eprintln!("FAIL: fsm recovered transition");
+        return 1;
+    }
+    step_target_fsm(&mut st, true, "ok", 2, 300.0, 900.0, true, 140.0);
+    if st.state != "HEALTHY" {
+        eprintln!("FAIL: fsm healthy transition");
+        return 1;
+    }
+
+    // 3. Bridge alert filtering + dedup + cooldown.
+    let mut bs = BridgeState::default();
+    let allowed = vec!["warn".to_string()];
+    let excl_k = vec!["skip:".to_string()];
+    let excl_t = vec!["ignore".to_string()];
+    if filter_bridge_alert(&mut bs, "1", "k", "info", "t", &allowed, &excl_k, &excl_t, 60.0, 100.0)
+        || filter_bridge_alert(&mut bs, "2", "skip:x", "warn", "t", &allowed, &excl_k, &excl_t, 60.0, 100.0)
+        || filter_bridge_alert(&mut bs, "3", "k", "warn", "ignore me", &allowed, &excl_k, &excl_t, 60.0, 100.0)
+        || !filter_bridge_alert(&mut bs, "4", "k", "warn", "real", &allowed, &excl_k, &excl_t, 60.0, 100.0)
+        || filter_bridge_alert(&mut bs, "4", "k", "warn", "real", &allowed, &excl_k, &excl_t, 60.0, 200.0)
+        || filter_bridge_alert(&mut bs, "5", "k", "warn", "real", &allowed, &excl_k, &excl_t, 60.0, 120.0)
+        || !filter_bridge_alert(&mut bs, "6", "k", "warn", "real", &allowed, &excl_k, &excl_t, 60.0, 170.0)
+    {
+        eprintln!("FAIL: bridge filter invariants");
+        return 1;
+    }
+
+    // 4. Direct-chat fail-closed alert_cmd guard.
+    if !is_forbidden_direct_chat_alert_cmd("pure-discord send")
+        || is_forbidden_direct_chat_alert_cmd("/usr/local/bin/safe-notifier")
+    {
+        eprintln!("FAIL: direct-chat alert_cmd guard");
+        return 1;
+    }
+
+    println!("pure-watchdog selftest PASS");
+    0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn selftest_ok() {
+        assert_eq!(run_selftest(), 0);
+    }
 
     #[test]
     fn fsm_transitions_debounce_heal_alert_and_recover() {

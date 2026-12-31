@@ -1,4 +1,4 @@
-use pure_watchdog::{default_config_path, default_state_path, run_check};
+use pure_watchdog::{default_config_path, default_state_path, run_check, run_selftest};
 use std::env;
 use std::fs;
 use std::path::PathBuf;
@@ -8,7 +8,8 @@ fn print_usage() {
     eprintln!(
         "usage:\n  \
          pure-watchdog --check [--dry-run] [--config PATH] [--state PATH] [--json]\n  \
-         pure-watchdog --status [--state PATH]"
+         pure-watchdog --status [--state PATH]\n  \
+         pure-watchdog --selftest"
     );
 }
 
@@ -25,6 +26,7 @@ fn main() -> ExitCode {
 
     let mut do_check = false;
     let mut do_status = false;
+    let mut do_selftest = false;
     let mut dry_run = false;
     let mut as_json = false;
     let mut cfg_path = default_config_path();
@@ -35,6 +37,7 @@ fn main() -> ExitCode {
         match args[i].as_str() {
             "--check" => do_check = true,
             "--status" => do_status = true,
+            "--selftest" => do_selftest = true,
             "--dry-run" => dry_run = true,
             "--json" => as_json = true,
             "--config" if i + 1 < args.len() => {
@@ -52,6 +55,10 @@ fn main() -> ExitCode {
             }
         }
         i += 1;
+    }
+
+    if do_selftest {
+        return ExitCode::from(run_selftest() as u8);
     }
 
     if do_status {
