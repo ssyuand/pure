@@ -340,5 +340,282 @@ class TestP2Hardening(unittest.TestCase):
             self.assertEqual(stat.S_IMODE(cd_file.stat().st_mode), 0o600)
 
 
+class TestChiefGuardModelPinning(unittest.TestCase):
+    def _make_harness(self, root: pathlib.Path, *, bin_name: str = "agy-safe") -> tuple[pathlib.Path, pathlib.Path, pathlib.Path, pathlib.Path, pathlib.Path]:
+        state_dir = root / "state"
+        state_dir.mkdir(parents=True, exist_ok=True)
+        bin_dir = root / "bin"
+        bin_dir.mkdir(parents=True, exist_ok=True)
+        fake_agy = bin_dir / bin_name
+        args_log = root / "args.log"
+        model_file = root / "chief-model"
+        stop_file = state_dir / "chief-guard.stop"
+        fake_agy.write_text(
+            "#!/usr/bin/env bash\n"
+            "set -eu\n"
+            'printf \'%s\\n\' "$*" >> "$FAKE_ARGS_LOG"\n'
+            'count="$(wc -l < "$FAKE_ARGS_LOG" | tr -d \'[:space:]\')"\n'
+            'if [[ -n "${NEXT_MODEL_ON_RUN1:-}" && "$count" -eq 1 ]]; then\n'
+            '  printf \'# reloaded\\n%s\\n\' "$NEXT_MODEL_ON_RUN1" > "$CHIEF_GUARD_MODEL_FILE"\n'
+            "  exit 0\n"
+            "fi\n"
+            ': > "$FAKE_STOP_FILE"\n'
+            "exit 0\n",
+            encoding="utf-8",
+        )
+        os.chmod(fake_agy, 0o755)
+        return state_dir, fake_agy, args_log, model_file, stop_file
+
+    def _run_guard(
+        self,
+        root: pathlib.Path,
+        state_dir: pathlib.Path,
+        fake_agy: pathlib.Path,
+        args_log: pathlib.Path,
+        model_file: pathlib.Path,
+        stop_file: pathlib.Path,
+        cli_args: list[str],
+        extra_env: dict[str, str] | None = None,
+    ) -> subprocess.CompletedProcess[str]:
+        if args_log.exists():
+            args_log.unlink()
+        if stop_file.exists():
+            stop_file.unlink()
+        env = os.environ.copy()
+        for k in ("CHIEF_GUARD_MODEL", "CHIEF_MODEL", "NEXT_MODEL_ON_RUN1"):
+            env.pop(k, None)
+        env.update(
+            {
+                "HOME": str(root),
+                "CHIEF_GUARD_DIR": str(root),
+                "CHIEF_GUARD_STATE_DIR": str(state_dir),
+                "CHIEF_GUARD_CONV_FILE": str(state_dir / "conv-id"),
+                "CHIEF_GUARD_ERROR_LOG": str(state_dir / "errors.log"),
+                "CHIEF_GUARD_MODEL_FILE": str(model_file),
+                "CHIEF_GUARD_AGY_CMD": str(fake_agy),
+                "CHIEF_GUARD_NO_SHELL": "1",
+                "CHIEF_GUARD_BACKOFF_SCHEDULE": "0",
+                "CHIEF_GUARD_RAPID_THRESHOLD": "0",
+                "FAKE_ARGS_LOG": str(args_log),
+                "FAKE_STOP_FILE": str(stop_file),
+            }
+        )
+        if extra_env:
+            env.update(extra_env)
+        return subprocess.run(
+            ["bash", str(DEBIAN_DIR / "chief-guard"), *cli_args],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+
+    def test_default_env_precedence_and_raw_agy_pinning(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="w8-guard-bash-") as td:
+            root = pathlib.Path(td)
+            state_dir, fake_agy_safe, args_log, model_file, stop_file = self._make_harness(root, bin_name="agy-safe")
+
+            # Default falls back to gemini-4-neon-xhigh
+            r = self._run_guard(root, state_dir, fake_agy_safe, args_log, model_file, stop_file, ["--continue"])
+            self.assertEqual(r.returncode, 0, f"stderr={r.stderr!r}")
+            self.assertEqual(
+                args_log.read_text(encoding="utf-8").strip(),
+                "--managed --model gemini-4-neon-xhigh --continue",
+            )
+
+            # Precedence: CLI > CHIEF_GUARD_MODEL > CHIEF_MODEL > config
+            model_file.write_text("# comment\n  gemini-from-file  \r\n", encoding="utf-8")
+            r = self._run_guard(
+                root,
+                state_dir,
+                fake_agy_safe,
+                args_log,
+                model_file,
+                stop_file,
+                ["--continue"],
+                extra_env={"CHIEF_MODEL": "gemini-from-chief-env"},
+            )
+            self.assertEqual(r.returncode, 0, f"stderr={r.stderr!r}")
+            self.assertEqual(
+                args_log.read_text(encoding="utf-8").strip(),
+                "--managed --model gemini-from-chief-env --continue",
+            )
+
+            r = self._run_guard(
+                root,
+                state_dir,
+                fake_agy_safe,
+                args_log,
+                model_file,
+                stop_file,
+                ["--continue"],
+                extra_env={
+                    "CHIEF_GUARD_MODEL": "gemini-from-guard-env",
+                    "CHIEF_MODEL": "gemini-from-chief-env",
+                },
+            )
+            self.assertEqual(r.returncode, 0, f"stderr={r.stderr!r}")
+            self.assertEqual(
+                args_log.read_text(encoding="utf-8").strip(),
+                "--managed --model gemini-from-guard-env --continue",
+            )
+
+            r = self._run_guard(
+                root,
+                state_dir,
+                fake_agy_safe,
+                args_log,
+                model_file,
+                stop_file,
+                ["--continue", "--model=gemini-from-cli"],
+                extra_env={"CHIEF_GUARD_MODEL": "gemini-from-guard-env"},
+            )
+            self.assertEqual(r.returncode, 0, f"stderr={r.stderr!r}")
+            self.assertEqual(
+                args_log.read_text(encoding="utf-8").strip(),
+                "--managed --model gemini-from-cli --continue",
+            )
+
+            # Config file read when env unset, including raw agy boot path
+            _, fake_raw_agy, _, _, _ = self._make_harness(root, bin_name="agy")
+            r = self._run_guard(
+                root,
+                state_dir,
+                fake_raw_agy,
+                args_log,
+                model_file,
+                stop_file,
+                ["--prompt", "hello"],
+            )
+            self.assertEqual(r.returncode, 0, f"stderr={r.stderr!r}")
+            self.assertEqual(
+                args_log.read_text(encoding="utf-8").strip(),
+                "--dangerously-skip-permissions --model gemini-from-file -i hello",
+            )
+
+            # Pinned conversation resume also pins --model
+            pinned_id = "fd9b16a7-d71c-42ac-b419-2d18bb4309f3"
+            (state_dir / "conv-id").write_text(pinned_id + "\n", encoding="utf-8")
+            r = self._run_guard(
+                root,
+                state_dir,
+                fake_agy_safe,
+                args_log,
+                model_file,
+                stop_file,
+                ["--continue"],
+            )
+            self.assertEqual(r.returncode, 0, f"stderr={r.stderr!r}")
+            self.assertEqual(
+                args_log.read_text(encoding="utf-8").strip(),
+                f"--managed --model gemini-from-file --conversation {pinned_id}",
+            )
+            (state_dir / "conv-id").unlink()
+
+    def test_symlink_dir_oversize_and_invalid_model_fallback_and_hot_reload(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="w8-guard-sec-") as td:
+            root = pathlib.Path(td)
+            state_dir, fake_agy_safe, args_log, model_file, stop_file = self._make_harness(root)
+
+            # Symlink model config refused -> falls back to default
+            real_cfg = root / "real-model"
+            real_cfg.write_text("gemini-symlinked\n", encoding="utf-8")
+            model_file.symlink_to(real_cfg)
+            r = self._run_guard(root, state_dir, fake_agy_safe, args_log, model_file, stop_file, ["--continue"])
+            self.assertEqual(r.returncode, 0, f"stderr={r.stderr!r}")
+            self.assertEqual(
+                args_log.read_text(encoding="utf-8").strip(),
+                "--managed --model gemini-4-neon-xhigh --continue",
+            )
+            model_file.unlink()
+
+            # Directory refused -> falls back to default
+            model_file.mkdir()
+            r = self._run_guard(root, state_dir, fake_agy_safe, args_log, model_file, stop_file, ["--continue"])
+            self.assertEqual(r.returncode, 0, f"stderr={r.stderr!r}")
+            self.assertEqual(
+                args_log.read_text(encoding="utf-8").strip(),
+                "--managed --model gemini-4-neon-xhigh --continue",
+            )
+            model_file.rmdir()
+
+            # FIFO refused without blocking -> falls back to default
+            os.mkfifo(model_file)
+            r = self._run_guard(root, state_dir, fake_agy_safe, args_log, model_file, stop_file, ["--continue"])
+            self.assertEqual(r.returncode, 0, f"stderr={r.stderr!r}")
+            self.assertEqual(
+                args_log.read_text(encoding="utf-8").strip(),
+                "--managed --model gemini-4-neon-xhigh --continue",
+            )
+            model_file.unlink()
+
+            # Oversize (>256B) refused -> falls back to default
+            big_txt = "gemini-big-file\n# " + ("x" * 245)
+            self.assertGreater(len(big_txt.encode("utf-8")), 256)
+            model_file.write_text(big_txt, encoding="utf-8")
+            r = self._run_guard(root, state_dir, fake_agy_safe, args_log, model_file, stop_file, ["--continue"])
+            self.assertEqual(r.returncode, 0, f"stderr={r.stderr!r}")
+            self.assertEqual(
+                args_log.read_text(encoding="utf-8").strip(),
+                "--managed --model gemini-4-neon-xhigh --continue",
+            )
+
+            # Exact 256-byte file accepted
+            prefix = "# pad\ngemini-exact-256\n# "
+            exact_txt = prefix + ("p" * (256 - len(prefix)))
+            self.assertEqual(len(exact_txt.encode("utf-8")), 256)
+            model_file.write_text(exact_txt, encoding="utf-8")
+            r = self._run_guard(root, state_dir, fake_agy_safe, args_log, model_file, stop_file, ["--continue"])
+            self.assertEqual(r.returncode, 0, f"stderr={r.stderr!r}")
+            self.assertEqual(
+                args_log.read_text(encoding="utf-8").strip(),
+                "--managed --model gemini-exact-256 --continue",
+            )
+
+            # Invalid env (option injection) falls through cleanly to default
+            model_file.unlink()
+            r = self._run_guard(
+                root,
+                state_dir,
+                fake_agy_safe,
+                args_log,
+                model_file,
+                stop_file,
+                ["--continue"],
+                extra_env={"CHIEF_GUARD_MODEL": "--evil", "CHIEF_MODEL": "../etc"},
+            )
+            self.assertEqual(r.returncode, 0, f"stderr={r.stderr!r}")
+            self.assertEqual(
+                args_log.read_text(encoding="utf-8").strip(),
+                "--managed --model gemini-4-neon-xhigh --continue",
+            )
+
+            # Invalid CLI --model exits 2
+            for bad_args in (["--model"], ["--model", "--flag"], ["--model=../etc"], ["--model="]):
+                r = self._run_guard(root, state_dir, fake_agy_safe, args_log, model_file, stop_file, bad_args)
+                self.assertEqual(r.returncode, 2, f"bad_args={bad_args!r} expected rc=2, got {r.returncode}")
+
+            # Hot-reload config between loop iterations
+            model_file.write_text("gemini-4-first\n", encoding="utf-8")
+            r = self._run_guard(
+                root,
+                state_dir,
+                fake_agy_safe,
+                args_log,
+                model_file,
+                stop_file,
+                ["--continue"],
+                extra_env={"NEXT_MODEL_ON_RUN1": "gemini-4-second"},
+            )
+            self.assertEqual(r.returncode, 0, f"stderr={r.stderr!r}")
+            self.assertEqual(
+                args_log.read_text(encoding="utf-8").splitlines(),
+                [
+                    "--managed --model gemini-4-first --continue",
+                    "--managed --model gemini-4-second --continue",
+                ],
+            )
+
+
 if __name__ == "__main__":
     unittest.main()
