@@ -40,10 +40,149 @@ extern "C" fn handle_sigint(_sig: i32) {
 
 pub const DEFAULT_BOOT_PROMPT: &str = "Read ~/.local/share/chief/handoff-snapshot.md, non-done items in ~/.local/share/chief/tasks.jsonl, and the active repo AGENTS.md, then check fleet status if needed. Greet me concisely in Traditional Chinese with 1-line status and top pending items from tasks.jsonl. Stay ready to orchestrate.";
 
+/// Default top-tier Chief of Staff model pinned on every launch and resume.
+pub const DEFAULT_CHIEF_MODEL: &str = "gemini-4-neon-xhigh";
+
+/// Maximum raw UTF-8 bytes allowed when reading the Chief model config file.
+pub const MODEL_CONFIG_MAX_BYTES: usize = 256;
+
 fn home_dir() -> PathBuf {
     env::var("HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from("/tmp"))
+}
+
+/// Validates a model slug (trimmed length `2..=64`, ASCII alphanumeric first byte
+/// to prevent option injection, ASCII alphanumeric / `-` / `_` / `.` only).
+pub fn is_valid_model_id(model: &str) -> bool {
+    let s = model.trim();
+    let bytes = s.as_bytes();
+    (2..=64).contains(&bytes.len())
+        && bytes[0].is_ascii_alphanumeric()
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ConfigModelRead {
+    Valid(String),
+    AbsentOrEmpty,
+    Rejected(&'static str),
+}
+
+fn read_configured_model_status(path: &Path) -> ConfigModelRead {
+    use std::io::Read;
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    opts.custom_flags(O_NOFOLLOW | O_NONBLOCK);
+    let file = match opts.open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return ConfigModelRead::AbsentOrEmpty,
+        Err(_) => return ConfigModelRead::Rejected("unreadable or symlink"),
+    };
+    let Ok(meta) = file.metadata() else {
+        return ConfigModelRead::Rejected("metadata error");
+    };
+    if !meta.file_type().is_file() {
+        return ConfigModelRead::Rejected("not a regular file");
+    }
+    let mut buf = Vec::new();
+    if file
+        .take((MODEL_CONFIG_MAX_BYTES + 1) as u64)
+        .read_to_end(&mut buf)
+        .is_err()
+    {
+        return ConfigModelRead::Rejected("read error");
+    }
+    if buf.len() > MODEL_CONFIG_MAX_BYTES {
+        return ConfigModelRead::Rejected("exceeds 256-byte limit");
+    }
+    let Ok(raw) = String::from_utf8(buf) else {
+        return ConfigModelRead::Rejected("invalid UTF-8");
+    };
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        return if is_valid_model_id(trimmed) {
+            ConfigModelRead::Valid(trimmed.to_string())
+        } else {
+            ConfigModelRead::Rejected("invalid model id")
+        };
+    }
+    ConfigModelRead::AbsentOrEmpty
+}
+
+/// Reads and validates the first non-blank, non-comment (`#`) line of the Chief model
+/// config file using `O_NOFOLLOW | O_NONBLOCK`, regular-file verification, and a `256`-byte cap.
+pub fn read_configured_model(path: &Path) -> Option<String> {
+    match read_configured_model_status(path) {
+        ConfigModelRead::Valid(m) => Some(m),
+        ConfigModelRead::AbsentOrEmpty | ConfigModelRead::Rejected(_) => None,
+    }
+}
+
+fn resolve_chief_model_inner(
+    cli_model: Option<&str>,
+    env_guard_model: Option<&str>,
+    env_chief_model: Option<&str>,
+    config_path: &Path,
+    warn: bool,
+) -> String {
+    for (label, cand) in [
+        ("--model", cli_model),
+        ("CHIEF_GUARD_MODEL", env_guard_model),
+        ("CHIEF_MODEL", env_chief_model),
+    ] {
+        if let Some(raw) = cand {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if is_valid_model_id(trimmed) {
+                return trimmed.to_string();
+            }
+            if warn {
+                eprintln!(
+                    "[chief-guard] warning: ignoring invalid {label} value {trimmed:?}; falling back."
+                );
+            }
+        }
+    }
+    match read_configured_model_status(config_path) {
+        ConfigModelRead::Valid(m) => m,
+        ConfigModelRead::AbsentOrEmpty => DEFAULT_CHIEF_MODEL.to_string(),
+        ConfigModelRead::Rejected(reason) => {
+            if warn {
+                eprintln!(
+                    "[chief-guard] warning: ignoring model config {} ({reason}); falling back to {DEFAULT_CHIEF_MODEL}.",
+                    config_path.display()
+                );
+            }
+            DEFAULT_CHIEF_MODEL.to_string()
+        }
+    }
+}
+
+/// Resolves the Chief model ID in precedence order:
+/// `cli_model` -> `CHIEF_GUARD_MODEL` -> `CHIEF_MODEL` -> `config_path` -> `DEFAULT_CHIEF_MODEL`.
+/// Empty or invalid candidates are safely skipped so resolution always yields a valid slug.
+pub fn resolve_chief_model(
+    cli_model: Option<&str>,
+    env_guard_model: Option<&str>,
+    env_chief_model: Option<&str>,
+    config_path: &Path,
+) -> String {
+    resolve_chief_model_inner(
+        cli_model,
+        env_guard_model,
+        env_chief_model,
+        config_path,
+        false,
+    )
 }
 
 pub fn is_valid_conv_id(cid: &str) -> bool {
@@ -102,18 +241,26 @@ pub fn build_child_args(
     continue_mode: bool,
     boot_prompt: &str,
     pinned_conv_id: Option<&str>,
+    model: &str,
 ) -> Vec<String> {
     let is_safe = Path::new(agy_cmd)
         .file_name()
         .and_then(|n| n.to_str())
         .map(|n| n == "agy-safe")
         .unwrap_or(false);
+    let resolved_model = if is_valid_model_id(model) {
+        model.trim()
+    } else {
+        DEFAULT_CHIEF_MODEL
+    };
     let mut args = Vec::new();
     if is_safe {
         args.push("--managed".to_string());
     } else {
         args.push("--dangerously-skip-permissions".to_string());
     }
+    args.push("--model".to_string());
+    args.push(resolved_model.to_string());
     if first_run && !continue_mode {
         args.push("-i".to_string());
         args.push(boot_prompt.to_string());
@@ -296,7 +443,7 @@ fn exit_or_shell(code: i32, no_shell: bool) -> i32 {
     code
 }
 
-pub fn run_guard(continue_mode: bool, boot_prompt: &str) -> i32 {
+pub fn run_guard(continue_mode: bool, boot_prompt: &str, cli_model: Option<&str>) -> i32 {
     let home = home_dir();
     let work_dir = env::var("CHIEF_GUARD_DIR")
         .map(PathBuf::from)
@@ -310,6 +457,11 @@ pub fn run_guard(continue_mode: bool, boot_prompt: &str) -> i32 {
     let conv_file = env::var("CHIEF_GUARD_CONV_FILE")
         .map(PathBuf::from)
         .unwrap_or_else(|_| state_dir.join("chief-conversation-id"));
+    let model_file = env::var("CHIEF_GUARD_MODEL_FILE")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join(".config/pure/chief-model"));
     let err_log = env::var("CHIEF_GUARD_ERROR_LOG")
         .map(PathBuf::from)
         .unwrap_or_else(|_| home.join(".local/state/tmux-ai/errors.log"));
@@ -355,7 +507,23 @@ pub fn run_guard(continue_mode: bool, boot_prompt: &str) -> i32 {
     loop {
         let start = Instant::now();
         let pinned = read_pinned_conv_id(&conv_file);
-        let child_args = build_child_args(&agy_cmd, first_run, continue_mode, boot_prompt, pinned.as_deref());
+        let env_guard_model = env::var("CHIEF_GUARD_MODEL").ok();
+        let env_chief_model = env::var("CHIEF_MODEL").ok();
+        let resolved_model = resolve_chief_model_inner(
+            cli_model,
+            env_guard_model.as_deref(),
+            env_chief_model.as_deref(),
+            &model_file,
+            true,
+        );
+        let child_args = build_child_args(
+            &agy_cmd,
+            first_run,
+            continue_mode,
+            boot_prompt,
+            pinned.as_deref(),
+            &resolved_model,
+        );
         let mut cmd = Command::new(&agy_cmd);
         cmd.args(&child_args);
         if Path::new(&agy_cmd).file_name().and_then(|n| n.to_str()) == Some("agy-safe") {
@@ -470,13 +638,36 @@ pub fn run_selftest() -> i32 {
         return fail("backoff calculation wrong");
     }
 
-    // 4. Child args for agy-safe vs agy
-    let a_safe = build_child_args("/x/agy-safe", false, true, "p", Some("fd9b16a7-d71c-42ac-b419-2d18bb4309f3"));
-    if a_safe != vec!["--managed", "--conversation", "fd9b16a7-d71c-42ac-b419-2d18bb4309f3"] {
+    // 4. Child args for agy-safe vs agy (including --model pinning)
+    let a_safe = build_child_args(
+        "/x/agy-safe",
+        false,
+        true,
+        "p",
+        Some("fd9b16a7-d71c-42ac-b419-2d18bb4309f3"),
+        DEFAULT_CHIEF_MODEL,
+    );
+    if a_safe
+        != vec![
+            "--managed",
+            "--model",
+            DEFAULT_CHIEF_MODEL,
+            "--conversation",
+            "fd9b16a7-d71c-42ac-b419-2d18bb4309f3",
+        ]
+    {
         return fail("agy-safe args wrong");
     }
-    let a_raw = build_child_args("/x/agy", true, false, "hi", None);
-    if a_raw != vec!["--dangerously-skip-permissions", "-i", "hi"] {
+    let a_raw = build_child_args("/x/agy", true, false, "hi", None, "--invalid");
+    if a_raw
+        != vec![
+            "--dangerously-skip-permissions",
+            "--model",
+            DEFAULT_CHIEF_MODEL,
+            "-i",
+            "hi",
+        ]
+    {
         return fail("raw agy args wrong");
     }
 
@@ -488,8 +679,21 @@ pub fn run_selftest() -> i32 {
         return fail("errors.log mode != 0600");
     }
 
+    // 6. Model ID validation & resolution
+    let mcfg = dir.join("chief-model");
+    fs::write(&mcfg, "# chief model\ngemini-4-neon-high\n").unwrap();
+    if !is_valid_model_id(DEFAULT_CHIEF_MODEL)
+        || is_valid_model_id("--flag")
+        || is_valid_model_id("a")
+        || resolve_chief_model(None, None, None, &mcfg) != "gemini-4-neon-high"
+        || resolve_chief_model(None, Some("--bad"), None, &dir.join("missing"))
+            != DEFAULT_CHIEF_MODEL
+    {
+        return fail("model validation/resolution wrong");
+    }
+
     let _ = fs::remove_dir_all(&dir);
-    println!("SELFTEST_OK checks=5");
+    println!("SELFTEST_OK checks=6");
     0
 }
 
@@ -512,5 +716,40 @@ mod tests {
                 "stale boot reference left in DEFAULT_BOOT_PROMPT: {stale}"
             );
         }
+    }
+
+    #[test]
+    fn config_model_read_status_distinguishes_absent_empty_and_rejected() {
+        let dir = env::temp_dir().join(format!("pure-guard-ut-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        assert_eq!(
+            read_configured_model_status(&dir.join("absent")),
+            ConfigModelRead::AbsentOrEmpty
+        );
+
+        let empty = dir.join("empty");
+        fs::write(&empty, "\n# comment only\n").unwrap();
+        assert_eq!(
+            read_configured_model_status(&empty),
+            ConfigModelRead::AbsentOrEmpty
+        );
+
+        let bad = dir.join("bad");
+        fs::write(&bad, "--inject\n").unwrap();
+        assert_eq!(
+            read_configured_model_status(&bad),
+            ConfigModelRead::Rejected("invalid model id")
+        );
+
+        let ok = dir.join("ok");
+        fs::write(&ok, "  gemini-4-neon-xhigh  \r\n").unwrap();
+        assert_eq!(
+            read_configured_model_status(&ok),
+            ConfigModelRead::Valid("gemini-4-neon-xhigh".to_string())
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

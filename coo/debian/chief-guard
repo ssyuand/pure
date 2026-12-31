@@ -15,7 +15,68 @@ STATE_DIR="${CHIEF_GUARD_STATE_DIR:-$HOME/.local/state/assistant}"
 LOCK_FILE="$STATE_DIR/chief-guard.lock"
 STOP_FILE="$STATE_DIR/chief-guard.stop"
 CHIEF_CONV_FILE="${CHIEF_GUARD_CONV_FILE:-$STATE_DIR/chief-conversation-id}"
+DEFAULT_CHIEF_MODEL="gemini-4-neon-xhigh"
+CHIEF_MODEL_FILE="${CHIEF_GUARD_MODEL_FILE:-$HOME/.config/pure/chief-model}"
 DEFAULT_BOOT_PROMPT="Read ~/.config/debian/assistant-brief.md, ~/.local/state/assistant/MEMORY.md, ~/.local/state/assistant/TASKS.md, ~/.local/state/assistant/HANDOFF.md, and ~/hermes/AGENTS.md, then run ~/.local/bin/pure-engine json. Greet me concisely in Traditional Chinese with 1-line status of each active worker/agent and top pending items from TASKS.md. Stay ready to orchestrate."
+
+trim_ws() {
+  local LC_ALL=C
+  local s="$1"
+  s="${s#"${s%%[![:space:]]*}"}"
+  s="${s%"${s##*[![:space:]]}"}"
+  printf '%s' "$s"
+}
+
+is_valid_model_id() {
+  local LC_ALL=C
+  local m
+  m="$(trim_ws "$1")"
+  [[ "$m" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{1,63}$ ]]
+}
+
+MODE="boot"
+BOOT_PROMPT="$DEFAULT_BOOT_PROMPT"
+CLI_MODEL=""
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --continue|-c)
+      MODE="continue"
+      shift
+      ;;
+    --prompt)
+      BOOT_PROMPT="${2:-$DEFAULT_BOOT_PROMPT}"
+      if [[ $# -ge 2 ]]; then
+        shift 2
+      else
+        shift
+      fi
+      ;;
+    --model)
+      if [[ $# -lt 2 ]] || ! is_valid_model_id "$2"; then
+        printf '[chief-guard] error: --model requires a valid model id\n' >&2
+        exit 2
+      fi
+      CLI_MODEL="$(trim_ws "$2")"
+      shift 2
+      ;;
+    --model=*)
+      _raw_model="${1#--model=}"
+      if ! is_valid_model_id "$_raw_model"; then
+        printf '[chief-guard] error: invalid --model value\n' >&2
+        exit 2
+      fi
+      CLI_MODEL="$(trim_ws "$_raw_model")"
+      shift
+      ;;
+    --help|-h)
+      printf 'Usage: chief-guard [--continue | --prompt TEXT | --model MODEL]\n'
+      exit 0
+      ;;
+    *)
+      shift
+      ;;
+  esac
+done
 
 mkdir -p -m 700 "$STATE_DIR" 2>/dev/null || true
 
@@ -60,28 +121,6 @@ fi
 
 cd "$WORK_DIR" || cd "$HOME"
 
-MODE="boot"
-BOOT_PROMPT="$DEFAULT_BOOT_PROMPT"
-while [[ $# -gt 0 ]]; do
-  case "$1" in
-    --continue|-c)
-      MODE="continue"
-      shift
-      ;;
-    --prompt)
-      BOOT_PROMPT="${2:-$DEFAULT_BOOT_PROMPT}"
-      shift 2
-      ;;
-    --help|-h)
-      printf 'Usage: chief-guard [--continue | --prompt TEXT]\n'
-      exit 0
-      ;;
-    *)
-      shift
-      ;;
-  esac
-done
-
 FIRST_RUN=1
 RAPID_EXITS=0
 RAPID_THRESHOLD="${CHIEF_GUARD_RAPID_THRESHOLD:-5}"
@@ -90,6 +129,75 @@ BACKOFF_SCHEDULE="${CHIEF_GUARD_BACKOFF_SCHEDULE:-3 6 15 30 60}"
 IMMORTAL_MODE="${CHIEF_GUARD_IMMORTAL:-0}"
 COOLDOWN_SECS="${CHIEF_GUARD_COOLDOWN_SECS:-120}"
 ERR_LOG="${CHIEF_GUARD_ERROR_LOG:-$HOME/.local/state/tmux-ai/errors.log}"
+
+read_configured_model() {
+  if [[ -L "$CHIEF_MODEL_FILE" ]]; then
+    printf '[chief-guard] warning: ignoring symlink model config %s; falling back to %s.\n' "$CHIEF_MODEL_FILE" "$DEFAULT_CHIEF_MODEL" >&2
+    return 1
+  fi
+  if [[ ! -e "$CHIEF_MODEL_FILE" ]]; then
+    return 1
+  fi
+  if [[ ! -f "$CHIEF_MODEL_FILE" ]]; then
+    printf '[chief-guard] warning: ignoring non-regular model config %s; falling back to %s.\n' "$CHIEF_MODEL_FILE" "$DEFAULT_CHIEF_MODEL" >&2
+    return 1
+  fi
+  local byte_count
+  byte_count="$(head -c 257 < "$CHIEF_MODEL_FILE" 2>/dev/null | wc -c | tr -d '[:space:]')"
+  if [[ -z "$byte_count" ]] || (( byte_count > 256 )); then
+    printf '[chief-guard] warning: ignoring oversize model config %s; falling back to %s.\n' "$CHIEF_MODEL_FILE" "$DEFAULT_CHIEF_MODEL" >&2
+    return 1
+  fi
+  local raw_line line
+  while IFS= read -r raw_line || [[ -n "$raw_line" ]]; do
+    line="$(trim_ws "$raw_line")"
+    [[ -z "$line" || "$line" == \#* ]] && continue
+    if is_valid_model_id "$line"; then
+      printf '%s' "$line"
+      return 0
+    fi
+    printf '[chief-guard] warning: ignoring invalid model config %s; falling back to %s.\n' "$CHIEF_MODEL_FILE" "$DEFAULT_CHIEF_MODEL" >&2
+    return 1
+  done < <(head -c 256 < "$CHIEF_MODEL_FILE" 2>/dev/null)
+  return 1
+}
+
+resolve_chief_model() {
+  local cand trimmed
+  if [[ -n "$CLI_MODEL" ]]; then
+    trimmed="$(trim_ws "$CLI_MODEL")"
+    if is_valid_model_id "$trimmed"; then
+      printf '%s' "$trimmed"
+      return 0
+    fi
+    printf '[chief-guard] warning: ignoring invalid --model value; falling back.\n' >&2
+  fi
+  if [[ -n "${CHIEF_GUARD_MODEL:-}" ]]; then
+    trimmed="$(trim_ws "$CHIEF_GUARD_MODEL")"
+    if [[ -n "$trimmed" ]]; then
+      if is_valid_model_id "$trimmed"; then
+        printf '%s' "$trimmed"
+        return 0
+      fi
+      printf '[chief-guard] warning: ignoring invalid CHIEF_GUARD_MODEL; falling back.\n' >&2
+    fi
+  fi
+  if [[ -n "${CHIEF_MODEL:-}" ]]; then
+    trimmed="$(trim_ws "$CHIEF_MODEL")"
+    if [[ -n "$trimmed" ]]; then
+      if is_valid_model_id "$trimmed"; then
+        printf '%s' "$trimmed"
+        return 0
+      fi
+      printf '[chief-guard] warning: ignoring invalid CHIEF_MODEL; falling back.\n' >&2
+    fi
+  fi
+  if cand="$(read_configured_model)"; then
+    printf '%s' "$cand"
+    return 0
+  fi
+  printf '%s' "$DEFAULT_CHIEF_MODEL"
+}
 
 read_pinned_conversation_id() {
   local cid=""
@@ -106,6 +214,10 @@ read_pinned_conversation_id() {
 while true; do
   START_TS="$(date +%s)"
   RC=0
+  RESOLVED_MODEL="$(resolve_chief_model)"
+  if ! is_valid_model_id "$RESOLVED_MODEL"; then
+    RESOLVED_MODEL="$DEFAULT_CHIEF_MODEL"
+  fi
   RESUME_ARGS=(--continue)
   PINNED_CONV_ID=""
   if PINNED_CONV_ID="$(read_pinned_conversation_id)"; then
@@ -113,15 +225,15 @@ while true; do
   fi
   if [[ "$(basename "$AGY_CMD")" == "agy-safe" ]]; then
     if [[ "$FIRST_RUN" -eq 1 && "$MODE" == "boot" ]]; then
-      AGY_PREFLIGHT_QUOTA="${AGY_PREFLIGHT_QUOTA:-1}" "$AGY_CMD" --managed -i "$BOOT_PROMPT" || RC=$?
+      AGY_PREFLIGHT_QUOTA="${AGY_PREFLIGHT_QUOTA:-1}" "$AGY_CMD" --managed --model "$RESOLVED_MODEL" -i "$BOOT_PROMPT" || RC=$?
     else
-      AGY_PREFLIGHT_QUOTA="${AGY_PREFLIGHT_QUOTA:-1}" "$AGY_CMD" --managed "${RESUME_ARGS[@]}" || RC=$?
+      AGY_PREFLIGHT_QUOTA="${AGY_PREFLIGHT_QUOTA:-1}" "$AGY_CMD" --managed --model "$RESOLVED_MODEL" "${RESUME_ARGS[@]}" || RC=$?
     fi
   else
     if [[ "$FIRST_RUN" -eq 1 && "$MODE" == "boot" ]]; then
-      "$AGY_CMD" --dangerously-skip-permissions -i "$BOOT_PROMPT" || RC=$?
+      "$AGY_CMD" --dangerously-skip-permissions --model "$RESOLVED_MODEL" -i "$BOOT_PROMPT" || RC=$?
     else
-      "$AGY_CMD" --dangerously-skip-permissions "${RESUME_ARGS[@]}" || RC=$?
+      "$AGY_CMD" --dangerously-skip-permissions --model "$RESOLVED_MODEL" "${RESUME_ARGS[@]}" || RC=$?
     fi
   fi
   FIRST_RUN=0
