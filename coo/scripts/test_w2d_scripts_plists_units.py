@@ -617,5 +617,95 @@ class TestChiefGuardModelPinning(unittest.TestCase):
             )
 
 
+VALID_RULE_TRIGGERS = frozenset({"always_on", "model_decision", "glob", "manual"})
+
+
+def _parse_rule_frontmatter(text: str) -> dict[str, str]:
+    """Parse and validate YAML frontmatter for non-AGENTS.md Antigravity plugin rules."""
+    if text.startswith("\ufeff"):
+        raise ValueError("UTF-8 BOM not permitted before YAML frontmatter")
+    normalized = text.replace("\r\n", "\n")
+    if "\r" in normalized:
+        raise ValueError("bare carriage return not permitted in rule frontmatter")
+    m = re.match(r"\A---\n(.*?)\n---(?:\n|\Z)", normalized, flags=re.S)
+    if not m:
+        raise ValueError("missing or unclosed YAML frontmatter at start of file")
+    fields: dict[str, str] = {}
+    for raw_line in m.group(1).splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if ":" not in line:
+            raise ValueError(f"invalid frontmatter line: {raw_line!r}")
+        key, val = line.split(":", 1)
+        key = key.strip()
+        val = val.strip()
+        if not key:
+            raise ValueError(f"empty frontmatter key: {raw_line!r}")
+        if key in fields:
+            raise ValueError(f"duplicate frontmatter key: {key!r}")
+        fields[key] = val
+    trigger = fields.get("trigger")
+    if trigger not in VALID_RULE_TRIGGERS:
+        raise ValueError(
+            f"invalid or missing trigger {trigger!r}; expected one of {sorted(VALID_RULE_TRIGGERS)}"
+        )
+    return fields
+
+
+class TestPluginRuleFrontmatter(unittest.TestCase):
+    RULES_DIR = REPO / "coo/gemini/plugins/syuan-core/rules"
+    VOICE_EXAMPLE = RULES_DIR / "VOICE.local.md.example"
+
+    def test_all_non_agents_plugin_rules_declare_valid_frontmatter(self) -> None:
+        self.assertTrue(self.RULES_DIR.is_dir(), f"missing rules dir: {self.RULES_DIR}")
+        non_agents = sorted(
+            p for p in self.RULES_DIR.iterdir() if p.is_file() and p.name != "AGENTS.md"
+        )
+        self.assertIn(self.VOICE_EXAMPLE, non_agents, f"missing template: {self.VOICE_EXAMPLE}")
+        for rule_path in non_agents:
+            with self.subTest(rule=rule_path.name):
+                txt = rule_path.read_text(encoding="utf-8")
+                fm = _parse_rule_frontmatter(txt)
+                self.assertIn(fm["trigger"], VALID_RULE_TRIGGERS)
+                self.assertTrue(
+                    fm.get("description", "").strip(),
+                    f"{rule_path.name}: frontmatter description must be non-empty",
+                )
+
+    def test_voice_local_example_declares_always_on_frontmatter(self) -> None:
+        self.assertTrue(self.VOICE_EXAMPLE.is_file(), f"missing template: {self.VOICE_EXAMPLE}")
+        txt = self.VOICE_EXAMPLE.read_text(encoding="utf-8")
+        fm = _parse_rule_frontmatter(txt)
+        self.assertEqual(fm["trigger"], "always_on")
+        self.assertTrue(fm.get("description", "").strip(), "frontmatter description must be non-empty")
+
+    def test_frontmatter_parser_accepts_all_valid_triggers(self) -> None:
+        for trig in sorted(VALID_RULE_TRIGGERS):
+            fm = _parse_rule_frontmatter(f"---\ntrigger: {trig}\ndescription: sample\n---\n# Rule\n")
+            self.assertEqual(fm["trigger"], trig)
+
+    def test_frontmatter_parser_rejects_missing_malformed_and_invalid_triggers(self) -> None:
+        bad_cases = [
+            "# No frontmatter\ntrigger: always_on\n",
+            "leading text\n---\ntrigger: always_on\n---\n# Rule\n",
+            "\n---\ntrigger: always_on\n---\n# Leading blank line\n",
+            " ---\ntrigger: always_on\n---\n# Leading space\n",
+            "\ufeff---\ntrigger: always_on\n---\n# Leading BOM\n",
+            "---\ntrigger: always_on\n# Unclosed frontmatter\n",
+            "---\ndescription: missing trigger key\n---\n# Rule\n",
+            "---\ntrigger:\n---\n# Empty trigger\n",
+            "---\ntrigger: always\n---\n# Typo trigger\n",
+            "---\ntrigger: auto\n---\n# Unsupported trigger\n",
+            "---\ntrigger: always_on extra\n---\n# Trailing garbage\n",
+            "---\ntrigger: always_on\ntrigger: manual\n---\n# Duplicate trigger\n",
+            "---\ntrigger: always_on\ndescription: a\ndescription: b\n---\n# Duplicate key\n",
+        ]
+        for raw in bad_cases:
+            with self.subTest(raw=raw.splitlines()[0]):
+                with self.assertRaises(ValueError):
+                    _parse_rule_frontmatter(raw)
+
+
 if __name__ == "__main__":
     unittest.main()
