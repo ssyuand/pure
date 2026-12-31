@@ -488,7 +488,7 @@ def _is_finite_pos_number(val: object, max_val: float | None = None) -> bool:
 
 
 def eval_watchdog_preventive_probes(data: dict) -> tuple[str, str]:
-    """Validate enabled watchdog targets: checks/cmd, finite interval_s/timeout_s, safe heal_cmd, alert_cmd."""
+    """Validate enabled watchdog targets: checks/cmd, finite interval_s/timeout_s/heal_timeout_s, safe heal_cmd, alert_cmd."""
     violations: list[str] = []
     probe_count = 0
     interval_count = 0
@@ -502,6 +502,8 @@ def eval_watchdog_preventive_probes(data: dict) -> tuple[str, str]:
             interval_count += 1
             if not _is_finite_pos_number(target.get("interval_s")):
                 violations.append(f"{name}:invalid_interval_s")
+        if "heal_timeout_s" in target and not _is_finite_pos_number(target.get("heal_timeout_s"), max_val=120.0):
+            violations.append(f"{name}:invalid_heal_timeout_s")
         checks = target.get("checks")
         if not isinstance(checks, list) or not checks:
             violations.append(f"{name}:empty_checks")
@@ -1315,14 +1317,22 @@ def main() -> int:
                     "name": "probe-ok",
                     "enabled": True,
                     "interval_s": 300,
+                    "heal_timeout_s": 90,
                     "checks": [{"type": "probe", "cmd": "true", "timeout_s": 10}],
                     "heal_cmd": "rm -rf /tmp/safe-cache-dir",
+                },
+                {
+                    "name": "probe-max-heal-timeout",
+                    "enabled": True,
+                    "heal_timeout_s": 120,
+                    "checks": [{"type": "probe", "cmd": "true"}],
                 },
                 {
                     "name": "disabled-ignored",
                     "enabled": False,
                     "checks": [],
                     "interval_s": -1,
+                    "heal_timeout_s": 999,
                 },
             ]
         }
@@ -1342,6 +1352,13 @@ def main() -> int:
             ("heal_reboot", {"targets": [{"name": "i", "checks": [{"type": "probe", "cmd": "true"}], "heal_cmd": "sudo reboot"}]}, "i:destructive_heal_cmd"),
             ("alert_non_string", {"targets": [{"name": "j", "checks": [{"type": "probe", "cmd": "true"}], "alert_cmd": ["bad"]}]}, "j:alert_cmd_non_string"),
             ("alert_forbidden", {"targets": [{"name": "k", "checks": [{"type": "probe", "cmd": "true"}], "alert_cmd": "pure-discord send"}]}, "k:forbidden_alert_cmd"),
+            ("bad_heal_timeout_zero", {"targets": [{"name": "l", "checks": [{"type": "probe", "cmd": "true"}], "heal_timeout_s": 0}]}, "l:invalid_heal_timeout_s"),
+            ("bad_heal_timeout_neg", {"targets": [{"name": "m", "checks": [{"type": "probe", "cmd": "true"}], "heal_timeout_s": -5}]}, "m:invalid_heal_timeout_s"),
+            ("bad_heal_timeout_high", {"targets": [{"name": "n", "checks": [{"type": "probe", "cmd": "true"}], "heal_timeout_s": 121}]}, "n:invalid_heal_timeout_s"),
+            ("bad_heal_timeout_bool", {"targets": [{"name": "o", "checks": [{"type": "probe", "cmd": "true"}], "heal_timeout_s": True}]}, "o:invalid_heal_timeout_s"),
+            ("bad_heal_timeout_str", {"targets": [{"name": "p", "checks": [{"type": "probe", "cmd": "true"}], "heal_timeout_s": "90"}]}, "p:invalid_heal_timeout_s"),
+            ("bad_heal_timeout_nan", {"targets": [{"name": "q", "checks": [{"type": "probe", "cmd": "true"}], "heal_timeout_s": float("nan")}]}, "q:invalid_heal_timeout_s"),
+            ("bad_heal_timeout_null", {"targets": [{"name": "r", "checks": [{"type": "probe", "cmd": "true"}], "heal_timeout_s": None}]}, "r:invalid_heal_timeout_s"),
         ]
         for label, cfg_case, expected in neg_cases:
             st_neg, det_neg = eval_watchdog_preventive_probes(cfg_case)
@@ -1353,6 +1370,19 @@ def main() -> int:
             wd_tmp.write_text(json.dumps(pos_cfg), encoding="utf-8")
             if eval_watchdog_preventive_probes(json.loads(wd_tmp.read_text(encoding="utf-8")))[0] != "PASS":
                 return "FAIL", "temp positive file failed"
+            mut_ht = {
+                "targets": [
+                    {"name": "ht-mut", "heal_timeout_s": 121, "checks": [{"type": "probe", "cmd": "true"}]}
+                ]
+            }
+            wd_tmp.write_text(json.dumps(mut_ht), encoding="utf-8")
+            st_ht, det_ht = eval_watchdog_preventive_probes(json.loads(wd_tmp.read_text(encoding="utf-8")))
+            if st_ht != "FAIL" or "ht-mut:invalid_heal_timeout_s" not in det_ht:
+                return "FAIL", f"heal_timeout_s mutation test missed: st={st_ht} det={det_ht}"
+            mut_ht["targets"][0]["heal_timeout_s"] = 90
+            wd_tmp.write_text(json.dumps(mut_ht), encoding="utf-8")
+            if eval_watchdog_preventive_probes(json.loads(wd_tmp.read_text(encoding="utf-8")))[0] != "PASS":
+                return "FAIL", "heal_timeout_s mutation restore failed"
             mut = {
                 "targets": [
                     {"name": "m", "interval_s": 300, "checks": [{"type": "probe", "cmd": "true", "timeout_s": -1}], "heal_cmd": "mkfs.ext4 /dev/sda1"}

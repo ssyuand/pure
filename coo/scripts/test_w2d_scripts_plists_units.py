@@ -172,6 +172,12 @@ class TestTrackedSystemdUnits(unittest.TestCase):
         "chief-ops-drift.service",
         "chief-ops-drift.timer",
     )
+    EXPECTED_SERVICE_TIMEOUTS = {
+        "pure-daily-digest.service": "90s",
+        "pure-watchdog.service": "150s",
+        "upstream-watch.service": "90s",
+        "chief-ops-drift.service": "90s",
+    }
 
     def test_live_user_units_tracked_and_sanitized(self) -> None:
         for name in self.UNITS:
@@ -186,7 +192,29 @@ class TestTrackedSystemdUnits(unittest.TestCase):
                     txt,
                     f"{name} missing standard PATH Environment",
                 )
-                self.assertIn("TimeoutStartSec=90s", txt, f"{name} missing TimeoutStartSec=90s")
+                expected_timeout = self.EXPECTED_SERVICE_TIMEOUTS[name]
+                self.assertIn(
+                    f"TimeoutStartSec={expected_timeout}",
+                    txt,
+                    f"{name} missing TimeoutStartSec={expected_timeout}",
+                )
+
+    def test_pure_watchdog_service_timeout_exceeds_max_heal_timeout(self) -> None:
+        svc_txt = (DEBIAN_DIR / "pure-watchdog.service").read_text(encoding="utf-8")
+        m_svc = re.search(r"^TimeoutStartSec=(\d+)s$", svc_txt, flags=re.M)
+        self.assertIsNotNone(m_svc, "pure-watchdog.service missing TimeoutStartSec=<N>s")
+        svc_timeout = int(m_svc.group(1))
+        self.assertEqual(svc_timeout, 150)
+
+        rs_txt = (REPO / "coo/rust/pure-watchdog/src/lib.rs").read_text(encoding="utf-8")
+        m_max = re.search(r"pub const MAX_HEAL_TIMEOUT_S:\s*f64\s*=\s*([0-9]+(?:\.[0-9]+)?);", rs_txt)
+        self.assertIsNotNone(m_max, "pure-watchdog/src/lib.rs missing MAX_HEAL_TIMEOUT_S")
+        max_heal = float(m_max.group(1))
+        self.assertGreater(
+            svc_timeout,
+            max_heal,
+            f"pure-watchdog.service TimeoutStartSec={svc_timeout}s must exceed MAX_HEAL_TIMEOUT_S={max_heal}s",
+        )
 
     def test_patrol_and_proactive_oneshot_units_have_timeout_start_sec(self) -> None:
         for name in ("tmux-fleet-patrol.service", "chief-proactive.service"):
