@@ -1,3 +1,8 @@
+---
+trigger: always_on
+description: Personal voice and context overlay (local only, never publish)
+---
+
 # Personal Voice & Context Overlay (Template)
 # Copy to ~/.gemini/config/plugins/syuan-core/rules/VOICE.local.md (git-ignored).
 # Extends AGENTS.md for tone, reply shape, and local context; never overrides §0 Safety Floor.
