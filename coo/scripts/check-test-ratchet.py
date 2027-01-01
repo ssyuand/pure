@@ -15,7 +15,7 @@ implementation files change:
   3. If an impl commit has neither a prior standalone test commit nor inline
      Rust tests, fails with `no_test_first_commit` unless `--allow-no-tests` is
      passed OR every such untested impl commit carries an explicit commit
-     trailer `Ratchet-Skip: <reason>` (minimum 3 chars). Note: `Ratchet-Skip`
+     trailer `Ratchet-Skip: <reason>` (minimum 12 chars). Note: `Ratchet-Skip`
      can NEVER bypass `test_assertions_removed`, `tests_modified_with_impl`, or
      `test_modified_after_impl`.
 """
@@ -30,18 +30,128 @@ import subprocess
 import sys
 import tempfile
 
-IMPL_EXTS = {".rs", ".py", ".js", ".ts", ".tsx", ".jsx", ".sh", ".go", ".c", ".cpp"}
-ASSERT_RE = re.compile(
-    r"\bassert\s+(?!\s*$)"
-    r"|\b(?:assert_eq|assert_ne|assert)\s*!"
-    r"|\bself\.assert\w*\s*\("
-    r"|\bexpect\s*\("
-    r"|\breturn\s+[\"']FAIL[\"']"
-    r"|\bSELFTEST_FAIL\b"
+IMPL_EXTS = {".rs", ".py", ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".sh", ".go", ".c", ".cpp"}
+_TEST_SUFFIXES = (
+    "_test.py",
+    "_test.rs",
+    "_test.go",
+    ".test.js",
+    ".test.mjs",
+    ".test.cjs",
+    ".test.ts",
+    ".test.jsx",
+    ".test.tsx",
+    ".spec.js",
+    ".spec.mjs",
+    ".spec.cjs",
+    ".spec.ts",
+    ".spec.jsx",
+    ".spec.tsx",
 )
-# Match literal always-true assertions (ignoring quoted fixture strings) so agents cannot game the ratchet.
+C_STYLE_COMMENT_EXTS = {".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".rs", ".go", ".c", ".cpp"}
+JS_STRING_EXTS = {".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx"}
+_REGEX_PREV_WORDS = {
+    "return",
+    "case",
+    "throw",
+    "in",
+    "of",
+    "typeof",
+    "yield",
+    "await",
+    "else",
+    "do",
+    "void",
+    "delete",
+    "new",
+}
+
+# Statement/expression positions where a real assertion call can appear (excludes imports, decls, comments, strings).
+# Why: require `\s+` after keywords so identifiers like `doassert(x)` or `elseassert.ok(true)` cannot match.
+_STMT_PREFIX = r"(?:(?:^|[;{}:,(\[]|=>|\)|&&|\|\||\?)\s*|\b(?:else|do|return|await|void)\s+)"
+_NODE_ASSERT_TARGET = r"(?!console\.assert\b)(?:[A-Za-z_$]\w*\.)?assert(?:\.strict)?"
+_NODE_OK_TARGET = r"(?:(?!console\.assert\b)(?:[A-Za-z_$]\w*\.)?assert(?:\.strict)?\.ok|assert(?:\.strict)?)"
+_NODE_EQ_METHODS = r"(?:equal|strictEqual|deepEqual|deepStrictEqual|partialDeepStrictEqual)"
+_NODE_DEEP_EQ_METHODS = r"(?:deepEqual|deepStrictEqual|partialDeepStrictEqual)"
+
+ASSERT_RE = re.compile(
+    # Python `assert <expr>` statement (scoped to `.py`/extensionless in `_line_has_assertion`).
+    r"(?:^|[;:])\s*(?P<tok_py>assert)\s+(?!(?:from|as)\b|[=},;:\])])\S"
+    # Node `node:assert` / `node:assert/strict` (and `node:test` `t.assert.<method>(`; also matches `assert.strict(`).
+    # Lowercase method start `[a-z]` excludes constructors like `assert.AssertionError(` / `assert.CallTracker(`.
+    + r"|" + _STMT_PREFIX + r"(?P<tok_node>" + _NODE_ASSERT_TARGET + r"\.[a-z]\w*)\s*\("
+    # Bare callable `assert(` (Node default export, Python `assert(...)`, or C/C++ `assert(...)`).
+    + r"|" + _STMT_PREFIX + r"(?P<tok_call>assert)\s*\("
+    # Rust assertion macros.
+    + r"|(?P<tok_rs>\b(?:assert_eq|assert_ne|assert))\s*!"
+    # Python unittest `self.assert*(`.
+    + r"|(?P<tok_ut>\bself\.assert\w*)\s*\("
+    # Jest / Vitest / Chai / Rust `expect(`.
+    + r"|(?P<tok_exp>\bexpect)\s*\("
+    # ops-eval / selftest failure markers.
+    + r"|(?P<tok_fail>\breturn)\s+[\"']FAIL[\"']"
+    + r"|(?P<tok_sf>\bSELFTEST_FAIL\b)"
+)
+
+_JS_NUM = (
+    r"[+-]?(?:0[xX][0-9a-fA-F_]+|0[bB][01_]+|0[oO][0-7_]+"
+    r"|(?:[0-9][0-9_]*(?:\.[0-9_]+)?|\.[0-9][0-9_]*)(?:[eE][+-]?[0-9_]+)?)n?"
+)
+_JS_NONZERO_NUM = (
+    r"[+-]?(?:0[xX][0-9a-fA-F_]*[1-9a-fA-F][0-9a-fA-F_]*"
+    r"|0[bB][01_]*1[01_]*"
+    r"|0[oO][0-7_]*[1-7][0-7_]*"
+    r"|(?:[1-9][0-9_]*(?:\.[0-9_]+)?|0?\.[0-9_]*[1-9][0-9_]*)(?:[eE][+-]?[0-9_]+)?)n?"
+)
+_JS_DQ = r'"(?:[^"\\]|\\.)*"'
+_JS_SQ = r"'(?:[^'\\]|\\.)*'"
+_JS_BQ = r"`(?:[^`\\$]|\\.|\$(?!\{))*`"
+_JS_DQ_NE = r'"(?:[^"\\]|\\.)+"'
+_JS_SQ_NE = r"'(?:[^'\\]|\\.)+'"
+_JS_BQ_NE = r"`(?:[^`\\$]|\\.|\$(?!\{))+`"
+
+_NODE_TAUT_OK_ARG = (
+    r"(?:"
+    + r"true\b|!\s*(?:false\b|0n?(?![\w$.])|\"\"|''|``|null\b|undefined\b)|!!\s*(?:true\b|1n?(?![\w$.]))"
+    + r"|" + _JS_NONZERO_NUM + r"(?![\w$.])"
+    + r"|" + _JS_DQ_NE + r"|" + _JS_SQ_NE + r"|" + _JS_BQ_NE
+    + r"|\{\s*\}|\[\s*\]"
+    + r"|(?P<ok_kw>true|false|null|undefined)\s*===?\s*(?P=ok_kw)\b"
+    + r"|(?P<ok_num>" + _JS_NUM + r")\s*===?\s*(?P=ok_num)(?![\w$.])"
+    + r"|(?P<ok_dq>" + _JS_DQ + r")\s*===?\s*(?P=ok_dq)"
+    + r"|(?P<ok_sq>" + _JS_SQ + r")\s*===?\s*(?P=ok_sq)"
+    + r"|(?P<ok_bq>" + _JS_BQ + r")\s*===?\s*(?P=ok_bq)"
+    + r")"
+)
+_NODE_TAUT_PRIM_EQ_PAIR = (
+    r"(?:"
+    + r"(?P<eq_kw>true|false|null|undefined)\s*,\s*(?P=eq_kw)\b"
+    + r"|(?P<eq_num>" + _JS_NUM + r")\s*,\s*(?P=eq_num)(?![\w$.])"
+    + r"|(?P<eq_dq>" + _JS_DQ + r")\s*,\s*(?P=eq_dq)"
+    + r"|(?P<eq_sq>" + _JS_SQ + r")\s*,\s*(?P=eq_sq)"
+    + r"|(?P<eq_bq>" + _JS_BQ + r")\s*,\s*(?P=eq_bq)"
+    + r'|"(?P<eq_x1>[^"\'\\]*)"\s*,\s*\'(?P=eq_x1)\''
+    + r"|'(?P<eq_x2>[^\"'\\]*)'\s*,\s*\"(?P=eq_x2)\""
+    + r")"
+)
+# Why: `assert.strictEqual({}, {})` throws in JS (reference inequality); only deep equality on `{}`/`[]` is tautological.
+_NODE_TAUT_DEEP_CONTAINER_PAIR = r"(?:\{\s*\}\s*,\s*\{\s*\}|\[\s*\]\s*,\s*\[\s*\])"
+
+# Match literal always-true assertions (scoped per language in `_line_has_tautology`) so agents cannot game the ratchet.
 TAUTOLOGY_ASSERT_RE = re.compile(
-    r"(?:^|[;{:](?!\s*[\"']))\s*(?:assert\s+True\b(?:\s*[,:#]|$)|assert\s*\(\s*True\s*\)(?:\s*[,:#]|$)|assert!\s*\(\s*true\s*\)(?:\s*[,;)]|$))"
+    # Python tautologies (allow trailing whitespace after comment stripping, `,`, `:`, `;`, `#`, or EOL).
+    r"(?:^|[;{:](?!\s*[\"']))\s*(?P<tok_py_taut>"
+    + r"assert\s+True\b\s*(?:[,:;#]|$)"
+    + r"|assert\s*\(\s*True\s*\)\s*(?:[,:;#]|$)"
+    + r")"
+    # Rust tautologies (allow trailing whitespace after comment stripping, `,`, `;`, `)`, `}`, or format msg `,`).
+    + r"|(?:^|[;{](?!\s*[\"']))\s*(?P<tok_rs_taut>assert!\s*\(\s*true\s*(?:\)\s*(?:[,;)}]|$)|,))"
+    # Node `node:assert` / `node:assert/strict` tautologies (scoped strictly to JS/TS extensions).
+    + r"|" + _STMT_PREFIX + r"(?P<tok_nok>" + _NODE_OK_TARGET + r")\s*\(\s*" + _NODE_TAUT_OK_ARG + r"\s*[,)]"
+    + r"|" + _STMT_PREFIX + r"(?P<tok_neq>" + _NODE_ASSERT_TARGET + r"\." + _NODE_EQ_METHODS + r")\s*\(\s*" + _NODE_TAUT_PRIM_EQ_PAIR + r"\s*[,)]"
+    + r"|" + _STMT_PREFIX + r"(?P<tok_ndeq>" + _NODE_ASSERT_TARGET + r"\." + _NODE_DEEP_EQ_METHODS + r")\s*\(\s*" + _NODE_TAUT_DEEP_CONTAINER_PAIR + r"\s*[,)]"
+    + r"|" + _STMT_PREFIX + r"(?P<tok_nif>" + _NODE_ASSERT_TARGET + r"\.ifError)\s*\(\s*(?:null|undefined)\s*[,)]"
+    + r"|" + _STMT_PREFIX + r"(?P<tok_ndt>" + _NODE_ASSERT_TARGET + r"\.doesNot(?:Throw|Reject))\s*\(\s*(?:async\s*)?(?:\(\s*\)\s*=>|function\s*\(\s*\))\s*\{\s*\}\s*[,)]"
 )
 # Why: match up to `]` so nested attrs like `#[cfg(all(test, unix))]` do not stop at inner `)`.
 RUST_CFG_TEST_RE = re.compile(r"^\s*#\[cfg\([^\]]*\btest\b[^\]]*\)\]")
@@ -56,7 +166,7 @@ def is_test_file(rel_path: str) -> bool:
     name = parts[-1]
     if "tests" in parts[:-1] or "__tests__" in parts[:-1]:
         return True
-    if name.startswith("test_") or name.endswith(("_test.py", "_test.rs", "_test.go", ".test.js", ".test.ts", ".spec.js", ".spec.ts")):
+    if name.startswith("test_") or name.endswith(_TEST_SUFFIXES):
         return True
     if name in ("ops-eval.py", "check-test-ratchet.py") or "selftest" in name:
         return True
@@ -70,8 +180,32 @@ def is_impl_file(rel_path: str) -> bool:
     return p.suffix.lower() in IMPL_EXTS
 
 
-def _strip_rust_comments_and_strings(line: str, in_block_comment: bool) -> tuple[str, bool]:
-    """Return code-only characters for brace counting (ignores comments, strings, char literals)."""
+def _match_rust_raw_open(line: str, i: int) -> tuple[int, int] | None:
+    """If `line[i:]` starts a Rust raw string (`r"..."`, `r#"..."#`, `br#"..."#`, `cr#"..."#`), return `(end_idx, hashes)`."""
+    if i > 0 and (line[i - 1].isalnum() or line[i - 1] == "_"):
+        return None
+    n = len(line)
+    if line[i] == "r":
+        j = i + 1
+    elif line[i] in ("b", "c") and i + 1 < n and line[i + 1] == "r":
+        j = i + 2
+    else:
+        return None
+    hashes = 0
+    while j < n and line[j] == "#":
+        hashes += 1
+        j += 1
+    if j < n and line[j] == '"':
+        return j + 1, hashes
+    return None
+
+
+def _strip_rust_comments_and_strings(
+    line: str,
+    in_block_comment: bool,
+    rust_raw_hashes: int | None = None,
+) -> tuple[str, bool, int | None]:
+    """Return code-only characters for brace counting (ignores comments, raw/regular strings, char literals)."""
     out: list[str] = []
     i = 0
     n = len(line)
@@ -79,6 +213,15 @@ def _strip_rust_comments_and_strings(line: str, in_block_comment: bool) -> tuple
     while i < n:
         ch = line[i]
         nxt = line[i + 1] if i + 1 < n else ""
+        if rust_raw_hashes is not None:
+            if ch == '"':
+                end_close = i + 1 + rust_raw_hashes
+                if end_close <= n and line[i + 1 : end_close] == "#" * rust_raw_hashes:
+                    rust_raw_hashes = None
+                    i = end_close
+                    continue
+            i += 1
+            continue
         if in_block_comment:
             if ch == "*" and nxt == "/":
                 in_block_comment = False
@@ -100,6 +243,10 @@ def _strip_rust_comments_and_strings(line: str, in_block_comment: bool) -> tuple
             in_block_comment = True
             i += 2
             continue
+        raw_open = _match_rust_raw_open(line, i)
+        if raw_open is not None:
+            i, rust_raw_hashes = raw_open
+            continue
         if ch == '"':
             in_str = True
             i += 1
@@ -114,19 +261,22 @@ def _strip_rust_comments_and_strings(line: str, in_block_comment: bool) -> tuple
                 continue
         out.append(ch)
         i += 1
-    return "".join(out), in_block_comment
+    return "".join(out), in_block_comment, rust_raw_hashes
 
 
 def rust_test_line_numbers(source: str) -> set[int]:
     """Return 1-indexed line numbers belonging to `#[cfg(...test...)]` or `#[test]` items."""
     test_lines: set[int] = set()
     in_block_comment = False
+    rust_raw_hashes: int | None = None
     pending_attr = False
     in_block = False
     depth = 0
 
     for lineno, raw in enumerate(source.splitlines(), start=1):
-        code, in_block_comment = _strip_rust_comments_and_strings(raw, in_block_comment)
+        code, in_block_comment, rust_raw_hashes = _strip_rust_comments_and_strings(
+            raw, in_block_comment, rust_raw_hashes
+        )
         stripped = code.strip()
         if not in_block and not pending_attr:
             if RUST_CFG_TEST_RE.match(raw) or RUST_TEST_ATTR_RE.match(raw):
@@ -198,7 +348,388 @@ def _parse_diff_lines(diff_text: str) -> tuple[list[tuple[int, str]], list[tuple
 
 def _is_comment_line(body: str) -> bool:
     s = body.lstrip()
-    return s.startswith(("#", "//", "*")) and not s.startswith("#[")
+    return s.startswith(("#", "//", "/*", "*")) and not s.startswith("#[")
+
+
+class _ScanState:
+    __slots__ = ("in_block", "in_triple", "in_template", "tpl_depths", "rust_raw_hashes", "in_go_raw")
+
+    def __init__(self) -> None:
+        self.in_block = False
+        self.in_triple = ""
+        self.in_template = False
+        self.tpl_depths: list[int] = []
+        self.rust_raw_hashes: int | None = None
+        self.in_go_raw = False
+
+
+def _prev_allows_regex(out: list[str], ext: str = ".js", nxt: str = "") -> bool:
+    j = len(out) - 1
+    while j >= 0 and out[j].isspace():
+        j -= 1
+    if j < 0:
+        return True
+    ch = out[j]
+    # Why: postfix `++`/`--` before `/` is division, not a regex literal.
+    if ch in "+-" and j >= 1 and out[j - 1] == ch:
+        return False
+    # Why: JSX/TSX self-closing `<Tag prop={expr} />` has `}` before `/>`, not a regex literal.
+    if ext in (".tsx", ".jsx") and ch == "}" and nxt == ">":
+        return False
+    # Why: exclude `<` and bare `>` so JSX/TSX closing tags like `</div>` never open a fake regex span; allow `=> /re/`.
+    if ch in "(,=:[!&|?{};~^+-*%":
+        return True
+    if ch == ">" and j >= 1 and out[j - 1] == "=":
+        return True
+    if ch.isalnum() or ch in "_$":
+        k = j
+        while k >= 0 and (out[k].isalnum() or out[k] in "_$"):
+            k -= 1
+        word = "".join(out[k + 1 : j + 1])
+        if word in _REGEX_PREV_WORDS:
+            # Why: property access like `obj.in / 2` or `obj?.return / 2` is division, not a keyword before regex.
+            p = k
+            while p >= 0 and out[p].isspace():
+                p -= 1
+            if p >= 0 and out[p] == ".":
+                return False
+            return True
+    return False
+
+
+def _scan_line_code(
+    line: str,
+    ext: str,
+    state: _ScanState | None = None,
+) -> tuple[str, list[tuple[int, int]]]:
+    """Strip comments while preserving string/regex spans so assertions inside strings or comments are ignored."""
+    if state is None:
+        state = _ScanState()
+    out: list[str] = []
+    spans: list[tuple[int, int]] = []
+    i = 0
+    n = len(line)
+
+    if ext in C_STYLE_COMMENT_EXTS:
+        is_js = ext in JS_STRING_EXTS
+        is_rs = ext == ".rs"
+        is_go = ext == ".go"
+        quotes = ('"', "'") if is_js else ('"',)
+        tpl_span_start: int | None = 0 if (is_js and state.in_template) else None
+        raw_span_start: int | None = 0 if (is_rs and state.rust_raw_hashes is not None) else None
+        go_raw_start: int | None = 0 if (is_go and state.in_go_raw) else None
+
+        while i < n:
+            ch = line[i]
+            nxt = line[i + 1] if i + 1 < n else ""
+            if is_rs and state.rust_raw_hashes is not None:
+                if ch == '"':
+                    end_close = i + 1 + state.rust_raw_hashes
+                    if end_close <= n and line[i + 1 : end_close] == "#" * state.rust_raw_hashes:
+                        out.extend(line[i:end_close])
+                        if raw_span_start is not None:
+                            spans.append((raw_span_start, len(out)))
+                            raw_span_start = None
+                        state.rust_raw_hashes = None
+                        i = end_close
+                        continue
+                out.append(ch)
+                i += 1
+                continue
+            if is_go and state.in_go_raw:
+                out.append(ch)
+                if ch == "`":
+                    state.in_go_raw = False
+                    if go_raw_start is not None:
+                        spans.append((go_raw_start, len(out)))
+                        go_raw_start = None
+                i += 1
+                continue
+            if is_js and state.in_template:
+                out.append(ch)
+                if ch == "\\" and i + 1 < n:
+                    out.append(nxt)
+                    i += 2
+                    continue
+                if ch == "`":
+                    state.in_template = False
+                    if tpl_span_start is not None:
+                        spans.append((tpl_span_start, len(out)))
+                        tpl_span_start = None
+                    i += 1
+                    continue
+                if ch == "$" and nxt == "{":
+                    out.append(nxt)
+                    state.in_template = False
+                    if tpl_span_start is not None:
+                        spans.append((tpl_span_start, len(out)))
+                        tpl_span_start = None
+                    state.tpl_depths.append(0)
+                    i += 2
+                    continue
+                i += 1
+                continue
+            if state.in_block:
+                if ch == "*" and nxt == "/":
+                    state.in_block = False
+                    out.append(" ")
+                    i += 2
+                else:
+                    i += 1
+                continue
+            if ch == "/" and nxt == "/":
+                break
+            if ch == "/" and nxt == "*":
+                state.in_block = True
+                out.append(" ")
+                i += 2
+                continue
+            if is_rs:
+                raw_open = _match_rust_raw_open(line, i)
+                if raw_open is not None:
+                    end_idx, hashes = raw_open
+                    raw_span_start = len(out)
+                    out.extend(line[i:end_idx])
+                    state.rust_raw_hashes = hashes
+                    i = end_idx
+                    continue
+            if is_go and ch == "`":
+                go_raw_start = len(out)
+                out.append(ch)
+                state.in_go_raw = True
+                i += 1
+                continue
+            if is_js and ch == "`":
+                tpl_span_start = len(out)
+                out.append(ch)
+                state.in_template = True
+                i += 1
+                continue
+            if is_js and state.tpl_depths:
+                if ch == "{":
+                    state.tpl_depths[-1] += 1
+                    out.append(ch)
+                    i += 1
+                    continue
+                if ch == "}":
+                    if state.tpl_depths[-1] == 0:
+                        state.tpl_depths.pop()
+                        tpl_span_start = len(out)
+                        out.append(ch)
+                        state.in_template = True
+                    else:
+                        state.tpl_depths[-1] -= 1
+                        out.append(ch)
+                    i += 1
+                    continue
+            if is_js and ch == "/" and _prev_allows_regex(out, ext, nxt):
+                # Why: consume JS/TS regex literals (e.g. /['"]/) so quotes inside them do not swallow trailing code.
+                j = i + 1
+                in_cc = False
+                closed = False
+                while j < n:
+                    rc = line[j]
+                    if rc == "\\" and j + 1 < n:
+                        j += 2
+                        continue
+                    if rc == "[":
+                        in_cc = True
+                    elif rc == "]" and in_cc:
+                        in_cc = False
+                    elif rc == "/" and not in_cc:
+                        closed = True
+                        j += 1
+                        break
+                    j += 1
+                if closed:
+                    start = len(out)
+                    out.extend(line[i:j])
+                    spans.append((start, len(out)))
+                    i = j
+                    continue
+            if ch in quotes:
+                q = ch
+                start = len(out)
+                out.append(ch)
+                i += 1
+                while i < n:
+                    c2 = line[i]
+                    out.append(c2)
+                    if c2 == "\\":
+                        if i + 1 < n:
+                            out.append(line[i + 1])
+                            i += 2
+                            continue
+                    if c2 == q:
+                        i += 1
+                        break
+                    i += 1
+                spans.append((start, len(out)))
+                continue
+            if not is_js and ch == "'":
+                if i + 2 < n and line[i + 2] == "'" and nxt != "\\":
+                    start = len(out)
+                    out.extend(line[i : i + 3])
+                    spans.append((start, len(out)))
+                    i += 3
+                    continue
+                if i + 3 < n and nxt == "\\" and line[i + 3] == "'":
+                    start = len(out)
+                    out.extend(line[i : i + 4])
+                    spans.append((start, len(out)))
+                    i += 4
+                    continue
+            out.append(ch)
+            i += 1
+        if is_js and state.in_template and tpl_span_start is not None:
+            spans.append((tpl_span_start, len(out)))
+        if is_rs and state.rust_raw_hashes is not None and raw_span_start is not None:
+            spans.append((raw_span_start, len(out)))
+        if is_go and state.in_go_raw and go_raw_start is not None:
+            spans.append((go_raw_start, len(out)))
+        return "".join(out), spans
+
+    is_py = ext == ".py"
+    if is_py and state.in_triple:
+        start = 0
+        while i < n:
+            if line[i] == "\\" and i + 1 < n:
+                out.extend(line[i : i + 2])
+                i += 2
+                continue
+            if line[i : i + 3] == state.in_triple:
+                out.extend(state.in_triple)
+                i += 3
+                spans.append((start, len(out)))
+                state.in_triple = ""
+                break
+            out.append(line[i])
+            i += 1
+        if state.in_triple:
+            spans.append((start, len(out)))
+            return "".join(out), spans
+
+    while i < n:
+        ch = line[i]
+        if ch == "#" and (is_py or i == 0 or line[i - 1].isspace()):
+            break
+        if ch in ('"', "'"):
+            if is_py and line[i : i + 3] in ('"""', "'''"):
+                tq = line[i : i + 3]
+                start = len(out)
+                out.extend(tq)
+                i += 3
+                closed = False
+                while i < n:
+                    if line[i] == "\\" and i + 1 < n:
+                        out.extend(line[i : i + 2])
+                        i += 2
+                        continue
+                    if line[i : i + 3] == tq:
+                        out.extend(tq)
+                        i += 3
+                        closed = True
+                        break
+                    out.append(line[i])
+                    i += 1
+                spans.append((start, len(out)))
+                if not closed:
+                    state.in_triple = tq
+                continue
+            q = ch
+            start = len(out)
+            out.append(q)
+            i += 1
+            while i < n:
+                if line[i] == "\\" and i + 1 < n:
+                    out.extend(line[i : i + 2])
+                    i += 2
+                    continue
+                out.append(line[i])
+                if line[i] == q:
+                    i += 1
+                    break
+                i += 1
+            spans.append((start, len(out)))
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out), spans
+
+
+def _parse_code_lines(source: str, rel_path: str) -> dict[int, tuple[str, list[tuple[int, int]]]]:
+    """Return 1-indexed `(comment_stripped_line, string_or_regex_spans)` across a full file."""
+    ext = pathlib.PurePosixPath(rel_path.replace("\\", "/")).suffix.lower()
+    parsed: dict[int, tuple[str, list[tuple[int, int]]]] = {}
+    state = _ScanState()
+    for lineno, raw in enumerate(source.splitlines(), start=1):
+        parsed[lineno] = _scan_line_code(raw, ext, state)
+    return parsed
+
+
+def _in_spans(pos: int, spans: list[tuple[int, int]]) -> bool:
+    return any(a <= pos < b for a, b in spans)
+
+
+def _match_token(m: re.Match[str]) -> tuple[int, str]:
+    for key, val in m.groupdict().items():
+        if key.startswith("tok_") and val is not None:
+            return m.start(key), key
+    return m.start(), ""
+
+
+def _tautology_kind_allowed(kind: str, ext: str) -> bool:
+    if kind == "tok_py_taut":
+        return ext in (".py", "")
+    if kind == "tok_rs_taut":
+        return ext == ".rs"
+    if kind in ("tok_nok", "tok_neq", "tok_ndeq", "tok_nif", "tok_ndt"):
+        return ext in JS_STRING_EXTS
+    return True
+
+
+def _assertion_kind_allowed(kind: str, ext: str) -> bool:
+    if kind in ("tok_py", "tok_ut", "tok_fail"):
+        return ext in (".py", "")
+    if kind == "tok_node":
+        return ext in JS_STRING_EXTS
+    if kind == "tok_call":
+        return ext in JS_STRING_EXTS or ext in (".py", ".c", ".cpp", "")
+    if kind == "tok_rs":
+        return ext == ".rs"
+    if kind == "tok_exp":
+        return ext in JS_STRING_EXTS or ext == ".rs"
+    return True
+
+
+def _line_has_tautology(code: str, spans: list[tuple[int, int]], ext: str) -> bool:
+    if not code.strip():
+        return False
+    for m in TAUTOLOGY_ASSERT_RE.finditer(code):
+        pos, kind = _match_token(m)
+        if _tautology_kind_allowed(kind, ext) and not _in_spans(pos, spans):
+            return True
+    return False
+
+
+def _line_has_assertion(code: str, spans: list[tuple[int, int]], ext: str) -> bool:
+    if not code.strip():
+        return False
+    for m in ASSERT_RE.finditer(code):
+        pos, kind = _match_token(m)
+        if not _assertion_kind_allowed(kind, ext):
+            continue
+        # Why: `SELFTEST_FAIL` lives inside print/eprintln string literals by convention.
+        if kind == "tok_sf" or not _in_spans(pos, spans):
+            return True
+    return False
+
+
+def _fallback_scan(body: str, rel_path: str) -> tuple[str, list[tuple[int, int]]]:
+    if _is_comment_line(body):
+        return "", []
+    ext = pathlib.PurePosixPath(rel_path.replace("\\", "/")).suffix.lower()
+    return _scan_line_code(body, ext)
 
 
 def _extract_ratchet_skip(commit_body: str) -> str | None:
@@ -273,18 +804,35 @@ def evaluate_range(
             return _extract_ratchet_skip(r_body_cache)
 
         for tf in t_files:
+            tf_ext = pathlib.PurePosixPath(tf.replace("\\", "/")).suffix.lower()
             r_diff = git(repo, "show", "--unified=0", "--format=", sha, "--", tf)
             removed_lines, added_lines = _parse_diff_lines(r_diff.stdout)
+            new_code_lines: dict[int, tuple[str, list[tuple[int, int]]]] = {}
+            old_code_lines: dict[int, tuple[str, list[tuple[int, int]]]] = {}
+            if added_lines:
+                r_new = git(repo, "show", f"{sha}:{tf}")
+                if r_new.returncode == 0:
+                    new_code_lines = _parse_code_lines(r_new.stdout, tf)
+            if removed_lines:
+                r_old = git(repo, "show", f"{sha}^:{tf}")
+                if r_old.returncode == 0:
+                    old_code_lines = _parse_code_lines(r_old.stdout, tf)
+
             real_added_asserts = []
             for ln, b in added_lines:
-                if _is_comment_line(b):
+                code, spans = new_code_lines.get(ln) or _fallback_scan(b, tf)
+                if not code.strip():
                     continue
-                if TAUTOLOGY_ASSERT_RE.search(b):
+                if _line_has_tautology(code, spans, tf_ext):
                     violations.append(f"tautology_assertion:{sha[:7]}:{tf}:{ln}")
-                elif ASSERT_RE.search(b):
+                elif _line_has_assertion(code, spans, tf_ext):
                     real_added_asserts.append((ln, b))
             added = len(real_added_asserts)
-            removed = sum(1 for _, b in removed_lines if not _is_comment_line(b) and ASSERT_RE.search(b))
+            removed = 0
+            for ln, b in removed_lines:
+                code, spans = old_code_lines.get(ln) or _fallback_scan(b, tf)
+                if _line_has_assertion(code, spans, tf_ext):
+                    removed += 1
             commit_test_assertions_added += added
             commit_test_assertions_removed += removed
             if removed > added:
@@ -311,21 +859,28 @@ def evaluate_range(
             r_new = git(repo, "show", f"{sha}:{rf}")
             old_test_lines = rust_test_line_numbers(r_old.stdout) if r_old.returncode == 0 else set()
             new_test_lines = rust_test_line_numbers(r_new.stdout) if r_new.returncode == 0 else set()
+            old_code_lines = _parse_code_lines(r_old.stdout, rf) if r_old.returncode == 0 else {}
+            new_code_lines = _parse_code_lines(r_new.stdout, rf) if r_new.returncode == 0 else {}
 
-            old_asserts = sum(
-                1
-                for ln, body in removed_lines
-                if ln in old_test_lines and not _is_comment_line(body) and ASSERT_RE.search(body)
-            )
+            old_asserts = 0
+            for ln, body in removed_lines:
+                if ln not in old_test_lines:
+                    continue
+                code, spans = old_code_lines.get(ln) or _fallback_scan(body, rf)
+                if _line_has_assertion(code, spans, ".rs"):
+                    old_asserts += 1
             new_asserts = 0
             new_tautologies = 0
             for ln, body in added_lines:
-                if ln not in new_test_lines or _is_comment_line(body):
+                if ln not in new_test_lines:
                     continue
-                if TAUTOLOGY_ASSERT_RE.search(body):
+                code, spans = new_code_lines.get(ln) or _fallback_scan(body, rf)
+                if not code.strip():
+                    continue
+                if _line_has_tautology(code, spans, ".rs"):
                     new_tautologies += 1
                     violations.append(f"tautology_assertion:{sha[:7]}:{rf}:{ln}")
-                elif ASSERT_RE.search(body):
+                elif _line_has_assertion(code, spans, ".rs"):
                     new_asserts += 1
 
             total_new_syntax_asserts = new_asserts + new_tautologies
@@ -812,7 +1367,354 @@ def run_selftest() -> int:
             print(f"SELFTEST_FAIL nested cfg helper assert removal missed: {res_nc}", file=sys.stderr)
             return 1
 
-    print("SELFTEST_OK positive=5 negative=7 mutation=5 opt_out=3")
+    # Scenario 19 (Positive Node assert/strict in .test.ts/.test.js/.test.mjs/.test.tsx before impl).
+    for test_rel, impl_rel, test_body, impl_body in [
+        (
+            "test/widget.test.ts",
+            "src/Widget.tsx",
+            'import { test } from "node:test";\n'
+            'import assert from "node:assert/strict";\n\n'
+            'test("widget renders", async (t) => {\n'
+            "  const re = /'/;\n"
+            '  assert.ok(re.test("\'"));\n'
+            "  assert.equal(1 + 2, 3);\n"
+            '  assert.strictEqual(label("x"), "x");\n'
+            '  t.assert.strictEqual(actual, expected);\n'
+            '  assert.deepEqual(items(), ["a"]);\n'
+            "  assert.match(title(), /^Widget/);\n"
+            "  assert.throws(() => parseBad());\n"
+            "  await assert.rejects(async () => failAsync());\n"
+            "});\n",
+            "export function Widget() { return null; }\n",
+        ),
+        (
+            "test/util.test.js",
+            "src/util.js",
+            'const assert = require("node:assert");\n'
+            "assert.strict.equal(add(2, 3), 5);\n"
+            "assert(isReady());\n"
+            "const q1 = i++ / 2; assert.ok(q1 > 0); const q2 = j++ / 2;\n"
+            "const q3 = obj.in / 2; assert.ok(q3 > 0); const q4 = obj?.return / 2;\n",
+            "module.exports = { add: (a, b) => a + b };\n",
+        ),
+        (
+            "test/esm.test.mjs",
+            "src/esm.mjs",
+            'import assert from "node:assert/strict";\n'
+            "const expected = `hello\n"
+            "world`; assert.ok(render() === expected);\n"
+            "for (const v of [1, 2]) assert.ok(v > 0);\n",
+            "export const ok = true;\n",
+        ),
+        (
+            "test/jsx.test.tsx",
+            "src/Card.tsx",
+            'import assert from "node:assert/strict";\n'
+            "const a = <div>x</div>; assert.ok(check(a)); const b = <div>y</div>;\n"
+            "const i1 = <Icon size={16} />; assert.ok(i1); const i2 = <Icon size={24} />;\n",
+            "export const Card = () => null;\n",
+        ),
+    ]:
+        with tempfile.TemporaryDirectory(prefix="ratchet-node-pos-") as td:
+            repo = pathlib.Path(td)
+            base = _init_repo(repo)
+            (repo / test_rel).parent.mkdir(parents=True, exist_ok=True)
+            (repo / impl_rel).parent.mkdir(parents=True, exist_ok=True)
+            (repo / test_rel).write_text(test_body, encoding="utf-8")
+            git(repo, "add", test_rel)
+            git(repo, "commit", "-m", f"test: lock {test_rel}")
+            (repo / impl_rel).write_text(impl_body, encoding="utf-8")
+            git(repo, "add", impl_rel)
+            git(repo, "commit", "-m", f"feat: impl {impl_rel}")
+            res_np = evaluate_range(repo, base, "HEAD")
+            if not res_np["ok"] or not res_np["test_commit_before_impl"]:
+                print(f"SELFTEST_FAIL node_pos {test_rel}: {res_np}", file=sys.stderr)
+                return 1
+
+    # Scenario 20 (Negative Node/Python/Rust tautologies blocked even with Ratchet-Skip, plus non-tautology FP checks).
+    node_tautologies = [
+        "assert.ok(true);",
+        'assert.ok(true, "always passes");',
+        "assert.ok(1);",
+        "assert.ok(42);",
+        'assert.ok("nonempty");',
+        "assert.ok(`nonempty`);",
+        "assert.ok({});",
+        "assert.ok([]);",
+        "assert.ok(!false);",
+        "assert.ok(!0);",
+        "assert.ok(1 === 1);",
+        'assert.ok("a" === "a");',
+        "assert(true);",
+        "assert(1);",
+        "assert.strict(true);",
+        "assert.strict.ok(true);",
+        "t.assert.ok(true);",
+        "assert.strictEqual(true, true);",
+        "assert.strictEqual(false, false);",
+        "assert.equal(1, 1);",
+        'assert.equal(1, 1, "msg");',
+        'assert.strictEqual("a", "a");',
+        "assert.strictEqual('a', 'a');",
+        """assert.strictEqual("a", 'a');""",
+        "assert.strictEqual(`a`, `a`);",
+        "assert.deepEqual({}, {});",
+        "assert.deepStrictEqual([], []);",
+        "assert.partialDeepStrictEqual({}, {});",
+        "assert.strict.equal(1, 1);",
+        "t.assert.strictEqual(1, 1);",
+        "assert.ifError(null);",
+        "assert.ifError(undefined);",
+        "assert.doesNotThrow(() => {});",
+        "await assert.doesNotReject(async () => {});",
+    ]
+    for taut_stmt in node_tautologies:
+        code, spans = _scan_line_code(f"  {taut_stmt}", ".ts")
+        if not _line_has_tautology(code, spans, ".ts"):
+            print(f"SELFTEST_FAIL node tautology missed: {taut_stmt}", file=sys.stderr)
+            return 1
+
+    node_non_tautologies = [
+        "assert.ok(result > 0);",
+        "assert.ok(1 + count > 0);",
+        "assert.ok(true && check());",
+        'assert.ok("foo".includes(x));',
+        "assert.ok(0);",
+        "assert.ok(0.0);",
+        "assert.ok(false);",
+        'assert.ok("");',
+        "assert.ok(`${msg}`);",
+        "assert.equal(1, actual);",
+        'assert.strictEqual("a", "b");',
+        "assert.strictEqual(1, 10);",
+        'assert.strictEqual("a", "a" + suffix);',
+        "assert.strictEqual({}, {});",
+        "assert.equal([], []);",
+        "t.assert.strictEqual(actual, expected);",
+        "assert.deepEqual([], getItems());",
+        "assert.doesNotThrow(() => parse(raw));",
+    ]
+    for real_stmt in node_non_tautologies:
+        code, spans = _scan_line_code(f"  {real_stmt}", ".ts")
+        if _line_has_tautology(code, spans, ".ts"):
+            print(f"SELFTEST_FAIL node tautology false positive: {real_stmt}", file=sys.stderr)
+            return 1
+        if not _line_has_assertion(code, spans, ".ts"):
+            print(f"SELFTEST_FAIL node real assertion missed: {real_stmt}", file=sys.stderr)
+            return 1
+
+    # Verify Blocker 1 & Blocker 2 regressions: Python tuple/paren asserts stay clean; inline comments & trailing ws on Py/Rust tautologies still fail.
+    py_non_tautologies = [
+        'assert ("999000111222333777", SEEN_EMOJI_IMAGE) in ns_pairs',
+        "assert (1, 2) == res",
+        'assert ("hello") == res',
+        "assert (1) == x",
+        "assert ([]) == items",
+    ]
+    for py_stmt in py_non_tautologies:
+        code, spans = _scan_line_code(f"    {py_stmt}", ".py")
+        if _line_has_tautology(code, spans, ".py"):
+            print(f"SELFTEST_FAIL python tuple/paren tautology FP: {py_stmt}", file=sys.stderr)
+            return 1
+        if not _line_has_assertion(code, spans, ".py"):
+            print(f"SELFTEST_FAIL python tuple/paren assert missed: {py_stmt}", file=sys.stderr)
+            return 1
+
+    for ext, stmt in [
+        (".py", "    assert True # inline comment"),
+        (".py", "    assert(True) # inline comment"),
+        (".py", "    assert True   "),
+        (".py", "    assert True;"),
+        (".rs", "    assert!(true) // inline comment"),
+        (".rs", "    assert!(true)   "),
+        (".rs", '    assert!(true, "msg");'),
+    ]:
+        code, spans = _scan_line_code(stmt, ext)
+        if not _line_has_tautology(code, spans, ext):
+            print(f"SELFTEST_FAIL {ext} tautology with comment/ws missed: {stmt!r}", file=sys.stderr)
+            return 1
+
+    # Verify Blocker 5 direct scan checks: ++/--, TSX self-closing `/>` after `{expr}`, and `obj.in / 2` never swallow trailing asserts.
+    for ext, line in [
+        (".ts", "const a = i++ / 2; assert.ok(a > 0); const b = j-- / 2;"),
+        (".tsx", "const x = <Icon size={16} />; assert.ok(x); const y = <Icon size={24} />;"),
+        (".ts", "const v = obj.in / 2; assert.ok(v > 0); const w = obj?.return / 2;"),
+    ]:
+        code, spans = _scan_line_code(line, ext)
+        if not _line_has_assertion(code, spans, ext):
+            print(f"SELFTEST_FAIL regex-division false span swallowed assert ({ext}): {line}", file=sys.stderr)
+            return 1
+
+    with tempfile.TemporaryDirectory(prefix="ratchet-node-taut-") as td:
+        repo = pathlib.Path(td)
+        base = _init_repo(repo)
+        (repo / "test").mkdir()
+        (repo / "src").mkdir()
+        (repo / "test/fake.test.ts").write_text(
+            'import { test } from "node:test";\n'
+            'import assert from "node:assert/strict";\n'
+            'test("taut", () => {\n'
+            "  assert.ok(true);\n"
+            "});\n",
+            encoding="utf-8",
+        )
+        git(repo, "add", "test/fake.test.ts")
+        git(repo, "commit", "-m", "test: tautology node\n\nRatchet-Skip: trying to bypass node tautology")
+        (repo / "src/Widget.tsx").write_text("export const W = 1;\n", encoding="utf-8")
+        git(repo, "add", "src/Widget.tsx")
+        git(repo, "commit", "-m", "feat: impl after tautology test")
+        res_nt = evaluate_range(repo, base, "HEAD")
+        if res_nt["ok"] or not any("fake.test.ts" in v and v.startswith("tautology_assertion:") for v in res_nt["violations"]):
+            print(f"SELFTEST_FAIL node tautology commit missed: {res_nt}", file=sys.stderr)
+            return 1
+        if "no_test_first_commit" not in res_nt["violations"]:
+            print(f"SELFTEST_FAIL node tautology satisfied test-first: {res_nt}", file=sys.stderr)
+            return 1
+
+    # Scenario 21 (Mutations: import-only, comments/block-comments, strings/non-assertions/cross-lang leaks).
+    for label, fake_body in [
+        (
+            "import_only",
+            'import { test } from "node:test";\n'
+            'import assert from "node:assert/strict";\n'
+            'test("should assert behavior", () => {});\n',
+        ),
+        (
+            "comment_gaming",
+            'import assert from "node:assert/strict";\n'
+            "// assert.ok(x);\n"
+            "const a = 1; // assert.equal(a, 1);\n"
+            "/* assert.strictEqual(a, 1); */\n"
+            "/*\n"
+            "  assert.ok(a > 0);\n"
+            "*/\n",
+        ),
+        (
+            "string_and_non_assert",
+            'const msg = "assert.ok(x)";\n'
+            "const re = /assert\\.ok\\(x\\)/;\n"
+            "const tpl = `\n"
+            "  assert.ok(x);\n"
+            "`;\n"
+            "function assert(x: unknown) { return x; }\n"
+            "console.assert(true);\n"
+            "console.assert.call(console, true);\n"
+            "doassert(x);\n"
+            "doassert.ok(true);\n"
+            "assert instanceof Function;\n"
+            'assert { type: "json" };\n'
+            "const z = cond ? a : assert && b;\n"
+            "const err = new assert.AssertionError({});\n",
+        ),
+    ]:
+        with tempfile.TemporaryDirectory(prefix=f"ratchet-node-mut-{label}-") as td:
+            repo = pathlib.Path(td)
+            base = _init_repo(repo)
+            (repo / "test").mkdir()
+            (repo / "src").mkdir()
+            (repo / "test/mut.test.ts").write_text(fake_body, encoding="utf-8")
+            git(repo, "add", "test/mut.test.ts")
+            git(repo, "commit", "-m", f"test: fake {label}")
+            (repo / "src/App.tsx").write_text("export const App = () => null;\n", encoding="utf-8")
+            git(repo, "add", "src/App.tsx")
+            git(repo, "commit", "-m", "feat: impl after fake node test")
+            res_nm = evaluate_range(repo, base, "HEAD")
+            if res_nm["ok"] or res_nm["violations"] != ["no_test_first_commit"]:
+                print(f"SELFTEST_FAIL node mutation {label} unexpected violations: {res_nm}", file=sys.stderr)
+                return 1
+
+    # Scenario 22 (Mutation: removing or weakening a Node assertion to a tautology fails closed; comment cleanup passes).
+    with tempfile.TemporaryDirectory(prefix="ratchet-node-weaken-") as td:
+        repo = pathlib.Path(td)
+        _init_repo(repo)
+        (repo / "test").mkdir()
+        (repo / "test/calc.test.ts").write_text(
+            'import assert from "node:assert/strict";\n'
+            "// assert.ok(oldComment);\n"
+            "assert.strictEqual(add(1, 2), 3);\n"
+            "assert.ok(add(2, 2) === 4);\n",
+            encoding="utf-8",
+        )
+        git(repo, "add", "test/calc.test.ts")
+        git(repo, "commit", "-m", "test: init node calc")
+        base_nc2 = git(repo, "rev-parse", "HEAD").stdout.strip()
+        (repo / "test/calc.test.ts").write_text(
+            'import assert from "node:assert/strict";\n'
+            "assert.strictEqual(add(1, 2), 3);\n"
+            "assert.ok(add(2, 2) === 4);\n",
+            encoding="utf-8",
+        )
+        git(repo, "add", "test/calc.test.ts")
+        git(repo, "commit", "-m", "chore: drop commented node assert")
+        res_ncmt = evaluate_range(repo, base_nc2, "HEAD")
+        if not res_ncmt["ok"] or res_ncmt["assertions_removed"] != 0:
+            print(f"SELFTEST_FAIL node comment cleanup false positive: {res_ncmt}", file=sys.stderr)
+            return 1
+
+        base_nw = git(repo, "rev-parse", "HEAD").stdout.strip()
+        (repo / "test/calc.test.ts").write_text(
+            'import assert from "node:assert/strict";\n'
+            "assert.strictEqual(add(1, 2), 3);\n"
+            "assert.ok(true);\n",
+            encoding="utf-8",
+        )
+        git(repo, "add", "test/calc.test.ts")
+        git(repo, "commit", "-m", "test: weaken node assert\n\nRatchet-Skip: attempting weaken bypass")
+        res_nw = evaluate_range(repo, base_nw, "HEAD")
+        if res_nw["ok"] or not any(v.startswith("tautology_assertion:") for v in res_nw["violations"]):
+            print(f"SELFTEST_FAIL node weaken to tautology missed tautology: {res_nw}", file=sys.stderr)
+            return 1
+        if not any(v.startswith("test_assertions_removed:") for v in res_nw["violations"]):
+            print(f"SELFTEST_FAIL node weaken to tautology missed removal: {res_nw}", file=sys.stderr)
+            return 1
+
+    # Scenario 23 (Rust raw strings r"..." / r#"..."# / br#"..."# / cr#"..."# and Go multi-line raw strings).
+    rs_raw_src = (
+        "fn helper() {\n"
+        '    let py = r#"\n'
+        "assert True\n"
+        "assert!(true);\n"
+        'assert mod.X == 1\n'
+        '"#;\n'
+        '    let inner = r#"foo "assert!(true);" bar"#;\n'
+        '    let b = br#"assert!(true);"#;\n'
+        '    let c = cr#"assert!(true);"#;\n'
+        '    let sep = r"\\"; assert_eq!(parse(sep), 1);\n'
+        "    let r#type = 1; assert_eq!(r#type, 1);\n"
+        "}\n"
+    )
+    rs_parsed = _parse_code_lines(rs_raw_src, "tests/raw.rs")
+    for ln, (code, spans) in rs_parsed.items():
+        if _line_has_tautology(code, spans, ".rs"):
+            print(f"SELFTEST_FAIL rust raw string tautology FP on L{ln}: {code!r}", file=sys.stderr)
+            return 1
+    rs_assert_lines = [ln for ln, (code, spans) in rs_parsed.items() if _line_has_assertion(code, spans, ".rs")]
+    if rs_assert_lines != [10, 11]:
+        print(f"SELFTEST_FAIL rust raw string assert lines expected [10, 11], got {rs_assert_lines}", file=sys.stderr)
+        return 1
+
+    rs_inline_raw = (
+        "pub fn f() -> i32 { 1 }\n"
+        "#[cfg(test)]\n"
+        "mod tests {\n"
+        "    #[test]\n"
+        "    fn raw_braces() {\n"
+        '        let s = r#"\n}\n"#;\n'
+        "        assert_eq!(s.len(), 3);\n"
+        "    }\n"
+        "}\n"
+    )
+    if 9 not in rust_test_line_numbers(rs_inline_raw):
+        print(f"SELFTEST_FAIL rust raw string broke inline cfg(test) brace tracking: {sorted(rust_test_line_numbers(rs_inline_raw))}", file=sys.stderr)
+        return 1
+
+    go_raw_src = "package p\nconst s = `\nassert(true)\n`;\n"
+    go_parsed = _parse_code_lines(go_raw_src, "p_test.go")
+    if any(_line_has_assertion(c, sp, ".go") or _line_has_tautology(c, sp, ".go") for c, sp in go_parsed.values()):
+        print(f"SELFTEST_FAIL go multi-line raw string false match: {go_parsed}", file=sys.stderr)
+        return 1
+
+    print("SELFTEST_OK positive=10 negative=8 mutation=10 opt_out=3")
     return 0
 
 
