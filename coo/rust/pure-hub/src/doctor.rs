@@ -5,8 +5,9 @@ use crate::{
     is_executable, is_native_bin, pad_dw, read_key_safe, run_cmd, self_exe_path, which,
 };
 use std::fs;
-use std::io::{IsTerminal, Write};
+use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::time::{Instant, SystemTime};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -173,12 +174,130 @@ fn scan_dir_for_orange(dir: &Path, orange_hex: &str, prefix: &str) -> Vec<String
     hits
 }
 
+/// Builds a `tmux` command pinned to the default workspace server.
+/// Why: `pure-hub --doctor` and `--fix` are often invoked from inside an isolated tmux
+/// server (e.g., `tmux -L chief` using `chief-tmux.conf`); inheriting `TMUX` or
+/// `TMUX_PANE` would inspect, probe, or `source-file ~/.tmux.conf` into the wrong server.
+/// Preserves `TMUX_TMPDIR` so both host defaults and isolated test servers resolve cleanly.
+fn workspace_tmux_command() -> Command {
+    let mut cmd = Command::new("tmux");
+    cmd.env_remove("TMUX").env_remove("TMUX_PANE");
+    cmd
+}
+
+fn run_workspace_tmux(args: &[&str]) -> (i32, String, String) {
+    match workspace_tmux_command()
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+    {
+        Ok(o) => (
+            o.status.code().unwrap_or(1),
+            String::from_utf8_lossy(&o.stdout).into_owned(),
+            String::from_utf8_lossy(&o.stderr).into_owned(),
+        ),
+        Err(e) => {
+            let rc = if e.kind() == io::ErrorKind::NotFound {
+                127
+            } else {
+                1
+            };
+            (rc, String::new(), e.to_string())
+        }
+    }
+}
+
+/// Returns a per-process probe session name matching the `^__` hook-exclusion pattern in `tmux.conf`.
+fn probe_session_name(pid: u32) -> String {
+    format!("__doctor_probe_{pid}")
+}
+
+fn next_tmux_token(s: &str) -> Option<(&str, &str)> {
+    let s = s.trim_start();
+    if s.is_empty() {
+        return None;
+    }
+    let bytes = s.as_bytes();
+    if bytes[0] == b'"' || bytes[0] == b'\'' {
+        let quote = bytes[0];
+        let mut i = 1;
+        while i < bytes.len() {
+            if bytes[i] == b'\\' && quote == b'"' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if bytes[i] == quote {
+                return Some((&s[..=i], &s[i + 1..]));
+            }
+            i += 1;
+        }
+        return None;
+    }
+    let end = s.find(char::is_whitespace).unwrap_or(s.len());
+    Some((&s[..end], &s[end..]))
+}
+
+/// Extracts the bound key token from a `tmux list-keys` line
+/// (`bind-key [-r] [-N <note>] -T <table> [-N <note>] <key> ...`).
+/// Why: substring `.contains("MouseDown1Status")` matched `MouseDown1StatusLeft`,
+/// silently hiding a missing `MouseDown1Status` binding.
+fn parse_bound_key_token(line: &str) -> Option<&str> {
+    let (head, mut rest) = next_tmux_token(line)?;
+    if head != "bind-key" {
+        return None;
+    }
+    let mut saw_table = false;
+    while let Some((tok, next_rest)) = next_tmux_token(rest) {
+        rest = next_rest;
+        match tok {
+            "-r" => continue,
+            "-N" => {
+                let (_, after_note) = next_tmux_token(rest)?;
+                rest = after_note;
+            }
+            "-T" => {
+                let (_, after_table) = next_tmux_token(rest)?;
+                rest = after_table;
+                saw_table = true;
+            }
+            _ if saw_table => return Some(tok),
+            _ => return None,
+        }
+    }
+    None
+}
+
+fn missing_mouse_bindings(keys_root: &str) -> Vec<&'static str> {
+    const NEEDED: [&str; 6] = [
+        "WheelUpPane",
+        "MouseDown1Pane",
+        "MouseDrag1Pane",
+        "MouseDown1Status",
+        "MouseDown1StatusLeft",
+        "MouseDown1StatusRight",
+    ];
+    let bound: std::collections::HashSet<&str> = keys_root
+        .lines()
+        .filter_map(parse_bound_key_token)
+        .collect();
+    NEEDED.into_iter().filter(|k| !bound.contains(k)).collect()
+}
+
+fn count_non_mouse_root_hotkeys(keys_root: &str) -> usize {
+    keys_root
+        .lines()
+        .filter_map(parse_bound_key_token)
+        .filter(|key| !key.contains("Mouse") && !key.contains("Wheel") && !key.contains("Click"))
+        .count()
+}
+
 #[cfg(unix)]
 fn pty_wheel_probe(probe_name: &str) -> Result<String, String> {
     use std::ffi::{CStr, c_char, c_int};
     use std::os::unix::io::{FromRawFd, RawFd};
     use std::os::unix::process::CommandExt;
-    use std::process::{Command, Stdio};
 
     #[cfg(target_os = "linux")]
     const TIOCSWINSZ: u64 = 0x5414;
@@ -256,13 +375,25 @@ fn pty_wheel_probe(probe_name: &str) -> Result<String, String> {
         unsafe { ioctl(master, TIOCSWINSZ, &ws) };
 
         let slave_in = unsafe { std::fs::File::from_raw_fd(slave) };
-        let slave_out = slave_in.try_clone().map_err(|e| format!("clone slave: {e}"))?;
-        let slave_err = slave_in.try_clone().map_err(|e| format!("clone slave err: {e}"))?;
+        let slave_out = match slave_in.try_clone() {
+            Ok(f) => f,
+            Err(e) => {
+                unsafe { close(master) };
+                return Err(format!("clone slave: {e}"));
+            }
+        };
+        let slave_err = match slave_in.try_clone() {
+            Ok(f) => f,
+            Err(e) => {
+                unsafe { close(master) };
+                return Err(format!("clone slave err: {e}"));
+            }
+        };
 
-        let mut cmd = Command::new("tmux");
+        let exact_probe = format!("={probe_name}");
+        let mut cmd = workspace_tmux_command();
         cmd.env("TERM", "xterm-256color")
-            .env_remove("TMUX")
-            .args(["attach-session", "-t", probe_name])
+            .args(["attach-session", "-t", &exact_probe])
             .stdin(Stdio::from(slave_in))
             .stdout(Stdio::from(slave_out))
             .stderr(Stdio::from(slave_err));
@@ -309,17 +440,20 @@ fn pty_wheel_probe(probe_name: &str) -> Result<String, String> {
             let _ = write(master, wheel.as_ptr().cast(), wheel.len());
         }
         drain_for(300);
-        let (_, pm, _) = run_cmd(
-            "tmux",
-            &["display-message", "-t", &format!("{probe_name}:1.1"), "-p", "#{pane_in_mode}|#{scroll_position}"],
-        );
+        let (_, pm, _) = run_workspace_tmux(&[
+            "display-message",
+            "-t",
+            &format!("={probe_name}:."),
+            "-p",
+            "#{pane_in_mode}|#{scroll_position}",
+        ]);
         // Clean exit copy-mode + detach, with hard timeout so doctor can never hang.
         let quit = b"q\x02d";
         unsafe {
             let _ = write(master, quit.as_ptr().cast(), quit.len());
         }
         drain_for(80);
-        let _ = run_cmd("tmux", &["detach-client", "-s", probe_name]);
+        let _ = run_workspace_tmux(&["detach-client", "-s", &exact_probe]);
         unsafe { close(master) };
         let wait_end = Instant::now() + std::time::Duration::from_millis(500);
         while Instant::now() < wait_end {
@@ -360,15 +494,15 @@ pub fn doctor_fix() {
             }
         }
     }
-    if which("tmux").is_some() && run_cmd("tmux", &["info"]).0 == 0 {
+    if which("tmux").is_some() && run_workspace_tmux(&["info"]).0 == 0 {
         let conf = home.join(".tmux.conf").to_string_lossy().into_owned();
-        let _ = run_cmd("tmux", &["source-file", &conf]);
-        let _ = run_cmd("tmux", &["set", "-g", "mouse", "off", ";", "set", "-g", "mouse", "on"]);
-        let (_, clients, _) = run_cmd("tmux", &["list-clients", "-F", "#{client_name}"]);
+        let _ = run_workspace_tmux(&["source-file", &conf]);
+        let _ = run_workspace_tmux(&["set", "-g", "mouse", "off", ";", "set", "-g", "mouse", "on"]);
+        let (_, clients, _) = run_workspace_tmux(&["list-clients", "-F", "#{client_name}"]);
         for cname in clients.lines() {
             let c = cname.trim();
             if !c.is_empty() {
-                let _ = run_cmd("tmux", &["refresh-client", "-S", "-t", c]);
+                let _ = run_workspace_tmux(&["refresh-client", "-S", "-t", c]);
             }
         }
     }
@@ -511,7 +645,7 @@ pub fn doctor_run(is_check: bool) -> i32 {
     for (label, alts, req) in tools {
         if let Some(found) = alts.iter().find(|a| which(a).is_some()) {
             if *label == "tmux" {
-                let (_, out, _) = run_cmd("tmux", &["-V"]);
+                let (_, out, _) = run_workspace_tmux(&["-V"]);
                 let ver = out.trim();
                 push(&mut results, "Tools", Level::Pass, "tmux core", if ver.is_empty() { "installed" } else { ver });
             } else {
@@ -533,9 +667,9 @@ pub fn doctor_run(is_check: bool) -> i32 {
         if is_executable(&cw) { "executable" } else { "missing +x" },
     );
 
-    // 3. Live tmux server, mouse, bindings & PTY probe
-    if run_cmd("tmux", &["info"]).0 == 0 {
-        let mouse = run_cmd("tmux", &["show-options", "-gqv", "mouse"]).1.trim().to_string();
+    // 3. Live workspace tmux server, mouse, bindings & PTY probe (isolated from inherited TMUX/-L chief)
+    if run_workspace_tmux(&["info"]).0 == 0 {
+        let mouse = run_workspace_tmux(&["show-options", "-gqv", "mouse"]).1.trim().to_string();
         push(
             &mut results,
             "Mouse",
@@ -544,8 +678,8 @@ pub fn doctor_run(is_check: bool) -> i32 {
             format!("mouse={}", if mouse.is_empty() { "off" } else { &mouse }),
         );
 
-        let tf_init = run_cmd("tmux", &["show-options", "-gqv", "@sys_tf_init"]).1.trim().to_string();
-        let tf_all = run_cmd("tmux", &["show-options", "-gs", "terminal-features"]).1;
+        let tf_init = run_workspace_tmux(&["show-options", "-gqv", "@sys_tf_init"]).1.trim().to_string();
+        let tf_all = run_workspace_tmux(&["show-options", "-gs", "terminal-features"]).1;
         let tf_cnt = tf_all.lines().filter(|l| !l.trim().is_empty()).count();
         push(
             &mut results,
@@ -556,9 +690,9 @@ pub fn doctor_run(is_check: bool) -> i32 {
         );
 
         let client_fmt = "#{client_name}|#{client_termname}|#{client_termfeatures}|#{client_flags}";
-        let default_clients = run_cmd("tmux", &["list-clients", "-F", client_fmt]).1;
+        let default_clients = run_workspace_tmux(&["list-clients", "-F", client_fmt]).1;
         let chief_clients = if default_clients.trim().is_empty() {
-            run_cmd("tmux", &["-L", "chief", "list-clients", "-F", client_fmt]).1
+            run_workspace_tmux(&["-L", "chief", "list-clients", "-F", client_fmt]).1
         } else {
             String::new()
         };
@@ -581,16 +715,8 @@ pub fn doctor_run(is_check: bool) -> i32 {
             push(&mut results, "Mouse", Level::Warn, "clients", "no attached client");
         }
 
-        let keys_root = run_cmd("tmux", &["list-keys", "-T", "root"]).1;
-        let needed = [
-            "WheelUpPane",
-            "MouseDown1Pane",
-            "MouseDrag1Pane",
-            "MouseDown1Status",
-            "MouseDown1StatusLeft",
-            "MouseDown1StatusRight",
-        ];
-        let missing: Vec<&str> = needed.into_iter().filter(|k| !keys_root.contains(k)).collect();
+        let keys_root = run_workspace_tmux(&["list-keys", "-T", "root"]).1;
+        let missing = missing_mouse_bindings(&keys_root);
         push(
             &mut results,
             "Mouse",
@@ -603,7 +729,7 @@ pub fn doctor_run(is_check: bool) -> i32 {
             },
         );
 
-        let pos = run_cmd("tmux", &["show-options", "-gqv", "status-position"]).1.trim().to_string();
+        let pos = run_workspace_tmux(&["show-options", "-gqv", "status-position"]).1.trim().to_string();
         push(
             &mut results,
             "Bar",
@@ -612,8 +738,8 @@ pub fn doctor_run(is_check: bool) -> i32 {
             format!("status-position={}", if pos.is_empty() { "unset" } else { &pos }),
         );
 
-        let fmt0 = run_cmd("tmux", &["show-options", "-gqv", "status-format[0]"]).1;
-        let fmt0_exp = run_cmd("tmux", &["display-message", "-p", "#{T:status-format[0]}"]).1;
+        let fmt0 = run_workspace_tmux(&["show-options", "-gqv", "status-format[0]"]).1;
+        let fmt0_exp = run_workspace_tmux(&["display-message", "-p", "#{T:status-format[0]}"]).1;
         let no_tab_x = !fmt0.contains('×') && !fmt0.contains("close_");
         let cleaned_exp = strip_tmux_styles(&fmt0_exp);
         let no_fmt_leak = !cleaned_exp.contains("bg=#");
@@ -645,15 +771,7 @@ pub fn doctor_run(is_check: bool) -> i32 {
             },
         );
 
-        let non_mouse_root = keys_root
-            .lines()
-            .filter(|ln| {
-                !ln.trim().is_empty()
-                    && !ln.contains("Mouse")
-                    && !ln.contains("Wheel")
-                    && !ln.contains("Click")
-            })
-            .count();
+        let non_mouse_root = count_non_mouse_root_hotkeys(&keys_root);
         push(
             &mut results,
             "Keys",
@@ -662,7 +780,7 @@ pub fn doctor_run(is_check: bool) -> i32 {
             format!("{non_mouse_root} bindings (expected 16)"),
         );
 
-        let (rc_cp, cp_keys, _) = run_cmd("tmux", &["list-keys", "-T", "chief-popup"]);
+        let (rc_cp, cp_keys, _) = run_workspace_tmux(&["list-keys", "-T", "chief-popup"]);
         let cp_cnt = if rc_cp == 0 {
             cp_keys.lines().filter(|l| !l.trim().is_empty()).count()
         } else {
@@ -688,13 +806,14 @@ pub fn doctor_run(is_check: bool) -> i32 {
         );
 
         // PTY mouse wheel probe
-        let probe = "__doctor_probe";
-        let existing = run_cmd("tmux", &["list-sessions", "-F", "#{session_name}"]).1;
+        let probe = probe_session_name(std::process::id());
+        let exact_probe = format!("={probe}");
+        let existing = run_workspace_tmux(&["list-sessions", "-F", "#{session_name}"]).1;
         if existing.lines().any(|l| l == probe) {
-            let _ = run_cmd("tmux", &["kill-session", "-t", &format!("={probe}")]);
+            let _ = run_workspace_tmux(&["kill-session", "-t", &exact_probe]);
         }
-        if run_cmd("tmux", &["new-session", "-d", "-s", probe, "seq 1 40; sleep 15"]).0 == 0 {
-            match pty_wheel_probe(probe) {
+        if run_workspace_tmux(&["new-session", "-d", "-s", &probe, "seq 1 40; sleep 15"]).0 == 0 {
+            match pty_wheel_probe(&probe) {
                 Ok(pm) => {
                     let ok = pm.starts_with("1|");
                     push(
@@ -709,7 +828,9 @@ pub fn doctor_run(is_check: bool) -> i32 {
                     push(&mut results, "Mouse", Level::Fail, "PTY wheel probe", truncate_chars(&e, 40));
                 }
             }
-            let _ = run_cmd("tmux", &["kill-session", "-t", &format!("={probe}")]);
+            let _ = run_workspace_tmux(&["kill-session", "-t", &exact_probe]);
+        } else {
+            push(&mut results, "Mouse", Level::Fail, "PTY wheel probe", "failed to create probe session");
         }
     } else {
         push(&mut results, "Mouse", Level::Warn, "tmux server", "offline");
@@ -1197,5 +1318,71 @@ mod tests {
         let (lvl_ok, _) = check_running_exe_deleted(&dir, bin_dir);
         assert_eq!(lvl_ok as u8, Level::Pass as u8);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn workspace_tmux_command_removes_inherited_tmux_and_pane_only() {
+        let cmd = workspace_tmux_command();
+        assert_eq!(cmd.get_program(), "tmux");
+        let envs: Vec<(&std::ffi::OsStr, Option<&std::ffi::OsStr>)> = cmd.get_envs().collect();
+        assert!(
+            envs.iter().any(|(k, v)| *k == "TMUX" && v.is_none()),
+            "workspace_tmux_command must remove TMUX, envs={envs:?}"
+        );
+        assert!(
+            envs.iter().any(|(k, v)| *k == "TMUX_PANE" && v.is_none()),
+            "workspace_tmux_command must remove TMUX_PANE, envs={envs:?}"
+        );
+        assert!(
+            !envs.iter().any(|(k, _)| *k == "TMUX_TMPDIR"),
+            "workspace_tmux_command must preserve TMUX_TMPDIR, envs={envs:?}"
+        );
+    }
+
+    #[test]
+    fn probe_session_name_uses_hook_ignored_prefix_and_pid() {
+        let a = probe_session_name(42);
+        let b = probe_session_name(99);
+        assert_eq!(a, "__doctor_probe_42");
+        assert!(a.starts_with("__"));
+        assert_ne!(a, b);
+    }
+
+    #[test]
+    fn mouse_binding_and_hotkey_parsers_match_exact_key_tokens() {
+        let keys = concat!(
+            "bind-key -T root MouseDown1Pane select-pane -t =\n",
+            "bind-key -T root MouseDrag1Pane copy-mode -M\n",
+            "bind-key -r -T root WheelUpPane copy-mode -e\n",
+            "bind-key -T root MouseDown1StatusLeft run-shell chief\n",
+            "bind-key -T root MouseDown1StatusRight run-shell jump\n",
+            "bind-key -T root M-a run-shell \"echo Mouse\"\n",
+            "not a bind-key line\n",
+        );
+        // MouseDown1Status is absent; MouseDown1StatusLeft must NOT satisfy it.
+        assert_eq!(missing_mouse_bindings(keys), vec!["MouseDown1Status"]);
+        // M-a counts as a non-mouse root hotkey even if its command mentions "Mouse".
+        assert_eq!(count_non_mouse_root_hotkeys(keys), 1);
+
+        let full = format!("{keys}bind-key -T root MouseDown1Status switch-client -t =\n");
+        assert!(missing_mouse_bindings(&full).is_empty());
+
+        // Optional -N note flag (quoted with spaces/escapes or bare, before or after -T).
+        assert_eq!(
+            parse_bound_key_token(r#"bind-key -N "Scroll up pane" -T root WheelUpPane copy-mode -e"#),
+            Some("WheelUpPane")
+        );
+        assert_eq!(
+            parse_bound_key_token("bind-key -r -N note -T root MouseDown1Status switch-client -t ="),
+            Some("MouseDown1Status")
+        );
+        assert_eq!(
+            parse_bound_key_token(r#"bind-key -T root -N "Open \"AI\" hub" M-s display-popup"#),
+            Some("M-s")
+        );
+        assert_eq!(
+            parse_bound_key_token(r#"bind-key -N "unterminated -T root M-a cmd"#),
+            None
+        );
     }
 }
