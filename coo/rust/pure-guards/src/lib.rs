@@ -1,7 +1,10 @@
 //! Zero-dependency multi-call Rust replacement for `ssh-guard.sh`, `scp-guard.sh`,
-//! `sync-agent-rules.sh`, and `pre-tool-guard.py`.
+//! `sync-agent-rules.sh`, `pre-tool-guard.py`, `check-ci-pins.py`, and
+//! `check-worktree-isolation.py`.
 
+pub mod ci_pins;
 pub mod pre_tool_guard;
+pub mod worktree_isolation;
 
 use std::env;
 use std::fs;
@@ -914,10 +917,20 @@ pub fn run_sync_rules_selftest() -> i32 {
     0
 }
 
+pub fn run_check_ci_pins(args: &[String]) -> i32 {
+    ci_pins::run_cli(args)
+}
+
+pub fn run_check_worktree_isolation(args: &[String]) -> i32 {
+    worktree_isolation::run_cli(args)
+}
+
 pub fn run_selftest() -> i32 {
     if run_ssh_selftest() != 0 { return 1; }
     if run_scp_selftest() != 0 { return 1; }
     if run_sync_rules_selftest() != 0 { return 1; }
+    if ci_pins::run_selftest() != 0 { return 1; }
+    if worktree_isolation::run_selftest() != 0 { return 1; }
     println!("PURE_GUARDS_SELFTEST_OK");
     0
 }
