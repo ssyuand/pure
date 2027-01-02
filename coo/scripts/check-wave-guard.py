@@ -37,14 +37,19 @@ relying on naive flat file-count limits:
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import importlib.util
 import json
+import os
 import pathlib
 import re
+import secrets
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 
 # Blast-radius & ADR gate defaults (transparent, deterministic, mutation-tested).
 MAX_CROSS_SUBSYSTEMS = 3
@@ -935,28 +940,34 @@ def _parse_numstat_z(raw: bytes) -> dict[str, tuple[int, int, bool]]:
     return stats
 
 
+_OID_RE = re.compile(r"^[0-9a-f]{40,64}$")
 _RATCHET_MOD_CACHE: object = None
 _RATCHET_MOD_LOADED = False
+_RATCHET_MOD_LOCK = threading.Lock()
 
 
 def _load_ratchet_module():
     global _RATCHET_MOD_CACHE, _RATCHET_MOD_LOADED
-    if _RATCHET_MOD_LOADED:
-        return _RATCHET_MOD_CACHE
-    _RATCHET_MOD_LOADED = True
-    ratchet_path = pathlib.Path(__file__).resolve().with_name("check-test-ratchet.py")
-    if not ratchet_path.is_file():
-        return None
-    try:
-        spec = importlib.util.spec_from_file_location("pure_wave_guard_ratchet", ratchet_path)
-        if spec is None or spec.loader is None:
+    with _RATCHET_MOD_LOCK:
+        if _RATCHET_MOD_LOADED:
+            return _RATCHET_MOD_CACHE
+        ratchet_path = pathlib.Path(__file__).resolve().with_name("check-test-ratchet.py")
+        if not ratchet_path.is_file():
+            _RATCHET_MOD_CACHE = None
+            _RATCHET_MOD_LOADED = True
             return None
-        mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(mod)
-        _RATCHET_MOD_CACHE = mod
-    except Exception:
-        _RATCHET_MOD_CACHE = None
-    return _RATCHET_MOD_CACHE
+        try:
+            spec = importlib.util.spec_from_file_location("pure_wave_guard_ratchet", ratchet_path)
+            if spec is None or spec.loader is None:
+                _RATCHET_MOD_CACHE = None
+            else:
+                mod = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(mod)
+                _RATCHET_MOD_CACHE = mod
+        except Exception:
+            _RATCHET_MOD_CACHE = None
+        _RATCHET_MOD_LOADED = True
+        return _RATCHET_MOD_CACHE
 
 
 def _git_show_utf8_strict(repo: pathlib.Path, spec: str) -> tuple[bool, str]:
@@ -1089,25 +1100,73 @@ def _commit_touches_prod_file(repo: pathlib.Path, sha: str) -> bool:
     return False
 
 
+def _parse_commit_log_bytes(
+    raw: bytes,
+    nonce: str,
+) -> tuple[bool, list[tuple[str, list[str], str, bytes]], str]:
+    """Strictly parse `git log -M --name-status -z --pretty=tformat:%x00<nonce>%x00%H%x00%P%x00%B%x00`."""
+    if not raw:
+        return True, [], ""
+    marker = b"\x00" + nonce.encode("ascii") + b"\x00"
+    recs = raw.split(marker)
+    if recs[0] != b"":
+        return False, [], f"unexpected leading bytes before first record marker: {recs[0][:60]!r}"
+    out: list[tuple[str, list[str], str, bytes]] = []
+    for idx, rec in enumerate(recs[1:], start=1):
+        parts = rec.split(b"\x00", 3)
+        if len(parts) != 4:
+            return False, [], f"record {idx}: expected 4 NUL-separated fields, got {len(parts)}"
+        sha_b, parents_b, body_b, rest = parts
+        sha = sha_b.decode("ascii", errors="replace")
+        if not _OID_RE.fullmatch(sha):
+            return False, [], f"record {idx}: invalid commit OID {sha!r}"
+        parents_s = parents_b.decode("ascii", errors="replace")
+        parent_tokens = parents_s.split(" ") if parents_s else []
+        if any(not _OID_RE.fullmatch(tok) for tok in parent_tokens):
+            return False, [], f"record {idx}: invalid parent OIDs {parents_s!r}"
+        if rest == b"\x00":
+            diff_bytes = b""
+        elif rest.startswith(b"\x00\n") and rest.endswith(b"\x00"):
+            diff_bytes = rest[2:]
+        else:
+            return False, [], f"record {idx}: unexpected name-status separator {rest[:32]!r}"
+        body = body_b.decode("utf-8", errors="replace")
+        out.append((sha, parent_tokens, body, diff_bytes))
+    return True, out, ""
+
+
 def _extract_commit_metadata(
     repo: pathlib.Path,
     base: str,
     head: str,
 ) -> tuple[bool, int, list[dict[str, str]], list[dict[str, str]], list[dict[str, str]], str]:
-    r_log = _git(repo, "log", "--reverse", "--format=%H%x1f%B%x1e", f"{base}..{head}")
+    # Why: fetch commit SHAs, parents (%P), bodies (%B), and single-parent `-M --name-status -z`
+    # rows in one `git log` call framed with a per-invocation 128-bit nonce + NULs (never using
+    # `--first-parent` on `log`, so merged branch commits stay visible); fall back to
+    # `_commit_touches_prod_file` only for merge/root commits.
+    nonce = f"WAVE_GUARD_REC_{secrets.token_hex(16)}"
+    r_log = _git(
+        repo,
+        "-c",
+        "core.quotePath=false",
+        "log",
+        "--reverse",
+        "-M",
+        "--name-status",
+        "-z",
+        f"--pretty=tformat:%x00{nonce}%x00%H%x00%P%x00%B%x00",
+        f"{base}..{head}",
+    )
     if r_log.returncode != 0:
         detail = (r_log.stderr or r_log.stdout).decode("utf-8", errors="replace").strip()[:200]
         return False, 0, [], [], [], detail
-    raw = r_log.stdout.decode("utf-8", errors="replace")
-    records = [rec for rec in raw.split("\x1e") if rec.strip()]
+    parse_ok, parsed_commits, parse_err = _parse_commit_log_bytes(r_log.stdout, nonce)
+    if not parse_ok:
+        return False, 0, [], [], [], f"git_log_parse_failed: {parse_err}"
     overrides: list[dict[str, str]] = []
     rejected: list[dict[str, str]] = []
     rationale_commits: list[dict[str, str]] = []
-    for rec in records:
-        if "\x1f" not in rec:
-            continue
-        sha_part, body = rec.split("\x1f", 1)
-        sha = sha_part.strip()
+    for sha, parent_tokens, body, diff_bytes in parsed_commits:
         for reason_raw in extract_final_trailer_values(body, "Wave-Scope"):
             ok, err = validate_wave_scope_reason(reason_raw)
             if ok:
@@ -1115,24 +1174,53 @@ def _extract_commit_metadata(
             else:
                 rejected.append({"commit": sha[:12], "reason": reason_raw[:80], "error": err})
         rat = extract_decision_rationale(body)
-        if rat is not None and _commit_touches_prod_file(repo, sha):
-            rationale_commits.append({"commit": sha[:12], **rat})
-    return True, len(records), overrides, rejected, rationale_commits, ""
+        if rat is not None:
+            if len(parent_tokens) == 1:
+                touches_prod = any(
+                    st != "R100" and exclusion_reason(new_p) is None
+                    for st, _old_p, new_p in _parse_name_status_z(diff_bytes)
+                )
+            else:
+                touches_prod = _commit_touches_prod_file(repo, sha)
+            if touches_prod:
+                rationale_commits.append({"commit": sha[:12], **rat})
+    return True, len(parsed_commits), overrides, rejected, rationale_commits, ""
 
 
 def evaluate_range(repo: pathlib.Path, base: str, head: str) -> dict[str, object]:
     """Inspect git range `base..head` fail-closed and return structured report."""
-    for ref_label, ref_val in (("base", base), ("head", head)):
-        r_ref = _git(repo, "rev-parse", "--verify", "--quiet", f"{ref_val}^{{commit}}")
-        if r_ref.returncode != 0:
-            return {
-                "ok": False,
-                "status": "FAIL",
-                "reason": "git_ref_failed",
-                "detail": f"invalid {ref_label} commit ref: {ref_val}",
-                "commits": 0,
-                "violations": [f"git_ref_failed:{ref_label}"],
-            }
+    # Fast-path: verify both commit refs in a single `git rev-parse` call only when neither ref
+    # can act as a git flag or negation (`-`/`^`) and output is exactly two valid commit OIDs;
+    # otherwise fall back to strict per-ref `--verify --quiet` so `git_ref_failed:base` vs `:head` is exact.
+    fast_refs_ok = False
+    if base and head and not base.startswith(("-", "^")) and not head.startswith(("-", "^")):
+        r_both = _git(repo, "rev-parse", "--quiet", f"{base}^{{commit}}", f"{head}^{{commit}}")
+        if r_both.returncode == 0:
+            ref_lines = r_both.stdout.decode("utf-8", errors="replace").splitlines()
+            if len(ref_lines) == 2 and all(_OID_RE.fullmatch(ln) for ln in ref_lines):
+                fast_refs_ok = True
+    if not fast_refs_ok:
+        for ref_label, ref_val in (("base", base), ("head", head)):
+            if not ref_val or ref_val.startswith(("-", "^")):
+                return {
+                    "ok": False,
+                    "status": "FAIL",
+                    "reason": "git_ref_failed",
+                    "detail": f"invalid {ref_label} commit ref: {ref_val}",
+                    "commits": 0,
+                    "violations": [f"git_ref_failed:{ref_label}"],
+                }
+            r_ref = _git(repo, "rev-parse", "--verify", "--quiet", f"{ref_val}^{{commit}}")
+            ref_oid = r_ref.stdout.decode("utf-8", errors="replace").strip() if r_ref.returncode == 0 else ""
+            if r_ref.returncode != 0 or not _OID_RE.fullmatch(ref_oid):
+                return {
+                    "ok": False,
+                    "status": "FAIL",
+                    "reason": "git_ref_failed",
+                    "detail": f"invalid {ref_label} commit ref: {ref_val}",
+                    "commits": 0,
+                    "violations": [f"git_ref_failed:{ref_label}"],
+                }
 
     log_ok, commit_count, overrides, rejected, rationale_commits, log_err = _extract_commit_metadata(repo, base, head)
     if not log_ok:
@@ -1166,8 +1254,13 @@ def evaluate_range(repo: pathlib.Path, base: str, head: str) -> dict[str, object
 
     status_rows = _parse_name_status_z(r_ns.stdout)
     numstat_map = _parse_numstat_z(r_num.stdout)
-    # Check both head AND diff_base so deleting docs/DECISIONS.md cannot disable the ADR gate.
-    repo_has_adr = _detect_repo_has_adr(repo, head) or _detect_repo_has_adr(repo, diff_base)
+    # Check both head AND diff_base so deleting/renaming docs/DECISIONS.md cannot disable the ADR gate.
+    # Fast-path: if no ADR path was touched in `status_rows`, `diff_base` has the exact same ADR set as `head`.
+    adr_path_touched = any(
+        is_adr_doc_path(new_p) or (old_p is not None and is_adr_doc_path(old_p))
+        for _st, old_p, new_p in status_rows
+    )
+    repo_has_adr = _detect_repo_has_adr(repo, head) or (adr_path_touched and _detect_repo_has_adr(repo, diff_base))
     existing_subsystems = _list_existing_prod_subsystems(repo, diff_base) if repo_has_adr else set()
 
     entries: list[dict[str, object]] = []
@@ -1292,437 +1385,644 @@ def format_text_report(res: dict[str, object], *, suggest_plan: bool = False) ->
     return "\n".join(lines)
 
 
-def _selftest_git(repo: pathlib.Path, *args: str) -> str:
-    r = _git(repo, *args)
-    if r.returncode != 0:
-        raise RuntimeError(f"selftest git {' '.join(args)} failed: {r.stderr.decode('utf-8', errors='replace')}")
-    return r.stdout.decode("utf-8", errors="replace").strip()
-
-
-def _selftest_init(repo: pathlib.Path) -> str:
-    _selftest_git(repo, "init", "-b", "main")
-    _selftest_git(repo, "config", "user.name", "Selftest")
-    _selftest_git(repo, "config", "user.email", "selftest@example.invalid")
-    (repo / "README.md").write_text("# selftest\n", encoding="utf-8")
-    _selftest_git(repo, "add", "README.md")
-    _selftest_git(repo, "commit", "-m", "chore: init")
-    return _selftest_git(repo, "rev-parse", "HEAD")
-
-
 _SELFTEST_RATIONALE_FOOTER = (
     "\n\nDecision: keep change scoped to verified surface boundary"
     "\nTrade-off & why: avoids cross-surface rollback coupling vs monolithic edits"
 )
 
 
-def _selftest_commit(repo: pathlib.Path, files: dict[str, str], msg: str, *, add_rationale: bool = True) -> str:
-    for rel, content in files.items():
-        p = repo / rel
-        p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(content, encoding="utf-8")
-    _selftest_git(repo, "add", "-A")
-    full_msg = msg + (_SELFTEST_RATIONALE_FOOTER if add_rationale else "")
-    _selftest_git(repo, "commit", "-m", full_msg)
-    return _selftest_git(repo, "rev-parse", "HEAD")
+def _selftest_fast_import(
+    repo: pathlib.Path,
+    commits: list[tuple[str, str | None, str, dict[str, str], list[str], int | None, bool]],
+) -> None:
+    """Populate real git commits/trees/blobs in one `git fast-import` call (selftest speedup)."""
+    chunks: list[bytes] = []
+    ts = 1700000001
+    for idx, (ref, parent, msg, files, deletes, mark, add_rationale) in enumerate(commits):
+        full_msg = msg + (_SELFTEST_RATIONALE_FOOTER if add_rationale else "")
+        if not full_msg.endswith("\n"):
+            full_msg += "\n"
+        msg_b = full_msg.encode("utf-8")
+        chunks.append(f"commit {ref}\n".encode("utf-8"))
+        if mark is not None:
+            chunks.append(f"mark :{mark}\n".encode("utf-8"))
+        chunks.append(f"committer Selftest <selftest@example.invalid> {ts + idx} +0000\n".encode("utf-8"))
+        chunks.append(f"data {len(msg_b)}\n".encode("utf-8"))
+        chunks.append(msg_b + b"\n")
+        if parent:
+            chunks.append(f"from {parent}\n".encode("utf-8"))
+        for path in deletes:
+            chunks.append(f"D {path}\n".encode("utf-8"))
+        for path, content in files.items():
+            cb = content.encode("utf-8")
+            chunks.append(f"M 100644 inline {path}\n".encode("utf-8"))
+            chunks.append(f"data {len(cb)}\n".encode("utf-8"))
+            chunks.append(cb + b"\n")
+    r = subprocess.run(
+        ["git", "-C", str(repo), "fast-import", "--quiet"],
+        input=b"".join(chunks),
+        capture_output=True,
+        timeout=15,
+    )
+    if r.returncode != 0:
+        raise RuntimeError(f"selftest git fast-import failed: {r.stderr.decode('utf-8', errors='replace')}")
+
+
+def _selftest_clone_seed(seed_repo: pathlib.Path, seed_head: str, dst: pathlib.Path) -> str:
+    shutil.copytree(seed_repo, dst, dirs_exist_ok=True)
+    return seed_head
 
 
 def run_selftest() -> int:
-    # --- Positive cases (8) ---
-    # P1: Cohesive single-surface 15-file feature PASSES without dumb mechanical splitting.
-    with tempfile.TemporaryDirectory(prefix="wave-st-p1-") as td:
-        repo = pathlib.Path(td)
-        base = _selftest_init(repo)
-        _selftest_commit(
-            repo,
-            {f"client-ref/src/comp_{i:02d}.tsx": "export const x = 1;\n" * 60 for i in range(15)},
-            "feat: cohesive 15-file client feature",
+    # Why: initialize one read-only bare template repo once, copytree per isolated case,
+    # and populate each scenario's commit graph in one `git fast-import` inside ThreadPoolExecutor.
+    with tempfile.TemporaryDirectory(prefix="wave-st-seed-") as seed_td:
+        seed_repo = pathlib.Path(seed_td) / "seed.git"
+        subprocess.run(
+            ["git", "init", "--bare", "--template=", "-q", str(seed_repo)],
+            check=True,
+            capture_output=True,
+            timeout=15,
         )
-        r = evaluate_range(repo, base, "HEAD")
-        if not r["ok"] or not r["cohesive"] or r["prod_files"] != 15 or r["surface_count"] != 1:
-            print(f"WAVE_GUARD_SELFTEST_FAIL P1 cohesive_15: {r}", file=sys.stderr)
-            return 1
-
-    # P2: Small focused 2-surface fix PASSES.
-    with tempfile.TemporaryDirectory(prefix="wave-st-p2-") as td:
-        repo = pathlib.Path(td)
-        base = _selftest_init(repo)
-        _selftest_commit(
-            repo,
-            {
-                "server/netlog/a.py": "x = 1\n",
-                "server/netlog/b.py": "y = 2\n",
-                "client-ref/src/a.ts": "export const a = 1;\n",
-                "client-ref/src/b.ts": "export const b = 2;\n",
-            },
-            "fix: focused 2-surface bugfix",
+        _selftest_fast_import(
+            seed_repo,
+            [("refs/heads/main", None, "chore: init", {"README.md": "# selftest\n"}, [], 1, False)],
         )
-        r = evaluate_range(repo, base, "HEAD")
-        if not r["ok"] or r["surface_count"] != 2:
-            print(f"WAVE_GUARD_SELFTEST_FAIL P2 small_2surf: {r}", file=sys.stderr)
+        r_seed = _git(seed_repo, "rev-parse", "refs/heads/main")
+        if r_seed.returncode != 0:
+            print(
+                f"WAVE_GUARD_SELFTEST_FAIL seed rev-parse failed: {r_seed.stderr.decode('utf-8', errors='replace')}",
+                file=sys.stderr,
+            )
             return 1
+        seed_head = r_seed.stdout.decode("utf-8", errors="replace").strip()
 
-    # P3: Docs, llms*.txt, tests, lockfiles, binary assets, and pure -M 0-diff renames excluded.
-    with tempfile.TemporaryDirectory(prefix="wave-st-p3-") as td:
-        repo = pathlib.Path(td)
-        _selftest_init(repo)
-        base = _selftest_commit(
-            repo,
-            {f"server/netlog/old_{i}.py": f"v_net_{i} = {i}\n" for i in range(5)}
-            | {f"client-ref/src/old_{i}.ts": f"export const v_cli_{i} = {i};\n" for i in range(5)}
-            | {f"server/ops/old_{i}.sh": f"echo ops_{i}\n" for i in range(5)},
-            "chore: seed rename files",
-        )
-        for pfx, ext in (("server/netlog", ".py"), ("client-ref/src", ".ts"), ("server/ops", ".sh")):
-            for i in range(5):
-                _selftest_git(repo, "mv", f"{pfx}/old_{i}{ext}", f"{pfx}/new_{i}{ext}")
-        _selftest_commit(
-            repo,
-            {
-                "docs/NOTES.md": "# docs\n" * 200,
-                "llms-full.txt": "bundle\n" * 2000,
-                "coo/rust/Cargo.lock": "lock\n" * 2000,
-                "client-ref/package-lock.json": "{}\n" * 2000,
-                "coo/scripts/test_sample.py": "assert 1 == 1\n" * 500,
-                "assets/icon.png": "PNG",
-                "assets/logo.svg": "<svg/>",
-                "assets/data.tar.gz": "GZ",
-                "assets/fav.ico": "ICO",
-            },
-            "chore: excluded files and pure renames",
-        )
-        r = evaluate_range(repo, base, "HEAD")
-        if not r["ok"] or r["prod_files"] != 0:
-            print(f"WAVE_GUARD_SELFTEST_FAIL P3 exclusions: {r}", file=sys.stderr)
-            return 1
+        # --- Positive cases (8) ---
+        def _case_p1() -> str | None:
+            # P1: Cohesive single-surface 15-file feature PASSES without dumb mechanical splitting.
+            with tempfile.TemporaryDirectory(prefix="wave-st-p1-") as td:
+                repo = pathlib.Path(td)
+                base = _selftest_clone_seed(seed_repo, seed_head, repo)
+                _selftest_fast_import(
+                    repo,
+                    [
+                        (
+                            "refs/heads/main",
+                            base,
+                            "feat: cohesive 15-file client feature",
+                            {f"client-ref/src/comp_{i:02d}.tsx": "export const x = 1;\n" * 60 for i in range(15)},
+                            [],
+                            10,
+                            True,
+                        )
+                    ],
+                )
+                r = evaluate_range(repo, base, "refs/heads/main")
+                if not r["ok"] or not r["cohesive"] or r["prod_files"] != 15 or r["surface_count"] != 1:
+                    return f"WAVE_GUARD_SELFTEST_FAIL P1 cohesive_15: {r}"
+            return None
 
-    # P4: Valid auditable Wave-Scope trailer overrides entangled push transparently.
-    with tempfile.TemporaryDirectory(prefix="wave-st-p4-") as td:
-        repo = pathlib.Path(td)
-        base = _selftest_init(repo)
-        _selftest_commit(
-            repo,
-            {f"server/netlog/f{i}.py": "x = 1\n" for i in range(3)}
-            | {f"client-ref/src/f{i}.ts": "export const x = 1;\n" for i in range(3)}
-            | {f"server/ops/f{i}.sh": "echo 1\n" for i in range(3)},
-            "release: protocol v2\n\nWave-Scope: Atomic synchronized protocol v2 rollout across server and client",
-            add_rationale=False,
-        )
-        r = evaluate_range(repo, base, "HEAD")
-        if not r["ok"] or not r["overridden"] or len(r["wave_scope_overrides"]) != 1:
-            print(f"WAVE_GUARD_SELFTEST_FAIL P4 valid_override: {r}", file=sys.stderr)
-            return 1
+        def _case_p2() -> str | None:
+            # P2: Small focused 2-surface fix PASSES.
+            with tempfile.TemporaryDirectory(prefix="wave-st-p2-") as td:
+                repo = pathlib.Path(td)
+                base = _selftest_clone_seed(seed_repo, seed_head, repo)
+                _selftest_fast_import(
+                    repo,
+                    [
+                        (
+                            "refs/heads/main",
+                            base,
+                            "fix: focused 2-surface bugfix",
+                            {
+                                "server/netlog/a.py": "x = 1\n",
+                                "server/netlog/b.py": "y = 2\n",
+                                "client-ref/src/a.ts": "export const a = 1;\n",
+                                "client-ref/src/b.ts": "export const b = 2;\n",
+                            },
+                            [],
+                            10,
+                            True,
+                        )
+                    ],
+                )
+                r = evaluate_range(repo, base, "refs/heads/main")
+                if not r["ok"] or r["surface_count"] != 2:
+                    return f"WAVE_GUARD_SELFTEST_FAIL P2 small_2surf: {r}"
+            return None
 
-    # P5: Boundary passes (3 subsystems x 7 normal files; 2 surfaces x 1499 churn).
-    with tempfile.TemporaryDirectory(prefix="wave-st-p5-") as td:
-        repo = pathlib.Path(td)
-        base = _selftest_init(repo)
-        _selftest_commit(
-            repo,
-            {
-                "coo/rust/a/src/f1.rs": "pub fn f() {}\n",
-                "coo/rust/a/src/f2.rs": "pub fn f() {}\n",
-                "coo/rust/a/src/f3.rs": "pub fn f() {}\n",
-                "coo/rust/b/src/f1.rs": "pub fn f() {}\n",
-                "coo/rust/b/src/f2.rs": "pub fn f() {}\n",
-                "coo/rust/c/src/f1.rs": "pub fn f() {}\n",
-                "coo/rust/c/src/f2.rs": "pub fn f() {}\n",
-            },
-            "refactor: 7-file 3-crate boundary",
-        )
-        r_b1 = evaluate_range(repo, base, "HEAD")
-        if not r_b1["ok"]:
-            print(f"WAVE_GUARD_SELFTEST_FAIL P5 boundary_7: {r_b1}", file=sys.stderr)
-            return 1
-        base2 = _selftest_git(repo, "rev-parse", "HEAD")
-        _selftest_commit(
-            repo,
-            {
-                "server/netlog/big.py": "".join(f"a_{i} = {i}\n" for i in range(750)),
-                "client-ref/src/big.ts": "".join(f"export const b_{i} = {i};\n" for i in range(749)),
-            },
-            "feat: 1499-line 2-surface boundary",
-        )
-        r_b2 = evaluate_range(repo, base2, "HEAD")
-        if not r_b2["ok"]:
-            print(f"WAVE_GUARD_SELFTEST_FAIL P5 boundary_1499: {r_b2}", file=sys.stderr)
-            return 1
+        def _case_p3() -> str | None:
+            # P3: Docs, llms*.txt, tests, lockfiles, binary assets, and pure -M 0-diff renames excluded.
+            with tempfile.TemporaryDirectory(prefix="wave-st-p3-") as td:
+                repo = pathlib.Path(td)
+                base0 = _selftest_clone_seed(seed_repo, seed_head, repo)
+                seed_files = (
+                    {f"server/netlog/old_{i}.py": f"v_net_{i} = {i}\n" for i in range(5)}
+                    | {f"client-ref/src/old_{i}.ts": f"export const v_cli_{i} = {i};\n" for i in range(5)}
+                    | {f"server/ops/old_{i}.sh": f"echo ops_{i}\n" for i in range(5)}
+                )
+                rename_deletes = list(seed_files.keys())
+                rename_adds = (
+                    {f"server/netlog/new_{i}.py": f"v_net_{i} = {i}\n" for i in range(5)}
+                    | {f"client-ref/src/new_{i}.ts": f"export const v_cli_{i} = {i};\n" for i in range(5)}
+                    | {f"server/ops/new_{i}.sh": f"echo ops_{i}\n" for i in range(5)}
+                    | {
+                        "docs/NOTES.md": "# docs\n" * 200,
+                        "llms-full.txt": "bundle\n" * 2000,
+                        "coo/rust/Cargo.lock": "lock\n" * 2000,
+                        "client-ref/package-lock.json": "{}\n" * 2000,
+                        "coo/scripts/test_sample.py": "assert 1 == 1\n" * 500,
+                        "assets/icon.png": "PNG",
+                        "assets/logo.svg": "<svg/>",
+                        "assets/data.tar.gz": "GZ",
+                        "assets/fav.ico": "ICO",
+                    }
+                )
+                _selftest_fast_import(
+                    repo,
+                    [
+                        ("refs/heads/base_p3", base0, "chore: seed rename files", seed_files, [], 10, True),
+                        ("refs/heads/main", ":10", "chore: excluded files and pure renames", rename_adds, rename_deletes, 11, True),
+                    ],
+                )
+                r = evaluate_range(repo, "refs/heads/base_p3", "refs/heads/main")
+                if not r["ok"] or r["prod_files"] != 0:
+                    return f"WAVE_GUARD_SELFTEST_FAIL P3 exclusions: {r}"
+            return None
 
-    # P6: Routine bugfix in ADR-tracked repo PASSES with zero ADR nag.
-    with tempfile.TemporaryDirectory(prefix="wave-st-p6-") as td:
-        repo = pathlib.Path(td)
-        _selftest_init(repo)
-        base = _selftest_commit(
-            repo,
-            {
-                "docs/DECISIONS.md": "# Decisions\n",
-                "server/netlog/ingest.py": "def run(): return 1\n",
-            },
-            "chore: seed adr repo",
-        )
-        _selftest_commit(repo, {"server/netlog/ingest.py": "def run(): return 2\n"}, "fix: small bugfix")
-        r = evaluate_range(repo, base, "HEAD")
-        if not r["ok"] or not r["repo_has_adr"] or r["adr_required"]:
-            print(f"WAVE_GUARD_SELFTEST_FAIL P6 routine_bugfix_no_adr_nag: {r}", file=sys.stderr)
-            return 1
+        def _case_p4() -> str | None:
+            # P4: Valid auditable Wave-Scope trailer overrides entangled push transparently.
+            with tempfile.TemporaryDirectory(prefix="wave-st-p4-") as td:
+                repo = pathlib.Path(td)
+                base = _selftest_clone_seed(seed_repo, seed_head, repo)
+                _selftest_fast_import(
+                    repo,
+                    [
+                        (
+                            "refs/heads/main",
+                            base,
+                            "release: protocol v2\n\nWave-Scope: Atomic synchronized protocol v2 rollout across server and client",
+                            {f"server/netlog/f{i}.py": "x = 1\n" for i in range(3)}
+                            | {f"client-ref/src/f{i}.ts": "export const x = 1;\n" for i in range(3)}
+                            | {f"server/ops/f{i}.sh": "echo 1\n" for i in range(3)},
+                            [],
+                            10,
+                            False,
+                        )
+                    ],
+                )
+                r = evaluate_range(repo, base, "refs/heads/main")
+                if not r["ok"] or not r["overridden"] or len(r["wave_scope_overrides"]) != 1:
+                    return f"WAVE_GUARD_SELFTEST_FAIL P4 valid_override: {r}"
+            return None
 
-    # P7: Adding a new guard WITH docs/DECISIONS.md update PASSES cleanly.
-    with tempfile.TemporaryDirectory(prefix="wave-st-p7-") as td:
-        repo = pathlib.Path(td)
-        _selftest_init(repo)
-        base = _selftest_commit(repo, {"docs/DECISIONS.md": "# Decisions\n"}, "chore: seed adr")
-        _selftest_commit(
-            repo,
-            {
-                "coo/scripts/check-new-guard.py": "#!/usr/bin/env python3\nprint('ok')\n",
-                "docs/DECISIONS.md": "# Decisions\n\n### 2027-01-02 — New guard\n- Decision: add guard\n",
-            },
-            "feat: add new guard with ADR",
-            add_rationale=False,
-        )
-        r = evaluate_range(repo, base, "HEAD")
-        if not r["ok"] or not r["adr_required"] or not r["adr_satisfied"] or not r["rationale_satisfied"]:
-            print(f"WAVE_GUARD_SELFTEST_FAIL P7 new_guard_with_adr: {r}", file=sys.stderr)
-            return 1
+        def _case_p5() -> str | None:
+            # P5: Boundary passes (3 subsystems x 7 normal files; 2 surfaces x 1499 churn).
+            with tempfile.TemporaryDirectory(prefix="wave-st-p5-") as td:
+                repo = pathlib.Path(td)
+                base = _selftest_clone_seed(seed_repo, seed_head, repo)
+                _selftest_fast_import(
+                    repo,
+                    [
+                        (
+                            "refs/heads/b1",
+                            base,
+                            "refactor: 7-file 3-crate boundary",
+                            {
+                                "coo/rust/a/src/f1.rs": "pub fn f() {}\n",
+                                "coo/rust/a/src/f2.rs": "pub fn f() {}\n",
+                                "coo/rust/a/src/f3.rs": "pub fn f() {}\n",
+                                "coo/rust/b/src/f1.rs": "pub fn f() {}\n",
+                                "coo/rust/b/src/f2.rs": "pub fn f() {}\n",
+                                "coo/rust/c/src/f1.rs": "pub fn f() {}\n",
+                                "coo/rust/c/src/f2.rs": "pub fn f() {}\n",
+                            },
+                            [],
+                            10,
+                            True,
+                        ),
+                        (
+                            "refs/heads/b2",
+                            ":10",
+                            "feat: 1499-line 2-surface boundary",
+                            {
+                                "server/netlog/big.py": "".join(f"a_{i} = {i}\n" for i in range(750)),
+                                "client-ref/src/big.ts": "".join(f"export const b_{i} = {i};\n" for i in range(749)),
+                            },
+                            [],
+                            11,
+                            True,
+                        ),
+                    ],
+                )
+                r_b1 = evaluate_range(repo, base, "refs/heads/b1")
+                if not r_b1["ok"]:
+                    return f"WAVE_GUARD_SELFTEST_FAIL P5 boundary_7: {r_b1}"
+                r_b2 = evaluate_range(repo, "refs/heads/b1", "refs/heads/b2")
+                if not r_b2["ok"]:
+                    return f"WAVE_GUARD_SELFTEST_FAIL P5 boundary_1499: {r_b2}"
+            return None
 
-    # P8: Small prod fix with Traditional Chinese 決議 + 取捨 passes without ADR file nag;
-    # pure test/docs commit passes without rationale markers.
-    with tempfile.TemporaryDirectory(prefix="wave-st-p8-") as td:
-        repo = pathlib.Path(td)
-        _selftest_init(repo)
-        base = _selftest_commit(
-            repo,
-            {"docs/DECISIONS.md": "# Decisions\n", "server/netlog/ingest.py": "def run(): return 1\n"},
-            "chore: seed",
-        )
-        _selftest_commit(
-            repo,
-            {"server/netlog/ingest.py": "def run(): return 2\n"},
-            "fix: clamp retry\n\n決議：將重試上限鎖在三次\n取捨：避免無限重試打爆資源而非放寬逾時",
-            add_rationale=False,
-        )
-        r_zh = evaluate_range(repo, base, "HEAD")
-        if not r_zh["ok"] or not r_zh["rationale_satisfied"] or r_zh["adr_required"]:
-            print(f"WAVE_GUARD_SELFTEST_FAIL P8 zh_rationale: {r_zh}", file=sys.stderr)
-            return 1
-        base_doc = _selftest_git(repo, "rev-parse", "HEAD")
-        _selftest_commit(repo, {"README.md": "# doc tweak\n"}, "docs: fix typo", add_rationale=False)
-        r_doc = evaluate_range(repo, base_doc, "HEAD")
-        if not r_doc["ok"] or r_doc["rationale_required"]:
-            print(f"WAVE_GUARD_SELFTEST_FAIL P8 doc_only_no_rationale: {r_doc}", file=sys.stderr)
-            return 1
+        def _case_p6() -> str | None:
+            # P6: Routine bugfix in ADR-tracked repo PASSES with zero ADR nag.
+            with tempfile.TemporaryDirectory(prefix="wave-st-p6-") as td:
+                repo = pathlib.Path(td)
+                base0 = _selftest_clone_seed(seed_repo, seed_head, repo)
+                _selftest_fast_import(
+                    repo,
+                    [
+                        (
+                            "refs/heads/base_p6",
+                            base0,
+                            "chore: seed adr repo",
+                            {"docs/DECISIONS.md": "# Decisions\n", "server/netlog/ingest.py": "def run(): return 1\n"},
+                            [],
+                            10,
+                            True,
+                        ),
+                        ("refs/heads/main", ":10", "fix: small bugfix", {"server/netlog/ingest.py": "def run(): return 2\n"}, [], 11, True),
+                    ],
+                )
+                r = evaluate_range(repo, "refs/heads/base_p6", "refs/heads/main")
+                if not r["ok"] or not r["repo_has_adr"] or r["adr_required"]:
+                    return f"WAVE_GUARD_SELFTEST_FAIL P6 routine_bugfix_no_adr_nag: {r}"
+            return None
 
-    # --- Negative cases (9) ---
-    # N1: Entangled 3-surface push (client + server + infra) blocked with ordered recommended_waves.
-    with tempfile.TemporaryDirectory(prefix="wave-st-n1-") as td:
-        repo = pathlib.Path(td)
-        base = _selftest_init(repo)
-        _selftest_commit(
-            repo,
-            {f"client-ref/src/f{i}.ts": "export const x = 1;\n" for i in range(3)}
-            | {f"server/netlog/f{i}.py": "x = 1\n" for i in range(3)}
-            | {f"server/ops/f{i}.sh": "echo 1\n" for i in range(3)},
-            "feat: entangled 3-surface mega push",
-        )
-        r = evaluate_range(repo, base, "HEAD")
-        order = [w["surface"] for w in r["recommended_waves"]]
-        if r["ok"] or order != ["server", "client", "infra"] or "plan-waves" not in str(r["suggested_plan_cmd"]):
-            print(f"WAVE_GUARD_SELFTEST_FAIL N1 entangled_3surf: {r}", file=sys.stderr)
-            return 1
+        def _case_p7() -> str | None:
+            # P7: Adding a new guard WITH docs/DECISIONS.md update PASSES cleanly.
+            with tempfile.TemporaryDirectory(prefix="wave-st-p7-") as td:
+                repo = pathlib.Path(td)
+                base0 = _selftest_clone_seed(seed_repo, seed_head, repo)
+                _selftest_fast_import(
+                    repo,
+                    [
+                        ("refs/heads/base_p7", base0, "chore: seed adr", {"docs/DECISIONS.md": "# Decisions\n"}, [], 10, True),
+                        (
+                            "refs/heads/main",
+                            ":10",
+                            "feat: add new guard with ADR",
+                            {
+                                "coo/scripts/check-new-guard.py": "#!/usr/bin/env python3\nprint('ok')\n",
+                                "docs/DECISIONS.md": "# Decisions\n\n### 2027-01-02 — New guard\n- Decision: add guard\n",
+                            },
+                            [],
+                            11,
+                            False,
+                        ),
+                    ],
+                )
+                r = evaluate_range(repo, "refs/heads/base_p7", "refs/heads/main")
+                if not r["ok"] or not r["adr_required"] or not r["adr_satisfied"] or not r["rationale_satisfied"]:
+                    return f"WAVE_GUARD_SELFTEST_FAIL P7 new_guard_with_adr: {r}"
+            return None
 
-    # N2: High-risk critical-path 2-surface push (6 files, 4 critical) blocked.
-    with tempfile.TemporaryDirectory(prefix="wave-st-n2-") as td:
-        repo = pathlib.Path(td)
-        base = _selftest_init(repo)
-        _selftest_commit(
-            repo,
-            {
-                "server/netlog/auth.py": "def a(): pass\n",
-                "server/netlog/killswitch.py": "def k(): pass\n",
-                "server/netlog/helper.py": "def h(): pass\n",
-                "server/ops/firewall.nft": "table inet f {}\n",
-                "server/ops/deploy.sh": "echo d\n",
-                "server/ops/env.sh": "echo e\n",
-            },
-            "feat: critical 2-surface push",
-        )
-        r = evaluate_range(repo, base, "HEAD")
-        if r["ok"] or not any(str(v).startswith("high_risk_multi_surface:") for v in r["violations"]):
-            print(f"WAVE_GUARD_SELFTEST_FAIL N2 critical_2surf: {r}", file=sys.stderr)
-            return 1
+        def _case_p8() -> str | None:
+            # P8: Small prod fix with Traditional Chinese 決議 + 取捨 passes without ADR file nag;
+            # pure test/docs commit passes without rationale markers.
+            with tempfile.TemporaryDirectory(prefix="wave-st-p8-") as td:
+                repo = pathlib.Path(td)
+                base0 = _selftest_clone_seed(seed_repo, seed_head, repo)
+                _selftest_fast_import(
+                    repo,
+                    [
+                        (
+                            "refs/heads/base_p8",
+                            base0,
+                            "chore: seed",
+                            {"docs/DECISIONS.md": "# Decisions\n", "server/netlog/ingest.py": "def run(): return 1\n"},
+                            [],
+                            10,
+                            True,
+                        ),
+                        (
+                            "refs/heads/zh",
+                            ":10",
+                            "fix: clamp retry\n\n決議：將重試上限鎖在三次\n取捨：避免無限重試打爆資源而非放寬逾時",
+                            {"server/netlog/ingest.py": "def run(): return 2\n"},
+                            [],
+                            11,
+                            False,
+                        ),
+                        ("refs/heads/doc", ":11", "docs: fix typo", {"README.md": "# doc tweak\n"}, [], 12, False),
+                    ],
+                )
+                r_zh = evaluate_range(repo, "refs/heads/base_p8", "refs/heads/zh")
+                if not r_zh["ok"] or not r_zh["rationale_satisfied"] or r_zh["adr_required"]:
+                    return f"WAVE_GUARD_SELFTEST_FAIL P8 zh_rationale: {r_zh}"
+                r_doc = evaluate_range(repo, "refs/heads/zh", "refs/heads/doc")
+                if not r_doc["ok"] or r_doc["rationale_required"]:
+                    return f"WAVE_GUARD_SELFTEST_FAIL P8 doc_only_no_rationale: {r_doc}"
+            return None
 
-    # N3: High-churn 2-surface push (1500 lines) blocked.
-    with tempfile.TemporaryDirectory(prefix="wave-st-n3-") as td:
-        repo = pathlib.Path(td)
-        base = _selftest_init(repo)
-        _selftest_commit(
-            repo,
-            {
-                "server/netlog/big.py": "".join(f"a_{i} = {i}\n" for i in range(750)),
-                "client-ref/src/big.ts": "".join(f"export const b_{i} = {i};\n" for i in range(750)),
-            },
-            "feat: 1500-line 2-surface churn",
-        )
-        r = evaluate_range(repo, base, "HEAD")
-        if r["ok"] or not any(str(v).startswith("high_churn_multi_surface:") for v in r["violations"]):
-            print(f"WAVE_GUARD_SELFTEST_FAIL N3 churn_1500: {r}", file=sys.stderr)
-            return 1
+        # --- Negative cases (9) ---
+        def _case_n1() -> str | None:
+            # N1: Entangled 3-surface push (client + server + infra) blocked with ordered recommended_waves.
+            with tempfile.TemporaryDirectory(prefix="wave-st-n1-") as td:
+                repo = pathlib.Path(td)
+                base = _selftest_clone_seed(seed_repo, seed_head, repo)
+                _selftest_fast_import(
+                    repo,
+                    [
+                        (
+                            "refs/heads/main",
+                            base,
+                            "feat: entangled 3-surface mega push",
+                            {f"client-ref/src/f{i}.ts": "export const x = 1;\n" for i in range(3)}
+                            | {f"server/netlog/f{i}.py": "x = 1\n" for i in range(3)}
+                            | {f"server/ops/f{i}.sh": "echo 1\n" for i in range(3)},
+                            [],
+                            10,
+                            True,
+                        )
+                    ],
+                )
+                r = evaluate_range(repo, base, "refs/heads/main")
+                order = [w["surface"] for w in r["recommended_waves"]]
+                if r["ok"] or order != ["server", "client", "infra"] or "plan-waves" not in str(r["suggested_plan_cmd"]):
+                    return f"WAVE_GUARD_SELFTEST_FAIL N1 entangled_3surf: {r}"
+            return None
 
-    # N4: Extreme multi-subsystem sprawl (30 files across 2 subsystems) blocked.
-    with tempfile.TemporaryDirectory(prefix="wave-st-n4-") as td:
-        repo = pathlib.Path(td)
-        base = _selftest_init(repo)
-        files_n4 = {f"coo/scripts/m_{i:02d}.py": "x = 1\n" for i in range(29)}
-        files_n4[".github/workflows/extra.yml"] = "name: x\n"
-        _selftest_commit(repo, files_n4, "feat: 30-file multi-subsystem sprawl")
-        r = evaluate_range(repo, base, "HEAD")
-        if r["ok"] or not any(str(v).startswith("extreme_multi_subsystem_sprawl:") for v in r["violations"]):
-            print(f"WAVE_GUARD_SELFTEST_FAIL N4 sprawl_30: {r}", file=sys.stderr)
-            return 1
+        def _case_n2() -> str | None:
+            # N2: High-risk critical-path 2-surface push (6 files, 4 critical) blocked.
+            with tempfile.TemporaryDirectory(prefix="wave-st-n2-") as td:
+                repo = pathlib.Path(td)
+                base = _selftest_clone_seed(seed_repo, seed_head, repo)
+                _selftest_fast_import(
+                    repo,
+                    [
+                        (
+                            "refs/heads/main",
+                            base,
+                            "feat: critical 2-surface push",
+                            {
+                                "server/netlog/auth.py": "def a(): pass\n",
+                                "server/netlog/killswitch.py": "def k(): pass\n",
+                                "server/netlog/helper.py": "def h(): pass\n",
+                                "server/ops/firewall.nft": "table inet f {}\n",
+                                "server/ops/deploy.sh": "echo d\n",
+                                "server/ops/env.sh": "echo e\n",
+                            },
+                            [],
+                            10,
+                            True,
+                        )
+                    ],
+                )
+                r = evaluate_range(repo, base, "refs/heads/main")
+                if r["ok"] or not any(str(v).startswith("high_risk_multi_surface:") for v in r["violations"]):
+                    return f"WAVE_GUARD_SELFTEST_FAIL N2 critical_2surf: {r}"
+            return None
 
-    # N5: Short/empty/boilerplate/placeholder/mid-body Wave-Scope trailers rejected on entangled push.
-    with tempfile.TemporaryDirectory(prefix="wave-st-n5-") as td:
-        repo = pathlib.Path(td)
-        base = _selftest_init(repo)
-        _selftest_commit(
-            repo,
-            {f"server/netlog/f{i}.py": "x = 1\n" for i in range(3)}
-            | {f"client-ref/src/f{i}.ts": "export const x = 1;\n" for i in range(3)}
-            | {f"server/ops/f{i}.sh": "echo 1\n" for i in range(3)},
-            "feat: bad override\n\n"
-            "Wave-Scope: Atomic mid-body prose must never act as a git trailer\n\n"
-            "Follow-up paragraph.\n\n"
-            "Wave-Scope: bypass wave guard now\n"
-            "Wave-Scope: <specific architectural reason, >= 16 non-whitespace chars>",
-            add_rationale=False,
-        )
-        r = evaluate_range(repo, base, "HEAD")
-        if r["ok"] or len(r["rejected_wave_scope_trailers"]) != 2:
-            print(f"WAVE_GUARD_SELFTEST_FAIL N5 bad_trailer: {r}", file=sys.stderr)
-            return 1
+        def _case_n3() -> str | None:
+            # N3: High-churn 2-surface push (1500 lines) blocked.
+            with tempfile.TemporaryDirectory(prefix="wave-st-n3-") as td:
+                repo = pathlib.Path(td)
+                base = _selftest_clone_seed(seed_repo, seed_head, repo)
+                _selftest_fast_import(
+                    repo,
+                    [
+                        (
+                            "refs/heads/main",
+                            base,
+                            "feat: 1500-line 2-surface churn",
+                            {
+                                "server/netlog/big.py": "".join(f"a_{i} = {i}\n" for i in range(750)),
+                                "client-ref/src/big.ts": "".join(f"export const b_{i} = {i};\n" for i in range(750)),
+                            },
+                            [],
+                            10,
+                            True,
+                        )
+                    ],
+                )
+                r = evaluate_range(repo, base, "refs/heads/main")
+                if r["ok"] or not any(str(v).startswith("high_churn_multi_surface:") for v in r["violations"]):
+                    return f"WAVE_GUARD_SELFTEST_FAIL N3 churn_1500: {r}"
+            return None
 
-    # N6: Adding a new guard without ADR update (or with blank/comment-only ADR, or deleting ADR) is BLOCKED.
-    with tempfile.TemporaryDirectory(prefix="wave-st-n6-") as td:
-        repo = pathlib.Path(td)
-        _selftest_init(repo)
-        base = _selftest_commit(repo, {"docs/DECISIONS.md": "# Decisions\n"}, "chore: seed adr")
-        _selftest_commit(
-            repo,
-            {
-                "coo/scripts/check-new-guard.py": "#!/usr/bin/env python3\nprint('ok')\n",
-                "docs/DECISIONS.md": "# Decisions\n\n<!-- placeholder comment only -->\n   \n",
-            },
-            "feat: add new guard with comment-only ADR",
-        )
-        r = evaluate_range(repo, base, "HEAD")
-        if r["ok"] or not any(str(v).startswith("missing_adr:") for v in r["violations"]):
-            print(f"WAVE_GUARD_SELFTEST_FAIL N6 missing_adr_comment: {r}", file=sys.stderr)
-            return 1
+        def _case_n4() -> str | None:
+            # N4: Extreme multi-subsystem sprawl (30 files across 2 subsystems) blocked.
+            with tempfile.TemporaryDirectory(prefix="wave-st-n4-") as td:
+                repo = pathlib.Path(td)
+                base = _selftest_clone_seed(seed_repo, seed_head, repo)
+                files_n4 = {f"coo/scripts/m_{i:02d}.py": "x = 1\n" for i in range(29)}
+                files_n4[".github/workflows/extra.yml"] = "name: x\n"
+                _selftest_fast_import(
+                    repo,
+                    [("refs/heads/main", base, "feat: 30-file multi-subsystem sprawl", files_n4, [], 10, True)],
+                )
+                r = evaluate_range(repo, base, "refs/heads/main")
+                if r["ok"] or not any(str(v).startswith("extreme_multi_subsystem_sprawl:") for v in r["violations"]):
+                    return f"WAVE_GUARD_SELFTEST_FAIL N4 sprawl_30: {r}"
+            return None
 
-    # N7: Deleting docs/DECISIONS.md in same push cannot disable ADR gate.
-    with tempfile.TemporaryDirectory(prefix="wave-st-n7del-") as td:
-        repo = pathlib.Path(td)
-        _selftest_init(repo)
-        base = _selftest_commit(repo, {"docs/DECISIONS.md": "# Decisions\n"}, "chore: seed adr")
-        (repo / "docs/DECISIONS.md").unlink()
-        _selftest_commit(
-            repo,
-            {"coo/scripts/check-new-guard.py": "#!/usr/bin/env python3\nprint('ok')\n"},
-            "feat: delete ADR while adding guard",
-        )
-        r = evaluate_range(repo, base, "HEAD")
-        if r["ok"] or not r["repo_has_adr"] or not any(str(v).startswith("missing_adr:") for v in r["violations"]):
-            print(f"WAVE_GUARD_SELFTEST_FAIL N7 delete_adr_bypass: {r}", file=sys.stderr)
-            return 1
+        def _case_n5() -> str | None:
+            # N5: Short/empty/boilerplate/placeholder/mid-body Wave-Scope trailers rejected on entangled push.
+            with tempfile.TemporaryDirectory(prefix="wave-st-n5-") as td:
+                repo = pathlib.Path(td)
+                base = _selftest_clone_seed(seed_repo, seed_head, repo)
+                _selftest_fast_import(
+                    repo,
+                    [
+                        (
+                            "refs/heads/main",
+                            base,
+                            "feat: bad override\n\n"
+                            "Wave-Scope: Atomic mid-body prose must never act as a git trailer\n\n"
+                            "Follow-up paragraph.\n\n"
+                            "Wave-Scope: bypass wave guard now\n"
+                            "Wave-Scope: <specific architectural reason, >= 16 non-whitespace chars>",
+                            {f"server/netlog/f{i}.py": "x = 1\n" for i in range(3)}
+                            | {f"client-ref/src/f{i}.ts": "export const x = 1;\n" for i in range(3)}
+                            | {f"server/ops/f{i}.sh": "echo 1\n" for i in range(3)},
+                            [],
+                            10,
+                            False,
+                        )
+                    ],
+                )
+                r = evaluate_range(repo, base, "refs/heads/main")
+                if r["ok"] or len(r["rejected_wave_scope_trailers"]) != 2:
+                    return f"WAVE_GUARD_SELFTEST_FAIL N5 bad_trailer: {r}"
+            return None
 
-    # N8: Bare 1-line prod commit without decision/trade-off rationale & without ADR is BLOCKED.
-    with tempfile.TemporaryDirectory(prefix="wave-st-n8-") as td:
-        repo = pathlib.Path(td)
-        _selftest_init(repo)
-        base = _selftest_commit(repo, {"server/netlog/ingest.py": "def run(): return 1\n"}, "chore: seed")
-        _selftest_commit(repo, {"server/netlog/ingest.py": "def run(): return 2\n"}, "fix stuff", add_rationale=False)
-        r = evaluate_range(repo, base, "HEAD")
-        if r["ok"] or not any(str(v).startswith("missing_decision_rationale:") for v in r["violations"]):
-            print(f"WAVE_GUARD_SELFTEST_FAIL N8 bare_commit_blocked: {r}", file=sys.stderr)
-            return 1
+        def _case_n6() -> str | None:
+            # N6: Adding a new guard without ADR update (or with blank/comment-only ADR, or deleting ADR) is BLOCKED.
+            with tempfile.TemporaryDirectory(prefix="wave-st-n6-") as td:
+                repo = pathlib.Path(td)
+                base0 = _selftest_clone_seed(seed_repo, seed_head, repo)
+                _selftest_fast_import(
+                    repo,
+                    [
+                        ("refs/heads/base_n6", base0, "chore: seed adr", {"docs/DECISIONS.md": "# Decisions\n"}, [], 10, True),
+                        (
+                            "refs/heads/main",
+                            ":10",
+                            "feat: add new guard with comment-only ADR",
+                            {
+                                "coo/scripts/check-new-guard.py": "#!/usr/bin/env python3\nprint('ok')\n",
+                                "docs/DECISIONS.md": "# Decisions\n\n<!-- placeholder comment only -->\n   \n",
+                            },
+                            [],
+                            11,
+                            True,
+                        ),
+                    ],
+                )
+                r = evaluate_range(repo, "refs/heads/base_n6", "refs/heads/main")
+                if r["ok"] or not any(str(v).startswith("missing_adr:") for v in r["violations"]):
+                    return f"WAVE_GUARD_SELFTEST_FAIL N6 missing_adr_comment: {r}"
+            return None
 
-    # N9: Low-entropy rationale filler (aaaaaa / 哈哈哈哈) is rejected.
-    with tempfile.TemporaryDirectory(prefix="wave-st-n9-") as td:
-        repo = pathlib.Path(td)
-        _selftest_init(repo)
-        base = _selftest_commit(repo, {"server/netlog/ingest.py": "def run(): return 1\n"}, "chore: seed")
-        _selftest_commit(
-            repo,
-            {"server/netlog/ingest.py": "def run(): return 2\n"},
-            "fix: entropy\n\nDecision: aaaaaa\nWhy: bbbbbb",
-            add_rationale=False,
-        )
-        r = evaluate_range(repo, base, "HEAD")
-        if r["ok"] or not any(str(v).startswith("missing_decision_rationale:") for v in r["violations"]):
-            print(f"WAVE_GUARD_SELFTEST_FAIL N9 low_entropy_rationale: {r}", file=sys.stderr)
-            return 1
+        def _case_n7() -> str | None:
+            # N7: Deleting docs/DECISIONS.md in same push cannot disable ADR gate.
+            with tempfile.TemporaryDirectory(prefix="wave-st-n7del-") as td:
+                repo = pathlib.Path(td)
+                base0 = _selftest_clone_seed(seed_repo, seed_head, repo)
+                _selftest_fast_import(
+                    repo,
+                    [
+                        ("refs/heads/base_n7", base0, "chore: seed adr", {"docs/DECISIONS.md": "# Decisions\n"}, [], 10, True),
+                        (
+                            "refs/heads/main",
+                            ":10",
+                            "feat: delete ADR while adding guard",
+                            {"coo/scripts/check-new-guard.py": "#!/usr/bin/env python3\nprint('ok')\n"},
+                            ["docs/DECISIONS.md"],
+                            11,
+                            True,
+                        ),
+                    ],
+                )
+                r = evaluate_range(repo, "refs/heads/base_n7", "refs/heads/main")
+                if r["ok"] or not r["repo_has_adr"] or not any(str(v).startswith("missing_adr:") for v in r["violations"]):
+                    return f"WAVE_GUARD_SELFTEST_FAIL N7 delete_adr_bypass: {r}"
+            return None
 
-    # --- Mutation checks (6) ---
-    ok_rat = [{"commit": "selftest", "decision": "keep focused", "tradeoff_why": "avoid coupling"}]
-    crit_entries = [
-        make_file_entry("server/netlog/auth.py", 20),
-        make_file_entry("server/netlog/killswitch.py", 20),
-        make_file_entry("server/netlog/helper.py", 20),
-        make_file_entry("server/ops/firewall.nft", 20),
-        make_file_entry("server/ops/deploy.sh", 20),
-        make_file_entry("server/ops/env.sh", 20),
-    ]
-    if evaluate_blast_radius(crit_entries, [], [], rationale_commits=ok_rat)["ok"]:
-        print("WAVE_GUARD_SELFTEST_FAIL M1 base_crit_must_fail", file=sys.stderr)
-        return 1
-    if not evaluate_blast_radius(crit_entries, [], [], critical_weight=1, critical_cross_bonus=0, rationale_commits=ok_rat)["ok"]:
-        print("WAVE_GUARD_SELFTEST_FAIL M1 mut_crit_must_flip", file=sys.stderr)
-        return 1
+        def _case_n8() -> str | None:
+            # N8: Bare 1-line prod commit without decision/trade-off rationale & without ADR is BLOCKED.
+            with tempfile.TemporaryDirectory(prefix="wave-st-n8-") as td:
+                repo = pathlib.Path(td)
+                base0 = _selftest_clone_seed(seed_repo, seed_head, repo)
+                _selftest_fast_import(
+                    repo,
+                    [
+                        ("refs/heads/base_n8", base0, "chore: seed", {"server/netlog/ingest.py": "def run(): return 1\n"}, [], 10, True),
+                        ("refs/heads/main", ":10", "fix stuff", {"server/netlog/ingest.py": "def run(): return 2\n"}, [], 11, False),
+                    ],
+                )
+                r = evaluate_range(repo, "refs/heads/base_n8", "refs/heads/main")
+                if r["ok"] or not any(str(v).startswith("missing_decision_rationale:") for v in r["violations"]):
+                    return f"WAVE_GUARD_SELFTEST_FAIL N8 bare_commit_blocked: {r}"
+            return None
 
-    churn_entries = [
-        make_file_entry("server/netlog/a.py", 750),
-        make_file_entry("client-ref/src/b.ts", 750),
-    ]
-    if evaluate_blast_radius(churn_entries, [], [], rationale_commits=ok_rat)["ok"]:
-        print("WAVE_GUARD_SELFTEST_FAIL M2 base_churn_must_fail", file=sys.stderr)
-        return 1
-    if not evaluate_blast_radius(churn_entries, [], [], max_multi_surface_churn=99999, rationale_commits=ok_rat)["ok"]:
-        print("WAVE_GUARD_SELFTEST_FAIL M2 mut_churn_must_flip", file=sys.stderr)
-        return 1
+        def _case_n9() -> str | None:
+            # N9: Low-entropy rationale filler (aaaaaa / 哈哈哈哈) is rejected.
+            with tempfile.TemporaryDirectory(prefix="wave-st-n9-") as td:
+                repo = pathlib.Path(td)
+                base0 = _selftest_clone_seed(seed_repo, seed_head, repo)
+                _selftest_fast_import(
+                    repo,
+                    [
+                        ("refs/heads/base_n9", base0, "chore: seed", {"server/netlog/ingest.py": "def run(): return 1\n"}, [], 10, True),
+                        (
+                            "refs/heads/main",
+                            ":10",
+                            "fix: entropy\n\nDecision: aaaaaa\nWhy: bbbbbb",
+                            {"server/netlog/ingest.py": "def run(): return 2\n"},
+                            [],
+                            11,
+                            False,
+                        ),
+                    ],
+                )
+                r = evaluate_range(repo, "refs/heads/base_n9", "refs/heads/main")
+                if r["ok"] or not any(str(v).startswith("missing_decision_rationale:") for v in r["violations"]):
+                    return f"WAVE_GUARD_SELFTEST_FAIL N9 low_entropy_rationale: {r}"
+            return None
 
-    cross_entries = [
-        make_file_entry(f"coo/rust/{c}/src/f{i}.rs", 10)
-        for c, n in (("a", 3), ("b", 2), ("c", 3))
-        for i in range(n)
-    ]
-    if evaluate_blast_radius(cross_entries, [], [], rationale_commits=ok_rat)["ok"]:
-        print("WAVE_GUARD_SELFTEST_FAIL M3 base_cross_must_fail", file=sys.stderr)
-        return 1
-    if not evaluate_blast_radius(cross_entries, [], [], max_cross_files=99, max_risk_score=999, rationale_commits=ok_rat)["ok"]:
-        print("WAVE_GUARD_SELFTEST_FAIL M3 mut_cross_must_flip", file=sys.stderr)
-        return 1
+        # --- Mutation checks (6) ---
+        def _case_mutations() -> str | None:
+            ok_rat = [{"commit": "selftest", "decision": "keep focused", "tradeoff_why": "avoid coupling"}]
+            crit_entries = [
+                make_file_entry("server/netlog/auth.py", 20),
+                make_file_entry("server/netlog/killswitch.py", 20),
+                make_file_entry("server/netlog/helper.py", 20),
+                make_file_entry("server/ops/firewall.nft", 20),
+                make_file_entry("server/ops/deploy.sh", 20),
+                make_file_entry("server/ops/env.sh", 20),
+            ]
+            if evaluate_blast_radius(crit_entries, [], [], rationale_commits=ok_rat)["ok"]:
+                return "WAVE_GUARD_SELFTEST_FAIL M1 base_crit_must_fail"
+            if not evaluate_blast_radius(crit_entries, [], [], critical_weight=1, critical_cross_bonus=0, rationale_commits=ok_rat)["ok"]:
+                return "WAVE_GUARD_SELFTEST_FAIL M1 mut_crit_must_flip"
 
-    if validate_wave_scope_reason("short reason")[0]:
-        print("WAVE_GUARD_SELFTEST_FAIL M4 base_trailer_must_reject", file=sys.stderr)
-        return 1
-    if not validate_wave_scope_reason("short reason", min_non_ws=4)[0]:
-        print("WAVE_GUARD_SELFTEST_FAIL M4 mut_trailer_must_flip", file=sys.stderr)
-        return 1
+            churn_entries = [
+                make_file_entry("server/netlog/a.py", 750),
+                make_file_entry("client-ref/src/b.ts", 750),
+            ]
+            if evaluate_blast_radius(churn_entries, [], [], rationale_commits=ok_rat)["ok"]:
+                return "WAVE_GUARD_SELFTEST_FAIL M2 base_churn_must_fail"
+            if not evaluate_blast_radius(churn_entries, [], [], max_multi_surface_churn=99999, rationale_commits=ok_rat)["ok"]:
+                return "WAVE_GUARD_SELFTEST_FAIL M2 mut_churn_must_flip"
 
-    adr_crit_entries = [make_file_entry("server/netlog/auth.py", 320, status="M")]
-    if evaluate_blast_radius(adr_crit_entries, [], [], repo_has_adr=True, adr_files_updated=[], rationale_commits=ok_rat)["ok"]:
-        print("WAVE_GUARD_SELFTEST_FAIL M5 base_adr_must_fail", file=sys.stderr)
-        return 1
-    if not evaluate_blast_radius(adr_crit_entries, [], [], repo_has_adr=True, adr_files_updated=[], adr_critical_churn=99999, rationale_commits=ok_rat)["ok"]:
-        print("WAVE_GUARD_SELFTEST_FAIL M5 mut_adr_must_flip", file=sys.stderr)
-        return 1
+            cross_entries = [
+                make_file_entry(f"coo/rust/{c}/src/f{i}.rs", 10)
+                for c, n in (("a", 3), ("b", 2), ("c", 3))
+                for i in range(n)
+            ]
+            if evaluate_blast_radius(cross_entries, [], [], rationale_commits=ok_rat)["ok"]:
+                return "WAVE_GUARD_SELFTEST_FAIL M3 base_cross_must_fail"
+            if not evaluate_blast_radius(cross_entries, [], [], max_cross_files=99, max_risk_score=999, rationale_commits=ok_rat)["ok"]:
+                return "WAVE_GUARD_SELFTEST_FAIL M3 mut_cross_must_flip"
 
-    small_entry = [make_file_entry("server/netlog/ingest.py", 5, status="M")]
-    if evaluate_blast_radius(small_entry, [], [], rationale_commits=[], require_rationale=True)["ok"]:
-        print("WAVE_GUARD_SELFTEST_FAIL M6 base_rationale_must_fail", file=sys.stderr)
-        return 1
-    if not evaluate_blast_radius(small_entry, [], [], rationale_commits=[], require_rationale=False)["ok"]:
-        print("WAVE_GUARD_SELFTEST_FAIL M6 mut_rationale_must_flip", file=sys.stderr)
-        return 1
+            if validate_wave_scope_reason("short reason")[0]:
+                return "WAVE_GUARD_SELFTEST_FAIL M4 base_trailer_must_reject"
+            if not validate_wave_scope_reason("short reason", min_non_ws=4)[0]:
+                return "WAVE_GUARD_SELFTEST_FAIL M4 mut_trailer_must_flip"
+
+            adr_crit_entries = [make_file_entry("server/netlog/auth.py", 320, status="M")]
+            if evaluate_blast_radius(adr_crit_entries, [], [], repo_has_adr=True, adr_files_updated=[], rationale_commits=ok_rat)["ok"]:
+                return "WAVE_GUARD_SELFTEST_FAIL M5 base_adr_must_fail"
+            if not evaluate_blast_radius(adr_crit_entries, [], [], repo_has_adr=True, adr_files_updated=[], adr_critical_churn=99999, rationale_commits=ok_rat)["ok"]:
+                return "WAVE_GUARD_SELFTEST_FAIL M5 mut_adr_must_flip"
+
+            small_entry = [make_file_entry("server/netlog/ingest.py", 5, status="M")]
+            if evaluate_blast_radius(small_entry, [], [], rationale_commits=[], require_rationale=True)["ok"]:
+                return "WAVE_GUARD_SELFTEST_FAIL M6 base_rationale_must_fail"
+            if not evaluate_blast_radius(small_entry, [], [], rationale_commits=[], require_rationale=False)["ok"]:
+                return "WAVE_GUARD_SELFTEST_FAIL M6 mut_rationale_must_flip"
+            return None
+
+        cases = [
+            _case_p1,
+            _case_p2,
+            _case_p3,
+            _case_p4,
+            _case_p5,
+            _case_p6,
+            _case_p7,
+            _case_p8,
+            _case_n1,
+            _case_n2,
+            _case_n3,
+            _case_n4,
+            _case_n5,
+            _case_n6,
+            _case_n7,
+            _case_n8,
+            _case_n9,
+            _case_mutations,
+        ]
+        max_workers = min(8, os.cpu_count() or 4)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
+            futures = [pool.submit(fn) for fn in cases]
+            errors = [fut.result() for fut in futures]
+
+        for err in errors:
+            if err is not None:
+                print(err, file=sys.stderr)
+                return 1
 
     print("WAVE_GUARD_SELFTEST_OK positive=8 negative=9 mutation=6")
     return 0

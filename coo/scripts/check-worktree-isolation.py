@@ -60,6 +60,22 @@ LIVE_PATTERNS: list[tuple[str, re.Pattern[str], str]] = [
 TEST_FILE_SUFFIXES = (".py", ".rs", ".sh", ".js", ".ts")
 SKIP_FILENAMES = {"check-worktree-isolation.py", "ops-eval.py"}
 
+# Exact ASCII literal substrings required by at least one pattern in LIVE_PATTERNS.
+# Checked at C speed before regexes or Rust lexing to skip clean files/lines in microseconds.
+_LIVE_NEEDLES: tuple[str, ...] = (
+    ".local/share/chief",
+    ".local/state/pure",
+    ".local/state/tmux-ai",
+    ".config/pure",
+    ":8445",
+    ":8447",
+    ":8446",
+    ":8428",
+    ":36591",
+    "/api/webhooks/",
+)
+_LIVE_NEEDLE_RE = re.compile("|".join(re.escape(n) for n in _LIVE_NEEDLES))
+
 
 def git_rev_parse(repo: pathlib.Path, flag: str) -> str | None:
     r = subprocess.run(
@@ -121,9 +137,15 @@ def is_candidate_test_file(rel: pathlib.PurePosixPath) -> bool:
 # Use [^\]]* so nested cfg predicates like #[cfg(all(test, unix))] match properly.
 RUST_CFG_TEST_RE = re.compile(r"^\s*#\[cfg\([^\]]*\btest\b[^\]]*\)\]")
 RUST_TEST_ATTR_RE = re.compile(r"^\s*#\[(?:[\w:]+::)?test\b")
+_RUST_ANY_TEST_RE = re.compile(
+    r"^[^\S\n]*#\[(?:cfg\([^\]]*\btest\b[^\]]*\)|(?:[\w:]+::)?test\b)",
+    re.MULTILINE,
+)
 
 
 def _strip_rust_comments_and_strings(line: str, in_block_comment: bool) -> tuple[str, bool]:
+    if not in_block_comment and "/" not in line and '"' not in line and "'" not in line:
+        return line, False
     out: list[str] = []
     i = 0
     n = len(line)
@@ -168,14 +190,33 @@ def _strip_rust_comments_and_strings(line: str, in_block_comment: bool) -> tuple
     return "".join(out), in_block_comment
 
 
-def rust_test_line_numbers(source: str) -> set[int]:
+def _normalize_cr_only(txt: str) -> str:
+    """Normalize legacy CR-only line endings so discovery, scanning, and Rust lexing share exact line numbers."""
+    if "\r" in txt and "\n" not in txt:
+        return txt.replace("\r", "\n")
+    return txt
+
+
+def _split_lf_lines(source: str) -> list[str]:
+    """Split strictly on LF (`\\n`) stripping trailing CR (`\\r`), never splitting on `\\x0c`/`\\x0b`/`\\u2028`/`\\u2029`/bare `\\r`."""
+    if not source:
+        return []
+    lines = source.split("\n")
+    if lines and lines[-1] == "":
+        lines.pop()
+    return [ln[:-1] if ln.endswith("\r") else ln for ln in lines]
+
+
+def rust_test_line_numbers(source: str, max_line: int | None = None) -> set[int]:
     """Return 1-indexed line numbers inside `#[cfg(...test...)]` or `#[test]` items."""
     test_lines: set[int] = set()
     in_block_comment = False
     pending_attr = False
     in_block = False
     depth = 0
-    for lineno, raw in enumerate(source.splitlines(), start=1):
+    for lineno, raw in enumerate(_split_lf_lines(_normalize_cr_only(source)), start=1):
+        if max_line is not None and lineno > max_line:
+            break
         code, in_block_comment = _strip_rust_comments_and_strings(raw, in_block_comment)
         stripped = code.strip()
         if not in_block and not pending_attr:
@@ -211,43 +252,80 @@ def rust_test_line_numbers(source: str) -> set[int]:
     return test_lines
 
 
-def scan_files(files: list[pathlib.Path], root: pathlib.Path) -> list[dict]:
+def scan_files(
+    files: list[pathlib.Path],
+    root: pathlib.Path,
+    preloaded: dict[pathlib.Path, str] | None = None,
+) -> list[dict]:
     findings: list[dict] = []
+    root_resolved = root.resolve()
     for f in files:
-        if not f.is_file():
+        txt = preloaded.get(f) if preloaded is not None else None
+        if txt is None:
+            if not f.is_file():
+                continue
+            try:
+                txt = f.read_bytes().decode("utf-8", errors="ignore")
+            except OSError:
+                continue
+        txt = _normalize_cr_only(txt)
+        if not any(needle in txt for needle in _LIVE_NEEDLES):
+            continue
+        # Extract only lines containing a literal needle via C-speed regex search (avoids splitting clean lines).
+        matched_lines: list[tuple[int, list[tuple[str, str]]]] = []
+        seen_starts: set[int] = set()
+        prev_pos = 0
+        cur_lineno = 1
+        for m in _LIVE_NEEDLE_RE.finditer(txt):
+            ls = txt.rfind("\n", 0, m.start()) + 1
+            if ls in seen_starts:
+                continue
+            seen_starts.add(ls)
+            cur_lineno += txt.count("\n", prev_pos, ls)
+            prev_pos = ls
+            le = txt.find("\n", m.end())
+            line = txt[ls : le if le != -1 else len(txt)]
+            if line.endswith("\r"):
+                line = line[:-1]
+            if "isolation-ok" in line:
+                continue
+            hits = [(rule, fix) for rule, rx, fix in LIVE_PATTERNS if rx.search(line)]
+            if hits:
+                matched_lines.append((cur_lineno, hits))
+        if not matched_lines:
             continue
         try:
-            txt = f.read_text(encoding="utf-8", errors="ignore")
-        except OSError:
-            continue
-        try:
-            disp = str(f.resolve().relative_to(root.resolve()))
+            disp = str(f.resolve().relative_to(root_resolved))
         except ValueError:
             disp = str(f)
         # For inline Rust tests (outside dedicated test files), scan only #[cfg(test)] / #[test] lines.
         rel_posix = pathlib.PurePosixPath(disp)
         only_lines: set[int] | None = None
         if f.suffix.lower() == ".rs" and not is_candidate_test_file(rel_posix):
-            only_lines = rust_test_line_numbers(txt)
+            m_first = _RUST_ANY_TEST_RE.search(txt)
+            if m_first is None:
+                continue
+            first_test_line = txt.count("\n", 0, m_first.start()) + 1
+            max_matched_line = matched_lines[-1][0]
+            if max_matched_line < first_test_line:
+                continue
+            only_lines = rust_test_line_numbers(txt, max_line=max_matched_line)
             if not only_lines:
                 continue
-        for lineno, line in enumerate(txt.splitlines(), 1):
+        for lineno, hits in matched_lines:
             if only_lines is not None and lineno not in only_lines:
                 continue
-            if "isolation-ok" in line:
-                continue
-            for rule, rx, fix in LIVE_PATTERNS:
-                if rx.search(line):
-                    findings.append({
-                        "file": disp,
-                        "line": lineno,
-                        "rule": rule,
-                        "fix": fix,
-                    })
+            for rule, fix in hits:
+                findings.append({
+                    "file": disp,
+                    "line": lineno,
+                    "rule": rule,
+                    "fix": fix,
+                })
     return findings
 
 
-def discover_test_files(repo: pathlib.Path) -> list[pathlib.Path]:
+def _discover_test_files_with_cache(repo: pathlib.Path) -> tuple[list[pathlib.Path], dict[pathlib.Path, str]]:
     r = subprocess.run(
         ["git", "-C", str(repo), "ls-files"],
         text=True,
@@ -258,6 +336,7 @@ def discover_test_files(repo: pathlib.Path) -> list[pathlib.Path]:
         detail = (r.stderr or r.stdout or "").strip() or f"exit {r.returncode}"
         raise RuntimeError(f"git ls-files failed for {repo}: {detail}")
     out: list[pathlib.Path] = []
+    preloaded: dict[pathlib.Path, str] = {}
     for ln in r.stdout.splitlines():
         s = ln.strip()
         if not s:
@@ -269,12 +348,19 @@ def discover_test_files(repo: pathlib.Path) -> list[pathlib.Path]:
         elif rel.suffix.lower() == ".rs" and p.is_file():
             try:
                 # Why: match cfg(all(test, ...)) and standalone #[test] attrs, not just literal "#[cfg(test)]".
-                txt = p.read_text(encoding="utf-8", errors="ignore")
-                if any(RUST_CFG_TEST_RE.match(line) or RUST_TEST_ATTR_RE.match(line) for line in txt.splitlines()):
+                # Cache txt so `scan` reads each `.rs` file once instead of twice.
+                txt = _normalize_cr_only(p.read_bytes().decode("utf-8", errors="ignore"))
+                if "#[" in txt and "test" in txt and _RUST_ANY_TEST_RE.search(txt):
                     out.append(p)
+                    preloaded[p] = txt
             except OSError:
                 continue
-    return out
+    return out, preloaded
+
+
+def discover_test_files(repo: pathlib.Path) -> list[pathlib.Path]:
+    files, _ = _discover_test_files_with_cache(repo)
+    return files
 
 
 def _git(repo: pathlib.Path, *args: str) -> None:
@@ -445,12 +531,16 @@ def main() -> int:
     if args.cmd == "scan" or args.cmd is None:
         repo = pathlib.Path(getattr(args, "repo", ".")).resolve()
         explicit = getattr(args, "paths", None)
+        preloaded: dict[pathlib.Path, str] | None = None
         try:
-            files = [pathlib.Path(p) for p in explicit] if explicit else discover_test_files(repo)
+            if explicit:
+                files = [pathlib.Path(p) for p in explicit]
+            else:
+                files, preloaded = _discover_test_files_with_cache(repo)
         except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
             print(f"WORKTREE_ISOLATION ERROR {exc}", file=sys.stderr)
             return 2
-        findings = scan_files(files, repo)
+        findings = scan_files(files, repo, preloaded=preloaded)
         if getattr(args, "json", False):
             print(json.dumps({"ok": len(findings) == 0, "scanned": len(files), "findings": findings}))
         elif not findings:
