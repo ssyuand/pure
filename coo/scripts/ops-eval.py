@@ -943,7 +943,40 @@ def main() -> int:
                 for v in j_dup.get("wip_violations", [])
             ):
                 return "FAIL", f"dup-wip json check missed violation: rc={r_dup_json[0]} out={r_dup_json[1].strip()}"
-        return "PASS", "evidence gate + reopen clears evidence + secret redaction + exact src_msg + tampered check + wip=1 backlog lock"
+            # Multi-message src_msgs + discord: prefix + link-msg (on done & open) + per-ID inbox check
+            multi_ledger = str(pathlib.Path(td) / "multi-src.jsonl")
+            rm_add = invoke(["add", "--ledger", multi_ledger, "--id", "ms-1", "--title", "Multi src", "--status", "open", "--src-msg", "discord:m101,m102"])
+            if rm_add[0] != 0:
+                return "FAIL", f"multi src_msg add failed: rc={rm_add[0]} {rm_add[2].strip()}"
+            rm_bad = invoke(["link-msg", "--ledger", multi_ledger, "--id", "ms-1", "--src-msg", "discord:"])
+            if rm_bad[0] != 2:
+                return "FAIL", f"invalid discord: link-msg not rejected: rc={rm_bad[0]}"
+            rm_link = invoke(["link-msg", "--ledger", multi_ledger, "--id", "ms-1", "--src-msg", "m102,discord:m103", "--json"])
+            if rm_link[0] != 0 or json.loads(rm_link[1]).get("src_msgs") != ["m101", "m102", "m103"]:
+                return "FAIL", f"link-msg union mismatch: rc={rm_link[0]} out={rm_link[1]} err={rm_link[2]}"
+            # Idempotent re-link appends zero duplicate lines
+            before_idem = pathlib.Path(multi_ledger).read_bytes()
+            rm_idem = invoke(["link-msg", "--ledger", multi_ledger, "--id", "ms-1", "--src-msg", "m101,m103", "--json"])
+            if rm_idem[0] != 0 or json.loads(rm_idem[1]).get("added") != [] or pathlib.Path(multi_ledger).read_bytes() != before_idem:
+                return "FAIL", f"link-msg not idempotent: rc={rm_idem[0]} out={rm_idem[1]}"
+            # Inbox check validates EVERY linked ID individually (flags missing m103, passes once present)
+            ms_inbox = pathlib.Path(td) / "ms-inbox.jsonl"
+            ms_inbox.write_text('{"id":"m101"}\n{"id":"m102"}\n', encoding="utf-8")
+            rm_chk_miss = invoke(["check", "--ledger", multi_ledger, "--inbox", str(ms_inbox), "--json"])
+            if rm_chk_miss[0] == 0 or json.loads(rm_chk_miss[1]).get("missing_src_msg") != ["ms-1:m103"]:
+                return "FAIL", f"multi src_msgs inbox check missed m103: rc={rm_chk_miss[0]} out={rm_chk_miss[1]}"
+            ms_inbox.write_text('{"id":"m101"}\n{"id":"m102"}\n{"id":"m103"}\n', encoding="utf-8")
+            rm_chk_ok = invoke(["check", "--ledger", multi_ledger, "--inbox", str(ms_inbox), "--json"])
+            if rm_chk_ok[0] != 0:
+                return "FAIL", f"multi src_msgs inbox check false fail: rc={rm_chk_ok[0]} out={rm_chk_ok[1]}"
+            # link-msg on a done task preserves status=done & evidence
+            rm_done = invoke(["complete", "--ledger", multi_ledger, "--id", "ms-1", "--evidence", "sha:ms001"])
+            rm_link_done = invoke(["link-msg", "--ledger", multi_ledger, "--id", "ms-1", "--src-msg", "m104"])
+            rm_list_done = invoke(["list", "--ledger", multi_ledger, "--all", "--json"])
+            ms_rec = next((it for it in json.loads(rm_list_done[1]) if it.get("id") == "ms-1"), {})
+            if rm_done[0] != 0 or rm_link_done[0] != 0 or ms_rec.get("status") != "done" or ms_rec.get("evidence") != "sha:ms001" or ms_rec.get("src_msgs") != ["m101", "m102", "m103", "m104"]:
+                return "FAIL", f"link-msg on done task corrupted state: {ms_rec}"
+        return "PASS", "evidence gate + reopen clears evidence + secret redaction + multi src_msgs/link-msg + tampered check + wip=1 backlog lock"
 
     # 14. pure-patrol unlogged actionable owner task detector (isolated temp files)
     def c_unlogged_tasks():
@@ -1026,7 +1059,49 @@ def main() -> int:
             j_wm = json.loads(r_wm.stdout)
             if [u.get("id") for u in j_wm.get("unlogged", [])] != ["wm_act"]:
                 return "FAIL", f"watermark/url filter failed: {j_wm}"
-            return "PASS", "acks/bare-url ignored, src_msg + watermark ok, URL+verb caught, +0800 ok"
+            # Multi-message attribution (comma-split src_msg, discord: prefix, src_msgs array, link_msg set)
+            # + fail-closed retention of nearby unlogged owner task
+            inbox4 = td_p / "inbox4.jsonl"
+            tasks4 = td_p / "tasks4.jsonl"
+            inbox4.write_text(
+                '{"id":"ms1","ts":"2026-12-28T17:00:00+08:00","author":"owner","content":"幫我修第一個問題"}\n'
+                '{"id":"ms_unlogged","ts":"2026-12-28T17:01:00+08:00","author":"owner","content":"順便幫我檢查獨立問題"}\n'
+                '{"id":"ms2","ts":"2026-12-28T17:02:00+08:00","author":"owner","content":"把圖標改掉"}\n'
+                '{"id":"ms3","ts":"2026-12-28T17:03:00+08:00","author":"owner","content":"改成新版 logo"}\n'
+                '{"id":"ms4","ts":"2026-12-28T17:04:00+08:00","author":"owner","content":"全部都加進去"}\n'
+                '{"id":"ms5","ts":"2026-12-28T17:05:00+08:00","author":"owner","content":"幫我測試更新"}\n'
+                '{"id":"ms6","ts":"2026-12-28T17:06:00+08:00","author":"owner","content":"確認沒問題就發布"}\n',
+                encoding="utf-8",
+            )
+            tasks4.write_text(
+                '{"op":"add","id":"tm1","title":"csv+prefix","status":"done","src_msg":"ms1, discord:ms2, ms3","evidence":"sha:1"}\n'
+                '{"op":"add","id":"tm2","title":"array","status":"open","src_msg":"ms4","src_msgs":["ms4","discord:ms5"]}\n'
+                '{"op":"set","event":"link_msg","id":"tm1","src_msgs":["ms6"]}\n',
+                encoding="utf-8",
+            )
+            r_ms = run([
+                str(bin_p), "unlogged-tasks",
+                "--inbox-file", str(inbox4), "--tasks-file", str(tasks4),
+                "--config-file", str(td_p / "no-patrol.json"),
+                "--min-age-min", "15", "--max-age-hours", "24",
+                "--now-epoch", now_ep,
+            ])
+            j_ms = json.loads(r_ms.stdout)
+            if r_ms.returncode != 1 or [u.get("id") for u in j_ms.get("unlogged", [])] != ["ms_unlogged"]:
+                return "FAIL", f"multi-src_msg suppression or fail-closed nearby check failed: rc={r_ms.returncode} {j_ms}"
+            with tasks4.open("a", encoding="utf-8") as f:
+                f.write('{"op":"set","event":"link_msg","id":"tm2","src_msgs":["ms_unlogged"]}\n')
+            r_ms_clr = run([
+                str(bin_p), "unlogged-tasks",
+                "--inbox-file", str(inbox4), "--tasks-file", str(tasks4),
+                "--config-file", str(td_p / "no-patrol.json"),
+                "--min-age-min", "15", "--max-age-hours", "24",
+                "--now-epoch", now_ep,
+            ])
+            j_ms_clr = json.loads(r_ms_clr.stdout)
+            if r_ms_clr.returncode != 0 or j_ms_clr.get("count") != 0:
+                return "FAIL", f"link_msg failed to clear ms_unlogged: rc={r_ms_clr.returncode} {j_ms_clr}"
+            return "PASS", "acks/bare-url ignored, multi-src_msg/link_msg + fail-closed + watermark ok, URL+verb caught, +0800 ok"
 
     # 15. Worktree isolation guard selftest + scan repo test files (incl. inline Rust tests)
     def c_worktree_isolation():

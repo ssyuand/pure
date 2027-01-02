@@ -39,6 +39,7 @@ fn make_task(id: &str, status: TaskState, repo: &str, prio: Priority, created_ts
         status,
         repo: repo.to_string(),
         src_msg: String::new(),
+        src_msgs: Vec::new(),
         priority: prio,
         depends_on: Vec::new(),
         attempts: 0,
@@ -657,4 +658,72 @@ fn verify_jsonl_file_and_cli_subcommands() {
     );
 
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn replay_jsonl_parses_and_unions_multi_src_msgs_across_add_and_link_msg() {
+    use pure_fsm::task_fsm::{MAX_SRC_MSGS, normalize_src_msg_id};
+
+    assert_eq!(normalize_src_msg_id("1001").as_deref(), Some("1001"));
+    assert_eq!(normalize_src_msg_id("discord:1002").as_deref(), Some("1002"));
+    assert_eq!(normalize_src_msg_id("DISCORD: 1003").as_deref(), Some("1003"));
+    assert_eq!(normalize_src_msg_id("discord:"), None);
+    assert_eq!(normalize_src_msg_id("discord:discord:1004"), None);
+    assert_eq!(normalize_src_msg_id("bad id"), None);
+    let priv_ip = ["10", "0", "0", "1"].join(".");
+    assert_eq!(normalize_src_msg_id(&priv_ip), None);
+    let fake_sk = ["sk", "AbCdEfGhIjKlMnOpQrStUvWx"].join("-");
+    assert_eq!(normalize_src_msg_id(&fake_sk), None);
+
+    let ok_seq = concat!(
+        "{\"op\":\"add\",\"id\":\"t1\",\"title\":\"multi\",\"status\":\"open\",\"repo\":\"r1\",\"src_msg\":\"discord:1001,1002\",\"ts\":\"2027-01-02T04:00:00Z\"}\n",
+        "{\"op\":\"set\",\"id\":\"t1\",\"status\":\"done\",\"evidence\":\"sha:abc\",\"ts\":\"2027-01-02T04:10:00Z\"}\n",
+        "{\"op\":\"set\",\"event\":\"link_msg\",\"id\":\"t1\",\"src_msgs\":[\"1002\",\"discord:1003\",\"1004\"],\"ts\":\"2027-01-02T04:20:00Z\"}\n",
+        "{\"op\":\"add\",\"id\":\"t2\",\"title\":\"arr\",\"status\":\"backlog\",\"repo\":\"r2\",\"src_msg\":\"\",\"src_msgs\":[\"2001\",\"2002\"],\"ts\":\"2027-01-02T04:00:00Z\"}\n"
+    );
+    let (tasks, rep) = replay_jsonl_str(ok_seq, 1_800_000_000);
+    assert!(rep.ok, "unexpected errors: {}", rep.to_json());
+    let t1 = tasks.get("t1").unwrap();
+    assert_eq!(t1.status, TaskState::Done);
+    assert_eq!(t1.evidence, "sha:abc");
+    assert_eq!(t1.src_msg, "1001");
+    assert_eq!(t1.src_msgs, vec!["1001", "1002", "1003", "1004"]);
+    let t2 = tasks.get("t2").unwrap();
+    assert_eq!(t2.src_msg, "2001");
+    assert_eq!(t2.src_msgs, vec!["2001", "2002"]);
+
+    // Negative cases: non-array src_msgs, comma inside array elem, invalid id, over MAX_SRC_MSGS
+    let many = (0..=MAX_SRC_MSGS)
+        .map(|i| format!("\"m{i}\""))
+        .collect::<Vec<_>>()
+        .join(",");
+    for bad_line in [
+        "{\"op\":\"add\",\"id\":\"b1\",\"title\":\"x\",\"status\":\"backlog\",\"src_msgs\":\"m1\",\"ts\":\"2027-01-02T04:00:00Z\"}\n".to_string(),
+        "{\"op\":\"add\",\"id\":\"b2\",\"title\":\"x\",\"status\":\"backlog\",\"src_msgs\":[\"a,b\"],\"ts\":\"2027-01-02T04:00:00Z\"}\n".to_string(),
+        "{\"op\":\"add\",\"id\":\"b3\",\"title\":\"x\",\"status\":\"backlog\",\"src_msg\":\"discord:\",\"ts\":\"2027-01-02T04:00:00Z\"}\n".to_string(),
+        format!("{{\"op\":\"add\",\"id\":\"b4\",\"title\":\"x\",\"status\":\"backlog\",\"src_msgs\":[{many}],\"ts\":\"2027-01-02T04:00:00Z\"}}\n"),
+    ] {
+        let (_t, bad_rep) = replay_jsonl_str(&bad_line, 1_800_000_000);
+        assert!(!bad_rep.ok, "expected failure for {bad_line}");
+    }
+
+    // Cross-language redaction parity: trailing-dot private IPv4, Slack xox[baprs]-, generic 3-segment token
+    let p10_dot = format!("{}.", ["10", "0", "0", "1"].join("."));
+    let p192_dot = format!("{}.", ["192", "168", "1", "1"].join("."));
+    let pub_dot = format!("{}.", ["8", "8", "8", "8"].join("."));
+    let fake_xoxb = ["xoxb", "1234567890-abcdef123456"].join("-");
+    let fake_xoxp = ["xoxp", "abcdef1234567890_xyz"].join("-");
+    let fake_3seg = ["A123456789012345", "abcd", "B123456789012345"].join(".");
+    let safe_4seg = ["A123456789012345", "abcd", "B123456789012345", "extra"].join(".");
+    for secret_tok in [&p10_dot, &p192_dot, &fake_xoxb, &fake_xoxp, &fake_3seg] {
+        assert_eq!(
+            normalize_src_msg_id(secret_tok),
+            None,
+            "must reject secret/private-IP token: {secret_tok}"
+        );
+    }
+    assert_eq!(redact_secrets(&fake_xoxb), "[REDACTED_TOKEN]");
+    assert_eq!(redact_secrets(&fake_xoxp), "[REDACTED_TOKEN]");
+    assert_eq!(normalize_src_msg_id(&pub_dot).as_deref(), Some(pub_dot.as_str()));
+    assert_eq!(normalize_src_msg_id(&safe_4seg).as_deref(), Some(safe_4seg.as_str()));
 }
