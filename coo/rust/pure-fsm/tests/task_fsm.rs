@@ -23,7 +23,8 @@ fn temp_dir(label: &str) -> PathBuf {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
-    let dir = std::env::temp_dir().join(format!(
+    let base = fs::canonicalize(std::env::temp_dir()).unwrap_or_else(|_| std::env::temp_dir());
+    let dir = base.join(format!(
         "pure-task-fsm-test-{label}-{}-{nanos}",
         std::process::id()
     ));
@@ -53,6 +54,12 @@ fn make_task(id: &str, status: TaskState, repo: &str, prio: Priority, created_ts
         rejected: Vec::new(),
         created_ts: created_ts.to_string(),
         updated_ts: created_ts.to_string(),
+        goal: None,
+        scope: None,
+        acceptance: Vec::new(),
+        adr_ref: None,
+        lease_invalid: false,
+        retry_after_invalid: false,
     }
 }
 
@@ -726,4 +733,331 @@ fn replay_jsonl_parses_and_unions_multi_src_msgs_across_add_and_link_msg() {
     assert_eq!(redact_secrets(&fake_xoxp), "[REDACTED_TOKEN]");
     assert_eq!(normalize_src_msg_id(&pub_dot).as_deref(), Some(pub_dot.as_str()));
     assert_eq!(normalize_src_msg_id(&safe_4seg).as_deref(), Some(safe_4seg.as_str()));
+}
+
+#[test]
+fn redact_secrets_parity_headers_webhooks_kv_query_idempotency_and_pem_begin() {
+    use pure_fsm::has_pem_private_key_begin;
+
+    let pem_begin = ["-----", "BEGIN ", "PRIVATE ", "KEY-----"].concat();
+    let pem_rsa_begin = ["-----", "BEGIN ", "RSA ", "PRIVATE ", "KEY-----"].concat();
+    assert!(has_pem_private_key_begin(&format!("dangling {pem_begin} MIIEvg")));
+    assert!(has_pem_private_key_begin(&format!("dangling {pem_rsa_begin}")));
+    assert!(!has_pem_private_key_begin("normal text without private key"));
+    assert!(!has_pem_private_key_begin("[REDACTED:PRIVATE_KEY]"));
+
+    let auth_basic = format!("Authorization: {} {}", "Basic", "dXNlcjpzdXBlcnNlY3JldA==");
+    let auth_digest = "Authorization: Digest username=\"u\", response=\"deadbeef123456\"";
+    let auth_bearer = format!("Authorization: {} {}", "Bearer", "eyJhbGciOiJIUzI1NiJ9.abcdef");
+    let auth_bot = format!("Authorization: {} {}", "Bot", "BotSecretToken123456");
+    let auth_tok = format!("Authorization: {} {}", "Token", "OpaqueTokenValue123456");
+    let auth_raw = "Authorization: RawOpaqueSecretValue999";
+    let cookie_hdr = "Cookie: sid=abc123; csrf=xyz789; pref=dark";
+    let set_cookie_hdr = "Set-Cookie: sess=secret999; Path=/; HttpOnly";
+    let set_cookie_ml = "Set-Cookie: \nnextlineSecret";
+    let lower_bot = format!("{} {}", "bot", "AbCdEfGhIjKlMnOpQr");
+    let ptb_hook = ["https://ptb.discordapp.com", "api", "webhooks", "111", "PtbSecret_1"].join("/");
+    let canary_hook = ["https://canary.discordapp.com", "api", "webhooks", "222", "CanarySecret_2"].join("/");
+    let kv_cases = [
+        "token=mySecretToken999",
+        "apikey:mySecretApiKey888",
+        "api-key=myHyphenApiKey777",
+        "x-api-key: hdrSecretApiKey456",
+        "x-auth-token:hdrTokenVal12345",
+        "db-secret=myHyphenSecret123",
+        "app-password:myHyphenPass123",
+    ];
+    let q_quote = "\"https://example.com/a?key=secretVal99\"";
+
+    let sample = format!(
+        "{auth_basic}\n{auth_digest}\n{auth_bearer}\n{auth_bot}\n{auth_tok}\n{auth_raw}\n{cookie_hdr}\n{set_cookie_hdr}\n{set_cookie_ml}\n{lower_bot}\n{ptb_hook}\n{canary_hook}\n{}\n{q_quote}",
+        kv_cases.join("\n")
+    );
+    let red = redact_secrets(&sample);
+    for leak in [
+        "dXNlcjpzdXBlcnNlY3JldA==",
+        "deadbeef123456",
+        "eyJhbGciOiJIUzI1NiJ9.abcdef",
+        "BotSecretToken123456",
+        "OpaqueTokenValue123456",
+        "RawOpaqueSecretValue999",
+        "abc123",
+        "xyz789",
+        "pref=dark",
+        "secret999",
+        "nextlineSecret",
+        "AbCdEfGhIjKlMnOpQr",
+        "PtbSecret_1",
+        "CanarySecret_2",
+        "mySecretToken999",
+        "mySecretApiKey888",
+        "myHyphenApiKey777",
+        "hdrSecretApiKey456",
+        "hdrTokenVal12345",
+        "myHyphenSecret123",
+        "myHyphenPass123",
+        "secretVal99",
+    ] {
+        assert!(!red.contains(leak), "secret leaked ({leak}) in:\n{red}");
+    }
+    assert!(red.contains("Authorization: Basic [REDACTED]"));
+    assert!(red.contains("Authorization: Digest [REDACTED]"));
+    assert!(red.contains("Authorization: Bearer [REDACTED]"));
+    assert!(red.contains("Authorization: Bot [REDACTED]"));
+    assert!(red.contains("Authorization: Token [REDACTED]"));
+    assert!(red.contains("Authorization: [REDACTED]"));
+    assert!(red.contains("Cookie: [REDACTED]"));
+    assert!(red.contains("Set-Cookie: [REDACTED]; Path=/; HttpOnly"));
+    assert!(red.contains("Set-Cookie: \n[REDACTED]"));
+    assert!(red.contains("\"https://example.com/a?key=[REDACTED]\""));
+
+    // Strict idempotency across the entire combined output and query edge cases.
+    assert_eq!(redact_secrets(&red), red, "redact_secrets must be strictly idempotent");
+    let q_idem = "https://example.com?key=[REDACTED]\\ndef";
+    assert_eq!(redact_secrets(q_idem), q_idem);
+}
+
+#[test]
+fn verify_jsonl_trailing_newline_dup_keys_nan_clock_skew_and_repo_filter() {
+    use pure_fsm::task_fsm::pick_next_ready_filtered;
+
+    let dir = temp_dir("strict-parity");
+    // 1. Missing trailing newline fails closed (both in-memory and on disk).
+    let no_nl = r#"{"op":"add","id":"t1","title":"ok","status":"backlog","ts":"2027-01-02T00:00:00Z"}"#;
+    let rep_mem = verify_jsonl_str(no_nl, 1_800_000_000);
+    assert!(!rep_mem.ok);
+    assert!(rep_mem.errors.iter().any(|e| e.contains("trailing newline")));
+
+    let no_nl_path = dir.join("nonl.jsonl");
+    fs::write(&no_nl_path, no_nl).unwrap();
+    let rep_file = verify_jsonl(&no_nl_path, 1_800_000_000).unwrap();
+    assert!(!rep_file.ok);
+    assert!(rep_file.errors.iter().any(|e| e.contains("trailing newline")));
+
+    // 2. Duplicate keys and NaN/Infinity fail closed.
+    let dup = "{\"op\":\"add\",\"op\":\"add\",\"id\":\"t1\",\"title\":\"x\",\"status\":\"backlog\",\"ts\":\"2027-01-02T00:00:00Z\"}\n";
+    let rep_dup = verify_jsonl_str(dup, 1_800_000_000);
+    assert!(!rep_dup.ok);
+    assert!(rep_dup.errors.iter().any(|e| e.contains("duplicate")));
+
+    for bad_const in ["NaN", "Infinity", "-Infinity"] {
+        let line = format!(
+            "{{\"op\":\"add\",\"id\":\"t1\",\"title\":\"x\",\"status\":\"backlog\",\"attempts\":{bad_const},\"ts\":\"2027-01-02T00:00:00Z\"}}\n"
+        );
+        let rep_nan = verify_jsonl_str(&line, 1_800_000_000);
+        assert!(!rep_nan.ok, "expected failure for {bad_const}");
+    }
+
+    // 3. Separate clock_skew diagnostics (malformed retry_after, far-future lease/retry).
+    let now = 1_800_000_000u64;
+    let skew_lines = format!(
+        "{{\"op\":\"add\",\"id\":\"t-bad-ra\",\"title\":\"a\",\"status\":\"backlog\",\"repo\":\"r1\",\"retry_after\":\"bogus\",\"ts\":\"2027-01-02T00:00:00Z\"}}\n\
+         {{\"op\":\"add\",\"id\":\"t-far-lease\",\"title\":\"b\",\"status\":\"open\",\"repo\":\"r2\",\"lease_until\":{},\"ts\":\"2027-01-02T00:00:00Z\"}}\n\
+         {{\"op\":\"add\",\"id\":\"t-far-retry\",\"title\":\"c\",\"status\":\"backlog\",\"repo\":\"r3\",\"retry_after\":{},\"ts\":\"2027-01-02T00:00:00Z\"}}\n",
+        now + LEASE_TTL_MAX_S + 100,
+        now + BACKOFF_MAX_S + 100,
+    );
+    let (_tasks, rep_skew) = replay_jsonl_str(&skew_lines, now);
+    assert!(!rep_skew.ok);
+    assert!(rep_skew.errors.is_empty(), "clock skew should be separated from errors: {:?}", rep_skew.errors);
+    assert_eq!(rep_skew.clock_skew.len(), 3, "expected 3 clock_skew items: {:?}", rep_skew.clock_skew);
+
+    // 4. pick_next_ready_filtered selects only matching normalized repo.
+    let mut map = BTreeMap::new();
+    map.insert("a".to_string(), make_task("a", TaskState::Backlog, "Alpha", Priority::P0, "2027-01-02T00:00:00Z"));
+    map.insert("b".to_string(), make_task("b", TaskState::Backlog, "Beta", Priority::P2, "2027-01-02T00:00:00Z"));
+    assert_eq!(pick_next_ready_filtered(&map, now, Some("beta")).next_ready.as_deref(), Some("b"));
+    assert_eq!(pick_next_ready_filtered(&map, now, Some("ALPHA")).next_ready.as_deref(), Some("a"));
+    assert_eq!(pick_next_ready_filtered(&map, now, Some("gamma")).next_ready, None);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn openspec_fields_replay_clearing_legacy_acceptance_and_adr_validation() {
+    use pure_fsm::task_fsm::{AcceptanceItem, MAX_ACCEPTANCE, is_valid_adr_ref};
+
+    assert!(is_valid_adr_ref("ADR-0001"));
+    assert!(is_valid_adr_ref("ADR-9999"));
+    assert!(!is_valid_adr_ref("ADR-0000"));
+    assert!(!is_valid_adr_ref("ADR-123"));
+    assert!(!is_valid_adr_ref("ADR-00001"));
+    assert!(!is_valid_adr_ref("adr-0001"));
+
+    let seq = concat!(
+        "{\"op\":\"add\",\"id\":\"t-os\",\"title\":\"OpenSpec task\",\"status\":\"backlog\",\"repo\":\"pure\",\"goal\":\"Ship fast\",\"scope\":\"pure-tasks crate\",\"adr_ref\":\"ADR-0001\",\"acceptance\":[\"legacy string\",{\"text\":\"obj item\",\"done\":true}],\"ts\":\"2027-01-02T00:00:00Z\"}\n",
+        "{\"op\":\"set\",\"id\":\"t-os\",\"goal\":\"\",\"scope\":null,\"adr_ref\":\"ADR-0002\",\"acceptance\":[{\"text\":\"done now\",\"done\":true}],\"ts\":\"2027-01-02T01:00:00Z\"}\n",
+        "{\"op\":\"add\",\"id\":\"t-leg\",\"title\":\"Legacy task\",\"status\":\"backlog\",\"repo\":\"pure\",\"ts\":\"2027-01-02T00:00:00Z\"}\n"
+    );
+    let (tasks, rep) = replay_jsonl_str(seq, 1_800_000_000);
+    assert!(rep.ok, "unexpected errors: {}", rep.to_json());
+    let os = tasks.get("t-os").unwrap();
+    assert_eq!(os.goal, None, "empty string must clear goal");
+    assert_eq!(os.scope, None, "null must clear scope");
+    assert_eq!(os.adr_ref.as_deref(), Some("ADR-0002"));
+    assert_eq!(
+        os.acceptance,
+        vec![AcceptanceItem {
+            text: "done now".to_string(),
+            done: true
+        }]
+    );
+    let leg = tasks.get("t-leg").unwrap();
+    assert_eq!(leg.goal, None);
+    assert_eq!(leg.scope, None);
+    assert!(leg.acceptance.is_empty());
+    assert_eq!(leg.adr_ref, None);
+
+    // Invalid ADR-0000 and > MAX_ACCEPTANCE rejected fail-closed.
+    let bad_adr = "{\"op\":\"add\",\"id\":\"b1\",\"title\":\"x\",\"status\":\"backlog\",\"adr_ref\":\"ADR-0000\",\"ts\":\"2027-01-02T00:00:00Z\"}\n";
+    assert!(!verify_jsonl_str(bad_adr, 1_800_000_000).ok);
+
+    let many_acc = (0..=MAX_ACCEPTANCE)
+        .map(|i| format!("\"c{i}\""))
+        .collect::<Vec<_>>()
+        .join(",");
+    let over_acc = format!(
+        "{{\"op\":\"add\",\"id\":\"b2\",\"title\":\"x\",\"status\":\"backlog\",\"acceptance\":[{many_acc}],\"ts\":\"2027-01-02T00:00:00Z\"}}\n"
+    );
+    assert!(!verify_jsonl_str(&over_acc, 1_800_000_000).ok);
+}
+
+#[test]
+fn verify_specs_positive_and_mutated_negative() {
+    use pure_fsm::verify_specs::{verify_specs, verify_specs_bytes};
+
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let repo_root = manifest_dir.parent().unwrap().parent().unwrap().parent().unwrap();
+    let rep = verify_specs(Some(repo_root)).expect("live specs must verify cleanly");
+    assert_eq!(rep.chat_states, 6);
+    assert_eq!(rep.task_states, 6);
+    let line = rep.summary_line();
+    assert!(line.starts_with("FSM_SPECS_OK chat_sha256="), "{line}");
+    assert!(line.contains("chat_states=6 task_states=6"), "{line}");
+
+    // CLI binary invocation
+    let bin = env!("CARGO_BIN_EXE_pure-fsm");
+    let out = Command::new(bin)
+        .args(["verify-specs", "--repo", repo_root.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(String::from_utf8(out.stdout).unwrap().trim(), line);
+
+    // Negative 1: mutated chat spec fails SHA-256 check AND structural check.
+    let chat_raw = fs::read(repo_root.join("coo/specs/chat-fsm.v2.json")).unwrap();
+    let task_raw = fs::read(repo_root.join("coo/specs/task-fsm.v1.json")).unwrap();
+    let mutated_chat = String::from_utf8(chat_raw.clone())
+        .unwrap()
+        .replace("\"active_tasks_max\": 32", "\"active_tasks_max\": 33");
+    assert!(verify_specs_bytes(mutated_chat.as_bytes(), &task_raw, true).is_err());
+    assert!(verify_specs_bytes(mutated_chat.as_bytes(), &task_raw, false).is_err());
+
+    // Negative 2: mutated task spec (deadlock sink) fails even without SHA check.
+    let mutated_task = String::from_utf8(task_raw.clone())
+        .unwrap()
+        .replace("\"max_attempts\": 3", "\"max_attempts\": 4");
+    assert!(verify_specs_bytes(&chat_raw, mutated_task.as_bytes(), true).is_err());
+    assert!(verify_specs_bytes(&chat_raw, mutated_task.as_bytes(), false).is_err());
+
+    // Negative 3: CLI fails closed on tampered temp repo copy.
+    let bad_repo = temp_dir("bad-spec");
+    fs::create_dir_all(bad_repo.join("coo/specs")).unwrap();
+    fs::write(bad_repo.join("coo/specs/chat-fsm.v2.json"), mutated_chat.as_bytes()).unwrap();
+    fs::write(bad_repo.join("coo/specs/task-fsm.v1.json"), &task_raw).unwrap();
+    let bad_out = Command::new(bin)
+        .args(["verify-specs", "--repo", bad_repo.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!bad_out.status.success(), "tampered spec must fail closed");
+    let _ = fs::remove_dir_all(&bad_repo);
+}
+
+#[test]
+fn review_fixes_redaction_idempotency_webhook_boundary_control_chars_and_spec_guards() {
+    use pure_fsm::verify_specs::verify_specs_bytes;
+
+    // P2-4: [REDACTED:PRIVATE_KEY] idempotency + webhook boundary punctuation
+    let colon_marker = "Bearer [REDACTED:PRIVATE_KEY]";
+    assert_eq!(redact_secrets(colon_marker), colon_marker);
+
+    let hook_a = ["https://discord.com", "api", "webhooks", "123456", "secret_tok-1"].join("/");
+    let hook_b = ["https://ptb.discordapp.com", "api", "webhooks", "789", "tok_2"].join("/");
+    let wrapped = format!("url=({hook_a}), \"{hook_b}\"");
+    let red_wrapped = redact_secrets(&wrapped);
+    assert_eq!(
+        red_wrapped,
+        "url=([REDACTED_WEBHOOK]), \"[REDACTED_WEBHOOK]\""
+    );
+    assert_eq!(redact_secrets(&red_wrapped), red_wrapped);
+
+    // P2-4: CLI `--repo=<path>` equals syntax + empty `--repo=` rejection
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let repo_root = manifest_dir.parent().unwrap().parent().unwrap().parent().unwrap();
+    let bin = env!("CARGO_BIN_EXE_pure-fsm");
+    let eq_ok = Command::new(bin)
+        .args(["verify-specs", &format!("--repo={}", repo_root.display())])
+        .output()
+        .unwrap();
+    assert!(eq_ok.status.success(), "{}", String::from_utf8_lossy(&eq_ok.stderr));
+
+    let eq_empty = Command::new(bin)
+        .args(["verify-specs", "--repo="])
+        .output()
+        .unwrap();
+    assert!(!eq_empty.status.success(), "--repo= must fail closed");
+
+    // P2-3: verify_specs_bytes structural checks even when check_sha == false
+    let chat_raw = fs::read(repo_root.join("coo/specs/chat-fsm.v2.json")).unwrap();
+    let task_raw = fs::read(repo_root.join("coo/specs/task-fsm.v1.json")).unwrap();
+    let task_str = String::from_utf8(task_raw.clone()).unwrap();
+    let chat_str = String::from_utf8(chat_raw.clone()).unwrap();
+
+    // Mutated schema_version
+    let bad_task_ver = task_str.replacen("\"schema_version\": 1", "\"schema_version\": 2", 1);
+    assert_ne!(bad_task_ver, task_str);
+    assert!(verify_specs_bytes(&chat_raw, bad_task_ver.as_bytes(), false).is_err());
+    let bad_chat_ver = chat_str.replacen("\"schema_version\": 1", "\"schema_version\": 9", 1);
+    assert_ne!(bad_chat_ver, chat_str);
+    assert!(verify_specs_bytes(bad_chat_ver.as_bytes(), &task_raw, false).is_err());
+
+    // Mutated events.create.allowed_from (non-empty)
+    let bad_create = task_str.replacen("\"allowed_from\": []", "\"allowed_from\": [\"backlog\"]", 1);
+    assert_ne!(bad_create, task_str);
+    assert!(verify_specs_bytes(&chat_raw, bad_create.as_bytes(), false).is_err());
+
+    // Mutated clears_evidence on reopen (true -> false)
+    let bad_reopen = task_str.replacen("\"clears_evidence\": true", "\"clears_evidence\": false", 1);
+    assert_ne!(bad_reopen, task_str);
+    assert!(verify_specs_bytes(&chat_raw, bad_reopen.as_bytes(), false).is_err());
+
+    // Unescaped control char (< 0x20) inside JSON string in spec
+    let mut bad_ctrl = task_raw.clone();
+    let pos = task_str.find("\"backlog\"").expect("find backlog token");
+    bad_ctrl.insert(pos + 2, 0x07);
+    assert!(verify_specs_bytes(&chat_raw, &bad_ctrl, false).is_err());
+
+    // P1-1: replay rejects C0/C1 control chars in goal, scope, and acceptance (object + legacy string)
+    let ctrl_cases = [
+        r#"{"op":"add","id":"c1","title":"ok","status":"backlog","goal":"bad\u0000nul","ts":"2027-01-02T00:00:00Z"}"#,
+        r#"{"op":"add","id":"c2","title":"ok","status":"backlog","goal":"bad\u001b[31m","ts":"2027-01-02T00:00:00Z"}"#,
+        r#"{"op":"add","id":"c3","title":"ok","status":"backlog","scope":"bad\u0007bel","ts":"2027-01-02T00:00:00Z"}"#,
+        r#"{"op":"add","id":"c4","title":"ok","status":"backlog","scope":"line1\nline2","ts":"2027-01-02T00:00:00Z"}"#,
+        r#"{"op":"add","id":"c5","title":"ok","status":"backlog","acceptance":[{"text":"csi\u009b31m","done":false}],"ts":"2027-01-02T00:00:00Z"}"#,
+        r#"{"op":"add","id":"c6","title":"ok","status":"backlog","acceptance":["legacy\rcr"],"ts":"2027-01-02T00:00:00Z"}"#,
+    ];
+    for line in ctrl_cases {
+        let with_nl = format!("{line}\n");
+        let rep = verify_jsonl_str(&with_nl, 1_800_000_000);
+        assert!(
+            !rep.ok && !rep.errors.is_empty(),
+            "control char in OpenSpec field must fail closed: {line} -> {}",
+            rep.to_json()
+        );
+    }
+
+    // Positive: clean UTF-8 + CJK OpenSpec fields still replay cleanly
+    let clean = "{\"op\":\"add\",\"id\":\"ok1\",\"title\":\"ok\",\"status\":\"backlog\",\"goal\":\"完成 Wave 3A 修復\",\"scope\":\"pure-fsm + pure-tasks\",\"acceptance\":[{\"text\":\"測試全過\",\"done\":true}],\"ts\":\"2027-01-02T00:00:00Z\"}\n";
+    let rep_ok = verify_jsonl_str(clean, 1_800_000_000);
+    assert!(rep_ok.ok, "{}", rep_ok.to_json());
 }
