@@ -687,4 +687,97 @@ sys.exit(0)
             "workspace server should have cleaned up probe session"
         );
     }
+
+    #[test]
+    fn doctor_check_emits_deterministic_check_order_and_native_sync_results() {
+        let root = temp_dir("det-order");
+        let _guard = DirGuard(root.clone());
+        let home = root.join("home");
+        let fake_bin = root.join("bin");
+        let state = root.join("state");
+        let fake_repo = root.join("pure");
+        fs::create_dir_all(home.join(".config/debian")).unwrap();
+        fs::create_dir_all(home.join(".config/systemd/user")).unwrap();
+        fs::create_dir_all(fake_repo.join("coo/debian")).unwrap();
+        fs::create_dir_all(&fake_bin).unwrap();
+        fs::create_dir_all(&state).unwrap();
+        write_fake_tmux(&fake_bin);
+        // Failing external `diff` stub proves native Rust sync never spawns `diff` (and fails RED
+        // against pre-Wave-4A-1 binaries that still shelled out to `diff -rq`).
+        let fake_diff = fake_bin.join("diff");
+        fs::write(&fake_diff, "#!/bin/sh\nexit 99\n").unwrap();
+        fs::set_permissions(&fake_diff, fs::Permissions::from_mode(0o755)).unwrap();
+
+        fs::write(fake_repo.join("coo/debian/tmux.conf"), "set -g mouse on\n").unwrap();
+        fs::write(home.join(".config/debian/tmux.conf"), "set -g mouse on\n").unwrap();
+        fs::write(fake_repo.join("coo/debian/demo.service"), "[Unit]\n").unwrap();
+        fs::write(home.join(".config/systemd/user/demo.service"), "[Unit]\n").unwrap();
+
+        let hub_bin = env!("CARGO_BIN_EXE_pure-hub");
+        let extract_order = |stdout: &str| -> Vec<String> {
+            stdout
+                .lines()
+                .filter(|ln| ln.starts_with('['))
+                .map(|ln| {
+                    // Strip leading status tag (`[OK]`/`[WARN]`/`[FAIL]`) and volatile value after `:`
+                    // so we compare exact `[Group] label` order independent of CI timing jitter.
+                    let after_tag = ln.find(" [").map_or(ln, |idx| &ln[idx + 1..]);
+                    after_tag.split(':').next().unwrap_or(after_tag).to_string()
+                })
+                .collect()
+        };
+
+        let mut baseline_order: Option<Vec<String>> = None;
+        for run_idx in 0..4 {
+            let out = Command::new(hub_bin)
+                .args(["--doctor", "--check"])
+                .env("HOME", &home)
+                .env("PURE_REPO", &fake_repo)
+                .env("PATH", build_path_with(&fake_bin))
+                .env("FAKE_TMUX_STATE", &state)
+                .env("FAKE_TMUX_MODE", "healthy")
+                .env("TMUX", "/tmp/tmux-1000/chief,12345,0")
+                .env("TMUX_PANE", "%1")
+                .output()
+                .expect("run pure-hub --doctor --check");
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                stdout.contains("[OK]   [Sync] ~/pure sync: identical"),
+                "run {run_idx}: expected native ~/pure sync identical, got:\n{stdout}"
+            );
+            let order = extract_order(&stdout);
+            assert!(
+                order.len() >= 35,
+                "run {run_idx}: unexpectedly short check list: {}",
+                order.len()
+            );
+            if let Some(ref base) = baseline_order {
+                assert_eq!(
+                    &order, base,
+                    "run {run_idx}: check order drifted across repeated runs"
+                );
+            } else {
+                baseline_order = Some(order);
+            }
+        }
+
+        // Introduce a real byte drift and verify native sync detects it cleanly.
+        fs::write(home.join(".config/debian/tmux.conf"), "set -g mouse off\n").unwrap();
+        let drifted_out = Command::new(hub_bin)
+            .args(["--doctor", "--check"])
+            .env("HOME", &home)
+            .env("PURE_REPO", &fake_repo)
+            .env("PATH", build_path_with(&fake_bin))
+            .env("FAKE_TMUX_STATE", &state)
+            .env("FAKE_TMUX_MODE", "healthy")
+            .env("TMUX", "/tmp/tmux-1000/chief,12345,0")
+            .env("TMUX_PANE", "%1")
+            .output()
+            .expect("run pure-hub --doctor --check drifted");
+        let drifted_stdout = String::from_utf8_lossy(&drifted_out.stdout);
+        assert!(
+            drifted_stdout.contains("[WARN] [Sync] ~/pure sync: diff detected: tmux.conf"),
+            "expected native ~/pure sync to detect tmux.conf drift, got:\n{drifted_stdout}"
+        );
+    }
 }
