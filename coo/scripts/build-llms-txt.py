@@ -48,7 +48,6 @@ KEY_SCRIPTS: list[tuple[str, str]] = [
     ("coo/scripts/ops-eval.py", "Fast regression eval suite (built-in checks + optional out-of-git eval-targets.json)."),
     ("coo/scripts/check-test-ratchet.py", "Test-first commit ratchet blocking untested impl commits and assertion removal."),
     ("coo/scripts/check-wave-guard.py", "Smart risk-aware wave delivery & ADR guard with dependency-ordered auto-split wave recommendations."),
-    ("coo/scripts/check-worktree-isolation.py", "Single-writer git worktree isolation checker."),
     ("coo/scripts/pre-push", "Local blocking pre-push hook (pure hygiene, pure-fsm verify-specs, pure-adr check, ops-eval.py, check-test-ratchet.py, check-wave-guard.py)."),
 ]
 

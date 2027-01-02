@@ -58,12 +58,13 @@ install -m 755 coo/rust/target/release/{pure,pure-guards,pure-pre-tool-guard,rep
 
 ```bash
 ~/.local/bin/pure-pre-tool-guard --selftest
-python3 coo/scripts/check-worktree-isolation.py --selftest
+~/.local/bin/pure-guards check-ci-pins --selftest
+~/.local/bin/pure-guards check-worktree-isolation --selftest
 python3 coo/scripts/check-test-ratchet.py --selftest
 python3 coo/scripts/ops-eval.py
 ```
 
-All four commands should exit `0`.
+All five commands should exit `0`.
 
 ---
 

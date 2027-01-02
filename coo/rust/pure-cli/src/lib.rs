@@ -64,6 +64,8 @@ pub const RETIRED_LEGACY_SCRIPTS: &[&str] = &[
     "coo/scripts/task_fsm_spec_gen.py",
     "coo/scripts/gen-fsm.py",
     "coo/gemini/plugins/syuan-core/scripts/pre-tool-guard.py",
+    "coo/scripts/check-ci-pins.py",
+    "coo/scripts/check-worktree-isolation.py",
 ];
 
 fn use_color() -> bool {

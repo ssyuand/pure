@@ -63,6 +63,10 @@ jobs:
           ./coo/rust/target/release/pure-tasks check --ledger /tmp/ci-empty-tasks.jsonl
           ./coo/rust/target/release/pure-discord verify
           ./coo/rust/target/release/pure-guards --selftest
+          ./coo/rust/target/release/pure-guards check-ci-pins --selftest
+          ./coo/rust/target/release/pure-guards check-ci-pins --check
+          ./coo/rust/target/release/pure-guards check-worktree-isolation --selftest
+          ./coo/rust/target/release/pure-guards check-worktree-isolation scan
           ./coo/rust/target/release/pure-pre-tool-guard --selftest
           ./coo/rust/target/release/pure-engine --selftest
           ./coo/rust/target/release/pure-portal --selftest
@@ -82,12 +86,8 @@ jobs:
           python3 coo/scripts/test_check_test_ratchet_retire.py
           python3 coo/scripts/check-wave-guard.py --selftest
           python3 coo/scripts/test_check_wave_guard.py
-          python3 coo/scripts/check-ci-pins.py --selftest
-          python3 coo/scripts/check-ci-pins.py --check
-          python3 coo/scripts/test_ci_pins.py
+          python3 coo/scripts/test_ops_eval_parallel.py
           python3 coo/scripts/test_render_ops_page.py
-          python3 coo/scripts/check-worktree-isolation.py --selftest
-          python3 coo/scripts/check-worktree-isolation.py scan
           python3 coo/evals/skills/run-skill-evals.py --selftest
           python3 coo/scripts/test_w2b_locks.py
           python3 coo/scripts/test_w2d_scripts_plists_units.py
@@ -115,7 +115,9 @@ jobs:
             coo/scripts/gen-task-fsm.py \
             coo/scripts/task_fsm_spec_gen.py \
             coo/scripts/gen-fsm.py \
-            coo/gemini/plugins/syuan-core/scripts/pre-tool-guard.py; do
+            coo/gemini/plugins/syuan-core/scripts/pre-tool-guard.py \
+            coo/scripts/check-ci-pins.py \
+            coo/scripts/check-worktree-isolation.py; do
             test ! -e "$f" || { echo "FAIL: retired legacy script still exists: $f"; exit 1; }
           done
 
@@ -152,6 +154,10 @@ jobs:
           ./coo/rust/target/release/pure-task-dispatcher --selftest
           ./coo/rust/target/release/pure-tasks check --ledger /tmp/ci-empty-tasks.jsonl
           ./coo/rust/target/release/pure-guards --selftest
+          ./coo/rust/target/release/pure-guards check-ci-pins --selftest
+          ./coo/rust/target/release/pure-guards check-ci-pins --check
+          ./coo/rust/target/release/pure-guards check-worktree-isolation --selftest
+          ./coo/rust/target/release/pure-guards check-worktree-isolation scan
           ./coo/rust/target/release/pure-pre-tool-guard --selftest
           ./coo/rust/target/release/pure-adr --selftest
           ./coo/rust/target/release/pure-adr check --repo .

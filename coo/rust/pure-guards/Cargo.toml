@@ -2,7 +2,7 @@
 name = "pure-guards"
 version = "0.1.0"
 edition = "2024"
-description = "Zero-dependency Rust multi-call SSH/SCP ControlMaster guards, agent rules syncer, and PreToolUse hook guard"
+description = "Zero-dependency Rust multi-call SSH/SCP ControlMaster guards, agent rules syncer, CI pin & worktree isolation guards, and PreToolUse hook guard"
 license = "MIT"
 
 [[bin]]
