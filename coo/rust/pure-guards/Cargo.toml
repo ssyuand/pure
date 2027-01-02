@@ -2,5 +2,18 @@
 name = "pure-guards"
 version = "0.1.0"
 edition = "2024"
-description = "Zero-dependency Rust multi-call SSH/SCP ControlMaster guards and agent rules syncer"
+description = "Zero-dependency Rust multi-call SSH/SCP ControlMaster guards, agent rules syncer, and PreToolUse hook guard"
 license = "MIT"
+
+[[bin]]
+name = "pure-guards"
+path = "src/main.rs"
+
+[[bin]]
+name = "pure-pre-tool-guard"
+path = "src/bin/pure-pre-tool-guard.rs"
+
+[dependencies]
+pure-common = { path = "../pure-common" }
+pure-reply-lint = { path = "../pure-reply-lint" }
+pure-adr = { path = "../pure-adr" }

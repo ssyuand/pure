@@ -1,5 +1,7 @@
 //! Zero-dependency multi-call Rust replacement for `ssh-guard.sh`, `scp-guard.sh`,
-//! and `sync-agent-rules.sh`.
+//! `sync-agent-rules.sh`, and `pre-tool-guard.py`.
+
+pub mod pre_tool_guard;
 
 use std::env;
 use std::fs;

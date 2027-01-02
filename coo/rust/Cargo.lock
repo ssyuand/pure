@@ -81,6 +81,11 @@ version = "0.1.0"
 [[package]]
 name = "pure-guards"
 version = "0.1.0"
+dependencies = [
+ "pure-adr",
+ "pure-common",
+ "pure-reply-lint",
+]
 
 [[package]]
 name = "pure-hub"

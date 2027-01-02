@@ -45,7 +45,7 @@ For single-file ingestion (e.g. web LLMs or Gemini Gems), use [llms-full.txt](ht
 - [pure-engine](https://github.com/ssyuand/pure/blob/main/coo/rust/pure-engine/Cargo.toml) (lib+bin; bin: pure-engine): Zero-dependency Rust tmux AI agent engine replacing tmux-ai-engine.py
 - [pure-fsm](https://github.com/ssyuand/pure/blob/main/coo/rust/pure-fsm/Cargo.toml) (lib+bin; bin: pure-fsm): Zero-dependency Rust FSM v2 core, bounded model checker, and Mermaid exporter
 - [pure-guard](https://github.com/ssyuand/pure/blob/main/coo/rust/pure-guard/Cargo.toml) (lib+bin; bin: chief-guard): Zero-dependency Rust single-instance auto-resume wrapper for Chief
-- [pure-guards](https://github.com/ssyuand/pure/blob/main/coo/rust/pure-guards/Cargo.toml) (lib+bin; bin: pure-guards): Zero-dependency Rust multi-call SSH/SCP ControlMaster guards and agent rules syncer
+- [pure-guards](https://github.com/ssyuand/pure/blob/main/coo/rust/pure-guards/Cargo.toml) (lib+bin; bin: pure-guards, pure-pre-tool-guard): Zero-dependency Rust multi-call SSH/SCP ControlMaster guards, agent rules syncer, and PreToolUse hook guard
 - [pure-hub](https://github.com/ssyuand/pure/blob/main/coo/rust/pure-hub/Cargo.toml) (lib+bin; bin: pure-hub): Zero-dependency native Rust tmux AI hub replacing tmux-hub
 - [pure-learn](https://github.com/ssyuand/pure/blob/main/coo/rust/pure-learn/Cargo.toml) (lib+bin; bin: pure-learn): Zero-dependency Rust markdown doc digest and drift tracker
 - [pure-mail](https://github.com/ssyuand/pure/blob/main/coo/rust/pure-mail/Cargo.toml) (lib+bin; bin: project-mail): Zero-dependency Rust cross-project plain-text JSONL mailbox CLI
