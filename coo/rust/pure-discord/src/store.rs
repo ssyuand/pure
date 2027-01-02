@@ -1071,14 +1071,18 @@ pub fn promote_received_to_working_at(
 
 /// Returns `true` when an own-bot `MESSAGE_CREATE` echo should attempt to settle
 /// `snap` back to `IDLE`. Skips settling when:
-/// - `ref_id` references a different message than `snap.message_id` (stale reply echo), or
+/// - `ref_id` references a different message than `snap.message_id` (stale reply echo),
+///   except when `snap` is a stale watchdog `WARN(working_timeout)` whose `message_id`
+///   belongs to the timed-out turn, or
 /// - `snap.state == ChatState::Received` and `unread_count > 0` (new unread message queued).
 pub fn should_settle_on_bot_echo(
     snap: &ChatSnapshot,
     ref_id: Option<&str>,
     unread_count: u64,
 ) -> bool {
-    if let Some(r) = ref_id.map(str::trim).filter(|s| !s.is_empty())
+    let is_working_timeout = snap.state == ChatState::Warn && snap.reason == "working_timeout";
+    if !is_working_timeout
+        && let Some(r) = ref_id.map(str::trim).filter(|s| !s.is_empty())
         && !snap.message_id.is_empty()
         && r != snap.message_id
     {
@@ -1093,12 +1097,12 @@ pub fn should_settle_on_bot_echo(
 /// Result of attempting to settle FSM state on an outbound send.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettleOutcome {
-    /// Transitioned FSM state (`WORKING`, `RECEIVED`, or `DONE`) to `IDLE`.
+    /// Transitioned FSM state (`WORKING`, `RECEIVED`, `DONE`, or stale `WARN(working_timeout)`) to `IDLE`.
     Transitioned,
     /// FSM was already `IDLE` with no active tasks (e.g. daemon Gateway echo
     /// settled the turn before HTTP 200 returned, or quick reply while idle).
     AlreadyIdle,
-    /// Preserved a non-idle state (`WARN`, `NEED_INPUT`, active tasks, or echo guard).
+    /// Preserved a non-idle state (manual/incident `WARN`, `NEED_INPUT`, active tasks, or echo guard).
     Preserved(ChatState),
 }
 
@@ -1111,9 +1115,10 @@ impl SettleOutcome {
     }
 }
 
-/// Auto-settles `WORKING`, `RECEIVED`, or `DONE` back to `IDLE` after an outbound
-/// Discord send, ONLY when `active_tasks` is empty. Returns `Ok(true)` iff an FSM
-/// state transition occurred. Preserves `WARN`, `NEED_INPUT`, `IDLE`, and active tasks.
+/// Auto-settles `WORKING`, `RECEIVED`, `DONE`, or stale watchdog `WARN(working_timeout)`
+/// back to `IDLE` after an outbound Discord send, ONLY when `active_tasks` is empty.
+/// Returns `Ok(true)` iff an FSM state transition occurred. Preserves manual/incident `WARN`,
+/// `NEED_INPUT`, `IDLE`, and active tasks.
 pub fn settle_state_on_send(cfg: &Config) -> Result<bool, FsmError> {
     settle_state_on_send_at(cfg, now_unix_secs())
 }
@@ -1127,8 +1132,8 @@ pub fn settle_state_on_send_at(cfg: &Config, now_ts: f64) -> Result<bool, FsmErr
 
 /// Richer send-settle helper returning [`SettleOutcome`] so `pure-discord send`
 /// distinguishes a clean already-`IDLE` settle (including when the daemon's own-bot
-/// Gateway echo won the lock race) from preserved non-idle states (`WARN`,
-/// `NEED_INPUT`, or active background tasks).
+/// Gateway echo won the lock race) and stale `WARN(working_timeout)` recovery from
+/// preserved non-idle states (manual/incident `WARN`, `NEED_INPUT`, or active background tasks).
 pub fn settle_state_for_send_at(cfg: &Config, now_ts: f64) -> Result<SettleOutcome, FsmError> {
     settle_state_inner(cfg, None, 0, false, now_ts)
 }
@@ -1234,6 +1239,26 @@ fn settle_state_inner(
                 (SettleOutcome::Transitioned, None)
             }
             ChatState::Idle => (SettleOutcome::AlreadyIdle, Some(snap)),
+            // Why: 30-min watchdog (`check_stale_working_state`) sets `WARN` with
+            // `reason = "working_timeout"` solely because an idle turn timed out; once the
+            // bot sends a real reply (with no active tasks and echo guards passing),
+            // auto-clear that transient timeout WARN back to IDLE while keeping all manual
+            // or incident WARNs (`reason != "working_timeout"`) and `NEED_INPUT` preserved.
+            ChatState::Warn if snap.reason == "working_timeout" => {
+                let (idle_snap, evt1, _) = compute_transition(
+                    &snap,
+                    ChatState::Idle,
+                    "working_timeout_recovered",
+                    clean_ts,
+                    Some(""),
+                    "",
+                )?;
+                write_snapshot_atomic(&cfg.state_snapshot_file, &idle_snap)?;
+                if let Some(e) = evt1 {
+                    append_event_jsonl(&cfg.state_events_file, &e)?;
+                }
+                (SettleOutcome::Transitioned, None)
+            }
             ChatState::Warn | ChatState::NeedInput => {
                 return Ok(SettleOutcome::Preserved(snap.state));
             }
@@ -1869,6 +1894,7 @@ mod tests {
         }
         let _ = fs::remove_dir_all(&cfg.data_dir);
     }
+
     #[test]
     fn settle_auto_clears_working_timeout_warn_and_preserves_manual_or_busy_warn() {
         let cfg = temp_cfg("settle-working-timeout");
