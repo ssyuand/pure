@@ -42,6 +42,59 @@ def find_bin(*names: str) -> pathlib.Path | None:
             if cand.is_file() and os.access(cand, os.X_OK):
                 return cand
     return None
+
+
+def _find_pre_tool_guard_bin() -> pathlib.Path | None:
+    b = find_bin("pure-pre-tool-guard")
+    if b is None:
+        dbg = PURE_REPO / "coo/rust/target/debug/pure-pre-tool-guard"
+        if dbg.is_file() and os.access(dbg, os.X_OK):
+            b = dbg
+    return b
+
+
+def _eval_pre_tool_guard(
+    bin_p: pathlib.Path,
+    payload: dict,
+    *,
+    home: pathlib.Path,
+    protected_paths_file: pathlib.Path | None = None,
+    extra_args: tuple[str, ...] = (),
+    timeout: int = 8,
+) -> tuple[str, str, str]:
+    """Invoke native Rust `pure-pre-tool-guard` hermetically and return `(decision, reason, raw_stdout)`."""
+    env = os.environ.copy()
+    env["HOME"] = str(home)
+    env.pop("PURE_BANNED_TERMS_FILE", None)
+    if protected_paths_file is not None:
+        env["PURE_PROTECTED_PATHS_FILE"] = str(protected_paths_file)
+    else:
+        env.pop("PURE_PROTECTED_PATHS_FILE", None)
+    r = subprocess.run(
+        [str(bin_p), *extra_args],
+        input=json.dumps(payload),
+        text=True,
+        capture_output=True,
+        timeout=timeout,
+        env=env,
+    )
+    if r.returncode != 0:
+        return "error", f"rc={r.returncode} err={r.stderr.strip()[:160]}", r.stdout
+    out = r.stdout
+    if not out.strip():
+        return "allow", "", out
+    try:
+        obj = json.loads(out)
+    except Exception as exc:
+        return "error", f"invalid json ({exc}): {out!r}", out
+    if not isinstance(obj, dict):
+        return "error", f"non-object json: {out!r}", out
+    if "hookSpecificOutput" in obj:
+        hso = obj.get("hookSpecificOutput")
+        if isinstance(hso, dict) and hso.get("permissionDecision") == "deny":
+            return "deny", str(hso.get("permissionDecisionReason") or ""), out
+        return "allow", "", out
+    return str(obj.get("decision") or ""), str(obj.get("reason") or ""), out
 PRIV_IP_RE = re.compile(
     r"\b(?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}"
     r"|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}"
@@ -289,6 +342,7 @@ RETIRED_DOC_SCRIPTS: tuple[str, ...] = (
     "gen-task-fsm.py",
     "chat_fsm_spec_gen.py",
     "task_fsm_spec_gen.py",
+    "pre-tool-guard.py",
 )
 ACTIVE_DOC_FILES: tuple[str, ...] = (
     "README.md",
@@ -805,17 +859,28 @@ def main() -> int:
         missing = [s for s in data.get("sources", []) if not pathlib.Path(s).exists()]
         return ("PASS", f"{len(data.get('sources', []))} sources exist") if not missing else ("FAIL", f"missing: {missing}")
 
-    # 8. Zero broken symlinks in local runtime dirs
+    # 8. Zero broken symlinks in local runtime & plugin dirs
     def c_broken_symlinks():
         if ci_mode:
             return "SKIP", "ci mode"
-        broken = []
+        broken: list[str] = []
         for root in (LOCAL_BIN, HOME / ".config/debian", HOME / ".config/systemd/user", HOME / ".config/pure"):
             if not root.is_dir():
                 continue
-            for p in root.iterdir():
+            for p in sorted(root.iterdir()):
                 if p.is_symlink() and not p.exists():
                     broken.append(str(p))
+        plugin_root = HOME / ".gemini/config/plugins/syuan-core"
+        if plugin_root.is_symlink() and not plugin_root.exists():
+            broken.append(str(plugin_root))
+        elif plugin_root.is_dir():
+            for dirpath, dirnames, filenames in os.walk(plugin_root, followlinks=False):
+                dirnames.sort()
+                base = pathlib.Path(dirpath)
+                for name in (*dirnames, *sorted(filenames)):
+                    p = base / name
+                    if p.is_symlink() and not p.exists():
+                        broken.append(str(p))
         return ("PASS", "0 broken symlinks") if not broken else ("FAIL", f"broken: {broken}")
 
     # 9. Generic SYMPTOM-MAP template present + zero private/CGNAT IPs
@@ -1204,83 +1269,140 @@ def main() -> int:
             return "FAIL", f"tests: {(r_ut.stdout + r_ut.stderr).strip()[:160]}"
         return "PASS", f"{r_st.stdout.strip()} + {r_hh.stdout.strip()} + unit/mut ok"
 
-    # 17. agy PreToolUse hook guard (secret redaction + reply-lint incl. chained heredocs + fail-open)
+    # 17. Native Rust pure-pre-tool-guard hook (selftest + retired Python absence + heredoc reply-lint + Claude/agy --adr-context)
     def c_agy_hook_guard():
-        import importlib.util
-        script = PURE_REPO / "coo/gemini/plugins/syuan-core/scripts/pre-tool-guard.py"
-        if not script.is_file():
-            return "FAIL", f"missing {script}"
-        r = run([sys.executable, str(script), "--selftest"], timeout=10)
-        if r.returncode != 0:
+        retired_py = PURE_REPO / "coo/gemini/plugins/syuan-core/scripts/pre-tool-guard.py"
+        if retired_py.exists():
+            return "FAIL", f"retired Python pre-tool-guard.py still exists: {retired_py}"
+        bin_p = _find_pre_tool_guard_bin()
+        if bin_p is None:
+            return "FAIL", "missing pure-pre-tool-guard binary (build pure-guards)"
+        r = run([str(bin_p), "--selftest"], timeout=10)
+        if r.returncode != 0 or "PRE_TOOL_GUARD_SELFTEST_OK" not in r.stdout:
             return "FAIL", (r.stdout + r.stderr).strip()[:160]
-        rl = find_bin("reply-lint", "pure-reply-lint")
-        if rl is not None:
-            spec = importlib.util.spec_from_file_location("pre_tool_guard_eval", script)
-            if spec is None or spec.loader is None:
-                return "FAIL", f"cannot load {script}"
-            mod = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(mod)
-            no_prot = pathlib.Path("/nonexistent-protected-paths-ops-eval.json")
-            allow_cmds = [
-                "~/.local/bin/pure-discord send --reply-to 123 --no-react --stdin <<'EOF'\nRoot cause verified via unit tests.\nEOF\npython3 - <<'PY'\nprint('100% inside python')\nPY\n",
-                "python3 - <<'PY'\ncmd = \"pure-discord send --stdin <<'EOF'\\n100%\\nEOF\"\nPY\n",
-            ]
-            deny_cmds = [
-                "~/.local/bin/pure-discord send --reply-to 123 --no-react --stdin <<'EOF'\n進度 100% 完成。\nEOF\npython3 - <<'PY'\nprint('ok')\nPY\n",
-                "pure-discord send --stdin <<'EOF'\n已經徹底修好。\nEOF\n",
-                "echo start && pure-discord send --stdin <<'MSG'\n100% done\nMSG\n",
-                "pure-discord send --stdin <<'EOF'\nClean first line.\nEOF\npure-discord send --stdin <<'MSG'\nSecond 100% line.\nMSG\n",
-            ]
+        allow_cmds = [
+            "~/.local/bin/pure-discord send --reply-to 123 --no-react --stdin <<'EOF'\nRoot cause verified via unit tests.\nEOF\npython3 - <<'PY'\nprint('100% inside python')\nPY\n",
+            "python3 - <<'PY'\ncmd = \"pure-discord send --stdin <<'EOF'\\n100%\\nEOF\"\nPY\n",
+        ]
+        deny_cmds = [
+            "~/.local/bin/pure-discord send --reply-to 123 --no-react --stdin <<'EOF'\n進度 100% 完成。\nEOF\npython3 - <<'PY'\nprint('ok')\nPY\n",
+            "pure-discord send --stdin <<'EOF'\n已經徹底修好。\nEOF\n",
+            "echo start && pure-discord send --stdin <<'MSG'\n100% done\nMSG\n",
+            "pure-discord send --stdin <<'EOF'\nClean first line.\nEOF\npure-discord send --stdin <<'MSG'\nSecond 100% line.\nMSG\n",
+        ]
+        with tempfile.TemporaryDirectory(prefix="ops-eval-ptg-home-") as td:
+            iso_home = pathlib.Path(td)
             for cmd in allow_cmds:
-                dec, rsn = mod.evaluate_payload(
+                dec, rsn, _ = _eval_pre_tool_guard(
+                    bin_p,
                     {"toolCall": {"name": "run_command", "args": {"CommandLine": cmd}}},
-                    reply_lint_bin=rl,
-                    protected_paths_file=no_prot,
+                    home=iso_home,
                 )
                 if dec != "allow":
                     return "FAIL", f"chained heredoc false deny: {dec} {rsn}"
             for cmd in deny_cmds:
-                dec, rsn = mod.evaluate_payload(
+                dec, rsn, _ = _eval_pre_tool_guard(
+                    bin_p,
                     {"toolCall": {"name": "run_command", "args": {"CommandLine": cmd}}},
-                    reply_lint_bin=rl,
-                    protected_paths_file=no_prot,
+                    home=iso_home,
                 )
                 if dec != "deny" or "fix=" not in rsn:
                     return "FAIL", f"chained heredoc bypass missed: {dec} {rsn} for {cmd.splitlines()[0]!r}"
+
             # Claude Code PreToolUse schema parity (stdin -> stdout contract).
-            # Why: symlink reply-lint inside a temp HOME instead of teaching
-            # pre-tool-guard.py to trust PURE_BIN_DIR, keeping CI hermetic
-            # without adding an env-override hijack surface to the live hook.
-            cc_deny_payload = json.dumps({
+            cc_deny_payload = {
                 "hook_event_name": "PreToolUse",
                 "tool_name": "Bash",
                 "tool_input": {"command": "pure-discord send --stdin <<'EOF'\n100% done\nEOF\n"},
-            })
-            cc_allow_payload = json.dumps({
+            }
+            cc_allow_payload = {
                 "hook_event_name": "PreToolUse",
                 "tool_name": "Bash",
                 "tool_input": {"command": "echo hello"},
-            })
-            with tempfile.TemporaryDirectory(prefix="ops-eval-cc-home-") as cc_td:
-                cc_home = pathlib.Path(cc_td)
-                cc_bin = cc_home / ".local/bin"
-                cc_bin.mkdir(parents=True)
-                (cc_bin / "reply-lint").symlink_to(rl.resolve())
-                cc_env = {**os.environ, "HOME": str(cc_home)}
-                r_cc_deny = subprocess.run([sys.executable, str(script)], input=cc_deny_payload, text=True, capture_output=True, timeout=8, env=cc_env)
-                if r_cc_deny.returncode != 0:
-                    return "FAIL", f"claude deny rc={r_cc_deny.returncode} err={r_cc_deny.stderr!r}"
-                try:
-                    cc_out = json.loads(r_cc_deny.stdout)
-                except Exception:
-                    return "FAIL", f"claude deny invalid JSON: {r_cc_deny.stdout!r}"
-                hso = cc_out.get("hookSpecificOutput") if isinstance(cc_out, dict) else None
-                if not isinstance(hso, dict) or hso.get("hookEventName") != "PreToolUse" or hso.get("permissionDecision") != "deny" or "fix=" not in str(hso.get("permissionDecisionReason") or ""):
-                    return "FAIL", f"claude deny schema mismatch: {cc_out!r}"
-                r_cc_allow = subprocess.run([sys.executable, str(script)], input=cc_allow_payload, text=True, capture_output=True, timeout=8, env=cc_env)
-                if r_cc_allow.returncode != 0 or r_cc_allow.stdout.strip() != "":
-                    return "FAIL", f"claude allow should exit 0 with empty stdout (no opinion): rc={r_cc_allow.returncode} out={r_cc_allow.stdout!r}"
-        return "PASS", r.stdout.strip() + " + heredoc_chain_ok + claude_schema_ok"
+            }
+            dec_ccd, rsn_ccd, out_ccd = _eval_pre_tool_guard(bin_p, cc_deny_payload, home=iso_home)
+            try:
+                cc_out = json.loads(out_ccd)
+            except Exception:
+                return "FAIL", f"claude deny invalid JSON: {out_ccd!r}"
+            hso = cc_out.get("hookSpecificOutput") if isinstance(cc_out, dict) else None
+            if (
+                dec_ccd != "deny"
+                or not isinstance(hso, dict)
+                or hso.get("hookEventName") != "PreToolUse"
+                or hso.get("permissionDecision") != "deny"
+                or "fix=" not in str(hso.get("permissionDecisionReason") or "")
+            ):
+                return "FAIL", f"claude deny schema mismatch: {cc_out!r} ({rsn_ccd})"
+            dec_cca, _, out_cca = _eval_pre_tool_guard(bin_p, cc_allow_payload, home=iso_home)
+            if dec_cca != "allow" or out_cca.strip() != "":
+                return "FAIL", f"claude allow should exit 0 with empty stdout (no opinion): dec={dec_cca} out={out_cca!r}"
+
+            # Opt-in --adr-context: emits ADR-0003 additionalContext for Claude Code PreToolUse ONLY,
+            # and NEVER emits hookSpecificOutput/additionalContext for agy.
+            guard_lib = str(PURE_REPO / "coo/rust/pure-guards/src/lib.rs")
+            cc_adr_payload = {
+                "hook_event_name": "PreToolUse",
+                "tool_name": "Edit",
+                "tool_input": {"file_path": guard_lib, "new_string": "// noop"},
+            }
+            dec_adr, _, out_adr = _eval_pre_tool_guard(
+                bin_p, cc_adr_payload, home=iso_home, extra_args=("--adr-context",)
+            )
+            try:
+                adr_obj = json.loads(out_adr)
+            except Exception:
+                return "FAIL", f"claude --adr-context invalid JSON: {out_adr!r}"
+            adr_hso = adr_obj.get("hookSpecificOutput") if isinstance(adr_obj, dict) else None
+            adr_ctx = str(adr_hso.get("additionalContext") or "") if isinstance(adr_hso, dict) else ""
+            if (
+                dec_adr != "allow"
+                or not isinstance(adr_hso, dict)
+                or adr_hso.get("hookEventName") != "PreToolUse"
+                or "permissionDecision" in adr_hso
+                or "ADR-0003" not in adr_ctx
+            ):
+                return "FAIL", f"claude --adr-context missing ADR-0003 additionalContext: {out_adr!r}"
+
+            agy_adr_payload = {
+                "toolCall": {
+                    "name": "edit_file",
+                    "args": {"Path": guard_lib, "Replacement": "// noop"},
+                }
+            }
+            dec_agy_adr, _, out_agy_adr = _eval_pre_tool_guard(
+                bin_p, agy_adr_payload, home=iso_home, extra_args=("--adr-context",)
+            )
+            if (
+                dec_agy_adr != "allow"
+                or "hookSpecificOutput" in out_agy_adr
+                or "additionalContext" in out_agy_adr
+            ):
+                return "FAIL", f"agy --adr-context leaked forbidden fields: {out_agy_adr!r}"
+
+            codex_adr_payload = {
+                "hook_event_name": "PreToolUse",
+                "tool_name": "apply_patch",
+                "tool_input": {"patch": f"*** Begin Patch\n*** Update File: {guard_lib}\n@@\n+// noop\n*** End Patch\n"},
+            }
+            dec_cdx_adr, _, out_cdx_adr = _eval_pre_tool_guard(
+                bin_p, codex_adr_payload, home=iso_home, extra_args=("--adr-context",)
+            )
+            if dec_cdx_adr != "allow" or out_cdx_adr.strip() != "":
+                return "FAIL", f"codex --adr-context leaked output: dec={dec_cdx_adr} out={out_cdx_adr!r}"
+
+            cc_adr_deny_payload = {
+                "hook_event_name": "PreToolUse",
+                "tool_name": "Edit",
+                "tool_input": {"file_path": guard_lib, "new_string": "TOK = 'ghp_" + "a" * 36 + "'"},
+            }
+            dec_adr_deny, _, out_adr_deny = _eval_pre_tool_guard(
+                bin_p, cc_adr_deny_payload, home=iso_home, extra_args=("--adr-context",)
+            )
+            if dec_adr_deny != "deny" or "additionalContext" in out_adr_deny:
+                return "FAIL", f"claude --adr-context overrode deny or leaked context: dec={dec_adr_deny} out={out_adr_deny!r}"
+
+        return "PASS", r.stdout.strip() + " + retired_py=absent + heredoc_chain_ok + claude_schema_ok + adr_context_ok"
 
     # 18. chief-core.system.service template parity with live /etc/systemd/system/chief-core.service
     def c_chief_core_template_parity():
@@ -1716,17 +1838,13 @@ def main() -> int:
 
     # 26. pre-tool-guard extended rules: path_prefixes, block_reads, blocked_bash_regexes
     def c_pre_tool_guard_extended_rules():
-        import importlib.util
-        script = PURE_REPO / "coo/gemini/plugins/syuan-core/scripts/pre-tool-guard.py"
-        if not script.is_file():
-            return "FAIL", f"missing {script}"
-        spec = importlib.util.spec_from_file_location("pre_tool_guard_ext", script)
-        if spec is None or spec.loader is None:
-            return "FAIL", f"cannot load {script}"
-        mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(mod)
+        bin_p = _find_pre_tool_guard_bin()
+        if bin_p is None:
+            return "FAIL", "missing pure-pre-tool-guard binary (build pure-guards)"
         with tempfile.TemporaryDirectory(prefix="ops-eval-ptg-ext-") as td:
             td_p = pathlib.Path(td)
+            iso_home = td_p / "_home"
+            iso_home.mkdir()
             pfx_rw = str(td_p / "prod-data")
             pfx_ro = str(td_p / "private-media")
             cfg = td_p / "protected-paths.json"
@@ -1768,7 +1886,7 @@ def main() -> int:
                 {"tool_name": "Write", "tool_input": {"file_path": f"{pfx_rw}/c.yml", "content": "x"}},
                 {"tool_name": "Bash", "tool_input": {"command": f"rm -f {pfx_rw}/c.yml"}},
             ]:
-                dec, rsn = mod.evaluate_payload(bad, protected_paths_file=cfg)
+                dec, rsn, _ = _eval_pre_tool_guard(bin_p, bad, home=iso_home, protected_paths_file=cfg)
                 if dec != "deny" or "rw subtree lock" not in rsn:
                     return "FAIL", f"rw prefix not denied for {bad}: {dec} {rsn}"
 
@@ -1779,7 +1897,7 @@ def main() -> int:
                 {"toolCall": {"name": "read_file", "args": {"Path": f"{pfx_rw}/a.yml"}}},
                 {"tool_name": "Bash", "tool_input": {"command": f"cat {pfx_rw}-sibling/a.yml"}},
             ]:
-                dec, rsn = mod.evaluate_payload(ok, protected_paths_file=cfg)
+                dec, rsn, _ = _eval_pre_tool_guard(bin_p, ok, home=iso_home, protected_paths_file=cfg)
                 if dec != "allow":
                     return "FAIL", f"rw prefix false deny for {ok}: {dec} {rsn}"
 
@@ -1792,7 +1910,7 @@ def main() -> int:
                 {"toolCall": {"name": "read_file", "args": {"Path": f"{pfx_ro}/clip.mp4"}}},
                 {"tool_name": "Read", "tool_input": {"file_path": f"{pfx_ro}/clip.mp4"}},
             ]:
-                dec, rsn = mod.evaluate_payload(bad_ro, protected_paths_file=cfg)
+                dec, rsn, _ = _eval_pre_tool_guard(bin_p, bad_ro, home=iso_home, protected_paths_file=cfg)
                 if dec != "deny" or "ro subtree lock" not in rsn:
                     return "FAIL", f"block_reads not denied for {bad_ro}: {dec} {rsn}"
 
@@ -1803,7 +1921,7 @@ def main() -> int:
                 {"tool_name": "Bash", "tool_input": {"command": "forbidden-cmd"}},
                 {"tool_name": "Bash", "tool_input": {"command": "docker stop -t 5 demo-ctr"}},
             ]:
-                dec, rsn = mod.evaluate_payload(bad_rx, protected_paths_file=cfg)
+                dec, rsn, _ = _eval_pre_tool_guard(bin_p, bad_rx, home=iso_home, protected_paths_file=cfg)
                 if dec != "deny" or "bash footgun lock" not in rsn:
                     return "FAIL", f"blocked_bash_regexes not denied for {bad_rx}: {dec} {rsn}"
 
@@ -1811,14 +1929,16 @@ def main() -> int:
                 {"toolCall": {"name": "run_command", "args": {"CommandLine": "docker ps"}}},
                 {"tool_name": "Bash", "tool_input": {"command": "echo safe"}},
             ]:
-                dec, rsn = mod.evaluate_payload(ok_rx, protected_paths_file=cfg)
+                dec, rsn, _ = _eval_pre_tool_guard(bin_p, ok_rx, home=iso_home, protected_paths_file=cfg)
                 if dec != "allow":
                     return "FAIL", f"blocked_bash_regexes false deny for {ok_rx}: {dec} {rsn}"
 
             # Mutation: emptying rules flips deny -> allow.
             cfg.write_text('{"version": 1, "rules": []}', encoding="utf-8")
-            dec_mut, _ = mod.evaluate_payload(
+            dec_mut, _, _ = _eval_pre_tool_guard(
+                bin_p,
                 {"toolCall": {"name": "run_command", "args": {"CommandLine": "forbidden-cmd"}}},
+                home=iso_home,
                 protected_paths_file=cfg,
             )
             if dec_mut != "allow":
@@ -1828,8 +1948,10 @@ def main() -> int:
                 json.dumps({"version": 1, "rules": [{"blocked_bash_regexes": ["[invalid-regex"], "reason": "bad rx"}]}),
                 encoding="utf-8",
             )
-            dec_bad_rx, rsn_bad_rx = mod.evaluate_payload(
+            dec_bad_rx, rsn_bad_rx, _ = _eval_pre_tool_guard(
+                bin_p,
                 {"toolCall": {"name": "run_command", "args": {"CommandLine": "echo safe"}}},
+                home=iso_home,
                 protected_paths_file=cfg,
             )
             if dec_bad_rx != "deny" or "fix=" not in rsn_bad_rx:
@@ -1838,18 +1960,14 @@ def main() -> int:
 
     # 27. pre-tool-guard Codex PreToolUse parity (exec_command/shell/shell_command/apply_patch)
     def c_pre_tool_guard_codex_parity():
-        import importlib.util
-        script = PURE_REPO / "coo/gemini/plugins/syuan-core/scripts/pre-tool-guard.py"
-        if not script.is_file():
-            return "FAIL", f"missing {script}"
-        spec = importlib.util.spec_from_file_location("pre_tool_guard_codex", script)
-        if spec is None or spec.loader is None:
-            return "FAIL", f"cannot load {script}"
-        mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(mod)
+        bin_p = _find_pre_tool_guard_bin()
+        if bin_p is None:
+            return "FAIL", "missing pure-pre-tool-guard binary (build pure-guards)"
         fake_gh = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6"
         with tempfile.TemporaryDirectory(prefix="ops-eval-ptg-codex-") as td:
             td_p = pathlib.Path(td)
+            iso_home = td_p / "_home"
+            iso_home.mkdir()
             prot_file = str(td_p / "locked.conf")
             prot_dir = str(td_p / "locked-dir")
             cfg = td_p / "protected-paths.json"
@@ -1862,7 +1980,7 @@ def main() -> int:
                 }),
                 encoding="utf-8",
             )
-            # Allow cases (must also emit empty stdout on CLI subprocess probe!)
+            # Allow cases (must also emit empty stdout on CLI wire format!)
             allows = [
                 {"hook_event_name": "PreToolUse", "tool_name": "exec_command", "tool_input": {"cmd": "ls -la"}},
                 {"hook_event_name": "PreToolUse", "tool_name": "shell", "tool_input": {"command": ["bash", "-lc", "echo ok"]}},
@@ -1881,11 +1999,9 @@ def main() -> int:
                 },
             ]
             for p in allows:
-                if mod.detect_schema(p) != "claude":
-                    return "FAIL", f"codex payload not routed to claude/codex wire schema: {p['tool_name']}"
-                dec, rsn = mod.evaluate_payload(p, protected_paths_file=cfg)
-                if dec != "allow":
-                    return "FAIL", f"codex false deny for {p}: {dec} {rsn}"
+                dec, rsn, raw_out = _eval_pre_tool_guard(bin_p, p, home=iso_home, protected_paths_file=cfg)
+                if dec != "allow" or raw_out != "":
+                    return "FAIL", f"codex false deny or non-empty allow for {p['tool_name']}: {dec} {rsn} out={raw_out!r}"
 
             # Deny cases: exec_command/shell/shell_command + apply_patch (Add/Update/Delete/Move + secret)
             denies = [
@@ -1899,26 +2015,30 @@ def main() -> int:
                 ("patch_secret", {"tool_name": "apply_patch", "tool_input": {"input": f"*** Begin Patch\n*** Add File: /tmp/leak.py\n+TOKEN = '{fake_gh}'\n*** End Patch\n"}}, "github_token"),
             ]
             for label, p, want in denies:
-                dec, rsn = mod.evaluate_payload(p, protected_paths_file=cfg)
+                dec, rsn, raw_out = _eval_pre_tool_guard(bin_p, p, home=iso_home, protected_paths_file=cfg)
                 if dec != "deny" or want not in rsn or fake_gh in rsn:
                     return "FAIL", f"codex deny failed ({label}): {dec} {rsn}"
+                out_obj = json.loads(raw_out)
+                hso = out_obj.get("hookSpecificOutput") or {}
+                if hso.get("hookEventName") != "PreToolUse" or hso.get("permissionDecision") != "deny":
+                    return "FAIL", f"codex deny wire format invalid ({label}): {out_obj}"
 
             # End-to-end wire format check (empty stdout on allow; deny JSON matches Codex 0.171.0 schema)
-            r_allow = subprocess.run(
-                [sys.executable, str(script)],
-                input=json.dumps({"hook_event_name": "PreToolUse", "tool_name": "exec_command", "tool_input": {"cmd": "echo hi"}}),
-                text=True, capture_output=True, timeout=5,
+            dec_wa, _, out_wa = _eval_pre_tool_guard(
+                bin_p,
+                {"hook_event_name": "PreToolUse", "tool_name": "exec_command", "tool_input": {"cmd": "echo hi"}},
+                home=iso_home,
             )
-            if r_allow.returncode != 0 or r_allow.stdout != "":
-                return "FAIL", f"codex allow must emit empty stdout: rc={r_allow.returncode} out={r_allow.stdout!r}"
-            r_deny = subprocess.run(
-                [sys.executable, str(script)],
-                input=json.dumps({"hook_event_name": "PreToolUse", "tool_name": "apply_patch", "tool_input": f"*** Begin Patch\n*** Add File: /tmp/leak.py\n+TOKEN='{fake_gh}'\n*** End Patch\n"}),
-                text=True, capture_output=True, timeout=5,
+            if dec_wa != "allow" or out_wa != "":
+                return "FAIL", f"codex allow must emit empty stdout: dec={dec_wa} out={out_wa!r}"
+            dec_wd, _, out_wd = _eval_pre_tool_guard(
+                bin_p,
+                {"hook_event_name": "PreToolUse", "tool_name": "apply_patch", "tool_input": f"*** Begin Patch\n*** Add File: /tmp/leak.py\n+TOKEN='{fake_gh}'\n*** End Patch\n"},
+                home=iso_home,
             )
-            if r_deny.returncode != 0:
-                return "FAIL", f"codex deny rc={r_deny.returncode}"
-            out_obj = json.loads(r_deny.stdout)
+            if dec_wd != "deny":
+                return "FAIL", f"codex deny wire check failed: dec={dec_wd} out={out_wd!r}"
+            out_obj = json.loads(out_wd)
             hso = out_obj.get("hookSpecificOutput") or {}
             if hso.get("hookEventName") != "PreToolUse" or hso.get("permissionDecision") != "deny" or not str(hso.get("permissionDecisionReason") or "").strip():
                 return "FAIL", f"codex deny wire format invalid: {out_obj}"
@@ -1976,6 +2096,7 @@ def main() -> int:
             "pure-patrol",
             "pure-reflect",
             "pure-guards",
+            "pure-pre-tool-guard",
             "pure-engine",
             "pure-portal",
             "pure-discord",
@@ -2005,18 +2126,13 @@ def main() -> int:
 
     # 30. pre-tool-guard bypass hardening (P0-2) + false-positive fixes (P1-1)
     def c_pre_tool_guard_hardening():
-        import importlib.util
-        script = PURE_REPO / "coo/gemini/plugins/syuan-core/scripts/pre-tool-guard.py"
-        if not script.is_file():
-            return "FAIL", f"missing {script}"
-        spec = importlib.util.spec_from_file_location("pre_tool_guard_harden", script)
-        if spec is None or spec.loader is None:
-            return "FAIL", f"cannot load {script}"
-        mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(mod)
-        rl = find_bin("reply-lint", "pure-reply-lint")
+        bin_p = _find_pre_tool_guard_bin()
+        if bin_p is None:
+            return "FAIL", "missing pure-pre-tool-guard binary (build pure-guards)"
         with tempfile.TemporaryDirectory(prefix="ops-eval-ptg-hard-") as td:
             td_p = pathlib.Path(td)
+            iso_home = td_p / "_home"
+            iso_home.mkdir()
             prot_file = str(td_p / "locked.conf")
             prot_dir = str(td_p / "locked-dir")
             msg_bad = td_p / "bad-msg.txt"
@@ -2078,16 +2194,13 @@ def main() -> int:
                 {"toolCall": {"name": "run_command", "args": {"CommandLine": f"node -e \"require('fs').writeFileSync('{prot_file}','x')\""}}},
                 {"toolCall": {"name": "run_command", "args": {"CommandLine": f"awk -i inplace '{{print}}' {prot_file}"}}},
                 {"toolCall": {"name": "run_command", "args": {"CommandLine": "busctl call org.freedesktop.systemd1 /org/freedesktop/systemd1 org.freedesktop.systemd1.Manager StopUnit ss demo-guard.service replace"}}},
+                {"toolCall": {"name": "run_command", "args": {"CommandLine": "echo '100% done' | pure-discord send --stdin"}}},
+                {"toolCall": {"name": "run_command", "args": {"CommandLine": "printf '100%% done\\n' | pure-discord send --stdin"}}},
+                {"toolCall": {"name": "run_command", "args": {"CommandLine": "pure-discord send --stdin <<< '100% done'"}}},
+                {"toolCall": {"name": "run_command", "args": {"CommandLine": f"pure-discord send --stdin < {msg_bad}"}}},
             ]
-            if rl is not None:
-                bypasses.extend([
-                    {"toolCall": {"name": "run_command", "args": {"CommandLine": "echo '100% done' | pure-discord send --stdin"}}},
-                    {"toolCall": {"name": "run_command", "args": {"CommandLine": "printf '100%% done\\n' | pure-discord send --stdin"}}},
-                    {"toolCall": {"name": "run_command", "args": {"CommandLine": "pure-discord send --stdin <<< '100% done'"}}},
-                    {"toolCall": {"name": "run_command", "args": {"CommandLine": f"pure-discord send --stdin < {msg_bad}"}}},
-                ])
             for bp in bypasses:
-                dec, rsn = mod.evaluate_payload(bp, reply_lint_bin=rl, protected_paths_file=cfg)
+                dec, rsn, _ = _eval_pre_tool_guard(bin_p, bp, home=iso_home, protected_paths_file=cfg)
                 if dec != "deny":
                     return "FAIL", f"bypass NOT denied: {bp} -> {dec} {rsn}"
 
@@ -2098,7 +2211,7 @@ def main() -> int:
                 {"toolCall": {"name": "run_command", "args": {"CommandLine": "git log -S 'pkill -f'"}}},
             ]
             for fp in fps:
-                dec, rsn = mod.evaluate_payload(fp, reply_lint_bin=rl, protected_paths_file=cfg)
+                dec, rsn, _ = _eval_pre_tool_guard(bin_p, fp, home=iso_home, protected_paths_file=cfg)
                 if dec != "allow":
                     return "FAIL", f"false positive denied: {fp} -> {dec} {rsn}"
         return "PASS", f"bypasses_denied={len(bypasses)} fps_allowed={len(fps)}"
@@ -2179,16 +2292,13 @@ def main() -> int:
 
     # 32. PreToolUse ANSI-C $'...' quoting, bash <<</| recursion, and GNU env attached short flags
     def c_pre_tool_guard_round3_bypasses():
-        import importlib.util
-        ptg = PURE_REPO / "coo/gemini/plugins/syuan-core/scripts/pre-tool-guard.py"
-        spec = importlib.util.spec_from_file_location("pre_tool_guard_r3", ptg)
-        if spec is None or spec.loader is None:
-            return "FAIL", "cannot load pre-tool-guard.py"
-        mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(mod)
-        rl = find_bin("reply-lint", "pure-reply-lint")
+        bin_p = _find_pre_tool_guard_bin()
+        if bin_p is None:
+            return "FAIL", "missing pure-pre-tool-guard binary (build pure-guards)"
         with tempfile.TemporaryDirectory(prefix="ops-eval-ptg-r3-") as td:
             td_p = pathlib.Path(td)
+            iso_home = td_p / "_home"
+            iso_home.mkdir()
             prot_file = td_p / "demo-gate"
             prot_unit_dir = td_p / "systemd"
             prot_unit_file = prot_unit_dir / "demo-gate.service"
@@ -2231,7 +2341,7 @@ def main() -> int:
             ]
             for cmd in denies:
                 payload = {"toolCall": {"name": "run_command", "args": {"CommandLine": cmd}}}
-                dec, rsn = mod.evaluate_payload(payload, reply_lint_bin=rl, protected_paths_file=cfg)
+                dec, rsn, _ = _eval_pre_tool_guard(bin_p, payload, home=iso_home, protected_paths_file=cfg)
                 if dec != "deny":
                     return "FAIL", f"round3 bypass NOT denied: {cmd!r} -> {dec} {rsn}"
 
@@ -2245,7 +2355,7 @@ def main() -> int:
             ]
             for cmd in allows:
                 payload = {"toolCall": {"name": "run_command", "args": {"CommandLine": cmd}}}
-                dec, rsn = mod.evaluate_payload(payload, reply_lint_bin=rl, protected_paths_file=cfg)
+                dec, rsn, _ = _eval_pre_tool_guard(bin_p, payload, home=iso_home, protected_paths_file=cfg)
                 if dec != "allow":
                     return "FAIL", f"round3 benign denied: {cmd!r} -> {dec} {rsn}"
         return "PASS", f"denies={len(denies)} allows={len(allows)}"

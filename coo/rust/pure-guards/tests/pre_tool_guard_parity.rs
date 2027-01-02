@@ -1,5 +1,5 @@
-//! Differential parity, fail-closed, banned-terms, `--adr-context`, and Round-1 Dual-Axis
-//! security hardening tests comparing `pure-pre-tool-guard` against `pre-tool-guard.py`.
+//! Self-contained native Rust guard vectors, fail-closed, banned-terms, `--adr-context`,
+//! and Round-1/Round-2 Dual-Axis security hardening tests for `pure-pre-tool-guard`.
 
 use pure_common::json::{self, JsonValue, push_json_str};
 use std::env;
@@ -26,22 +26,6 @@ fn repo_root() -> PathBuf {
 
 fn rust_bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_pure-pre-tool-guard"))
-}
-
-fn python_script() -> PathBuf {
-    repo_root().join("coo/gemini/plugins/syuan-core/scripts/pre-tool-guard.py")
-}
-
-fn find_reply_lint_bin() -> Option<PathBuf> {
-    let root = repo_root();
-    let candidates = [
-        root.join("coo/rust/target/debug/reply-lint"),
-        root.join("coo/rust/target/release/reply-lint"),
-        env::var("HOME")
-            .map(|h| PathBuf::from(h).join(".local/bin/reply-lint"))
-            .unwrap_or_default(),
-    ];
-    candidates.into_iter().find(|p| p.is_file())
 }
 
 fn make_temp_dir(prefix: &str) -> PathBuf {
@@ -159,74 +143,6 @@ fn run_bin(
     )
 }
 
-/// Evaluates a batch of raw stdin payloads through Python `pre-tool-guard.py::main()` inside
-/// a single python3 interpreter with the same `HOME`, returning `(rc, stdout)` for each payload.
-fn run_python_batch(payloads: &[String], home: &Path) -> Vec<(i32, String)> {
-    let driver = r#"
-import importlib.util, io, json, sys
-script_path = sys.argv[1]
-spec = importlib.util.spec_from_file_location("ptg_batch", script_path)
-mod = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(mod)
-items = json.loads(sys.stdin.read())
-results = []
-orig_in, orig_out, orig_argv = sys.stdin, sys.stdout, sys.argv
-for raw in items:
-    buf_in = io.StringIO(raw)
-    buf_out = io.StringIO()
-    sys.stdin = buf_in
-    sys.stdout = buf_out
-    sys.argv = [script_path]
-    rc = mod.main()
-    results.append([rc, buf_out.getvalue()])
-sys.stdin, sys.stdout, sys.argv = orig_in, orig_out, orig_argv
-sys.stdout.write(json.dumps(results))
-"#;
-
-    let mut json_arr = String::from("[");
-    for (i, p) in payloads.iter().enumerate() {
-        if i > 0 {
-            json_arr.push(',');
-        }
-        push_json_str(&mut json_arr, p);
-    }
-    json_arr.push(']');
-
-    let mut cmd = Command::new("python3");
-    cmd.args(["-c", driver, python_script().to_str().unwrap()])
-        .env("HOME", home)
-        .env_remove("PURE_PROTECTED_PATHS_FILE")
-        .env_remove("PURE_BANNED_TERMS_FILE")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let mut child = cmd.spawn().expect("spawn python3 batch");
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(json_arr.as_bytes())
-        .expect("write python batch stdin");
-    let out = child.wait_with_output().expect("wait python3 batch");
-    assert!(
-        out.status.success(),
-        "python3 batch failed: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let parsed = json::parse(&String::from_utf8_lossy(&out.stdout)).expect("parse python batch");
-    parsed
-        .as_array()
-        .expect("array")
-        .iter()
-        .map(|entry| {
-            let pair = entry.as_array().expect("pair");
-            let rc = pair[0].as_i64_exact().expect("rc") as i32;
-            let stdout = pair[1].as_str().expect("stdout").to_string();
-            (rc, stdout)
-        })
-        .collect()
-}
-
 /// Parses hook stdout into `"allow" | "deny"` and asserts strict wire-schema invariants.
 fn classify_wire_output(stdout: &str, expect_claude_or_codex: bool, label: &str) -> &'static str {
     if stdout.trim().is_empty() {
@@ -296,12 +212,12 @@ fn classify_wire_output(stdout: &str, expect_claude_or_codex: bool, label: &str)
     }
 }
 
-struct ParityVector {
+struct GuardVector {
     label: &'static str,
     payload: String,
     expected: &'static str,
     is_claude_or_codex: bool,
-    needs_rl_bin: bool,
+    uses_reply_lint: bool,
 }
 
 fn pv(
@@ -309,37 +225,23 @@ fn pv(
     payload: String,
     expected: &'static str,
     is_claude_or_codex: bool,
-    needs_rl_bin: bool,
-) -> ParityVector {
-    ParityVector {
+    uses_reply_lint: bool,
+) -> GuardVector {
+    GuardVector {
         label,
         payload,
         expected,
         is_claude_or_codex,
-        needs_rl_bin,
+        uses_reply_lint,
     }
 }
 
 #[test]
-fn differential_parity_220_plus_vectors_against_python() {
-    let td = make_temp_dir("ptg-diff-parity");
+fn self_contained_260_plus_guard_vectors() {
+    let td = make_temp_dir("ptg-native-vectors");
     let home = td.join("home");
     let cfg_dir = home.join(".config/pure");
-    let bin_dir = home.join(".local/bin");
     fs::create_dir_all(&cfg_dir).unwrap();
-    fs::create_dir_all(&bin_dir).unwrap();
-
-    let has_rl = if let Some(rl) = find_reply_lint_bin() {
-        #[cfg(unix)]
-        symlink(
-            fs::canonicalize(&rl).unwrap_or(rl),
-            bin_dir.join("reply-lint"),
-        )
-        .unwrap();
-        true
-    } else {
-        false
-    };
 
     let work = td.join("work");
     let rw_dir = work.join("rw-tree");
@@ -442,7 +344,7 @@ fn differential_parity_220_plus_vectors_against_python() {
     let fake_slack = format!("{}{}", "xoxb-", "1234567890-1234567890-abcdef123456");
     let fake_sk = format!("{}{}", "sk-proj-", "ABCDEFGHIJKLMNOPQRSTUVWXYZ123456");
 
-    let mut vectors: Vec<ParityVector> = vec![
+    let mut vectors: Vec<GuardVector> = vec![
         // --- 1. Agy benign allows ---
         pv("agy_allow_ls", agy_cmd("ls -la"), "allow", false, false),
         pv("agy_allow_cat_locked", agy_cmd(&format!("cat {locked_s}")), "allow", false, false),
@@ -471,7 +373,7 @@ fn differential_parity_220_plus_vectors_against_python() {
         pv("agy_allow_scp_remote_dest", agy_cmd(&format!("scp {rw_s}/a.txt host:/tmp/")), "allow", false, false),
         pv("agy_allow_rsync_remote_dest", agy_cmd(&format!("rsync -a {rw_s}/ host:/tmp/")), "allow", false, false),
         pv("agy_allow_skip_ops_eval", agy_write("coo/scripts/ops-eval.py", &fake_gapi), "allow", false, false),
-        pv("agy_allow_skip_ptg_py", agy_write("coo/gemini/plugins/syuan-core/scripts/pre-tool-guard.py", &fake_ghp), "allow", false, false),
+        pv("agy_allow_skip_worktree_iso", agy_write("coo/scripts/check-worktree-isolation.py", &fake_ghp), "allow", false, false),
         pv("agy_allow_skip_hygiene_rs", agy_write("coo/rust/pure-adr/src/hygiene.rs", &fake_slack), "allow", false, false),
         pv("agy_allow_skip_example", agy_write("/tmp/config.env.example", &fake_sk), "allow", false, false),
         // --- 2. Secrets (all 6 patterns across write/edit/claude/codex) ---
@@ -649,6 +551,7 @@ fn differential_parity_220_plus_vectors_against_python() {
         pv("rl_allow_chief_btn_val", agy_cmd("chief-discord.py send --button '100% label' 'Verified via tests.'"), "allow", false, true),
         pv("rl_allow_chief_status", agy_cmd("chief-discord.py status working"), "allow", false, true),
         pv("rl_allow_py_dash_stdin", agy_cmd("python3 - chief-discord.py send '100% done' <<'PY'\npass\nPY\n"), "allow", false, true),
+        pv("rl_allow_py_str_chief", agy_cmd("python3 - <<'PY'\ns = \"chief-discord.py send '100% done'\"\nPY\n"), "allow", false, true),
         pv("rl_deny_sc", agy_cmd("pure-discord send --no-settle '其实這個很棒'"), "deny", false, true),
         pv("rl_deny_backtick_url", agy_cmd("pure-discord send 'See `https://example.com`'"), "deny", false, true),
         pv("rl_deny_chained_hd_100", agy_cmd("~/.local/bin/pure-discord send --reply-to 123 --no-react --stdin <<'EOF'\n進度 100% 完成。\nEOF\npython3 - <<'PY'\nprint('ok')\nPY\n"), "deny", false, true),
@@ -736,20 +639,18 @@ fn differential_parity_220_plus_vectors_against_python() {
     }
 
     assert!(
-        vectors.len() >= 250,
-        "expected >= 250 differential vectors, got {}",
+        vectors.len() >= 260,
+        "expected >= 260 native guard vectors, got {}",
         vectors.len()
     );
 
-    let py_payloads: Vec<String> = vectors.iter().map(|v| v.payload.clone()).collect();
-    let py_results = run_python_batch(&py_payloads, &home);
-
     let bin = rust_bin();
-    let mut compared = 0usize;
+    let mut evaluated = 0usize;
     let mut allows = 0usize;
     let mut denies = 0usize;
+    let mut reply_lint_denies = 0usize;
 
-    for (idx, v) in vectors.iter().enumerate() {
+    for v in &vectors {
         let (rust_rc, rust_out, rust_err) = run_bin(&bin, &[], &v.payload, &home, &[]);
         assert_eq!(rust_rc, 0, "[{}] rust non-zero rc={rust_rc} err={rust_err}", v.label);
         let rust_dec = classify_wire_output(&rust_out, v.is_claude_or_codex, v.label);
@@ -758,20 +659,15 @@ fn differential_parity_220_plus_vectors_against_python() {
             "[{}] rust verdict mismatch (expected {}): rust_out={rust_out:?}",
             v.label, v.expected
         );
-
-        if v.needs_rl_bin && !has_rl {
-            continue;
+        if v.uses_reply_lint && v.expected == "deny" {
+            assert!(
+                rust_out.contains("fix="),
+                "[{}] reply-lint deny missing fix= hint: {rust_out:?}",
+                v.label
+            );
+            reply_lint_denies += 1;
         }
-        let (py_rc, ref py_out) = py_results[idx];
-        assert_eq!(py_rc, 0, "[{}] python non-zero rc={py_rc}", v.label);
-        let py_dec = classify_wire_output(py_out, v.is_claude_or_codex, v.label);
-
-        assert_eq!(
-            rust_dec, py_dec,
-            "PARITY MISMATCH on [{}]:\n  payload={}\n  rust_out={rust_out:?}\n  py_out={py_out:?}",
-            v.label, v.payload
-        );
-        compared += 1;
+        evaluated += 1;
         if rust_dec == "allow" {
             allows += 1;
         } else {
@@ -779,40 +675,16 @@ fn differential_parity_220_plus_vectors_against_python() {
         }
     }
 
-    // Also verify 12 representative real OS subprocess calls to `python3 pre-tool-guard.py` end-to-end
-    for idx in [0usize, 30, 44, 82, 100, 120, 175, 200, 210, 215, 240, 255] {
-        if idx >= vectors.len() {
-            continue;
-        }
-        let v = &vectors[idx];
-        if v.needs_rl_bin && !has_rl {
-            continue;
-        }
-        let (rust_rc, rust_out, _) = run_bin(&bin, &[], &v.payload, &home, &[]);
-        let (py_rc, py_out, py_err) = run_bin(
-            Path::new("python3"),
-            &[python_script().to_str().unwrap()],
-            &v.payload,
-            &home,
-            &[],
-        );
-        assert_eq!(rust_rc, 0);
-        assert_eq!(py_rc, 0, "[{}] py subprocess err={py_err}", v.label);
-        let r_dec = classify_wire_output(&rust_out, v.is_claude_or_codex, v.label);
-        let p_dec = classify_wire_output(&py_out, v.is_claude_or_codex, v.label);
-        assert_eq!(r_dec, v.expected);
-        assert_eq!(r_dec, p_dec, "subprocess parity mismatch on [{}]", v.label);
-    }
-
-    assert!(compared >= 180, "expected >= 180 compared vectors, got {compared}");
-    assert!(allows >= 60 && denies >= 180, "unexpected split allows={allows} denies={denies}");
+    assert!(evaluated >= 260, "expected >= 260 evaluated vectors, got {evaluated}");
+    assert!(allows >= 65 && denies >= 190, "unexpected split allows={allows} denies={denies}");
+    assert!(reply_lint_denies >= 30, "expected >= 30 reply-lint deny vectors, got {reply_lint_denies}");
     println!(
-        "DIFF_PARITY_OK total_vectors={} compared={} allows={} denies={} has_reply_lint_bin={}",
+        "NATIVE_VECTORS_OK total_vectors={} evaluated={} allows={} denies={} reply_lint_denies={}",
         vectors.len(),
-        compared,
+        evaluated,
         allows,
         denies,
-        has_rl
+        reply_lint_denies
     );
     let _ = fs::remove_dir_all(&td);
 }
@@ -1293,6 +1165,15 @@ fn fail_closed_protected_paths_and_regex_parity() {
         }
     }
 
+    // Mutation check: valid empty rules flips deny -> allow; corrupting flips allow -> deny.
+    fs::write(&cfg_path, r#"{"version": 1, "rules": []}"#).unwrap();
+    let (_, out_mut_ok, _) = run_bin(&bin, &[], &agy_cmd("echo hi"), &home, &[]);
+    assert_eq!(classify_wire_output(&out_mut_ok, false, "mut_empty_allow"), "allow");
+    fs::write(&cfg_path, "{broken").unwrap();
+    let (_, out_mut_bad, _) = run_bin(&bin, &[], &agy_cmd("echo hi"), &home, &[]);
+    assert_eq!(classify_wire_output(&out_mut_bad, false, "mut_corrupt_deny"), "deny");
+    assert!(out_mut_bad.contains("fix="), "{out_mut_bad:?}");
+
     // Broken symlink fails closed; valid symlink allows; directory fails closed.
     #[cfg(unix)]
     {
@@ -1300,6 +1181,7 @@ fn fail_closed_protected_paths_and_regex_parity() {
         symlink(td.join("missing.json"), &cfg_path).unwrap();
         let (_, out_broken, _) = run_bin(&bin, &[], &agy_cmd("echo hi"), &home, &[]);
         assert_eq!(classify_wire_output(&out_broken, false, "broken_sym"), "deny");
+        assert!(out_broken.contains("fix="), "{out_broken:?}");
 
         let real_cfg = td.join("real.json");
         fs::write(&real_cfg, r#"{"version":1,"rules":[]}"#).unwrap();
@@ -1312,19 +1194,37 @@ fn fail_closed_protected_paths_and_regex_parity() {
         fs::create_dir(&cfg_path).unwrap();
         let (_, out_dir, _) = run_bin(&bin, &[], &agy_cmd("echo hi"), &home, &[]);
         assert_eq!(classify_wire_output(&out_dir, false, "dir_cfg"), "deny");
+        assert!(out_dir.contains("fix="), "{out_dir:?}");
         fs::remove_dir(&cfg_path).unwrap();
 
-        // Unreadable 000 file fails closed (when non-root)
+        // Unreadable 000 file and unreadable parent dir fail closed (when non-root)
         if pure_common::fs::current_euid() != 0 {
             fs::write(&cfg_path, r#"{"rules":[]}"#).unwrap();
             fs::set_permissions(&cfg_path, fs::Permissions::from_mode(0o000)).unwrap();
             let (_, out_unr, _) = run_bin(&bin, &[], &agy_cmd("echo hi"), &home, &[]);
             fs::set_permissions(&cfg_path, fs::Permissions::from_mode(0o600)).unwrap();
             assert_eq!(classify_wire_output(&out_unr, false, "unreadable_cfg"), "deny");
+            assert!(out_unr.contains("fix="), "{out_unr:?}");
+
+            let locked_dir = td.join("locked-parent");
+            fs::create_dir_all(&locked_dir).unwrap();
+            let locked_cfg = locked_dir.join("protected-paths.json");
+            fs::write(&locked_cfg, r#"{"rules":[]}"#).unwrap();
+            fs::set_permissions(&locked_dir, fs::Permissions::from_mode(0o000)).unwrap();
+            let (_, out_ld, _) = run_bin(
+                &bin,
+                &[],
+                &agy_cmd("echo hi"),
+                &home,
+                &[("PURE_PROTECTED_PATHS_FILE", Some(locked_cfg.to_str().unwrap()))],
+            );
+            fs::set_permissions(&locked_dir, fs::Permissions::from_mode(0o700)).unwrap();
+            assert_eq!(classify_wire_output(&out_ld, false, "unreadable_parent_dir"), "deny");
+            assert!(out_ld.contains("fix="), "{out_ld:?}");
         }
     }
 
-    // Malformed regex fails closed on run_command while keeping non-bash path rules active.
+    // Malformed regex fails closed on run_command (agy + Claude Bash) while keeping non-bash path rules active.
     let prot_target = td.join("locked.txt").to_string_lossy().into_owned();
     fs::write(
         &cfg_path,
@@ -1337,6 +1237,9 @@ fn fail_closed_protected_paths_and_regex_parity() {
     let (_, out_cmd, _) = run_bin(&bin, &[], &agy_cmd("echo safe"), &home, &[]);
     assert_eq!(classify_wire_output(&out_cmd, false, "bad_rx_cmd"), "deny");
     assert!(out_cmd.contains("bad rx rule") && out_cmd.contains("fix="));
+    let (_, out_cc_cmd, _) = run_bin(&bin, &[], &cc_bash("echo safe"), &home, &[]);
+    assert_eq!(classify_wire_output(&out_cc_cmd, true, "bad_rx_cc_bash"), "deny");
+    assert!(out_cc_cmd.contains("bad rx rule") && out_cc_cmd.contains("fix="));
     let (_, out_wf, _) = run_bin(&bin, &[], &agy_write(&prot_target, "x"), &home, &[]);
     assert_eq!(classify_wire_output(&out_wf, false, "bad_rx_wf"), "deny");
     assert!(out_wf.contains("path lock"));
@@ -1344,18 +1247,31 @@ fn fail_closed_protected_paths_and_regex_parity() {
     assert_eq!(classify_wire_output(&out_rf, false, "bad_rx_rf"), "allow");
 
     // Non-string & overflow regex both fail closed on run_command
-    for bad_rx in [
-        r#"{"version":1,"rules":[{"blocked_bash_regexes":[123],"reason":"non-str rx"}]}"#,
-        r#"{"version":1,"rules":[{"blocked_bash_regexes":["a{99999999999999999999999999}"],"reason":"overflow rx"}]}"#,
+    for (bad_rx, want_sub) in [
+        (r#"{"version":1,"rules":[{"blocked_bash_regexes":[123],"reason":"non-str rx"}]}"#, "fix="),
+        (r#"{"version":1,"rules":[{"blocked_bash_regexes":["a{99999999999999999999999999}"],"reason":"overflow rx"}]}"#, "overflow rx"),
     ] {
         fs::write(&cfg_path, bad_rx).unwrap();
         let (_, out, _) = run_bin(&bin, &[], &agy_cmd("echo safe"), &home, &[]);
         assert_eq!(classify_wire_output(&out, false, "bad_rx_variant"), "deny");
-        assert!(out.contains("fix="));
+        assert!(out.contains("fix=") && out.contains(want_sub), "{out:?}");
     }
 
-    // Explicit PURE_PROTECTED_PATHS_FILE env var semantics
+    // Mutation: fixing regex flips run_command deny -> allow.
+    fs::write(
+        &cfg_path,
+        r#"{"version":1,"rules":[{"blocked_bash_regexes":["\\bnever_hit\\b"],"reason":"ok"}]}"#,
+    )
+    .unwrap();
+    let (_, out_rx_fixed, _) = run_bin(&bin, &[], &agy_cmd("echo safe"), &home, &[]);
+    assert_eq!(classify_wire_output(&out_rx_fixed, false, "rx_fixed_allow"), "allow");
+
+    // Absent default protected-paths.json allows cleanly.
     let _ = fs::remove_file(&cfg_path);
+    let (_, out_absent_def, _) = run_bin(&bin, &[], &agy_cmd("echo hi"), &home, &[]);
+    assert_eq!(classify_wire_output(&out_absent_def, false, "absent_default_allow"), "allow");
+
+    // Explicit PURE_PROTECTED_PATHS_FILE env var semantics
     let custom_cfg = td.join("custom-prot.json");
     fs::write(
         &custom_cfg,
@@ -1437,20 +1353,59 @@ fn in_process_reply_lint_banned_terms_fail_closed() {
     );
     assert_eq!(classify_wire_output(&out_ok, false, "banned_ok"), "allow");
 
-    // 2. Malformed banned-terms.json fails closed (rc=2 equivalent)
+    // 2. Malformed banned-terms.json fails closed (rc=2 equivalent) for both pure-discord and chief-discord.py
     fs::write(&bt_file, "{broken json").unwrap();
-    let (_, out_bad, _) = run_bin(
+    for (lbl, cmd) in [
+        ("banned_malformed_pure", "pure-discord send 'Clean message.'"),
+        ("banned_malformed_chief", "python3 coo/debian/chief-discord.py send 'Clean text.'"),
+    ] {
+        let (_, out_bad, _) = run_bin(&bin, &[], &agy_cmd(cmd), &home, &[]);
+        assert_eq!(classify_wire_output(&out_bad, false, lbl), "deny");
+        assert!(out_bad.contains("rc=2") && out_bad.contains("fix="), "{out_bad}");
+    }
+
+    // 2b. Empty whitespace file, directory, broken symlink, and unreadable 000 banned-terms.json fail closed (rc=2)
+    fs::write(&bt_file, "   \n").unwrap();
+    let (_, out_ws, _) = run_bin(&bin, &[], &agy_cmd("pure-discord send 'Clean message.'"), &home, &[]);
+    assert_eq!(classify_wire_output(&out_ws, false, "banned_ws_file"), "deny");
+    assert!(out_ws.contains("rc=2") && out_ws.contains("fix="), "{out_ws}");
+
+    let bt_dir = td.join("bt-dir");
+    fs::create_dir_all(&bt_dir).unwrap();
+    let (_, out_bt_dir, _) = run_bin(
         &bin,
         &[],
         &agy_cmd("pure-discord send 'Clean message.'"),
         &home,
-        &[],
+        &[("PURE_BANNED_TERMS_FILE", Some(bt_dir.to_str().unwrap()))],
     );
-    assert_eq!(classify_wire_output(&out_bad, false, "banned_malformed"), "deny");
-    assert!(out_bad.contains("rc=2") && out_bad.contains("fix="), "{out_bad}");
+    assert_eq!(classify_wire_output(&out_bt_dir, false, "banned_dir_env"), "deny");
+    assert!(out_bt_dir.contains("rc=2") && out_bt_dir.contains("fix="), "{out_bt_dir}");
 
-    // 3. Explicit empty or missing PURE_BANNED_TERMS_FILE fails closed
+    #[cfg(unix)]
+    {
+        let _ = fs::remove_file(&bt_file);
+        symlink(td.join("missing-banned.json"), &bt_file).unwrap();
+        let (_, out_bt_sym, _) = run_bin(&bin, &[], &agy_cmd("pure-discord send 'Clean message.'"), &home, &[]);
+        assert_eq!(classify_wire_output(&out_bt_sym, false, "banned_broken_sym"), "deny");
+        assert!(out_bt_sym.contains("rc=2") && out_bt_sym.contains("fix="), "{out_bt_sym}");
+        let _ = fs::remove_file(&bt_file);
+
+        if pure_common::fs::current_euid() != 0 {
+            fs::write(&bt_file, "[]").unwrap();
+            fs::set_permissions(&bt_file, fs::Permissions::from_mode(0o000)).unwrap();
+            let (_, out_bt_unr, _) = run_bin(&bin, &[], &agy_cmd("pure-discord send 'Clean message.'"), &home, &[]);
+            fs::set_permissions(&bt_file, fs::Permissions::from_mode(0o600)).unwrap();
+            assert_eq!(classify_wire_output(&out_bt_unr, false, "banned_unreadable"), "deny");
+            assert!(out_bt_unr.contains("rc=2") && out_bt_unr.contains("fix="), "{out_bt_unr}");
+        }
+    }
+
+    // 3. Explicit empty or missing PURE_BANNED_TERMS_FILE fails closed; built-in absolute rule denies with fix=
     let _ = fs::remove_file(&bt_file);
+    let (_, out_abs, _) = run_bin(&bin, &[], &agy_cmd("pure-discord send '100% done'"), &home, &[]);
+    assert_eq!(classify_wire_output(&out_abs, false, "builtin_abs_deny"), "deny");
+    assert!(out_abs.contains("absolute") && out_abs.contains("fix="), "{out_abs}");
     let (_, out_empty_env, _) = run_bin(
         &bin,
         &[],
@@ -1752,6 +1707,17 @@ fn adr_context_opt_in_invariants() {
         assert!(
             out.contains("\"additionalContext\"") && out.contains("ADR-0001"),
             "expected real pure repo ADR-0001 match for pure-adr/src/lib.rs, got: {out:?}"
+        );
+
+        let guard_target = real_repo
+            .join("coo/rust/pure-guards/src/lib.rs")
+            .to_string_lossy()
+            .into_owned();
+        let (rc_g, out_g, _) = run_bin(&bin, &["--adr-context"], &cc_read(&guard_target), &home, &[]);
+        assert_eq!(rc_g, 0);
+        assert!(
+            out_g.contains("\"additionalContext\"") && out_g.contains("ADR-0003"),
+            "expected real pure repo ADR-0003 match for pure-guards/src/lib.rs, got: {out_g:?}"
         );
 
         let unrel = real_repo.join("README.md").to_string_lossy().into_owned();

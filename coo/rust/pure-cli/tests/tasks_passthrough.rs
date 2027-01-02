@@ -33,6 +33,7 @@ fn help_lists_tasks_subcommand_and_retired_list_covers_wave3b() {
         "coo/scripts/task_fsm_spec_gen.py",
         "coo/scripts/gen-fsm.py",
         "coo/debian/chat_fsm_spec_gen.py",
+        "coo/gemini/plugins/syuan-core/scripts/pre-tool-guard.py",
     ] {
         assert!(
             RETIRED_LEGACY_SCRIPTS.contains(&retired),
