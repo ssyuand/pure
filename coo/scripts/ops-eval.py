@@ -1906,7 +1906,7 @@ def main() -> int:
         import hashlib
         if ci_mode:
             return "SKIP", "ci mode"
-        bins = ("pure-guards", "pure-engine", "pure-portal", "pure-discord", "pure-alert-poller", "reply-lint")
+        bins = ("pure-guards", "pure-engine", "pure-portal", "pure-discord", "pure-alert-poller", "reply-lint", "pure-adr")
         drifted: list[str] = []
         matched = 0
         for name in bins:
@@ -2357,9 +2357,66 @@ def main() -> int:
 
         return "PASS", f"{r_st.stdout.strip()} + plan-waves pos/neg/wip/dep ok + pre-push wired"
 
+    # 39. Schema-first ADR subsystem (`pure-adr`), canonical spec sync, pre-push wiring & hook context
+    def c_adr_schema_system():
+        spec = PURE_REPO / "coo/specs/adr-schema.v1.json"
+        pp_hook = PURE_REPO / "coo/scripts/pre-push"
+        adr_dir = PURE_REPO / "docs/adr"
+        for req_p in (spec, pp_hook):
+            if not req_p.is_file():
+                return "FAIL", f"missing {req_p}"
+        if not adr_dir.is_dir():
+            return "FAIL", f"missing {adr_dir}"
+        try:
+            spec_obj = json.loads(spec.read_text(encoding="utf-8"))
+        except Exception as exc:
+            return "FAIL", f"invalid adr-schema.v1.json: {exc}"
+        if spec_obj.get("schema_version") != "1.0":
+            return "FAIL", f"unexpected adr-schema schema_version: {spec_obj.get('schema_version')!r}"
+
+        hook_txt = pp_hook.read_text(encoding="utf-8")
+        adr_lines = [
+            ln.strip()
+            for ln in hook_txt.splitlines()
+            if ln.strip() and not ln.strip().startswith("#") and ("PURE_ADR_RESOLVED" in ln or "pure-adr" in ln)
+        ]
+        if (
+            not adr_lines
+            or not any("check --repo" in ln for ln in adr_lines)
+            or any("--warn" in ln or "|| true" in ln for ln in adr_lines)
+        ):
+            return "FAIL", f"pre-push missing fail-closed pure-adr check --repo wiring: {adr_lines}"
+
+        bin_p = find_bin("pure-adr")
+        if bin_p is None:
+            dbg_p = PURE_REPO / "coo/rust/target/debug/pure-adr"
+            if dbg_p.is_file() and os.access(dbg_p, os.X_OK):
+                bin_p = dbg_p
+        if bin_p is None:
+            return "FAIL", "missing pure-adr binary (build pure-adr)"
+
+        r_st = run([str(bin_p), "--selftest"], timeout=15)
+        if r_st.returncode != 0 or "PURE_ADR_SELFTEST_OK" not in r_st.stdout:
+            return "FAIL", f"pure-adr --selftest failed: {(r_st.stdout + r_st.stderr).strip()[:160]}"
+
+        r_chk = run([str(bin_p), "check", "--repo", str(PURE_REPO)], timeout=15)
+        if r_chk.returncode != 0 or "ADR_CHECK_OK" not in r_chk.stdout:
+            return "FAIL", f"pure-adr check failed: {(r_chk.stdout + r_chk.stderr).strip()[:160]}"
+
+        r_ctx_hit = run([str(bin_p), "context", "--repo", str(PURE_REPO), "--path", "coo/scripts/pre-push", "--json"], timeout=10)
+        r_ctx_miss = run([str(bin_p), "context", "--repo", str(PURE_REPO), "--path", "README.md", "--json"], timeout=10)
+        if r_ctx_hit.returncode != 0 or r_ctx_miss.returncode != 0:
+            return "FAIL", f"pure-adr context failed: hit={r_ctx_hit.returncode} miss={r_ctx_miss.returncode}"
+        j_hit = json.loads(r_ctx_hit.stdout)
+        j_miss = json.loads(r_ctx_miss.stdout)
+        if j_hit.get("match_count", 0) < 1 or j_miss.get("match_count", -1) != 0:
+            return "FAIL", f"pure-adr context mismatch: hit={j_hit.get('match_count')} miss={j_miss.get('match_count')}"
+
+        return "PASS", f"{r_st.stdout.strip()} | {r_chk.stdout.strip()} | ctx_hit={j_hit['match_count']} ctx_miss=0"
+
     builtin_checks: list[tuple[str, object]] = []
 
-    # 39. README built-in check counts match len(builtin_checks) and active docs drop retired scripts
+    # 40. README built-in check counts match len(builtin_checks) and active docs drop retired scripts
     def c_docs_eval_sync():
         expected = len(builtin_checks)
         with tempfile.TemporaryDirectory(prefix="ops-eval-docs-sync-") as td:
@@ -2467,6 +2524,7 @@ def main() -> int:
         ("fsm-codegen-in-sync", c_fsm_codegen_in_sync),
         ("task-fsm-codegen-in-sync", c_task_fsm_codegen_in_sync),
         ("wave-delivery-guard", c_wave_delivery_guard),
+        ("adr-schema-system", c_adr_schema_system),
         ("docs-eval-sync", c_docs_eval_sync),
     ])
     for name, fn in builtin_checks:

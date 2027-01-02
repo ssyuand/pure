@@ -1083,6 +1083,95 @@ class TestSmartAdrEnforcement(unittest.TestCase):
             self.assertTrue(j_so["ok"])
             self.assertEqual(j_so["adr_files_updated"], ["docs/adr/ADR-0002-pure-audit.md"])
 
+        # Canonical schema ADR JSON (`docs/adr/ADR-*.json`): valid substantive JSON satisfies ADR gate
+        # and is excluded from prod_files; dummy/stub JSON fails closed!
+        with tempfile.TemporaryDirectory(prefix="wave-adr-json-") as td:
+            repo = pathlib.Path(td)
+            base_adr = json.dumps(
+                {
+                    "schema_version": "1.0",
+                    "id": "ADR-0001",
+                    "slug": "baseline-adr",
+                    "decision": "Keep structured JSON ADRs under docs/adr for deterministic checks.",
+                    "tradeoff_why": "Schema validation avoids drift versus freeform prose files.",
+                },
+                indent=2,
+            ) + "\n"
+            base = self._init_adr_repo(repo, adr_path="docs/adr/ADR-0001-baseline-adr.json")
+            _write_files_and_commit(
+                repo,
+                {"docs/adr/ADR-0001-baseline-adr.json": base_adr},
+                "docs: seed canonical json adr",
+                include_rationale=False,
+            )
+            base = _git(repo, "rev-parse", "HEAD").stdout.strip()
+
+            # Dummy/non-substantive ADR JSON must NOT satisfy ADR gate
+            _write_files_and_commit(
+                repo,
+                {
+                    "coo/rust/pure-new/src/lib.rs": "pub fn run() -> bool { true }\n",
+                    "docs/adr/ADR-0002-dummy.json": '{"note": "not a valid adr decision placeholder text here"}\n',
+                },
+                "feat: add crate with dummy adr json",
+            )
+            p_dummy = _run_wave_guard(["--repo", str(repo), "--base", base, "--head", "HEAD", "--json"])
+            self.assertEqual(p_dummy.returncode, 1, p_dummy.stdout + p_dummy.stderr)
+            j_dum = json.loads(p_dummy.stdout)
+            self.assertEqual(j_dum["prod_files"], 1, "ADR JSON must be excluded from prod_files")
+            self.assertFalse(j_dum["adr_satisfied"])
+
+            # Vacuous / boilerplate / template-placeholder ADR JSON fields must NOT satisfy ADR gate
+            for label, dec_s, tw_s in [
+                ("dots", "." * 24, "." * 24),
+                ("low_entropy", "a" * 24, "b" * 24),
+                ("placeholder", "Adopt <new mechanism here> for service", "Avoids <legacy downside here> cleanly"),
+                ("boilerplate", "TODO: fill in concrete decision later", "TBD: explain trade-off and rationale later"),
+            ]:
+                vacuous = json.dumps(
+                    {
+                        "schema_version": "1.0",
+                        "id": "ADR-0002",
+                        "slug": "pure-new-crate",
+                        "decision": dec_s,
+                        "tradeoff_why": tw_s,
+                    },
+                    indent=2,
+                ) + "\n"
+                _write_files_and_commit(
+                    repo,
+                    {"docs/adr/ADR-0002-dummy.json": vacuous},
+                    f"docs: vacuous json adr ({label})",
+                    include_rationale=False,
+                )
+                p_vac = _run_wave_guard(["--repo", str(repo), "--base", base, "--head", "HEAD", "--json"])
+                self.assertEqual(p_vac.returncode, 1, f"vacuous JSON ADR ({label}) bypassed gate!")
+                self.assertFalse(json.loads(p_vac.stdout)["adr_satisfied"], label)
+
+            # Substantive canonical ADR JSON satisfies ADR gate cleanly!
+            good_adr = json.dumps(
+                {
+                    "schema_version": "1.0",
+                    "id": "ADR-0002",
+                    "slug": "pure-new-crate",
+                    "decision": "Introduce pure-new zero-dependency crate with fail-closed validation.",
+                    "tradeoff_why": "Avoids third-party crate bloat while keeping runtime verification under 5ms.",
+                },
+                indent=2,
+            ) + "\n"
+            _write_files_and_commit(
+                repo,
+                {"docs/adr/ADR-0002-dummy.json": good_adr},
+                "docs: add substantive canonical ADR JSON",
+                include_rationale=False,
+            )
+            p_good = _run_wave_guard(["--repo", str(repo), "--base", base, "--head", "HEAD", "--json"])
+            self.assertEqual(p_good.returncode, 0, p_good.stdout + p_good.stderr)
+            j_gd = json.loads(p_good.stdout)
+            self.assertTrue(j_gd["ok"])
+            self.assertEqual(j_gd["prod_files"], 1)
+            self.assertEqual(j_gd["adr_files_updated"], ["docs/adr/ADR-0002-dummy.json"])
+
     def test_adr_critical_churn_boundary_299_vs_300_and_deletion_does_not_satisfy(self) -> None:
         with tempfile.TemporaryDirectory(prefix="wave-adr-crit-") as td:
             repo = pathlib.Path(td)
