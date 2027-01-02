@@ -257,8 +257,8 @@ pub fn parse_symptom_map_str(raw: &str, source_file: &str) -> Vec<SymptomMapRow>
                     let cells = split_md_row(row_line);
                     if cells.len() >= 2 && !is_md_separator_row(&cells) {
                         let first = cells[0].trim();
-                        if !first.is_empty() && !(first.starts_with("`<") && first.ends_with(">`"))
-                        {
+                        let is_template = first.starts_with("`<") && first.ends_with(">`");
+                        if !first.is_empty() && !is_template {
                             let (symptom, root_cause, check_cmd, fix, hard_guard) = if is_4col_signal
                             {
                                 (
