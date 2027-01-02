@@ -5,6 +5,17 @@ pub use pure_common::json;
 pub use pure_common::sha1;
 pub use pure_common::sha256;
 
+mod proposals;
+pub use proposals::{
+    ALLOWED_DIGEST_STATUS_FILTERS, DEFAULT_PROPOSALS_KEEP_APPLIED_DAYS,
+    DEFAULT_PROPOSALS_KEEP_TRIAGED_DAYS, MAX_GUARD_REF_LEN, MAX_TRIAGE_REASON_LEN,
+    MAX_VALID_NOW_TS, MIN_FP_PREFIX_LEN, PENDING_PROPOSAL_STATUSES,
+    PROPOSALS_COMPACT_ARCHIVABLE_THRESHOLD, PROPOSALS_COMPACT_BYTES_THRESHOLD,
+    TERMINAL_PROPOSAL_STATUSES, compact_proposals, compute_proposal_cluster_key, digest_proposals,
+    is_pending_status, is_terminal_status, is_valid_now_ts, render_digest_markdown,
+    triage_proposals,
+};
+
 use json::{JsonValue, to_json_compact, to_json_pretty};
 use pure_common::events::{CHIEF_EVENTS_DEFAULT_REL, append_chief_event};
 use pure_fsm::{redact_secrets, write_atomic_private};
@@ -73,6 +84,9 @@ pub fn default_cursor_path() -> PathBuf {
 }
 pub fn default_proposals_path() -> PathBuf {
     default_state_dir().join("learn-proposals.jsonl")
+}
+pub fn default_proposals_archive_path() -> PathBuf {
+    default_state_dir().join("learn-proposals-archive.jsonl")
 }
 pub fn default_archive_path() -> PathBuf {
     default_state_dir().join("insights-archive.jsonl")
@@ -216,7 +230,7 @@ fn round_n(v: f64, decimals: u32) -> f64 {
     if r == 0.0 { 0.0 } else { r }
 }
 
-fn obj_str(map: &BTreeMap<String, JsonValue>, key: &str) -> String {
+pub(crate) fn obj_str(map: &BTreeMap<String, JsonValue>, key: &str) -> String {
     map.get(key)
         .and_then(JsonValue::as_str)
         .unwrap_or("")
@@ -238,15 +252,15 @@ fn obj_str_any(map: &BTreeMap<String, JsonValue>, key: &str) -> String {
     }
 }
 
-fn obj_insert_str(map: &mut BTreeMap<String, JsonValue>, k: &str, v: impl Into<String>) {
+pub(crate) fn obj_insert_str(map: &mut BTreeMap<String, JsonValue>, k: &str, v: impl Into<String>) {
     map.insert(k.to_string(), JsonValue::String(v.into()));
 }
 
-fn obj_insert_num(map: &mut BTreeMap<String, JsonValue>, k: &str, v: f64) {
+pub(crate) fn obj_insert_num(map: &mut BTreeMap<String, JsonValue>, k: &str, v: f64) {
     map.insert(k.to_string(), JsonValue::Number(v));
 }
 
-fn obj_insert_bool(map: &mut BTreeMap<String, JsonValue>, k: &str, v: bool) {
+pub(crate) fn obj_insert_bool(map: &mut BTreeMap<String, JsonValue>, k: &str, v: bool) {
     map.insert(k.to_string(), JsonValue::Bool(v));
 }
 
@@ -1060,45 +1074,46 @@ pub fn format_insight_bullet(
     format!("- {body}{suffix}")
 }
 
-fn append_bullet_to_insights(
-    insights_path: &Path,
+pub(crate) struct InsightsAppendOutcome {
+    pub snap: BTreeMap<String, JsonValue>,
+    pub before_existed: bool,
+    pub before_bytes: Vec<u8>,
+}
+
+pub(crate) fn append_bullet_to_insights_locked(
+    real: &Path,
     bullet: &str,
     day_str: &str,
-) -> Result<BTreeMap<String, JsonValue>, String> {
-    let real = resolve_real_path(insights_path);
-    let lock_path = resolve_lock_path(&real);
-    let (before_existed, before_bytes, after_bytes) = {
-        let _guard = FlockGuard::acquire(&lock_path, true)?;
-        let before_existed = real.is_file();
-        let (before_bytes, mut content) = if before_existed {
-            let b = fs::read(&real).map_err(|e| format!("read {} failed: {e}", real.display()))?;
-            let c = String::from_utf8_lossy(&b).into_owned();
-            (b, c)
-        } else {
-            (Vec::new(), INSIGHTS_HEADER.to_string())
-        };
-        let mut last_heading = String::new();
-        for line in content.lines() {
-            if let Some(d) = parse_date_heading(line.trim()) {
-                last_heading = d.to_string();
-            }
+) -> Result<InsightsAppendOutcome, String> {
+    let before_existed = real.is_file();
+    let (before_bytes, mut content) = if before_existed {
+        let b = fs::read(real).map_err(|e| format!("read {} failed: {e}", real.display()))?;
+        let c = String::from_utf8_lossy(&b).into_owned();
+        (b, c)
+    } else {
+        (Vec::new(), INSIGHTS_HEADER.to_string())
+    };
+    let mut last_heading = String::new();
+    for line in content.lines() {
+        if let Some(d) = parse_date_heading(line.trim()) {
+            last_heading = d.to_string();
         }
-        if !content.is_empty() && !content.ends_with('\n') {
+    }
+    if !content.is_empty() && !content.ends_with('\n') {
+        content.push('\n');
+    }
+    if last_heading != day_str {
+        if !content.is_empty() && !content.ends_with("\n\n") {
             content.push('\n');
         }
-        if last_heading != day_str {
-            if !content.is_empty() && !content.ends_with("\n\n") {
-                content.push('\n');
-            }
-            content.push_str(&format!("## {day_str}\n"));
-        }
-        content.push_str(bullet);
-        content.push('\n');
-        let after_bytes = content.into_bytes();
-        write_atomic_private(&real, &after_bytes)
-            .map_err(|e| format!("write {} failed: {e}", real.display()))?;
-        (before_existed, before_bytes, after_bytes)
-    };
+        content.push_str(&format!("## {day_str}\n"));
+    }
+    content.push_str(bullet);
+    content.push('\n');
+    let after_bytes = content.into_bytes();
+    write_atomic_private(real, &after_bytes)
+        .map_err(|e| format!("write {} failed: {e}", real.display()))?;
+
     let before_sha = sha256_hex(&before_bytes);
     let after_sha = sha256_hex(&after_bytes);
     let mut snap = BTreeMap::new();
@@ -1116,7 +1131,23 @@ fn append_bullet_to_insights(
         obj_insert_str(&mut snap, "before", String::from_utf8_lossy(&before_bytes));
         obj_insert_str(&mut snap, "after", String::from_utf8_lossy(&after_bytes));
     }
-    Ok(snap)
+    Ok(InsightsAppendOutcome {
+        snap,
+        before_existed,
+        before_bytes,
+    })
+}
+
+fn append_bullet_to_insights(
+    insights_path: &Path,
+    bullet: &str,
+    day_str: &str,
+) -> Result<BTreeMap<String, JsonValue>, String> {
+    let real = resolve_real_path(insights_path);
+    let lock_path = resolve_lock_path(&real);
+    let _guard = FlockGuard::acquire(&lock_path, true)?;
+    let outcome = append_bullet_to_insights_locked(&real, bullet, day_str)?;
+    Ok(outcome.snap)
 }
 
 // ---------------------------------------------------------------------------
@@ -1742,7 +1773,7 @@ struct PruneEntry {
     tokens: BTreeSet<String>,
 }
 
-fn watchdog_target_id(evidence_ref: &str) -> Option<&str> {
+pub(crate) fn watchdog_target_id(evidence_ref: &str) -> Option<&str> {
     let rest = evidence_ref.strip_prefix("watchdog:")?;
     let target = match rest.rsplit_once(':') {
         Some((head, tail)) if !tail.is_empty() && tail.bytes().all(|b| b.is_ascii_digit()) => head,
@@ -2595,6 +2626,37 @@ pub fn get_status(
         insights_cap > 0 && bullets >= (insights_cap as f64 * warn_ratio).ceil() as usize;
     let digest = compute_insights_digest(&insights_text);
 
+    let proposals_bytes = if proposals_path.is_file() {
+        fs::metadata(proposals_path).map(|m| m.len()).unwrap_or(0)
+    } else {
+        0
+    };
+    let proposal_records = load_jsonl_records(proposals_path);
+    let mut proposals_by_status_counts: BTreeMap<String, usize> = BTreeMap::new();
+    for rec in &proposal_records {
+        let raw_st = obj_str(rec, "status");
+        let key = if raw_st.trim().is_empty() {
+            "unknown".to_string()
+        } else {
+            clean_text(&raw_st, 64)
+        };
+        *proposals_by_status_counts.entry(key).or_insert(0) += 1;
+    }
+    let proposals_pending: usize = PENDING_PROPOSAL_STATUSES
+        .iter()
+        .map(|s| proposals_by_status_counts.get(*s).copied().unwrap_or(0))
+        .sum();
+    let archivable_terminal: usize = TERMINAL_PROPOSAL_STATUSES
+        .iter()
+        .map(|s| proposals_by_status_counts.get(*s).copied().unwrap_or(0))
+        .sum();
+    let proposals_compact_recommended = proposals_bytes >= PROPOSALS_COMPACT_BYTES_THRESHOLD
+        || archivable_terminal >= PROPOSALS_COMPACT_ARCHIVABLE_THRESHOLD;
+    let mut proposals_by_status_json = BTreeMap::new();
+    for (k, v) in proposals_by_status_counts {
+        proposals_by_status_json.insert(k, JsonValue::Number(v as f64));
+    }
+
     let mut out = BTreeMap::new();
     obj_insert_str(&mut out, "signals_path", signals_path.to_string_lossy());
     obj_insert_bool(&mut out, "signals_exists", sig_exists);
@@ -2615,6 +2677,17 @@ pub fn get_status(
     obj_insert_str(&mut out, "digest_fingerprint", &digest[..16]);
     obj_insert_str(&mut out, "proposals_path", proposals_path.to_string_lossy());
     obj_insert_num(&mut out, "proposals_count", count_jsonl_lines(proposals_path) as f64);
+    obj_insert_num(&mut out, "proposals_bytes", proposals_bytes as f64);
+    out.insert(
+        "proposals_by_status".to_string(),
+        JsonValue::Object(proposals_by_status_json),
+    );
+    obj_insert_num(&mut out, "proposals_pending", proposals_pending as f64);
+    obj_insert_bool(
+        &mut out,
+        "proposals_compact_recommended",
+        proposals_compact_recommended,
+    );
     JsonValue::Object(out)
 }
 
@@ -2875,6 +2948,101 @@ pub fn run_selftest() -> i32 {
     // 9. negative guard_ref missing
     let (gr_ok, _) = prune_insights(&insights, &agents, &archive, false, 40, 0.85, 0.75, 14, 10, "new:1", "/nonexistent/guard.rs", Some(t_base));
     check!(!gr_ok, "missing guard_ref should fail closed");
+
+    // 10. proposals digest -> triage -> compact-proposals round-trip
+    let proposals_archive = root.join("learn-proposals-archive.jsonl");
+    let dig = digest_proposals(&proposals, "pending").expect("digest pending");
+    let dig_obj = dig.as_object().unwrap();
+    check!(
+        dig_obj.get("cluster_count").and_then(JsonValue::as_f64) == Some(1.0),
+        "selftest digest pending cluster_count != 1"
+    );
+    let dig_md = render_digest_markdown(&dig);
+    check!(dig_md.contains("# Proposal Digest (status: pending)"), "digest md header missing");
+    let rep_fp = dig_obj
+        .get("clusters")
+        .and_then(JsonValue::as_array)
+        .and_then(|a| a.first())
+        .and_then(JsonValue::as_object)
+        .and_then(|c| c.get("representative_fingerprint"))
+        .and_then(JsonValue::as_str)
+        .unwrap_or("")
+        .to_string();
+    check!(rep_fp.len() >= MIN_FP_PREFIX_LEN, "representative_fingerprint missing");
+    let (tr_ok, tr_val) = triage_proposals(
+        &proposals,
+        &insights,
+        Some(&rep_fp),
+        None,
+        "graduate",
+        "covered by selftest guard",
+        "coo/scripts/ops-eval.py:c_selftest",
+        40,
+        Some(t_base + 40.0),
+    );
+    check!(
+        tr_ok
+            && tr_val
+                .as_object()
+                .and_then(|o| o.get("changed"))
+                .and_then(JsonValue::as_bool)
+                == Some(true),
+        "selftest triage graduate failed"
+    );
+    let (cp_dry_ok, cp_dry_val) = compact_proposals(
+        &proposals,
+        &proposals_archive,
+        false,
+        DEFAULT_PROPOSALS_KEEP_APPLIED_DAYS,
+        DEFAULT_PROPOSALS_KEEP_TRIAGED_DAYS,
+        Some(t_base + 50.0),
+    );
+    check!(
+        cp_dry_ok
+            && cp_dry_val
+                .as_object()
+                .and_then(|o| o.get("archived_count"))
+                .and_then(JsonValue::as_f64)
+                .unwrap_or(0.0)
+                >= 1.0
+            && !proposals_archive.exists(),
+        "selftest compact dry-run failed or mutated disk"
+    );
+    let (cp_ok, cp_val) = compact_proposals(
+        &proposals,
+        &proposals_archive,
+        true,
+        DEFAULT_PROPOSALS_KEEP_APPLIED_DAYS,
+        DEFAULT_PROPOSALS_KEEP_TRIAGED_DAYS,
+        Some(t_base + 50.0),
+    );
+    check!(
+        cp_ok
+            && cp_val
+                .as_object()
+                .and_then(|o| o.get("applied"))
+                .and_then(JsonValue::as_bool)
+                == Some(true)
+            && proposals_archive.is_file(),
+        "selftest compact apply failed"
+    );
+    let (cp_again_ok, cp_again_val) = compact_proposals(
+        &proposals,
+        &proposals_archive,
+        true,
+        DEFAULT_PROPOSALS_KEEP_APPLIED_DAYS,
+        DEFAULT_PROPOSALS_KEEP_TRIAGED_DAYS,
+        Some(t_base + 55.0),
+    );
+    check!(
+        cp_again_ok
+            && cp_again_val
+                .as_object()
+                .and_then(|o| o.get("applied"))
+                .and_then(JsonValue::as_bool)
+                == Some(false),
+        "selftest compact re-run must be idempotent no-op"
+    );
 
     println!("PURE_REFLECT_SELFTEST_OK: {passed}/{passed} checks passed (emit={emit_ms:.2}ms)");
     0

@@ -1,10 +1,12 @@
 use pure_reflect::json::{JsonValue, to_json_compact, to_json_pretty};
 use pure_reflect::{
     DEDUP_WINDOW_S, DEFAULT_INSIGHTS_CAP, DEFAULT_MAX_PRUNE, DEFAULT_MIN_AGE_DAYS,
-    DEFAULT_RANK_TOP, DEFAULT_TARGET_RATIO, DEFAULT_WARN_RATIO, default_agents_path,
+    DEFAULT_PROPOSALS_KEEP_APPLIED_DAYS, DEFAULT_PROPOSALS_KEEP_TRIAGED_DAYS, DEFAULT_RANK_TOP,
+    DEFAULT_TARGET_RATIO, DEFAULT_WARN_RATIO, compact_proposals, default_agents_path,
     default_archive_path, default_chief_events_path, default_cursor_path, default_insights_path,
-    default_proposals_path, default_signals_path, emit_signal, expand_tilde, get_status,
-    process_signals, prune_insights, rank_insights, rollback_proposal, run_selftest,
+    default_proposals_archive_path, default_proposals_path, default_signals_path, digest_proposals,
+    emit_signal, expand_tilde, get_status, is_valid_now_ts, process_signals, prune_insights,
+    rank_insights, render_digest_markdown, rollback_proposal, run_selftest, triage_proposals,
 };
 use std::collections::BTreeMap;
 use std::env;
@@ -35,7 +37,7 @@ fn take_opt_value(args: &[String], i: &mut usize, key: &str) -> Result<Option<St
 
 fn print_usage() {
     eprintln!(
-        "usage: pure-reflect [--selftest] <emit|process|rollback|prune|rank|status> [options]"
+        "usage: pure-reflect [--selftest] <emit|process|rollback|prune|rank|status|digest|triage|compact-proposals> [options]"
     );
 }
 
@@ -362,6 +364,272 @@ fn main() {
             }
             let val = get_status(&signals, &cursor, &insights, &proposals, cap, warn_ratio);
             println!("{}", to_json_pretty(&val));
+        }
+        "digest" => {
+            let mut proposals = default_proposals_path();
+            let mut status_filter = "pending".to_string();
+            let mut format = "json".to_string();
+            let mut i = 0;
+            while i < rest.len() {
+                let t = &rest[i];
+                if t == "-h" || t == "--help" {
+                    eprintln!(
+                        "usage: pure-reflect digest [--proposals P] [--status pending|all|<status>] [--format json|md]"
+                    );
+                    return;
+                }
+                let parsed = (|| -> Result<bool, String> {
+                    if let Some(v) = take_opt_value(rest, &mut i, "--proposals")? {
+                        proposals = expand_tilde(&v);
+                        return Ok(true);
+                    }
+                    if let Some(v) = take_opt_value(rest, &mut i, "--status")? {
+                        status_filter = v;
+                        return Ok(true);
+                    }
+                    if let Some(v) = take_opt_value(rest, &mut i, "--format")? {
+                        format = v;
+                        return Ok(true);
+                    }
+                    Ok(false)
+                })();
+                match parsed {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        print_err_json(&format!("unknown argument: {t}"));
+                        std::process::exit(2);
+                    }
+                    Err(e) => {
+                        print_err_json(&e);
+                        std::process::exit(2);
+                    }
+                }
+            }
+            let fmt_clean = format.trim();
+            if fmt_clean != "json" && fmt_clean != "md" {
+                print_err_json(&format!(
+                    "invalid --format: {fmt_clean:?} (expected json or md)"
+                ));
+                std::process::exit(2);
+            }
+            match digest_proposals(&proposals, &status_filter) {
+                Ok(val) => {
+                    if fmt_clean == "md" {
+                        print!("{}", render_digest_markdown(&val));
+                    } else {
+                        println!("{}", to_json_pretty(&val));
+                    }
+                }
+                Err(e) => {
+                    print_err_json(&e);
+                    std::process::exit(2);
+                }
+            }
+        }
+        "triage" => {
+            let mut fingerprint = String::new();
+            let mut cluster = String::new();
+            let mut action = String::new();
+            let mut reason = String::new();
+            let mut guard_ref = String::new();
+            let mut proposals = default_proposals_path();
+            let mut insights = default_insights_path();
+            let mut cap = DEFAULT_INSIGHTS_CAP;
+            let mut now_opt: Option<f64> = None;
+
+            let mut i = 0;
+            while i < rest.len() {
+                let t = &rest[i];
+                if t == "-h" || t == "--help" {
+                    eprintln!(
+                        "usage: pure-reflect triage (<fingerprint> | --cluster KEY) --action <dismiss|graduate|promote|defer> [--reason TEXT] [--guard-ref REF] [--proposals P] [--insights P] [--cap N] [--now-ts TS]"
+                    );
+                    return;
+                }
+                let parsed = (|| -> Result<bool, String> {
+                    if let Some(v) = take_opt_value(rest, &mut i, "--cluster")? {
+                        cluster = v;
+                        return Ok(true);
+                    }
+                    if let Some(v) = take_opt_value(rest, &mut i, "--action")? {
+                        action = v;
+                        return Ok(true);
+                    }
+                    if let Some(v) = take_opt_value(rest, &mut i, "--reason")? {
+                        reason = v;
+                        return Ok(true);
+                    }
+                    if let Some(v) = take_opt_value(rest, &mut i, "--guard-ref")? {
+                        guard_ref = v;
+                        return Ok(true);
+                    }
+                    if let Some(v) = take_opt_value(rest, &mut i, "--proposals")? {
+                        proposals = expand_tilde(&v);
+                        return Ok(true);
+                    }
+                    if let Some(v) = take_opt_value(rest, &mut i, "--insights")? {
+                        insights = expand_tilde(&v);
+                        return Ok(true);
+                    }
+                    if let Some(v) = take_opt_value(rest, &mut i, "--cap")? {
+                        cap = v
+                            .parse::<usize>()
+                            .map_err(|_| format!("invalid --cap: {v}"))?
+                            .max(1);
+                        return Ok(true);
+                    }
+                    if let Some(v) = take_opt_value(rest, &mut i, "--now-ts")? {
+                        let parsed_ts = v
+                            .parse::<f64>()
+                            .map_err(|_| format!("invalid --now-ts: {v}"))?;
+                        if !is_valid_now_ts(parsed_ts) {
+                            return Err(format!(
+                                "invalid --now-ts: {v} (must be finite and in 0..=253402300799)"
+                            ));
+                        }
+                        now_opt = Some(parsed_ts);
+                        return Ok(true);
+                    }
+                    Ok(false)
+                })();
+                match parsed {
+                    Ok(true) => {}
+                    Ok(false) if !t.starts_with('-') && fingerprint.is_empty() => {
+                        fingerprint = t.clone();
+                        i += 1;
+                    }
+                    Ok(false) => {
+                        print_err_json(&format!("unknown argument: {t}"));
+                        std::process::exit(2);
+                    }
+                    Err(e) => {
+                        print_err_json(&e);
+                        std::process::exit(2);
+                    }
+                }
+            }
+            let fp_arg = if fingerprint.is_empty() {
+                None
+            } else {
+                Some(fingerprint.as_str())
+            };
+            let cl_arg = if cluster.is_empty() {
+                None
+            } else {
+                Some(cluster.as_str())
+            };
+            let (ok, val) = triage_proposals(
+                &proposals,
+                &insights,
+                fp_arg,
+                cl_arg,
+                &action,
+                &reason,
+                &guard_ref,
+                cap,
+                now_opt,
+            );
+            if ok {
+                println!("{}", to_json_pretty(&val));
+            } else {
+                eprintln!("{}", to_json_compact(&val));
+                std::process::exit(2);
+            }
+        }
+        "compact-proposals" => {
+            let mut apply = false;
+            let mut keep_applied_days = DEFAULT_PROPOSALS_KEEP_APPLIED_DAYS;
+            let mut keep_triaged_days = DEFAULT_PROPOSALS_KEEP_TRIAGED_DAYS;
+            let mut proposals = default_proposals_path();
+            let mut archive = default_proposals_archive_path();
+            let mut now_opt: Option<f64> = None;
+
+            let mut i = 0;
+            while i < rest.len() {
+                let t = &rest[i];
+                if t == "-h" || t == "--help" {
+                    eprintln!(
+                        "usage: pure-reflect compact-proposals [--dry-run|--apply] [--keep-applied-days D] [--keep-triaged-days D] [--proposals P] [--archive P] [--now-ts TS]"
+                    );
+                    return;
+                }
+                if t == "--dry-run" {
+                    apply = false;
+                    i += 1;
+                    continue;
+                }
+                if t == "--apply" {
+                    apply = true;
+                    i += 1;
+                    continue;
+                }
+                let parsed = (|| -> Result<bool, String> {
+                    if let Some(v) = take_opt_value(rest, &mut i, "--keep-applied-days")? {
+                        keep_applied_days = v
+                            .parse::<i64>()
+                            .map_err(|_| format!("invalid --keep-applied-days: {v}"))?;
+                        if keep_applied_days < 0 {
+                            return Err(format!("invalid --keep-applied-days: {v} (must be >= 0)"));
+                        }
+                        return Ok(true);
+                    }
+                    if let Some(v) = take_opt_value(rest, &mut i, "--keep-triaged-days")? {
+                        keep_triaged_days = v
+                            .parse::<i64>()
+                            .map_err(|_| format!("invalid --keep-triaged-days: {v}"))?;
+                        if keep_triaged_days < 0 {
+                            return Err(format!("invalid --keep-triaged-days: {v} (must be >= 0)"));
+                        }
+                        return Ok(true);
+                    }
+                    if let Some(v) = take_opt_value(rest, &mut i, "--proposals")? {
+                        proposals = expand_tilde(&v);
+                        return Ok(true);
+                    }
+                    if let Some(v) = take_opt_value(rest, &mut i, "--archive")? {
+                        archive = expand_tilde(&v);
+                        return Ok(true);
+                    }
+                    if let Some(v) = take_opt_value(rest, &mut i, "--now-ts")? {
+                        let parsed_ts = v
+                            .parse::<f64>()
+                            .map_err(|_| format!("invalid --now-ts: {v}"))?;
+                        if !is_valid_now_ts(parsed_ts) {
+                            return Err(format!(
+                                "invalid --now-ts: {v} (must be finite and in 0..=253402300799)"
+                            ));
+                        }
+                        now_opt = Some(parsed_ts);
+                        return Ok(true);
+                    }
+                    Ok(false)
+                })();
+                match parsed {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        print_err_json(&format!("unknown argument: {t}"));
+                        std::process::exit(2);
+                    }
+                    Err(e) => {
+                        print_err_json(&e);
+                        std::process::exit(2);
+                    }
+                }
+            }
+            let (ok, val) = compact_proposals(
+                &proposals,
+                &archive,
+                apply,
+                keep_applied_days,
+                keep_triaged_days,
+                now_opt,
+            );
+            if ok {
+                println!("{}", to_json_pretty(&val));
+            } else {
+                eprintln!("{}", to_json_compact(&val));
+                std::process::exit(2);
+            }
         }
         other => {
             print_err_json(&format!("unknown subcommand: {other}"));
