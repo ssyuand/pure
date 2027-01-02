@@ -1,7 +1,45 @@
+use std::ffi::OsString;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+static HOME_LOCK: Mutex<()> = Mutex::new(());
+
+struct HomeGuard {
+    old_home: Option<OsString>,
+    _lock: MutexGuard<'static, ()>,
+}
+
+impl HomeGuard {
+    fn set(new_home: &Path) -> Self {
+        let lock = HOME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let old_home = std::env::var_os("HOME");
+        // SAFETY: `HOME_LOCK` serializes all `HOME`-mutating tests in this binary.
+        unsafe {
+            std::env::set_var("HOME", new_home);
+        }
+        Self {
+            old_home,
+            _lock: lock,
+        }
+    }
+}
+
+impl Drop for HomeGuard {
+    fn drop(&mut self) {
+        match self.old_home.take() {
+            // SAFETY: still holding `_lock` until after `HOME` is restored.
+            Some(h) => unsafe {
+                std::env::set_var("HOME", h);
+            },
+            None => unsafe {
+                std::env::remove_var("HOME");
+            },
+        }
+    }
+}
 
 fn temp_dir(label: &str) -> PathBuf {
     let nanos = SystemTime::now()
@@ -31,14 +69,11 @@ fn write_quota_cache_does_not_clobber_predictable_tmp_symlink() {
     let predictable_tmp = state_dir.join(format!(".agy-usage-cache-{}", std::process::id()));
     symlink(&decoy, &predictable_tmp).unwrap();
 
-    // Test via the library function with HOME set to temp dir (serialized test bin).
+    // Test via the library function with HOME set to temp dir (serialized via HOME_LOCK).
     let raw = "Gemini Five Hour 20% remaining\nGemini Weekly 80% remaining\n";
-    let old_home = std::env::var_os("HOME");
-    unsafe { std::env::set_var("HOME", &home); }
-    pure_hub::views::write_quota_cache(raw);
-    match old_home {
-        Some(h) => unsafe { std::env::set_var("HOME", h); },
-        None => unsafe { std::env::remove_var("HOME"); },
+    {
+        let _home_guard = HomeGuard::set(&home);
+        pure_hub::views::write_quota_cache(raw);
     }
 
     let decoy_body = fs::read_to_string(&decoy).unwrap();
@@ -54,9 +89,53 @@ fn write_quota_cache_does_not_clobber_predictable_tmp_symlink() {
 
 #[cfg(unix)]
 #[test]
+fn write_quota_cache_preserves_taipei_reset_times_for_shared_cache() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let home = temp_dir("quota-cache-reset");
+    let cache = home.join(".local/state/tmux-ai/agy-usage-cache.txt");
+    let expected = "Gemini 5h 54% (1/2 23:32重置) · 7d 61% (1/3 22:08重置)  │  Claude/GPT 5h 100% · 7d 78% (1/2 23:47重置)\n";
+
+    let piped_raw = [
+        "Gemini Models\tWeekly Limit Remaining\t61%\t2027-01-03T14:08:18Z",
+        "Gemini Models\tFive Hour Limit Remaining\t54%\t2027-01-02T15:32:03Z",
+        "Claude and GPT models\tWeekly Limit Remaining\t78%\t2027-01-02T15:47:16Z",
+        "Claude and GPT models\tFive Hour Limit Remaining\t100%\t",
+    ]
+    .join("\n");
+    let tty_raw = [
+        "Quota:",
+        "Gemini Models          Weekly Limit Remaining     61%   2027-01-03 22:08 CST",
+        "Gemini Models          Five Hour Limit Remaining  54%   2027-01-02 23:32 CST",
+        "Claude and GPT models  Weekly Limit Remaining     78%   2027-01-02 23:47 CST",
+        "Claude and GPT models  Five Hour Limit Remaining  100%  ",
+    ]
+    .join("\n");
+
+    let (piped_written, piped_mode, tty_written, tty_mode) = {
+        let _home_guard = HomeGuard::set(&home);
+        pure_hub::views::write_quota_cache(&piped_raw);
+        let p_body = fs::read_to_string(&cache).unwrap();
+        let p_mode = fs::metadata(&cache).unwrap().permissions().mode() & 0o777;
+        pure_hub::views::write_quota_cache(&tty_raw);
+        let t_body = fs::read_to_string(&cache).unwrap();
+        let t_mode = fs::metadata(&cache).unwrap().permissions().mode() & 0o777;
+        (p_body, p_mode, t_body, t_mode)
+    };
+    let _ = fs::remove_dir_all(&home);
+
+    assert_eq!(piped_written, expected);
+    assert_eq!(piped_mode, 0o600);
+    assert_eq!(tty_written, expected);
+    assert_eq!(tty_mode, 0o600);
+}
+
+#[cfg(unix)]
+#[test]
 fn cmd_memory_uses_private_0600_non_predictable_temp_file() {
     use std::os::unix::fs::PermissionsExt;
 
+    let _lock = HOME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let home = temp_dir("cmd-memory");
     let mem_dir = home.join(".local/state/assistant");
     fs::create_dir_all(&mem_dir).unwrap();

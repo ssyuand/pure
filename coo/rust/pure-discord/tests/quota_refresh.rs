@@ -64,7 +64,9 @@ fn parse_quota_summary_parses_tsv_strips_ansi_and_rejects_garbage_and_secrets() 
     .join("\n");
     assert_eq!(
         parse_quota_summary(&sample_tsv).as_deref(),
-        Some("Gemini 5h 85% · 7d 74%  │  Claude/GPT 5h 100% · 7d 78%")
+        Some(
+            "Gemini 5h 85% (12/30 13:46重置) · 7d 74% (1/3 22:08重置)  │  Claude/GPT 5h 100% · 7d 78% (1/2 23:47重置)"
+        )
     );
 
     // Identical Claude/GPT 5h and 7d collapse to match pure-hub / tmux-hub.
@@ -205,13 +207,14 @@ fn missing_and_stale_cache_refresh_atomically_0600_and_sanitize_env() {
         QUOTA_REFRESH_TTL_SECS,
         Duration::from_secs(5),
     );
-    assert!(out_miss.contains("Gemini 5h 85% · 7d 74%"), "out={out_miss}");
-    assert!(out_miss.contains("Claude/GPT 5h 99% · 7d 78%"), "out={out_miss}");
+    let expected_summary = "Gemini 5h 85% (12/30 13:46重置) · 7d 74% (1/3 22:08重置)  │  Claude/GPT 5h 99% · 7d 78% (1/2 23:47重置)";
+    assert!(out_miss.contains("Gemini 5h 85% (12/30 13:46重置) · 7d 74% (1/3 22:08重置)"), "out={out_miss}");
+    assert!(out_miss.contains("Claude/GPT 5h 99% · 7d 78% (1/2 23:47重置)"), "out={out_miss}");
     assert!(!out_miss.contains("過期"), "out={out_miss}");
     assert_mode_0600(&cache);
     assert_eq!(
         fs::read_to_string(&cache).unwrap(),
-        "Gemini 5h 85% · 7d 74%  │  Claude/GPT 5h 99% · 7d 78%\n"
+        format!("{expected_summary}\n")
     );
     assert_eq!(fs::read_to_string(&env_report).unwrap(), "UNSET|UNSET");
     assert_eq!(
@@ -240,12 +243,12 @@ fn missing_and_stale_cache_refresh_atomically_0600_and_sanitize_env() {
         QUOTA_REFRESH_TTL_SECS,
         Duration::from_secs(5),
     );
-    assert!(out_stale.contains("Gemini 5h 85% · 7d 74%"), "out={out_stale}");
+    assert!(out_stale.contains("Gemini 5h 85% (12/30 13:46重置) · 7d 74% (1/3 22:08重置)"), "out={out_stale}");
     assert!(!out_stale.contains("過期"), "out={out_stale}");
     assert_mode_0600(&cache);
     assert_eq!(
         fs::read_to_string(&cache).unwrap(),
-        "Gemini 5h 85% · 7d 74%  │  Claude/GPT 5h 99% · 7d 78%\n"
+        format!("{expected_summary}\n")
     );
 
     let _ = fs::remove_dir_all(&dir);
@@ -592,9 +595,285 @@ fn concurrent_quota_refresh_coalesces_to_single_subprocess() {
     let count = fs::read_to_string(&counter).unwrap_or_default().lines().count();
     assert_eq!(count, 1, "expected exactly 1 subprocess invocation, got {count}");
     for reply in &replies {
-        assert!(reply.contains("額度：") && reply.contains("91%"), "unexpected reply={reply}");
+        assert!(
+            reply.contains("額度：") && reply.contains("91% (1/1 08:00重置)"),
+            "unexpected reply={reply}"
+        );
     }
     assert_mode_0600(&cache);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn parse_quota_summary_handles_tty_cst_rfc3339_partial_invalid_and_collapse_cases() {
+    // Live TTY table (`CST`) and piped TSV (`Z`) must produce identical Taipei reset strings.
+    let tty_live = [
+        "\r⠋ Fetching usage...\rQuota:",
+        "Gemini Models          Weekly Limit Remaining     61%   2027-01-03 22:08 CST",
+        "Gemini Models          Five Hour Limit Remaining  54%   2027-01-02 23:32 CST",
+        "Claude and GPT models  Weekly Limit Remaining     78%   2027-01-02 23:47 CST",
+        "Claude and GPT models  Five Hour Limit Remaining  100%  ",
+    ]
+    .join("\n");
+    let piped_live = [
+        "Gemini Models\tWeekly Limit Remaining\t61%\t2027-01-03T14:08:18Z",
+        "Gemini Models\tFive Hour Limit Remaining\t54%\t2027-01-02T15:32:03Z",
+        "Claude and GPT models\tWeekly Limit Remaining\t78%\t2027-01-02T15:47:16Z",
+        "Claude and GPT models\tFive Hour Limit Remaining\t100%\t",
+    ]
+    .join("\n");
+    let expected =
+        "Gemini 5h 54% (1/2 23:32重置) · 7d 61% (1/3 22:08重置)  │  Claude/GPT 5h 100% · 7d 78% (1/2 23:47重置)";
+    assert_eq!(parse_quota_summary(&tty_live).as_deref(), Some(expected));
+    assert_eq!(parse_quota_summary(&piped_live).as_deref(), Some(expected));
+
+    // Bare local Taipei wall time + ANSI-colored timestamps + year rollover.
+    let mixed = concat!(
+        "\x1b[32mGemini Models  Five Hour Limit Remaining  0%\x1b[0m  \x1b[90m2027-01-02 23:32\x1b[0m\n",
+        "Gemini Models\tWeekly Limit Remaining\t45%\t2026-12-31T16:00:00Z\n",
+    );
+    assert_eq!(
+        parse_quota_summary(mixed).as_deref(),
+        Some("Gemini 5h 0% (1/2 23:32重置) · 7d 45% (1/1 00:00重置)")
+    );
+
+    // Identical Claude/GPT percentage with DIFFERENT reset times must NOT collapse.
+    let same_pct_diff_reset = [
+        "Claude and GPT models\tFive Hour Limit Remaining\t80%\t2027-01-02 23:32 CST",
+        "Claude and GPT models\tWeekly Limit Remaining\t80%\t2027-01-03 22:08 CST",
+    ]
+    .join("\n");
+    assert_eq!(
+        parse_quota_summary(&same_pct_diff_reset).as_deref(),
+        Some("Claude/GPT 5h 80% (1/2 23:32重置) · 7d 80% (1/3 22:08重置)")
+    );
+
+    // Identical Claude/GPT percentage AND reset time collapses cleanly.
+    let same_pct_same_reset = [
+        "Claude and GPT models\tFive Hour Limit Remaining\t80%\t2027-01-02 23:32 CST",
+        "Claude and GPT models\tWeekly Limit Remaining\t80%\t2027-01-02T15:32:00Z",
+    ]
+    .join("\n");
+    assert_eq!(
+        parse_quota_summary(&same_pct_same_reset).as_deref(),
+        Some("Claude/GPT 80% (1/2 23:32重置)")
+    );
+
+    // Separate Claude and GPT with equal percentages but distinct reset times stay separate.
+    let sep_reset_diff = [
+        "Claude Models\tWeekly Limit Remaining\t70%\t2027-01-02 23:32 CST",
+        "GPT Models\tWeekly Limit Remaining\t70%\t2027-01-03 22:08 CST",
+    ]
+    .join("\n");
+    assert_eq!(
+        parse_quota_summary(&sep_reset_diff).as_deref(),
+        Some("Claude 7d 70% (1/2 23:32重置)  │  GPT 7d 70% (1/3 22:08重置)")
+    );
+
+    // Invalid calendar date or trailing secret after timestamp is safely ignored without losing %.
+    let fake_sk = ["sk", "-reset0123456789abcdef01"].concat();
+    let bad_reset = format!(
+        "Gemini Models\tFive Hour Limit Remaining\t64%\t2027-02-30 99:99\n\
+         Gemini Models\tWeekly Limit Remaining\t52%\t2027-01-03 22:08 CST {fake_sk}\n"
+    );
+    let parsed_bad = parse_quota_summary(&bad_reset).unwrap();
+    assert_eq!(parsed_bad, "Gemini 5h 64% · 7d 52%");
+    assert!(!parsed_bad.contains(&fake_sk));
+}
+
+#[cfg(unix)]
+#[test]
+fn concurrent_distinct_cache_paths_never_cross_contaminate_while_same_path_coalesces() {
+    use std::sync::{Arc, Barrier};
+
+    let dir = temp_dir("distinct-paths");
+    let cache_fail = dir.join("fail-cache.txt");
+    let cache_timeout = dir.join("timeout-cache.txt");
+    let cache_shared = dir.join("shared-cache.txt");
+    let shared_counter = dir.join("shared-invocations.log");
+
+    let old_fail = "Gemini 5h 30% (1/2 21:00重置)\n";
+    let old_timeout = "Gemini 5h 55% · 7d 65%\n";
+    fs::write(&cache_fail, old_fail).unwrap();
+    fs::write(&cache_timeout, old_timeout).unwrap();
+    let stale_now = now_secs() + QUOTA_REFRESH_TTL_SECS + 1800.0;
+    // Why: keep `shared_now` within `0 <= shared_now - mtime <= 300s` after the leader writes
+    // `cache_shared`, so a thread scheduled >200ms late after `FlightGuard::drop` still hits
+    // the fresh cache instead of spawning a second subprocess under CI CPU contention.
+    let shared_now = now_secs() + 10.0;
+
+    let fail_shim = dir.join("fail-agy");
+    write_exec_script(&fail_shim, "exit 2");
+
+    let timeout_shim = dir.join("timeout-agy");
+    write_exec_script(&timeout_shim, "sleep 30");
+
+    let shared_shim = dir.join("shared-agy");
+    write_exec_script(
+        &shared_shim,
+        &format!(
+            "printf 'x\\n' >> '{}'\nsleep 0.2\nprintf 'Gemini Models\\tFive Hour Limit Remaining\\t82%%\\t2027-01-02T15:32:03Z\\n'\n",
+            shared_counter.display()
+        ),
+    );
+
+    const SHARED_CALLERS: usize = 3;
+    let barrier = Arc::new(Barrier::new(2 + SHARED_CALLERS));
+
+    let b_fail = Arc::clone(&barrier);
+    let cf = cache_fail.clone();
+    let sf = fail_shim.clone();
+    let h_fail = std::thread::spawn(move || {
+        b_fail.wait();
+        render_quota_with_refresh_at(
+            &cf,
+            Some(&sf),
+            stale_now,
+            QUOTA_REFRESH_TTL_SECS,
+            Duration::from_secs(3),
+        )
+    });
+
+    let b_to = Arc::clone(&barrier);
+    let ct = cache_timeout.clone();
+    let st = timeout_shim.clone();
+    let h_to = std::thread::spawn(move || {
+        b_to.wait();
+        render_quota_with_refresh_at(
+            &ct,
+            Some(&st),
+            stale_now,
+            QUOTA_REFRESH_TTL_SECS,
+            Duration::from_millis(500),
+        )
+    });
+
+    let mut shared_handles = Vec::with_capacity(SHARED_CALLERS);
+    for _ in 0..SHARED_CALLERS {
+        let b_sh = Arc::clone(&barrier);
+        let cs = cache_shared.clone();
+        let ss = shared_shim.clone();
+        shared_handles.push(std::thread::spawn(move || {
+            b_sh.wait();
+            render_quota_with_refresh_at(
+                &cs,
+                Some(&ss),
+                shared_now,
+                QUOTA_REFRESH_TTL_SECS,
+                Duration::from_secs(5),
+            )
+        }));
+    }
+
+    let out_fail = h_fail.join().unwrap();
+    let out_to = h_to.join().unwrap();
+    let shared_outs: Vec<String> = shared_handles
+        .into_iter()
+        .map(|h| h.join().unwrap())
+        .collect();
+
+    assert!(out_fail.contains("Gemini 5h 30% (1/2 21:00重置)"), "out_fail={out_fail}");
+    assert!(out_fail.contains("重新整理失敗"), "out_fail={out_fail}");
+    assert!(!out_fail.contains("重新整理逾時"), "out_fail={out_fail}");
+
+    assert!(out_to.contains("Gemini 5h 55% · 7d 65%"), "out_to={out_to}");
+    assert!(out_to.contains("重新整理逾時"), "out_to={out_to}");
+    assert!(!out_to.contains("重新整理失敗"), "out_to={out_to}");
+
+    let shared_count = fs::read_to_string(&shared_counter)
+        .unwrap_or_default()
+        .lines()
+        .count();
+    assert_eq!(shared_count, 1, "shared path must coalesce to 1 subprocess");
+    for out in &shared_outs {
+        assert!(out.contains("Gemini 5h 82% (1/2 23:32重置)"), "shared out={out}");
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn spawn_retries_transient_executable_file_busy_and_succeeds() {
+    let dir = temp_dir("etxtbsy");
+    let cache = dir.join("agy-usage-cache.txt");
+    let shim = dir.join("busy-agy");
+    write_exec_script(
+        &shim,
+        "printf 'Gemini Models\\tFive Hour Limit Remaining\\t77%%\\t2027-01-02T15:32:03Z\\n'",
+    );
+
+    // Hold an open writable descriptor on the script briefly to trigger ETXTBSY on Linux.
+    let writer = fs::OpenOptions::new().write(true).open(&shim).unwrap();
+    let start = Instant::now();
+    let releaser = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(60));
+        drop(writer);
+    });
+
+    let out = render_quota_with_refresh_at(
+        &cache,
+        Some(&shim),
+        now_secs(),
+        QUOTA_REFRESH_TTL_SECS,
+        Duration::from_secs(3),
+    );
+    let elapsed = start.elapsed();
+    releaser.join().unwrap();
+
+    assert!(
+        out.contains("Gemini 5h 77% (1/2 23:32重置)"),
+        "expected ETXTBSY retry to succeed, got out={out}"
+    );
+    assert!(!out.contains("失敗"), "out={out}");
+    #[cfg(target_os = "linux")]
+    assert!(
+        elapsed >= Duration::from_millis(45),
+        "expected ETXTBSY wait before writer dropped, elapsed={elapsed:?}"
+    );
+    let _ = elapsed;
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn spawn_persistent_executable_file_busy_times_out_at_deadline() {
+    let dir = temp_dir("etxtbsy-timeout");
+    let cache = dir.join("agy-usage-cache.txt");
+    let old_content = "Gemini 5h 44% · 7d 66%\n";
+    fs::write(&cache, old_content).unwrap();
+    let stale_now = file_mtime_secs(&cache) + QUOTA_REFRESH_TTL_SECS + 1200.0;
+
+    let shim = dir.join("permanently-busy-agy");
+    write_exec_script(
+        &shim,
+        "printf 'Gemini Models\\tFive Hour Limit Remaining\\t99%%\\t2027-01-02T15:32:03Z\\n'",
+    );
+
+    // Keep writable fd open past the timeout so ETXTBSY persists until deadline expires.
+    let _writer = fs::OpenOptions::new().write(true).open(&shim).unwrap();
+    let start = Instant::now();
+    let out = render_quota_with_refresh_at(
+        &cache,
+        Some(&shim),
+        stale_now,
+        QUOTA_REFRESH_TTL_SECS,
+        Duration::from_millis(120),
+    );
+    let elapsed = start.elapsed();
+    drop(_writer);
+
+    assert!(
+        elapsed >= Duration::from_millis(100) && elapsed < Duration::from_secs(2),
+        "expected clean termination near 120ms deadline, elapsed={elapsed:?}"
+    );
+    assert!(out.contains("Gemini 5h 44% · 7d 66%"), "out={out}");
+    assert!(out.contains("過期"), "expected stale note: {out}");
+    assert!(out.contains("重新整理逾時"), "expected timeout note: {out}");
+    assert!(!out.contains("重新整理失敗"), "unexpected failure note: {out}");
+    assert_eq!(fs::read_to_string(&cache).unwrap(), old_content);
 
     let _ = fs::remove_dir_all(&dir);
 }
