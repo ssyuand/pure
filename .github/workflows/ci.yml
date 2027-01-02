@@ -78,6 +78,7 @@ jobs:
           python3 coo/scripts/test_gen_task_fsm.py
           python3 coo/scripts/ops-eval.py --ci
           python3 coo/scripts/check-test-ratchet.py --selftest
+          python3 coo/scripts/test_check_test_ratchet_rust_cfg_test.py
           python3 coo/scripts/check-ci-pins.py --selftest
           python3 coo/scripts/check-ci-pins.py --check
           python3 coo/scripts/test_ci_pins.py

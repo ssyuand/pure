@@ -4,19 +4,23 @@
 Checks a git commit range (`--base <ref> --head <ref>`) to verify that when
 implementation files change:
   1. Separate test files were introduced/updated in an earlier commit than the
-     impl commit (`test_commit_before_impl`), OR a Rust `.rs` impl commit adds
-     inline `#[cfg(test)]` / `#[test]` unit tests or assertions inside a real
-     inline test block.
+     impl commit (`test_commit_before_impl`), OR a Rust `.rs` file diff lies
+     100% strictly inside provably test-only `#[cfg(test)]` / `#[cfg(all(test, ...))]`
+     items (classified fail-closed as test-only when production tokens are
+     byte-for-byte identical), OR a Rust `.rs` impl commit adds inline
+     `#[cfg(test)]` / `#[test]` unit tests or assertions inside a real inline
+     test block.
   2. Locked test files are NOT modified in the same commit as implementation
      (`tests_modified_with_impl`) or weakened afterwards
      (`test_assertions_removed`, `test_modified_after_impl` when assertion lines
      are removed). Inline Rust test blocks are checked for net assertion removal
-     (`test_assertions_removed`) too.
-  3. If an impl commit has neither a prior standalone test commit nor inline
-     Rust tests, fails with `no_test_first_commit` unless `--allow-no-tests` is
-     passed OR every such untested impl commit carries an explicit commit
-     trailer `Ratchet-Skip: <reason>` (minimum 12 chars). Note: `Ratchet-Skip`
-     can NEVER bypass `test_assertions_removed`, `tests_modified_with_impl`, or
+     (`test_assertions_removed`) and tautologies too.
+  3. If an impl commit has neither a prior standalone/pure-`#[cfg(test)]` test
+     commit nor inline Rust tests, fails with `no_test_first_commit` unless
+     `--allow-no-tests` is passed OR every such untested impl commit carries an
+     explicit commit trailer `Ratchet-Skip: <reason>` (minimum 12 chars). Note:
+     `Ratchet-Skip` can NEVER bypass `test_assertions_removed`,
+     `tests_modified_with_impl`, `tautology_assertion`, or
      `test_modified_after_impl`.
 """
 
@@ -153,9 +157,6 @@ TAUTOLOGY_ASSERT_RE = re.compile(
     + r"|" + _STMT_PREFIX + r"(?P<tok_nif>" + _NODE_ASSERT_TARGET + r"\.ifError)\s*\(\s*(?:null|undefined)\s*[,)]"
     + r"|" + _STMT_PREFIX + r"(?P<tok_ndt>" + _NODE_ASSERT_TARGET + r"\.doesNot(?:Throw|Reject))\s*\(\s*(?:async\s*)?(?:\(\s*\)\s*=>|function\s*\(\s*\))\s*\{\s*\}\s*[,)]"
 )
-# Why: match up to `]` so nested attrs like `#[cfg(all(test, unix))]` do not stop at inner `)`.
-RUST_CFG_TEST_RE = re.compile(r"^\s*#\[cfg\([^\]]*\btest\b[^\]]*\)\]")
-RUST_TEST_ATTR_RE = re.compile(r"^\s*#\[(?:[\w:]+::)?test\b")
 RATCHET_SKIP_RE = re.compile(r"^Ratchet-Skip:\s*(\S.{11,})$", re.MULTILINE)
 HUNK_RE = re.compile(r"^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@")
 
@@ -200,16 +201,894 @@ def _match_rust_raw_open(line: str, i: int) -> tuple[int, int] | None:
     return None
 
 
-def _strip_rust_comments_and_strings(
+class _RustToken:
+    __slots__ = ("kind", "text", "start_line", "end_line")
+
+    def __init__(self, kind: str, text: str, start_line: int, end_line: int) -> None:
+        self.kind = kind
+        self.text = text
+        self.start_line = start_line
+        self.end_line = end_line
+
+
+class _RustGroup:
+    __slots__ = ("open_ch", "close_ch", "children", "start_line", "end_line")
+
+    def __init__(
+        self,
+        open_ch: str,
+        close_ch: str,
+        children: list[_RustToken | _RustGroup],
+        start_line: int,
+        end_line: int,
+    ) -> None:
+        self.open_ch = open_ch
+        self.close_ch = close_ch
+        self.children = children
+        self.start_line = start_line
+        self.end_line = end_line
+
+
+class RustCfgTestInfo:
+    __slots__ = ("cfg_test_lines", "test_attr_lines", "non_test_code_lines", "prod_tokens")
+
+    def __init__(
+        self,
+        cfg_test_lines: set[int],
+        test_attr_lines: set[int],
+        non_test_code_lines: set[int],
+        prod_tokens: tuple[tuple[str, str], ...],
+    ) -> None:
+        self.cfg_test_lines = cfg_test_lines
+        self.test_attr_lines = test_attr_lines
+        self.non_test_code_lines = non_test_code_lines
+        self.prod_tokens = prod_tokens
+
+
+_RUST_HEX_CHARS = set("0123456789abcdefABCDEF")
+_RUST_MATCHING_CLOSE = {"(": ")", "[": "]", "{": "}"}
+_RUST_PUNCT_CHARS = set("#!;,=:<>.?")
+_RUST_MAX_NESTING_DEPTH = 256
+_RUST_MAX_CFG_PRED_DEPTH = 64
+
+
+def _split_lf_lines(s: str) -> list[str]:
+    """Split strictly on LF (`\\n`) so line numbers match git diff (never split on `\\x0c`/`\\u2028`/`\\u2029`/bare `\\r`)."""
+    if not s:
+        return []
+    lines = s.split("\n")
+    if lines and lines[-1] == "":
+        lines.pop()
+    return [ln[:-1] if ln.endswith("\r") else ln for ln in lines]
+
+
+def _match_rust_char_literal(source: str, i: int) -> int | None:
+    """If `source[i:]` starts a valid Rust char or byte-char literal (`'x'`, `'\\u{7d}'`, `b'}'`), return end index."""
+    n = len(source)
+    q = i
+    if source[i] == "b" and i + 1 < n and source[i + 1] == "'":
+        if i > 0 and (source[i - 1].isalnum() or source[i - 1] == "_"):
+            return None
+        q = i + 1
+    elif source[i] != "'":
+        return None
+
+    if q + 1 >= n:
+        return None
+    c1 = source[q + 1]
+    if c1 == "\\":
+        if q + 2 >= n:
+            return None
+        esc = source[q + 2]
+        if esc in ("'", '"', "\\", "n", "r", "t", "0"):
+            if q + 3 < n and source[q + 3] == "'":
+                return q + 4
+            return None
+        if esc == "x":
+            if (
+                q + 5 < n
+                and source[q + 3] in _RUST_HEX_CHARS
+                and source[q + 4] in _RUST_HEX_CHARS
+                and source[q + 5] == "'"
+            ):
+                return q + 6
+            return None
+        if esc == "u" and q == i:
+            if q + 4 < n and source[q + 3] == "{":
+                j = q + 4
+                hex_count = 0
+                while j < n and j - (q + 4) <= 24 and source[j] != "}":
+                    if source[j] in _RUST_HEX_CHARS:
+                        hex_count += 1
+                    elif source[j] != "_":
+                        return None
+                    j += 1
+                if hex_count > 0 and j + 1 < n and source[j] == "}" and source[j + 1] == "'":
+                    return j + 2
+            return None
+        return None
+    if c1 in ("'", "\n", "\r", "\t"):
+        return None
+    if q + 2 < n and source[q + 2] == "'":
+        return q + 3
+    return None
+
+
+def _tokenize_rust(source: str) -> list[_RustToken | _RustGroup] | None:
+    """Lex Rust source into a balanced token tree, ignoring comments and string/char contents.
+
+    Returns `None` on NUL bytes, excessive nesting (>256), unclosed comments/strings/raw strings,
+    or unbalanced delimiters (fail-closed).
+    """
+    if "\x00" in source:
+        return None
+    if source.startswith("\ufeff"):
+        source = source[1:]
+    n = len(source)
+    i = 0
+    line = 1
+    root: list[_RustToken | _RustGroup] = []
+    stack: list[tuple[str, str, int, list[_RustToken | _RustGroup]]] = []
+    cur = root
+
+    while i < n:
+        ch = source[i]
+        if ch in " \t\r\n\f\v":
+            if ch == "\n":
+                line += 1
+            i += 1
+            continue
+
+        nxt = source[i + 1] if i + 1 < n else ""
+
+        # Line comment `//...`
+        if ch == "/" and nxt == "/":
+            i += 2
+            while i < n and source[i] != "\n":
+                i += 1
+            continue
+
+        # Nested block comment `/* ... /* ... */ ... */`
+        if ch == "/" and nxt == "*":
+            depth = 1
+            i += 2
+            while i < n and depth > 0:
+                c = source[i]
+                c2 = source[i + 1] if i + 1 < n else ""
+                if c == "/" and c2 == "*":
+                    depth += 1
+                    i += 2
+                elif c == "*" and c2 == "/":
+                    depth -= 1
+                    i += 2
+                else:
+                    if c == "\n":
+                        line += 1
+                    i += 1
+            if depth != 0:
+                return None
+            continue
+
+        # Raw string literal `r"..."`, `r#"..."#`, `br#"..."#`, `cr#"..."#`
+        raw_open = _match_rust_raw_open(source, i)
+        if raw_open is not None:
+            start_i = i
+            start_line = line
+            i, hashes = raw_open
+            closed = False
+            close_seq = "#" * hashes
+            while i < n:
+                c = source[i]
+                if c == '"':
+                    end_close = i + 1 + hashes
+                    if end_close <= n and source[i + 1 : end_close] == close_seq:
+                        i = end_close
+                        closed = True
+                        break
+                if c == "\n":
+                    line += 1
+                i += 1
+            if not closed:
+                return None
+            cur.append(_RustToken("LIT", source[start_i:i], start_line, line))
+            continue
+
+        # Char or byte-char literal (`'x'`, `'\u{7d}'`, `b'}'`) or Rust lifetime/label (`'static`, `'a`, `'r#type`, `'_`)
+        if ch == "'" or (ch == "b" and nxt == "'"):
+            char_end = _match_rust_char_literal(source, i)
+            if char_end is not None:
+                cur.append(_RustToken("LIT", source[i:char_end], line, line))
+                i = char_end
+                continue
+            if (
+                ch == "'"
+                and i + 3 < n
+                and source[i + 1 : i + 3] == "r#"
+                and (source[i + 3].isalpha() or source[i + 3] == "_")
+            ):
+                start_i = i
+                i += 4
+                while i < n and (source[i].isalnum() or source[i] == "_"):
+                    i += 1
+                cur.append(_RustToken("LIFETIME", source[start_i:i], line, line))
+                continue
+            if ch == "'" and i + 1 < n and (source[i + 1].isalpha() or source[i + 1] == "_"):
+                start_i = i
+                i += 2
+                while i < n and (source[i].isalnum() or source[i] == "_"):
+                    i += 1
+                cur.append(_RustToken("LIFETIME", source[start_i:i], line, line))
+                continue
+
+        # Normal, byte, or C string literal (`"..."`, `b"..."`, `c"..."`)
+        if ch == '"' or (
+            ch in ("b", "c")
+            and nxt == '"'
+            and not (i > 0 and (source[i - 1].isalnum() or source[i - 1] == "_"))
+        ):
+            start_i = i
+            start_line = line
+            i += 2 if ch in ("b", "c") else 1
+            closed = False
+            while i < n:
+                c = source[i]
+                if c == "\\":
+                    if i + 1 >= n:
+                        return None
+                    if source[i + 1] == "\n":
+                        line += 1
+                    elif source[i + 1] == "\r" and i + 2 < n and source[i + 2] == "\n":
+                        line += 1
+                        i += 3
+                        continue
+                    i += 2
+                    continue
+                if c == '"':
+                    i += 1
+                    closed = True
+                    break
+                if c == "\n":
+                    line += 1
+                i += 1
+            if not closed:
+                return None
+            cur.append(_RustToken("LIT", source[start_i:i], start_line, line))
+            continue
+
+        # Raw identifier `r#<ident>` (prevent `#` from ever looking like an attribute introducer)
+        if (
+            ch == "r"
+            and nxt == "#"
+            and i + 2 < n
+            and (source[i + 2].isalpha() or source[i + 2] == "_")
+            and not (i > 0 and (source[i - 1].isalnum() or source[i - 1] == "_"))
+        ):
+            start_i = i
+            i += 3
+            while i < n and (source[i].isalnum() or source[i] == "_"):
+                i += 1
+            cur.append(_RustToken("IDENT", source[start_i:i], line, line))
+            continue
+
+        # Identifier
+        if ch.isalpha() or ch == "_":
+            start_i = i
+            i += 1
+            while i < n and (source[i].isalnum() or source[i] == "_"):
+                i += 1
+            cur.append(_RustToken("IDENT", source[start_i:i], line, line))
+            continue
+
+        # Delimiters
+        if ch in _RUST_MATCHING_CLOSE:
+            if len(stack) >= _RUST_MAX_NESTING_DEPTH:
+                return None
+            new_children: list[_RustToken | _RustGroup] = []
+            stack.append((ch, _RUST_MATCHING_CLOSE[ch], line, new_children))
+            cur = new_children
+            i += 1
+            continue
+        if ch in (")", "]", "}"):
+            if not stack or stack[-1][1] != ch:
+                return None
+            open_ch, close_ch, start_line, children = stack.pop()
+            parent = stack[-1][3] if stack else root
+            parent.append(_RustGroup(open_ch, close_ch, children, start_line, line))
+            cur = parent
+            i += 1
+            continue
+
+        if ch in _RUST_PUNCT_CHARS:
+            cur.append(_RustToken("PUNCT", ch, line, line))
+            i += 1
+            continue
+
+        cur.append(_RustToken("OTHER", ch, line, line))
+        i += 1
+
+    if stack:
+        return None
+    return root
+
+
+def _is_rust_ident(tt: _RustToken | _RustGroup, text: str | None = None) -> bool:
+    return isinstance(tt, _RustToken) and tt.kind == "IDENT" and (text is None or tt.text == text)
+
+
+def _is_rust_punct(tt: _RustToken | _RustGroup, text: str) -> bool:
+    return isinstance(tt, _RustToken) and tt.kind == "PUNCT" and tt.text == text
+
+
+def _is_rust_group(tt: _RustToken | _RustGroup, open_ch: str) -> bool:
+    return isinstance(tt, _RustGroup) and tt.open_ch == open_ch
+
+
+def _parse_rust_path(tts: list[_RustToken | _RustGroup], pos: int) -> tuple[str, int] | None:
+    """Parse `[::] ident (:: ident)*` starting at `pos`."""
+    n = len(tts)
+    j = pos
+    parts: list[str] = []
+    if j + 1 < n and _is_rust_punct(tts[j], ":") and _is_rust_punct(tts[j + 1], ":"):
+        parts.append("")
+        j += 2
+    if j >= n or not _is_rust_ident(tts[j]):
+        return None
+    parts.append(tts[j].text)  # type: ignore[union-attr]
+    j += 1
+    while j + 2 < n and _is_rust_punct(tts[j], ":") and _is_rust_punct(tts[j + 1], ":") and _is_rust_ident(tts[j + 2]):
+        parts.append(tts[j + 2].text)  # type: ignore[union-attr]
+        j += 3
+    return "::".join(parts), j
+
+
+def _eval_rust_cfg_pred(
+    tts: list[_RustToken | _RustGroup],
+    pos: int,
+    depth: int = 0,
+) -> tuple[bool, bool, bool, int] | None:
+    """Evaluate a Rust `cfg(...)` predicate assuming `test = False` (production build).
+
+    Returns `(can_be_true_in_prod, can_be_false_in_prod, uses_test_ident, next_pos)` or `None` on syntax error.
+    """
+    if depth >= _RUST_MAX_CFG_PRED_DEPTH:
+        return None
+    parsed = _parse_rust_path(tts, pos)
+    if parsed is None:
+        return None
+    name, j = parsed
+    n = len(tts)
+
+    # Combinator: `all(...)`, `any(...)`, `not(...)`
+    if j < n and _is_rust_group(tts[j], "("):
+        if name not in ("all", "any", "not"):
+            return None
+        inner = tts[j].children  # type: ignore[union-attr]
+        args: list[tuple[bool, bool, bool]] = []
+        k = 0
+        while k < len(inner):
+            sub = _eval_rust_cfg_pred(inner, k, depth + 1)
+            if sub is None:
+                return None
+            args.append((sub[0], sub[1], sub[2]))
+            k = sub[3]
+            if k < len(inner):
+                if not _is_rust_punct(inner[k], ","):
+                    return None
+                k += 1
+        j += 1
+        if name == "not":
+            if len(args) != 1:
+                return None
+            ct, cf, ut = args[0]
+            return cf, ct, ut, j
+        if name == "all":
+            if not args:
+                return True, False, False, j
+            return all(a[0] for a in args), any(a[1] for a in args), any(a[2] for a in args), j
+        # name == "any"
+        if not args:
+            return False, True, False, j
+        return any(a[0] for a in args), all(a[1] for a in args), any(a[2] for a in args), j
+
+    # Key-value predicate: `feature = "test"`, `target_os = "linux"` -> never test-only.
+    if j < n and _is_rust_punct(tts[j], "="):
+        if j + 1 >= n or not (isinstance(tts[j + 1], _RustToken) and tts[j + 1].kind == "LIT"):
+            return None
+        return True, True, False, j + 2
+
+    # Bare atom: only bare `test` is guaranteed False in production.
+    if name == "test":
+        return False, True, True, j
+    return True, True, False, j
+
+
+def _is_cfg_test_attr(attr_tts: list[_RustToken | _RustGroup]) -> bool:
+    """Return True iff outer attribute `#[...]` is a provably test-only `cfg(...)` predicate."""
+    if len(attr_tts) != 2 or not _is_rust_ident(attr_tts[0], "cfg") or not _is_rust_group(attr_tts[1], "("):
+        return False
+    inner = attr_tts[1].children  # type: ignore[union-attr]
+    if not inner:
+        return False
+    ev = _eval_rust_cfg_pred(inner, 0)
+    if ev is None:
+        return False
+    can_true_prod, _can_false_prod, uses_test, next_pos = ev
+    if next_pos != len(inner):
+        return False
+    return (not can_true_prod) and uses_test
+
+
+def _is_test_attr(attr_tts: list[_RustToken | _RustGroup]) -> bool:
+    """Return True iff outer attribute `#[...]` is `#[test]` or `#[*::test(...)]`."""
+    parsed = _parse_rust_path(attr_tts, 0)
+    if parsed is None:
+        return False
+    name, j = parsed
+    if name.split("::")[-1] != "test":
+        return False
+    if j == len(attr_tts):
+        return True
+    if j + 1 == len(attr_tts) and _is_rust_group(attr_tts[j], "("):
+        return True
+    return False
+
+
+_RUST_SEMICOLON_FORBIDDEN = {"pub", "mod", "struct", "enum", "union", "trait", "use"}
+_RUST_USE_FORBIDDEN = {"pub", "fn", "mod", "struct", "enum", "union", "trait", "impl", "static", "const", "type", "extern"}
+_RUST_FN_HEADER_FORBIDDEN = {"pub", "mod", "struct", "enum", "union", "trait", "static", "use"}
+_RUST_TYPE_HEADER_FORBIDDEN = {"pub", "fn", "mod", "struct", "enum", "union", "trait", "impl", "static", "use"}
+
+
+def _scan_to_rust_semicolon(
+    tts: list[_RustToken | _RustGroup],
+    start: int,
+    forbidden: set[str],
+) -> int | None:
+    n = len(tts)
+    j = start
+    while j < n:
+        tt = tts[j]
+        if _is_rust_punct(tt, ";"):
+            return j + 1
+        if _is_rust_punct(tt, "#"):
+            return None
+        if isinstance(tt, _RustToken) and tt.kind == "IDENT" and tt.text in forbidden:
+            # Why: Rust 1.82+/2024 precise capturing `impl Trait + use<'a>` is valid in type aliases.
+            if tt.text == "use" and j + 1 < n and _is_rust_punct(tts[j + 1], "<"):
+                j += 1
+                continue
+            return None
+        j += 1
+    return None
+
+
+def _scan_to_rust_body_or_semi(
+    tts: list[_RustToken | _RustGroup],
+    start: int,
+    allow_semi: bool,
+    forbidden: set[str],
+) -> tuple[int, _RustGroup | None] | None:
+    n = len(tts)
+    j = start
+    angle_depth = 0
+    while j < n:
+        tt = tts[j]
+        if _is_rust_punct(tt, "#"):
+            # Why: outer attributes like `fn f<#[allow(unused)] T>()` are valid inside generic parameter lists.
+            if angle_depth > 0 and j + 1 < n and _is_rust_group(tts[j + 1], "["):
+                j += 2
+                continue
+            return None
+        if _is_rust_punct(tt, "<"):
+            angle_depth += 1
+            j += 1
+            continue
+        if _is_rust_punct(tt, ">"):
+            prev = tts[j - 1] if j > start else None
+            is_arrow = isinstance(prev, _RustToken) and prev.text in ("-", "=")
+            if not is_arrow and angle_depth > 0:
+                angle_depth -= 1
+            j += 1
+            continue
+        if angle_depth == 0:
+            if _is_rust_group(tt, "{"):
+                return j + 1, tt  # type: ignore[return-value]
+            if allow_semi and _is_rust_punct(tt, ";"):
+                return j + 1, None
+            if isinstance(tt, _RustToken) and tt.kind == "IDENT" and tt.text in forbidden:
+                # Why: allow Rust 2024 `use<...>` precise capturing and `fn(...)` function-pointer types in headers.
+                if tt.text == "use" and j + 1 < n and _is_rust_punct(tts[j + 1], "<"):
+                    j += 1
+                    continue
+                if tt.text == "fn" and j + 1 < n and _is_rust_group(tts[j + 1], "("):
+                    j += 1
+                    continue
+                return None
+        j += 1
+    return None
+
+
+def _parse_rust_item(
+    tts: list[_RustToken | _RustGroup],
+    i: int,
+) -> tuple[int, str, _RustGroup | None, list[list[_RustToken | _RustGroup]], int, int] | None:
+    """Parse one Rust item at module/impl/trait/extern scope starting at `tts[i]`.
+
+    Returns `(next_idx, kind, container_body_or_None, outer_attrs, start_line, end_line)` or `None` on syntax error.
+    """
+    n = len(tts)
+    if i >= n:
+        return None
+
+    # Empty item `;`
+    if _is_rust_punct(tts[i], ";"):
+        return i + 1, "empty", None, [], tts[i].start_line, tts[i].end_line
+
+    # Inner attribute `#![...]`
+    if (
+        _is_rust_punct(tts[i], "#")
+        and i + 2 < n
+        and _is_rust_punct(tts[i + 1], "!")
+        and _is_rust_group(tts[i + 2], "[")
+    ):
+        return i + 3, "inner_attr", None, [], tts[i].start_line, tts[i + 2].end_line
+
+    # Collect consecutive outer attributes `#[...]`
+    outer_attrs: list[list[_RustToken | _RustGroup]] = []
+    start_line = tts[i].start_line
+    j = i
+    while j < n and _is_rust_punct(tts[j], "#"):
+        if j + 1 < n and _is_rust_group(tts[j + 1], "["):
+            outer_attrs.append(tts[j + 1].children)  # type: ignore[union-attr]
+            j += 2
+        else:
+            return None
+
+    if j >= n:
+        # Dangling outer attribute with no item following it -> fail closed.
+        return None
+
+    # Optional visibility `pub` / `pub(...)`
+    if _is_rust_ident(tts[j], "pub"):
+        j += 1
+        if j < n and _is_rust_group(tts[j], "("):
+            j += 1
+    if j >= n:
+        return None
+
+    # Optional `default`
+    if _is_rust_ident(tts[j], "default"):
+        j += 1
+    if j >= n:
+        return None
+
+    # Helper for `[const] [async] [unsafe|safe] [extern ["ABI"]] fn ...`
+    def _try_fn_from(pos: int) -> tuple[int, str, _RustGroup | None, list[list[_RustToken | _RustGroup]], int, int] | None:
+        k = pos
+        if k < n and _is_rust_ident(tts[k], "const"):
+            k += 1
+        if k < n and _is_rust_ident(tts[k], "async"):
+            k += 1
+        if k < n and (_is_rust_ident(tts[k], "unsafe") or _is_rust_ident(tts[k], "safe")):
+            k += 1
+        if k < n and _is_rust_ident(tts[k], "extern"):
+            k += 1
+            if k < n and isinstance(tts[k], _RustToken) and tts[k].kind == "LIT":
+                k += 1
+        if k < n and _is_rust_ident(tts[k], "fn"):
+            if k + 1 >= n or not _is_rust_ident(tts[k + 1]):
+                return None
+            res = _scan_to_rust_body_or_semi(tts, k + 2, allow_semi=True, forbidden=_RUST_FN_HEADER_FORBIDDEN)
+            if res is None:
+                return None
+            end_idx, _body = res
+            return end_idx, "fn", None, outer_attrs, start_line, tts[end_idx - 1].end_line
+        return None
+
+    # `use ...;`
+    if _is_rust_ident(tts[j], "use"):
+        end_idx = _scan_to_rust_semicolon(tts, j + 1, _RUST_USE_FORBIDDEN)
+        if end_idx is None:
+            return None
+        return end_idx, "use", None, outer_attrs, start_line, tts[end_idx - 1].end_line
+
+    # `mod <ident> { ... }` or `mod <ident>;`
+    if _is_rust_ident(tts[j], "mod"):
+        if j + 2 >= n or not _is_rust_ident(tts[j + 1]):
+            return None
+        if _is_rust_group(tts[j + 2], "{"):
+            return j + 3, "mod", tts[j + 2], outer_attrs, start_line, tts[j + 2].end_line  # type: ignore[return-value]
+        if _is_rust_punct(tts[j + 2], ";"):
+            return j + 3, "mod_decl", None, outer_attrs, start_line, tts[j + 2].end_line
+        return None
+
+    # `type ...;`
+    if _is_rust_ident(tts[j], "type"):
+        if j + 1 >= n or not _is_rust_ident(tts[j + 1]):
+            return None
+        end_idx = _scan_to_rust_semicolon(tts, j + 2, _RUST_SEMICOLON_FORBIDDEN)
+        if end_idx is None:
+            return None
+        return end_idx, "type", None, outer_attrs, start_line, tts[end_idx - 1].end_line
+
+    # `static ...;` (also `unsafe static` / `safe static` handled below)
+    if _is_rust_ident(tts[j], "static"):
+        end_idx = _scan_to_rust_semicolon(tts, j + 1, _RUST_SEMICOLON_FORBIDDEN)
+        if end_idx is None:
+            return None
+        return end_idx, "static", None, outer_attrs, start_line, tts[end_idx - 1].end_line
+
+    # `const fn ...` vs `const ITEM: T = ...;`
+    if _is_rust_ident(tts[j], "const"):
+        fn_res = _try_fn_from(j)
+        if fn_res is not None:
+            return fn_res
+        end_idx = _scan_to_rust_semicolon(tts, j + 1, _RUST_SEMICOLON_FORBIDDEN)
+        if end_idx is None:
+            return None
+        return end_idx, "const", None, outer_attrs, start_line, tts[end_idx - 1].end_line
+
+    # `struct <ident> ... ({...} | ;)`
+    if _is_rust_ident(tts[j], "struct"):
+        if j + 1 >= n or not _is_rust_ident(tts[j + 1]):
+            return None
+        res = _scan_to_rust_body_or_semi(tts, j + 2, allow_semi=True, forbidden=_RUST_TYPE_HEADER_FORBIDDEN)
+        if res is None:
+            return None
+        end_idx, _body = res
+        return end_idx, "struct", None, outer_attrs, start_line, tts[end_idx - 1].end_line
+
+    # `enum <ident> ... { ... }` / `union <ident> ... { ... }`
+    if _is_rust_ident(tts[j], "enum") or _is_rust_ident(tts[j], "union"):
+        kind = tts[j].text  # type: ignore[union-attr]
+        if j + 1 >= n or not _is_rust_ident(tts[j + 1]):
+            return None
+        res = _scan_to_rust_body_or_semi(tts, j + 2, allow_semi=False, forbidden=_RUST_TYPE_HEADER_FORBIDDEN)
+        if res is None:
+            return None
+        end_idx, _body = res
+        return end_idx, kind, None, outer_attrs, start_line, tts[end_idx - 1].end_line
+
+    # `[unsafe] [auto] trait <ident> ... ({...} | ;)`
+    k = j
+    if k < n and _is_rust_ident(tts[k], "unsafe"):
+        k += 1
+    if k < n and _is_rust_ident(tts[k], "auto"):
+        k += 1
+    if k < n and _is_rust_ident(tts[k], "trait"):
+        if k + 1 >= n or not _is_rust_ident(tts[k + 1]):
+            return None
+        res = _scan_to_rust_body_or_semi(tts, k + 2, allow_semi=True, forbidden=_RUST_TYPE_HEADER_FORBIDDEN)
+        if res is None:
+            return None
+        end_idx, body = res
+        return end_idx, "trait", body, outer_attrs, start_line, tts[end_idx - 1].end_line
+
+    # `[unsafe] impl ... { ... }`
+    k = j
+    if k < n and _is_rust_ident(tts[k], "unsafe"):
+        k += 1
+    if k < n and _is_rust_ident(tts[k], "impl"):
+        res = _scan_to_rust_body_or_semi(tts, k + 1, allow_semi=False, forbidden=_RUST_TYPE_HEADER_FORBIDDEN)
+        if res is None:
+            return None
+        end_idx, body = res
+        return end_idx, "impl", body, outer_attrs, start_line, tts[end_idx - 1].end_line
+
+    # `[unsafe|safe] static ...;` (Rust 2024 extern blocks)
+    if (_is_rust_ident(tts[j], "unsafe") or _is_rust_ident(tts[j], "safe")) and j + 1 < n and _is_rust_ident(tts[j + 1], "static"):
+        end_idx = _scan_to_rust_semicolon(tts, j + 2, _RUST_SEMICOLON_FORBIDDEN)
+        if end_idx is None:
+            return None
+        return end_idx, "static", None, outer_attrs, start_line, tts[end_idx - 1].end_line
+
+    # `extern crate ...;` or `[unsafe] extern ["ABI"] { ... }`
+    k = j
+    if k < n and _is_rust_ident(tts[k], "unsafe"):
+        k += 1
+    if k < n and _is_rust_ident(tts[k], "extern"):
+        if k == j and k + 1 < n and _is_rust_ident(tts[k + 1], "crate"):
+            end_idx = _scan_to_rust_semicolon(tts, k + 2, _RUST_SEMICOLON_FORBIDDEN)
+            if end_idx is None:
+                return None
+            return end_idx, "extern_crate", None, outer_attrs, start_line, tts[end_idx - 1].end_line
+        k2 = k + 1
+        if k2 < n and isinstance(tts[k2], _RustToken) and tts[k2].kind == "LIT":
+            k2 += 1
+        if k2 < n and _is_rust_group(tts[k2], "{"):
+            return k2 + 1, "extern_block", tts[k2], outer_attrs, start_line, tts[k2].end_line  # type: ignore[return-value]
+
+    # `[async] [unsafe|safe] [extern ["ABI"]] fn ...`
+    fn_res = _try_fn_from(j)
+    if fn_res is not None:
+        return fn_res
+
+    # `macro_rules! <ident> ({...} | (...); | [...];)` or macro invocation `<path>! ({...} | (...); | [...];)`
+    parsed_path = _parse_rust_path(tts, j)
+    if parsed_path is not None:
+        path_name, k = parsed_path
+        if k < n and _is_rust_punct(tts[k], "!"):
+            k += 1
+            if path_name == "macro_rules" and k < n and _is_rust_ident(tts[k]):
+                k += 1
+            if k < n and isinstance(tts[k], _RustGroup):
+                grp = tts[k]
+                if grp.open_ch == "{":
+                    return k + 1, "macro", None, outer_attrs, start_line, grp.end_line
+                if grp.open_ch in ("(", "[") and k + 1 < n and _is_rust_punct(tts[k + 1], ";"):
+                    return k + 2, "macro", None, outer_attrs, start_line, tts[k + 1].end_line
+
+    return None
+
+
+def _record_rust_tt_prod(
+    tt: _RustToken | _RustGroup,
+    prod_tokens: list[tuple[str, str]],
+    non_test_code_lines: set[int],
+) -> None:
+    """Iteratively record all tokens and line numbers of `tt` into the production stream (zero recursion)."""
+    work: list[tuple[str, object]] = [("tt", tt)]
+    while work:
+        tag, obj = work.pop()
+        if tag == "close":
+            close_ch, end_line = obj  # type: ignore[misc]
+            prod_tokens.append(("CLOSE", close_ch))
+            non_test_code_lines.add(end_line)
+            continue
+        if isinstance(obj, _RustToken):
+            prod_tokens.append((obj.kind, obj.text))
+            non_test_code_lines.update(range(obj.start_line, obj.end_line + 1))
+            continue
+        grp = obj
+        assert isinstance(grp, _RustGroup)
+        prod_tokens.append(("OPEN", grp.open_ch))
+        non_test_code_lines.add(grp.start_line)
+        work.append(("close", (grp.close_ch, grp.end_line)))
+        for child in reversed(grp.children):
+            work.append(("tt", child))
+
+
+def _walk_rust_mod_items(
+    tts: list[_RustToken | _RustGroup],
+    raw_cfg_test_lines: set[int],
+    test_attr_lines: set[int],
+    non_test_code_lines: set[int],
+    prod_tokens: list[tuple[str, str]],
+) -> bool:
+    """Iteratively walk module/impl/trait/extern items (zero recursion, depth-bounded)."""
+    frames: list[tuple[list[_RustToken | _RustGroup], int, _RustGroup | None]] = [(tts, 0, None)]
+    while frames:
+        cur_tts, i, closing_grp = frames.pop()
+        n = len(cur_tts)
+        while i < n:
+            parsed = _parse_rust_item(cur_tts, i)
+            if parsed is None:
+                return False
+            next_idx, _kind, container_body, outer_attrs, start_line, end_line = parsed
+            is_cfg_test = any(_is_cfg_test_attr(a) for a in outer_attrs)
+            if is_cfg_test:
+                item_lines = range(start_line, end_line + 1)
+                raw_cfg_test_lines.update(item_lines)
+                test_attr_lines.update(item_lines)
+                i = next_idx
+                continue
+
+            if any(_is_test_attr(a) for a in outer_attrs):
+                test_attr_lines.update(range(start_line, end_line + 1))
+
+            if container_body is not None:
+                if len(frames) >= _RUST_MAX_NESTING_DEPTH:
+                    return False
+                for k in range(i, next_idx - 1):
+                    _record_rust_tt_prod(cur_tts[k], prod_tokens, non_test_code_lines)
+                prod_tokens.append(("OPEN", container_body.open_ch))
+                non_test_code_lines.add(container_body.start_line)
+                # Push continuation of current scope, then child scope to run next.
+                frames.append((cur_tts, next_idx, closing_grp))
+                frames.append((container_body.children, 0, container_body))
+                closing_grp = None
+                break
+            for k in range(i, next_idx):
+                _record_rust_tt_prod(cur_tts[k], prod_tokens, non_test_code_lines)
+            i = next_idx
+        else:
+            if closing_grp is not None:
+                prod_tokens.append(("CLOSE", closing_grp.close_ch))
+                non_test_code_lines.add(closing_grp.end_line)
+    return True
+
+
+def parse_rust_cfg_test_info(source: str) -> RustCfgTestInfo | None:
+    """Parse Rust source into exact pure `#[cfg(test)]` line numbers and production token stream.
+
+    Returns `None` on any lexical/delimiter/item parse error (strictly fail-closed).
+    """
+    tts = _tokenize_rust(source)
+    if tts is None:
+        return None
+    raw_cfg_test_lines: set[int] = set()
+    test_attr_lines: set[int] = set()
+    non_test_code_lines: set[int] = set()
+    prod_tokens: list[tuple[str, str]] = []
+    if not _walk_rust_mod_items(tts, raw_cfg_test_lines, test_attr_lines, non_test_code_lines, prod_tokens):
+        return None
+    # Why: exclude any line that shares tokens with production code (e.g. `pub fn prod() {} #[cfg(test)] use foo;`).
+    pure_cfg_test_lines = raw_cfg_test_lines - non_test_code_lines
+    return RustCfgTestInfo(pure_cfg_test_lines, test_attr_lines, non_test_code_lines, tuple(prod_tokens))
+
+
+def _diff_lines_within_cfg_test(
+    diff_lines: list[tuple[int, str]],
+    cfg_test_lines: set[int],
+    non_test_code_lines: set[int],
+) -> tuple[bool, bool]:
+    """Verify every diff line lies inside `cfg_test_lines` (allowing contiguous non-prod blank separator lines)."""
+    if not diff_lines:
+        return True, False
+    cfg_hits: set[int] = set()
+    blank_candidates: set[int] = set()
+    for ln, body in diff_lines:
+        if ln in cfg_test_lines:
+            cfg_hits.add(ln)
+        elif body.strip() == "" and ln not in non_test_code_lines:
+            blank_candidates.add(ln)
+        else:
+            return False, False
+    if blank_candidates:
+        if not cfg_hits:
+            return False, False
+        connected = set(cfg_hits)
+        frontier = list(cfg_hits)
+        while frontier:
+            cur = frontier.pop()
+            for nb in (cur - 1, cur + 1):
+                if nb in blank_candidates and nb not in connected:
+                    connected.add(nb)
+                    frontier.append(nb)
+        if not blank_candidates.issubset(connected):
+            return False, False
+    return True, bool(cfg_hits)
+
+
+def is_pure_rust_cfg_test_diff(
+    old_source: str,
+    new_source: str,
+    removed_lines: list[tuple[int, str]],
+    added_lines: list[tuple[int, str]],
+    old_info: RustCfgTestInfo | None = None,
+    new_info: RustCfgTestInfo | None = None,
+) -> bool:
+    """Return True iff 100% of diff hunks lie inside `#[cfg(test)]` items and production tokens are unchanged."""
+    if not removed_lines and not added_lines:
+        return False
+    if old_info is None:
+        old_info = parse_rust_cfg_test_info(old_source)
+    if new_info is None:
+        new_info = parse_rust_cfg_test_info(new_source)
+    if old_info is None or new_info is None:
+        return False
+    # Why: blocks escape attacks like deleting `#[cfg(test)]`, moving `}` up, or adding `#[cfg(test)]` above prod code.
+    if old_info.prod_tokens != new_info.prod_tokens:
+        return False
+    old_ok, old_hit = _diff_lines_within_cfg_test(
+        removed_lines, old_info.cfg_test_lines, old_info.non_test_code_lines
+    )
+    new_ok, new_hit = _diff_lines_within_cfg_test(
+        added_lines, new_info.cfg_test_lines, new_info.non_test_code_lines
+    )
+    return old_ok and new_ok and (old_hit or new_hit)
+
+
+def _strip_rust_line_for_fallback(
     line: str,
-    in_block_comment: bool,
-    rust_raw_hashes: int | None = None,
-) -> tuple[str, bool, int | None]:
-    """Return code-only characters for brace counting (ignores comments, raw/regular strings, char literals)."""
+    block_comment_depth: int,
+    in_str: bool,
+    rust_raw_hashes: int | None,
+) -> tuple[str, int, bool, int | None]:
+    """Strip Rust comments and string/char contents (preserving `""` placeholders) for negative-only fallback."""
     out: list[str] = []
     i = 0
     n = len(line)
-    in_str = False
     while i < n:
         ch = line[i]
         nxt = line[i + 1] if i + 1 < n else ""
@@ -222,9 +1101,13 @@ def _strip_rust_comments_and_strings(
                     continue
             i += 1
             continue
-        if in_block_comment:
+        if block_comment_depth > 0:
+            if ch == "/" and nxt == "*":
+                block_comment_depth += 1
+                i += 2
+                continue
             if ch == "*" and nxt == "/":
-                in_block_comment = False
+                block_comment_depth -= 1
                 i += 2
                 continue
             i += 1
@@ -240,60 +1123,144 @@ def _strip_rust_comments_and_strings(
         if ch == "/" and nxt == "/":
             break
         if ch == "/" and nxt == "*":
-            in_block_comment = True
+            block_comment_depth = 1
             i += 2
             continue
         raw_open = _match_rust_raw_open(line, i)
         if raw_open is not None:
             i, rust_raw_hashes = raw_open
+            out.append('""')
             continue
-        if ch == '"':
+        if ch == '"' or (
+            ch in ("b", "c")
+            and nxt == '"'
+            and not (i > 0 and (line[i - 1].isalnum() or line[i - 1] == "_"))
+        ):
             in_str = True
-            i += 1
+            i += 2 if ch in ("b", "c") else 1
+            out.append('""')
             continue
-        if ch == "'":
-            # Skip single-char literals like '{', '}', '\'' without confusing lifetimes `'a`.
-            if i + 2 < n and line[i + 2] == "'" and nxt != "\\":
-                i += 3
-                continue
-            if i + 3 < n and nxt == "\\" and line[i + 3] == "'":
-                i += 4
+        if ch == "'" or (ch == "b" and nxt == "'"):
+            char_end = _match_rust_char_literal(line, i)
+            if char_end is not None:
+                i = char_end
                 continue
         out.append(ch)
         i += 1
-    return "".join(out), in_block_comment, rust_raw_hashes
+    return "".join(out), block_comment_depth, in_str, rust_raw_hashes
 
 
-def rust_test_line_numbers(source: str) -> set[int]:
-    """Return 1-indexed line numbers belonging to `#[cfg(...test...)]` or `#[test]` items."""
+def _line_has_rust_test_attr(code_line: str) -> bool:
+    """Check if a comment/string-stripped Rust line carries an outer test-only `#[cfg(...)]` or `#[test]` attr."""
+    pos = 0
+    n = len(code_line)
+    while pos < n:
+        idx = code_line.find("#[", pos)
+        if idx < 0:
+            break
+        depth = 0
+        j = idx + 1
+        while j < n:
+            if code_line[j] == "[":
+                depth += 1
+            elif code_line[j] == "]":
+                depth -= 1
+                if depth == 0:
+                    j += 1
+                    break
+            j += 1
+        if depth == 0:
+            attr_tts = _tokenize_rust(code_line[idx + 2 : j - 1])
+            if attr_tts is not None and (_is_cfg_test_attr(attr_tts) or _is_test_attr(attr_tts)):
+                return True
+        pos = idx + 2
+    return False
+
+
+def _rust_fallback_test_lines(source: str) -> set[int]:
+    """Resilient fail-closed line locator for Rust test blocks used EXCLUSIVELY for negative enforcement.
+
+    Never grants positive test credit; ensures deleted assertions and added tautologies inside
+    `#[cfg(test)]` / `#[test]` blocks are still caught even if the file fails strict item parsing.
+    """
     test_lines: set[int] = set()
-    in_block_comment = False
+    # Tier 1: if delimiters/strings/comments tokenize cleanly, scan token trees iteratively for test attrs.
+    tts = _tokenize_rust(source)
+    if tts is not None:
+        work: list[list[_RustToken | _RustGroup]] = [tts]
+        while work:
+            seq = work.pop()
+            i = 0
+            n = len(seq)
+            while i < n:
+                if _is_rust_punct(seq[i], "#") and i + 1 < n and _is_rust_group(seq[i + 1], "["):
+                    start_line = seq[i].start_line
+                    has_test = False
+                    j = i
+                    while j < n and _is_rust_punct(seq[j], "#") and j + 1 < n and _is_rust_group(seq[j + 1], "["):
+                        attr_ch = seq[j + 1].children  # type: ignore[union-attr]
+                        if _is_cfg_test_attr(attr_ch) or _is_test_attr(attr_ch):
+                            has_test = True
+                        j += 2
+                    if has_test:
+                        k = j
+                        end_line = seq[j - 1].end_line
+                        angle_depth = 0
+                        while k < n:
+                            tt = seq[k]
+                            if _is_rust_punct(tt, "<"):
+                                angle_depth += 1
+                            elif _is_rust_punct(tt, ">"):
+                                prev = seq[k - 1] if k > j else None
+                                is_arrow = isinstance(prev, _RustToken) and prev.text in ("-", "=")
+                                if not is_arrow and angle_depth > 0:
+                                    angle_depth -= 1
+                            elif angle_depth == 0 and _is_rust_group(tt, "{"):
+                                end_line = tt.end_line
+                                k += 1
+                                break
+                            elif angle_depth == 0 and _is_rust_punct(tt, ";"):
+                                end_line = tt.end_line
+                                k += 1
+                                break
+                            end_line = tt.end_line
+                            k += 1
+                        test_lines.update(range(start_line, end_line + 1))
+                        i = k
+                        continue
+                    i = j
+                    continue
+                if isinstance(seq[i], _RustGroup) and seq[i].open_ch == "{":
+                    work.append(seq[i].children)  # type: ignore[arg-type]
+                i += 1
+        return test_lines
+
+    # Tier 2: line-based comment/string/raw-string fallback when tokenization fails (e.g. unbalanced braces).
+    src = source[1:] if source.startswith("\ufeff") else source
+    block_comment_depth = 0
+    in_str = False
     rust_raw_hashes: int | None = None
     pending_attr = False
     in_block = False
     depth = 0
-
-    for lineno, raw in enumerate(source.splitlines(), start=1):
-        code, in_block_comment, rust_raw_hashes = _strip_rust_comments_and_strings(
-            raw, in_block_comment, rust_raw_hashes
+    for lineno, raw in enumerate(_split_lf_lines(src), start=1):
+        code, block_comment_depth, in_str, rust_raw_hashes = _strip_rust_line_for_fallback(
+            raw, block_comment_depth, in_str, rust_raw_hashes
         )
         stripped = code.strip()
         if not in_block and not pending_attr:
-            if RUST_CFG_TEST_RE.match(raw) or RUST_TEST_ATTR_RE.match(raw):
-                # Ignore lines that were only comments (e.g. `// #[test]`).
-                if stripped.startswith("#["):
-                    pending_attr = True
-                    test_lines.add(lineno)
-                    opens = code.count("{")
-                    closes = code.count("}")
-                    if opens > 0:
-                        depth = opens - closes
-                        pending_attr = False
-                        in_block = depth > 0
-                    elif ";" in code:
-                        pending_attr = False
+            if "#[" in code and _line_has_rust_test_attr(code):
+                pending_attr = True
+                test_lines.add(lineno)
+                opens = code.count("{")
+                closes = code.count("}")
+                if opens > 0:
+                    depth = opens - closes
+                    pending_attr = False
+                    in_block = depth > 0
+                elif ";" in code:
+                    pending_attr = False
             continue
-
         if pending_attr:
             test_lines.add(lineno)
             opens = code.count("{")
@@ -305,15 +1272,20 @@ def rust_test_line_numbers(source: str) -> set[int]:
             elif ";" in code and not stripped.startswith("#["):
                 pending_attr = False
             continue
-
-        # Inside an active test module / test fn block.
         test_lines.add(lineno)
         depth += code.count("{") - code.count("}")
         if depth <= 0:
             in_block = False
             depth = 0
-
     return test_lines
+
+
+def rust_test_line_numbers(source: str) -> set[int]:
+    """Return 1-indexed line numbers belonging to strictly test-only `#[cfg(test)]` or `#[test]` items."""
+    info = parse_rust_cfg_test_info(source)
+    if info is None:
+        return set()
+    return set(info.test_attr_lines)
 
 
 def _parse_diff_lines(diff_text: str) -> tuple[list[tuple[int, str]], list[tuple[int, str]]]:
@@ -323,7 +1295,7 @@ def _parse_diff_lines(diff_text: str) -> tuple[list[tuple[int, str]], list[tuple
     old_ln = 0
     new_ln = 0
     in_hunk = False
-    for dln in diff_text.splitlines():
+    for dln in _split_lf_lines(diff_text):
         m = HUNK_RE.match(dln)
         if m:
             old_ln = int(m.group(1))
@@ -660,9 +1632,10 @@ def _scan_line_code(
 def _parse_code_lines(source: str, rel_path: str) -> dict[int, tuple[str, list[tuple[int, int]]]]:
     """Return 1-indexed `(comment_stripped_line, string_or_regex_spans)` across a full file."""
     ext = pathlib.PurePosixPath(rel_path.replace("\\", "/")).suffix.lower()
+    src = source[1:] if source.startswith("\ufeff") else source
     parsed: dict[int, tuple[str, list[tuple[int, int]]]] = {}
     state = _ScanState()
-    for lineno, raw in enumerate(source.splitlines(), start=1):
+    for lineno, raw in enumerate(_split_lf_lines(src), start=1):
         parsed[lineno] = _scan_line_code(raw, ext, state)
     return parsed
 
@@ -741,9 +1714,26 @@ def git(repo: pathlib.Path, *args: str) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         ["git", "-C", str(repo), *args],
         text=True,
+        encoding="utf-8",
+        errors="replace",
         capture_output=True,
         timeout=15,
     )
+
+
+def _git_show_text_strict(repo: pathlib.Path, rev_path: str) -> tuple[bool, str]:
+    """Read a git blob as strict UTF-8 text; fail closed on non-zero exit, NUL bytes, or invalid UTF-8."""
+    r = subprocess.run(
+        ["git", "-C", str(repo), "show", rev_path],
+        capture_output=True,
+        timeout=15,
+    )
+    if r.returncode != 0 or b"\x00" in r.stdout:
+        return False, ""
+    try:
+        return True, r.stdout.decode("utf-8")
+    except UnicodeDecodeError:
+        return False, ""
 
 
 def evaluate_range(
@@ -769,29 +1759,121 @@ def evaluate_range(
     test_files_seen: list[str] = []
     impl_files_seen: list[str] = []
     inline_rust_test_files: list[str] = []
+    rust_cfg_test_only_files: list[str] = []
     ratchet_skipped: list[str] = []
     untested_impl_commits: list[str] = []
     assertions_removed_total = 0
 
     for idx, entry in enumerate(commits):
         sha = entry.split("\t", 1)[0].strip()
-        r_files = git(repo, "diff-tree", "--no-commit-id", "--name-only", "-r", sha)
+        r_files = git(repo, "-c", "core.quotePath=false", "diff-tree", "--no-commit-id", "--name-only", "-r", sha)
         if r_files.returncode != 0:
             violations.append(f"diff_tree_failed:{sha[:7]}")
             continue
         files = [f.strip() for f in r_files.stdout.splitlines() if f.strip()]
         t_files = [f for f in files if is_test_file(f)]
-        i_files = [f for f in files if is_impl_file(f)]
+        raw_i_files = [f for f in files if is_impl_file(f)]
 
+        # Check commit parent count and in-place `M` statuses for fail-closed Rust `#[cfg(test)]` diff classification.
+        rs_candidates = [f for f in raw_i_files if f.lower().endswith(".rs")]
+        has_single_parent = False
+        modified_in_place_rs: set[str] = set()
+        if rs_candidates:
+            r_parents = git(repo, "rev-list", "--parents", "-n", "1", sha)
+            if r_parents.returncode == 0:
+                parts = r_parents.stdout.strip().split()
+                has_single_parent = len(parts) == 2
+            r_status = git(
+                repo,
+                "-c",
+                "core.quotePath=false",
+                "diff-tree",
+                "--no-commit-id",
+                "--name-status",
+                "-r",
+                "-M",
+                sha,
+            )
+            if r_status.returncode == 0:
+                for st_line in r_status.stdout.splitlines():
+                    st_parts = st_line.split("\t")
+                    if len(st_parts) == 2 and st_parts[0] == "M":
+                        modified_in_place_rs.add(st_parts[1])
+
+        # Inspect `.rs` impl candidates once to partition pure `#[cfg(test)]`-only diffs from real impl diffs.
+        rs_inspections: dict[str, dict] = {}
+        cfg_test_only_rs_files: list[str] = []
+        i_files: list[str] = []
+        for rf in raw_i_files:
+            if not rf.lower().endswith(".rs"):
+                i_files.append(rf)
+                continue
+            is_binary = False
+            r_numstat = git(repo, "show", "--numstat", "--format=", sha, "--", rf)
+            if r_numstat.returncode == 0:
+                for ns_line in r_numstat.stdout.splitlines():
+                    if ns_line.startswith("-\t-\t"):
+                        is_binary = True
+                        break
+
+            r_diff = git(repo, "show", "--unified=0", "--format=", sha, "--", rf)
+            removed_lines, added_lines = ([], []) if is_binary else _parse_diff_lines(r_diff.stdout)
+            if not is_binary and "\x00" in r_diff.stdout:
+                is_binary = True
+
+            if is_binary:
+                old_ok_git, old_src = False, ""
+                new_ok_git, new_src = False, ""
+            else:
+                old_ok_git, old_src = _git_show_text_strict(repo, f"{sha}^:{rf}") if has_single_parent else (False, "")
+                new_ok_git, new_src = _git_show_text_strict(repo, f"{sha}:{rf}")
+
+            old_info = parse_rust_cfg_test_info(old_src) if (old_ok_git and not is_binary) else None
+            new_info = parse_rust_cfg_test_info(new_src) if (new_ok_git and not is_binary) else None
+            is_pure_cfg_test = (
+                has_single_parent
+                and rf in modified_in_place_rs
+                and not is_binary
+                and r_diff.returncode == 0
+                and old_ok_git
+                and new_ok_git
+                and is_pure_rust_cfg_test_diff(
+                    old_src,
+                    new_src,
+                    removed_lines,
+                    added_lines,
+                    old_info=old_info,
+                    new_info=new_info,
+                )
+            )
+            rs_inspections[rf] = {
+                "removed_lines": removed_lines,
+                "added_lines": added_lines,
+                "old_ok_git": old_ok_git,
+                "new_ok_git": new_ok_git,
+                "old_src": old_src,
+                "new_src": new_src,
+                "is_binary": is_binary,
+                "old_info": old_info,
+                "new_info": new_info,
+                "is_pure_cfg_test": is_pure_cfg_test,
+            }
+            if is_pure_cfg_test:
+                cfg_test_only_rs_files.append(rf)
+            else:
+                i_files.append(rf)
+
+        effective_t_files = t_files + cfg_test_only_rs_files
         if i_files and first_impl_idx is None:
             first_impl_idx = idx
-        test_files_seen.extend(t_files)
+        test_files_seen.extend(effective_t_files)
         impl_files_seen.extend(i_files)
+        rust_cfg_test_only_files.extend(cfg_test_only_rs_files)
 
-        if t_files and i_files:
-            violations.append(f"tests_modified_with_impl:{sha[:7]}:{','.join(t_files)}")
+        if effective_t_files and i_files:
+            violations.append(f"tests_modified_with_impl:{sha[:7]}:{','.join(effective_t_files)}")
 
-        # Track assertions removed/added in standalone test files.
+        # Track assertions removed/added in standalone test files and pure `#[cfg(test)]` Rust diffs.
         commit_test_assertions_removed = 0
         commit_test_assertions_added = 0
         r_body_cache: str | None = None
@@ -844,35 +1926,42 @@ def evaluate_range(
                 if not get_skip_reason():
                     violations.append(f"test_assertions_modified:{sha[:7]}:{tf}:{removed}")
 
-        # Mut B: a comment-only or assertion-less test file edit does NOT satisfy test-first.
-        if t_files and commit_test_assertions_added > 0 and first_standalone_test_idx is None:
-            first_standalone_test_idx = idx
-
-        # Inspect Rust impl files for inline `#[cfg(test)]` / `#[test]` additions and assertion weakening.
+        # Inspect Rust `.rs` files (both pure `#[cfg(test)]`-only diffs and mixed impl diffs) for assertions & weakening.
         commit_has_inline_rust_test = False
-        for rf in i_files:
-            if not rf.lower().endswith(".rs"):
+        for rf in raw_i_files:
+            if rf not in rs_inspections:
                 continue
-            r_diff = git(repo, "show", "--unified=0", "--format=", sha, "--", rf)
-            removed_lines, added_lines = _parse_diff_lines(r_diff.stdout)
-            r_old = git(repo, "show", f"{sha}^:{rf}")
-            r_new = git(repo, "show", f"{sha}:{rf}")
-            old_test_lines = rust_test_line_numbers(r_old.stdout) if r_old.returncode == 0 else set()
-            new_test_lines = rust_test_line_numbers(r_new.stdout) if r_new.returncode == 0 else set()
-            old_code_lines = _parse_code_lines(r_old.stdout, rf) if r_old.returncode == 0 else {}
-            new_code_lines = _parse_code_lines(r_new.stdout, rf) if r_new.returncode == 0 else {}
+            insp = rs_inspections[rf]
+            removed_lines = insp["removed_lines"]
+            added_lines = insp["added_lines"]
+            old_info = insp["old_info"]
+            new_info = insp["new_info"]
+            # Why: decouple positive test credit (strictly gated on clean parse) from negative enforcement
+            # (assertion removals/rewrites and tautologies still fail closed via fallback scan on unparseable files).
+            old_neg_test_lines = (
+                set(old_info.test_attr_lines)
+                if old_info is not None
+                else (_rust_fallback_test_lines(insp["old_src"]) if (insp["old_ok_git"] and not insp["is_binary"]) else set())
+            )
+            new_neg_test_lines = (
+                set(new_info.test_attr_lines)
+                if new_info is not None
+                else (_rust_fallback_test_lines(insp["new_src"]) if (insp["new_ok_git"] and not insp["is_binary"]) else set())
+            )
+            old_code_lines = _parse_code_lines(insp["old_src"], rf) if insp["old_ok_git"] else {}
+            new_code_lines = _parse_code_lines(insp["new_src"], rf) if insp["new_ok_git"] else {}
 
             old_asserts = 0
             for ln, body in removed_lines:
-                if ln not in old_test_lines:
+                if ln not in old_neg_test_lines:
                     continue
                 code, spans = old_code_lines.get(ln) or _fallback_scan(body, rf)
                 if _line_has_assertion(code, spans, ".rs"):
                     old_asserts += 1
-            new_asserts = 0
+            new_neg_asserts = 0
             new_tautologies = 0
             for ln, body in added_lines:
-                if ln not in new_test_lines:
+                if ln not in new_neg_test_lines:
                     continue
                 code, spans = new_code_lines.get(ln) or _fallback_scan(body, rf)
                 if not code.strip():
@@ -881,9 +1970,9 @@ def evaluate_range(
                     new_tautologies += 1
                     violations.append(f"tautology_assertion:{sha[:7]}:{rf}:{ln}")
                 elif _line_has_assertion(code, spans, ".rs"):
-                    new_asserts += 1
+                    new_neg_asserts += 1
 
-            total_new_syntax_asserts = new_asserts + new_tautologies
+            total_new_syntax_asserts = new_neg_asserts + new_tautologies
             if old_asserts > total_new_syntax_asserts:
                 diff_n = old_asserts - total_new_syntax_asserts
                 assertions_removed_total += diff_n
@@ -891,23 +1980,33 @@ def evaluate_range(
             elif old_asserts > 0:
                 violations.append(f"test_assertions_modified:{sha[:7]}:{rf}:{old_asserts}")
 
-            if new_asserts > 0:
+            positive_new_asserts = new_neg_asserts if new_info is not None else 0
+            if insp["is_pure_cfg_test"]:
+                commit_test_assertions_added += positive_new_asserts
+                commit_test_assertions_removed += old_asserts
+                if positive_new_asserts > 0:
+                    inline_rust_test_files.append(rf)
+            elif positive_new_asserts > 0:
                 commit_has_inline_rust_test = True
                 inline_rust_test_files.append(rf)
 
-        # Flag standalone test file that removes/rewrites any assertion line after an impl commit.
+        # Mut B: a comment-only or assertion-less test commit does NOT satisfy test-first.
+        if effective_t_files and not i_files and commit_test_assertions_added > 0 and first_standalone_test_idx is None:
+            first_standalone_test_idx = idx
+
+        # Flag test-only commit that removes/rewrites any assertion line after an impl commit.
         # Purely additive test-only commits (0 assertions removed) in a multi-commit push are allowed.
         if (
-            t_files
+            effective_t_files
             and first_impl_idx is not None
             and idx > first_impl_idx
             and not i_files
             and commit_test_assertions_removed > 0
         ):
-            violations.append(f"test_modified_after_impl:{sha[:7]}:{','.join(t_files)}")
+            violations.append(f"test_modified_after_impl:{sha[:7]}:{','.join(effective_t_files)}")
 
-        # Per-commit test coverage check for impl-only commits (without prior standalone test commit).
-        if i_files and not t_files and not commit_has_inline_rust_test:
+        # Per-commit test coverage check for impl-only commits (without prior standalone or pure #[cfg(test)] test commit).
+        if i_files and not effective_t_files and not commit_has_inline_rust_test:
             has_prior_standalone_test = (
                 first_standalone_test_idx is not None and first_standalone_test_idx < idx
             )
@@ -926,6 +2025,8 @@ def evaluate_range(
                 violations.append("test_commit_after_impl")
             else:
                 violations.append("no_test_first_commit")
+    elif test_files_seen and not violations:
+        test_before_impl = True
 
     ok = len(violations) == 0
     return {
@@ -935,6 +2036,7 @@ def evaluate_range(
         "test_files": sorted(set(test_files_seen)),
         "impl_files": sorted(set(impl_files_seen)),
         "inline_rust_tests": sorted(set(inline_rust_test_files)),
+        "rust_cfg_test_only_files": sorted(set(rust_cfg_test_only_files)),
         "ratchet_skipped": ratchet_skipped,
         "untested_impl_commits": untested_impl_commits,
         "assertions_removed": assertions_removed_total,
@@ -1714,7 +2816,140 @@ def run_selftest() -> int:
         print(f"SELFTEST_FAIL go multi-line raw string false match: {go_parsed}", file=sys.stderr)
         return 1
 
-    print("SELFTEST_OK positive=10 negative=8 mutation=10 opt_out=3")
+    # Scenario 24 (Positive Rust pure #[cfg(test)]-only diffs & 2-commit TDD inside src/lib.rs).
+    with tempfile.TemporaryDirectory(prefix="ratchet-rs-cfg-pos-") as td:
+        repo = pathlib.Path(td)
+        _init_repo(repo)
+        (repo / "src").mkdir()
+        lib_v1 = (
+            "pub fn helper_a() -> i32 { 1 }\n"
+            "pub fn helper_b() -> i32 { 2 }\n\n"
+            "#[cfg(test)]\n"
+            "#[allow(dead_code)]\n"
+            "mod lifecycle_tests {\n"
+            "    use super::{helper_a};\n"
+            '    const RAW: &str = r#"}"#;\n'
+            "    const CH: char = '}';\n"
+            "    // }\n"
+            "    #[test]\n"
+            "    fn checks_a() {\n"
+            "        assert_eq!(helper_a(), 1);\n"
+            "    }\n"
+            "}\n"
+        )
+        (repo / "src/lib.rs").write_text(lib_v1, encoding="utf-8")
+        git(repo, "add", "src/lib.rs")
+        git(repo, "commit", "-m", "feat: init rust lib")
+        base_cfg_pos = git(repo, "rev-parse", "HEAD").stdout.strip()
+
+        # 1-commit pure #[cfg(test)] import fix (zero new assertions, zero prod edits) -> PASS.
+        lib_v2 = lib_v1.replace("use super::{helper_a};", "use super::{helper_a, helper_b};")
+        (repo / "src/lib.rs").write_text(lib_v2, encoding="utf-8")
+        git(repo, "add", "src/lib.rs")
+        git(repo, "commit", "-m", "fix(test): import helper_b in cfg(test)")
+        res_cfg_1c = evaluate_range(repo, base_cfg_pos, "HEAD")
+        if not res_cfg_1c["ok"] or not res_cfg_1c["test_commit_before_impl"] or res_cfg_1c["violations"]:
+            print(f"SELFTEST_FAIL pure cfg(test) 1-commit import fix failed: {res_cfg_1c}", file=sys.stderr)
+            return 1
+
+        # 2-commit sequence: Commit 1 adds #[test] inside #[cfg(test)], Commit 2 edits prod code -> PASS.
+        base_cfg_2c = git(repo, "rev-parse", "HEAD").stdout.strip()
+        lib_v3 = lib_v2.replace(
+            "    #[test]\n    fn checks_a() {\n        assert_eq!(helper_a(), 1);\n    }\n",
+            "    #[test]\n    fn checks_a() {\n        assert_eq!(helper_a(), 1);\n    }\n"
+            "    #[test]\n    fn checks_b() {\n        assert_eq!(helper_b(), 3);\n    }\n",
+        )
+        (repo / "src/lib.rs").write_text(lib_v3, encoding="utf-8")
+        git(repo, "add", "src/lib.rs")
+        git(repo, "commit", "-m", "test: lock helper_b inside cfg(test)")
+        lib_v4 = lib_v3.replace("pub fn helper_b() -> i32 { 2 }", "pub fn helper_b() -> i32 { 3 }")
+        (repo / "src/lib.rs").write_text(lib_v4, encoding="utf-8")
+        git(repo, "add", "src/lib.rs")
+        git(repo, "commit", "-m", "fix: return 3 from helper_b")
+        res_cfg_2c = evaluate_range(repo, base_cfg_2c, "HEAD")
+        if not res_cfg_2c["ok"] or not res_cfg_2c["test_commit_before_impl"] or res_cfg_2c["violations"]:
+            print(f"SELFTEST_FAIL 2-commit cfg(test)-then-prod failed: {res_cfg_2c}", file=sys.stderr)
+            return 1
+
+        # Standalone `#[cfg(test)] use ...;` edit -> PASS.
+        base_cfg_use = git(repo, "rev-parse", "HEAD").stdout.strip()
+        lib_v5 = "#[cfg(test)]\nuse std::fmt;\n" + lib_v4
+        (repo / "src/lib.rs").write_text(lib_v5, encoding="utf-8")
+        git(repo, "add", "src/lib.rs")
+        git(repo, "commit", "-m", "test: add cfg(test) use item")
+        res_cfg_use = evaluate_range(repo, base_cfg_use, "HEAD")
+        if not res_cfg_use["ok"] or not res_cfg_use["test_commit_before_impl"]:
+            print(f"SELFTEST_FAIL cfg(test) use item failed: {res_cfg_use}", file=sys.stderr)
+            return 1
+
+    # Scenario 25 (Negative & Mutation Rust #[cfg(test)] fail-closed checks).
+    for neg_label, old_rs, new_rs, expected_v in [
+        (
+            "mixed_prod_and_cfg_test",
+            "pub fn f() -> i32 { 1 }\n#[cfg(test)]\nmod tests {\n    use super::f;\n}\n",
+            "pub fn f() -> i32 { 2 }\n#[cfg(test)]\nmod tests {\n    use super::*;\n}\n",
+            "no_test_first_commit",
+        ),
+        (
+            "cfg_not_test",
+            "#[cfg(not(test))]\npub fn prod_only() -> i32 { 1 }\n",
+            "#[cfg(not(test))]\npub fn prod_only() -> i32 { 2 }\n",
+            "no_test_first_commit",
+        ),
+        (
+            "cfg_any_test_unix",
+            "#[cfg(any(test, unix))]\npub fn prod_unix() -> i32 { 1 }\n",
+            "#[cfg(any(test, unix))]\npub fn prod_unix() -> i32 { 2 }\n",
+            "no_test_first_commit",
+        ),
+        (
+            "spoofed_comment_cfg_test",
+            "// #[cfg(test)]\npub fn f() -> i32 { 1 }\n",
+            "// #[cfg(test)]\npub fn f() -> i32 { 2 }\n",
+            "no_test_first_commit",
+        ),
+        (
+            "spoofed_string_cfg_test",
+            'pub fn f() -> &\'static str { "#[cfg(test)] mod x {" }\n',
+            'pub fn f() -> &\'static str { "#[cfg(test)] mod y {" }\n',
+            "no_test_first_commit",
+        ),
+        (
+            "unbalanced_braces_fail_closed",
+            "pub fn f() -> i32 { 1 }\n#[cfg(test)]\nmod tests { fn h() -> i32 { 1 } }\n",
+            "pub fn f() -> i32 { 1 }\n#[cfg(test)]\nmod tests { fn h() -> i32 { 2 }\n",
+            "no_test_first_commit",
+        ),
+        (
+            "delete_cfg_test_escape",
+            "pub fn f() -> i32 { 1 }\n#[cfg(test)]\npub fn sneaky() -> i32 { 9 }\n",
+            "pub fn f() -> i32 { 1 }\npub fn sneaky() -> i32 { 9 }\n",
+            "no_test_first_commit",
+        ),
+        (
+            "pure_cfg_test_assert_removed",
+            "pub fn f() -> i32 { 1 }\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn t() {\n        assert_eq!(1, 1);\n        assert!(true == (1 == 1));\n    }\n}\n",
+            "pub fn f() -> i32 { 1 }\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn t() {\n        assert_eq!(1, 1);\n    }\n}\n",
+            "test_assertions_removed:",
+        ),
+    ]:
+        with tempfile.TemporaryDirectory(prefix=f"ratchet-rs-cfg-neg-{neg_label}-") as td:
+            repo = pathlib.Path(td)
+            _init_repo(repo)
+            (repo / "src").mkdir()
+            (repo / "src/lib.rs").write_text(old_rs, encoding="utf-8")
+            git(repo, "add", "src/lib.rs")
+            git(repo, "commit", "-m", "feat: init")
+            base_cn = git(repo, "rev-parse", "HEAD").stdout.strip()
+            (repo / "src/lib.rs").write_text(new_rs, encoding="utf-8")
+            git(repo, "add", "src/lib.rs")
+            git(repo, "commit", "-m", f"fix: {neg_label}")
+            res_cn = evaluate_range(repo, base_cn, "HEAD")
+            if res_cn["ok"] or not any(v.startswith(expected_v) for v in res_cn["violations"]):
+                print(f"SELFTEST_FAIL cfg(test) negative {neg_label} missed {expected_v}: {res_cn}", file=sys.stderr)
+                return 1
+
+    print("SELFTEST_OK positive=13 negative=14 mutation=12 opt_out=3")
     return 0
 
 
