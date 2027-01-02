@@ -1869,4 +1869,142 @@ mod tests {
         }
         let _ = fs::remove_dir_all(&cfg.data_dir);
     }
+    #[test]
+    fn settle_auto_clears_working_timeout_warn_and_preserves_manual_or_busy_warn() {
+        let cfg = temp_cfg("settle-working-timeout");
+
+        // Positive 1: watchdog-generated WARN (`reason = "working_timeout"`, no active_tasks)
+        // auto-settles to IDLE (`working_timeout_recovered`) and resets presence.json.
+        apply_status_at(&cfg, "working", "long task", 1000.0).unwrap();
+        let (fired, warned) = check_stale_working_state(
+            &cfg,
+            1000.0 + STUCK_WORKING_TIMEOUT_S,
+            STUCK_WORKING_TIMEOUT_S,
+        )
+        .unwrap();
+        assert!(fired);
+        assert_eq!(warned.state, ChatState::Warn);
+        assert_eq!(warned.reason, "working_timeout");
+
+        let outcome = settle_state_for_send_at(&cfg, 3000.0).unwrap();
+        assert_eq!(outcome, SettleOutcome::Transitioned);
+        let recovered = read_snapshot_or_default(&cfg.state_snapshot_file);
+        assert_eq!(recovered.state, ChatState::Idle);
+        assert_eq!(recovered.prev_state, Some(ChatState::Warn));
+        assert_eq!(recovered.reason, "working_timeout_recovered");
+        assert!(recovered.message_id.is_empty());
+        let pres = try_read_valid_presence(&cfg.presence_file).unwrap();
+        assert_eq!(pres.state, "done");
+        assert_eq!(pres.discord_status, "online");
+        assert_eq!(pres.text, PRESENCE_DEFAULT_TEXT);
+        let ev_raw = fs::read_to_string(&cfg.state_events_file).unwrap();
+        assert!(
+            ev_raw.contains("\"from\":\"WARN\",\"to\":\"IDLE\",\"reason\":\"working_timeout_recovered\""),
+            "missing recovery event in {ev_raw}"
+        );
+
+        // Positive 2: full real lifecycle where a stale timed-out turn holds `message_id = "msg-old"`,
+        // a new user message arrives (`mark_message_received_at` returns Ok(false) because state is WARN),
+        // and the bot's reply echo referencing `"msg-new"` STILL recovers `WARN(working_timeout) -> IDLE`
+        // and heals `presence.json` back to `PRESENCE_DEFAULT_TEXT`.
+        assert!(mark_message_received_at(&cfg, "msg-old", 3100.0).unwrap());
+        assert!(promote_received_to_working_at(&cfg, 0, 3101.0).unwrap());
+        let (fired_old, warned_old) = check_stale_working_state(
+            &cfg,
+            3101.0 + STUCK_WORKING_TIMEOUT_S,
+            STUCK_WORKING_TIMEOUT_S,
+        )
+        .unwrap();
+        assert!(fired_old);
+        assert_eq!(warned_old.state, ChatState::Warn);
+        assert_eq!(warned_old.reason, "working_timeout");
+        assert_eq!(warned_old.message_id, "msg-old");
+        assert!(!mark_message_received_at(&cfg, "msg-new", 5000.0).unwrap());
+        assert!(should_settle_on_bot_echo(&warned_old, Some("msg-new"), 0));
+        assert_eq!(
+            settle_state_for_bot_echo_at(&cfg, Some("msg-new"), 0, 5005.0).unwrap(),
+            SettleOutcome::Transitioned
+        );
+        let recovered_echo = read_snapshot_or_default(&cfg.state_snapshot_file);
+        assert_eq!(recovered_echo.state, ChatState::Idle);
+        assert_eq!(recovered_echo.prev_state, Some(ChatState::Warn));
+        assert_eq!(recovered_echo.reason, "working_timeout_recovered");
+        assert!(recovered_echo.message_id.is_empty());
+        let pres_echo = try_read_valid_presence(&cfg.presence_file).unwrap();
+        assert_eq!(pres_echo.state, "done");
+        assert_eq!(pres_echo.discord_status, "online");
+        assert_eq!(pres_echo.text, PRESENCE_DEFAULT_TEXT);
+
+        // Negative 1: manual / incident WARN (`reason != "working_timeout"`) MUST remain preserved
+        // across send settle AND bot-echo settle (both matching and mismatching `ref_id`).
+        for reason in ["netlog down", "status:warn", ""] {
+            let warn_snap = ChatSnapshot {
+                state: ChatState::Warn,
+                prev_state: Some(ChatState::Working),
+                reason: reason.to_string(),
+                message_id: "msg-incident".to_string(),
+                ts: 5200.0,
+                seq: 20,
+                ..ChatSnapshot::default()
+            };
+            save_snapshot_atomic(&cfg.state_snapshot_file, &warn_snap).unwrap();
+            assert_eq!(
+                settle_state_for_send_at(&cfg, 5205.0).unwrap(),
+                SettleOutcome::Preserved(ChatState::Warn),
+                "manual/incident WARN reason={reason:?} must stay preserved on send"
+            );
+            assert_eq!(
+                settle_state_for_bot_echo_at(&cfg, Some("msg-incident"), 0, 5206.0).unwrap(),
+                SettleOutcome::Preserved(ChatState::Warn),
+                "manual/incident WARN reason={reason:?} must stay preserved on matching echo"
+            );
+            assert_eq!(
+                settle_state_for_bot_echo_at(&cfg, Some("msg-other"), 0, 5207.0).unwrap(),
+                SettleOutcome::Preserved(ChatState::Warn),
+                "manual/incident WARN reason={reason:?} must stay preserved on mismatching echo"
+            );
+            assert_eq!(
+                read_snapshot_or_default(&cfg.state_snapshot_file).state,
+                ChatState::Warn
+            );
+        }
+
+        // Negative 2: `working_timeout` WARN with non-empty `active_tasks` MUST remain preserved
+        // on both send settle and bot-echo settle.
+        let mut active_tasks = BTreeMap::new();
+        active_tasks.insert(
+            "bg-build".to_string(),
+            TaskEntry {
+                state: ChatState::Working,
+                reason: "cargo build".to_string(),
+                ts: 5300.0,
+                message_id: String::new(),
+            },
+        );
+        let busy_warn = ChatSnapshot {
+            state: ChatState::Warn,
+            prev_state: Some(ChatState::Working),
+            reason: "working_timeout".to_string(),
+            message_id: "msg-old".to_string(),
+            ts: 5300.0,
+            seq: 25,
+            active_tasks,
+            ..ChatSnapshot::default()
+        };
+        save_snapshot_atomic(&cfg.state_snapshot_file, &busy_warn).unwrap();
+        assert_eq!(
+            settle_state_for_send_at(&cfg, 5305.0).unwrap(),
+            SettleOutcome::Preserved(ChatState::Warn)
+        );
+        assert_eq!(
+            settle_state_for_bot_echo_at(&cfg, Some("msg-new"), 0, 5306.0).unwrap(),
+            SettleOutcome::Preserved(ChatState::Warn)
+        );
+        assert_eq!(
+            read_snapshot_or_default(&cfg.state_snapshot_file).state,
+            ChatState::Warn
+        );
+
+        let _ = fs::remove_dir_all(&cfg.data_dir);
+    }
 }
