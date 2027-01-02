@@ -949,7 +949,12 @@ fn pure_guards_multicall_argv0_and_global_selftest() {
     let root_s = root.to_string_lossy().into_owned();
 
     // Global `pure-guards --selftest` exercises all guards incl. ci-pins and worktree-isolation.
-    let st = run_bin(&bin, &["--selftest"]);
+    // Pass PURE_REPO explicitly so the test stays hermetic when invoked from coo/rust without ~/pure.
+    let st = Command::new(&bin)
+        .arg("--selftest")
+        .env("PURE_REPO", &root)
+        .output()
+        .expect("spawn pure-guards --selftest");
     assert!(
         st.status.success(),
         "pure-guards --selftest failed: stdout={} stderr={}",
