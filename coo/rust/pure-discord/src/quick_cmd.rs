@@ -427,99 +427,10 @@ pub fn render_quota_at(cache_path: &Path, now_s: f64) -> String {
     format!("額度：{clean}")
 }
 
-fn format_pair_label(label: &str, h5: &Option<String>, wk: &Option<String>, collapse: bool) -> Option<String> {
-    if h5.is_none() && wk.is_none() {
-        return None;
-    }
-    if collapse && h5.is_some() && h5 == wk {
-        return Some(format!("{label} {}", h5.as_deref().unwrap_or_default()));
-    }
-    let mut sub = Vec::new();
-    if let Some(v) = h5 {
-        sub.push(format!("5h {v}"));
-    }
-    if let Some(v) = wk {
-        sub.push(format!("7d {v}"));
-    }
-    Some(format!("{label} {}", sub.join(" · ")))
-}
-
 /// Parses `agy usage` output (ANSI-stripped) into the single-line summary format
 /// stored in `agy-usage-cache.txt`, returning `None` if no valid `0..=100%` metric is found.
 pub fn parse_quota_summary(raw: &str) -> Option<String> {
-    let clean = strip_ansi(raw);
-    let mut g5 = None;
-    let mut gw = None;
-    let mut cb5 = None;
-    let mut cbw = None;
-    let mut c5 = None;
-    let mut cw = None;
-    let mut p5 = None;
-    let mut pw = None;
-    for ln in clean.lines() {
-        let is_5h = ln.contains("Five Hour");
-        let is_wk = ln.contains("Weekly");
-        if !is_5h && !is_wk {
-            continue;
-        }
-        let Some(p) = first_valid_percent(ln) else {
-            continue;
-        };
-        let has_gemini = ln.contains("Gemini");
-        let has_claude = ln.contains("Claude");
-        let has_gpt = ln.contains("GPT");
-        if has_gemini {
-            if is_5h {
-                g5 = Some(p);
-            } else {
-                gw = Some(p);
-            }
-        } else if has_claude && has_gpt {
-            if is_5h {
-                cb5 = Some(p);
-            } else {
-                cbw = Some(p);
-            }
-        } else if has_claude {
-            if is_5h {
-                c5 = Some(p);
-            } else {
-                cw = Some(p);
-            }
-        } else if has_gpt {
-            if is_5h {
-                p5 = Some(p);
-            } else {
-                pw = Some(p);
-            }
-        }
-    }
-    let mut parts = Vec::new();
-    if let Some(g) = format_pair_label("Gemini", &g5, &gw, false) {
-        parts.push(g);
-    }
-    let has_comb = cb5.is_some() || cbw.is_some();
-    let has_claude_only = c5.is_some() || cw.is_some();
-    let has_gpt_only = p5.is_some() || pw.is_some();
-    if !has_comb && has_claude_only && has_gpt_only && (c5 != p5 || cw != pw) {
-        if let Some(c) = format_pair_label("Claude", &c5, &cw, true) {
-            parts.push(c);
-        }
-        if let Some(p) = format_pair_label("GPT", &p5, &pw, true) {
-            parts.push(p);
-        }
-    } else {
-        let m5 = cb5.or(c5).or(p5);
-        let mw = cbw.or(cw).or(pw);
-        if let Some(cg) = format_pair_label("Claude/GPT", &m5, &mw, true) {
-            parts.push(cg);
-        }
-    }
-    if parts.is_empty() {
-        None
-    } else {
-        Some(parts.join("  │  "))
-    }
+    pure_common::quota::parse_quota_summary(raw)
 }
 
 fn is_quota_cache_fresh(mtime_s: Option<f64>, now_s: f64, ttl_s: f64) -> bool {
@@ -1100,52 +1011,6 @@ fn write_quota_cache_atomic_0600(cache_path: &Path, summary: &str) -> Result<(),
     res
 }
 
-fn strip_ansi(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    let mut chars = input.chars().peekable();
-    while let Some(ch) = chars.next() {
-        if ch == '\x1b' && chars.peek() == Some(&'[') {
-            chars.next();
-            for c in chars.by_ref() {
-                if c.is_ascii_alphabetic() {
-                    break;
-                }
-            }
-            continue;
-        }
-        out.push(ch);
-    }
-    out
-}
-
-fn first_valid_percent(line: &str) -> Option<String> {
-    let b = line.as_bytes();
-    for i in 0..b.len() {
-        if b[i] == b'%' {
-            let mut s = i;
-            while s > 0 && b[s - 1].is_ascii_digit() {
-                s -= 1;
-            }
-            if s == i {
-                continue;
-            }
-            let prev_bad = s > 0
-                && matches!(b[s - 1], b'-' | b'+' | b'.' | b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9');
-            let next_bad = i + 1 < b.len() && b[i + 1].is_ascii_alphanumeric();
-            if prev_bad || next_bad {
-                continue;
-            }
-            if let Ok(num_s) = std::str::from_utf8(&b[s..i])
-                && let Ok(val) = num_s.parse::<u16>()
-                && val <= 100
-            {
-                return Some(format!("{val}%"));
-            }
-        }
-    }
-    None
-}
-
 #[cfg(unix)]
 fn set_nonblocking(fd: c_int) {
     // SAFETY: `fcntl(F_GETFL/F_SETFL)` on a valid owned pipe fd.
@@ -1214,7 +1079,26 @@ fn fetch_agy_quota_bounded(agy_bin: &Path, timeout: Duration) -> Result<String, 
     #[cfg(unix)]
     cmd.process_group(0);
 
-    let mut child = cmd.spawn().map_err(|_| RefreshErr::Failed)?;
+    let deadline = Instant::now() + timeout;
+    // Why: on Linux, concurrent threads writing executable shims/updates while a sibling thread
+    // forks (`process_group(0)`) can transiently return `ETXTBSY` (`ExecutableFileBusy`) until
+    // the sibling child finishes `execve` and closes inherited `O_CLOEXEC` descriptors.
+    let mut child = loop {
+        match cmd.spawn() {
+            Ok(c) => break c,
+            Err(err) if err.kind() == io::ErrorKind::ExecutableFileBusy => {
+                let remain = deadline.saturating_duration_since(Instant::now());
+                if remain.is_zero() {
+                    return Err(RefreshErr::Timeout);
+                }
+                std::thread::sleep(Duration::from_millis(10).min(remain));
+                if Instant::now() >= deadline {
+                    return Err(RefreshErr::Timeout);
+                }
+            }
+            Err(_) => return Err(RefreshErr::Failed),
+        }
+    };
     let pid = child.id();
     let mut stdout = child.stdout.take();
     #[cfg(unix)]
@@ -1223,7 +1107,6 @@ fn fetch_agy_quota_bounded(agy_bin: &Path, timeout: Duration) -> Result<String, 
     }
 
     let mut buf = Vec::new();
-    let deadline = Instant::now() + timeout;
     let status = loop {
         if let Some(ref mut p) = stdout
             && drain_stdout_bounded(p, &mut buf)
@@ -1621,6 +1504,48 @@ mod singleflight_tests {
             release_leader.1.notify_all();
         }
         assert_eq!(leader.join().unwrap().as_deref(), Ok("late-result"));
+        assert!(sf.in_flight.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn singleflight_isolates_distinct_cache_paths_without_cross_contamination() {
+        let sf = Arc::new(QuotaSingleflight::default());
+        let key_slow = PathBuf::from("/tmp/pure-discord-sf-iso-slow");
+        let key_fast = PathBuf::from("/tmp/pure-discord-sf-iso-fast");
+        let slow_started = Arc::new((Mutex::new(false), Condvar::new()));
+        let release_slow = Arc::new((Mutex::new(false), Condvar::new()));
+
+        let sf_slow = Arc::clone(&sf);
+        let key_slow_c = key_slow.clone();
+        let started_tx = Arc::clone(&slow_started);
+        let release_rx = Arc::clone(&release_slow);
+        let slow_handle = std::thread::spawn(move || {
+            sf_slow.run(&key_slow_c, Duration::from_secs(2), || {
+                {
+                    let mut flag = started_tx.0.lock().unwrap();
+                    *flag = true;
+                    started_tx.1.notify_all();
+                }
+                let gate = release_rx.0.lock().unwrap();
+                drop(release_rx.1.wait_while(gate, |go| !*go).unwrap());
+                Err(RefreshErr::Timeout)
+            })
+        });
+
+        {
+            let guard = slow_started.0.lock().unwrap();
+            drop(slow_started.1.wait_while(guard, |flag| !*flag).unwrap());
+        }
+
+        let fast_res = sf.run(&key_fast, Duration::from_secs(2), || Err(RefreshErr::Failed));
+        assert_eq!(fast_res, Err(RefreshErr::Failed));
+
+        {
+            let mut go = release_slow.0.lock().unwrap();
+            *go = true;
+            release_slow.1.notify_all();
+        }
+        assert_eq!(slow_handle.join().unwrap(), Err(RefreshErr::Timeout));
         assert!(sf.in_flight.lock().unwrap().is_empty());
     }
 }

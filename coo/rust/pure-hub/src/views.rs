@@ -2,7 +2,7 @@
 
 use crate::{
     C_BOLD, C_DIM, C_MAUVE, C_RESET, C_SKY, error_log_path, git_summary, home_dir, is_executable,
-    pure_engine_bin, read_key_safe, run_cmd, strip_ansi, wait_any_key, which,
+    pure_engine_bin, read_key_safe, run_cmd, wait_any_key, which,
 };
 use std::fs;
 use std::io::{IsTerminal, Write};
@@ -140,77 +140,8 @@ pub fn quota_cache_path() -> std::path::PathBuf {
     home_dir().join(".local/state/tmux-ai/agy-usage-cache.txt")
 }
 
-fn first_percent(line: &str) -> Option<String> {
-    let b = line.as_bytes();
-    for i in 0..b.len() {
-        if b[i] == b'%' {
-            let mut s = i;
-            while s > 0 && b[s - 1].is_ascii_digit() {
-                s -= 1;
-            }
-            if s < i {
-                return Some(line[s..=i].to_string());
-            }
-        }
-    }
-    None
-}
-
 pub fn parse_quota_summary(raw: &str) -> Option<String> {
-    let clean = strip_ansi(raw);
-    let mut g5 = None;
-    let mut gw = None;
-    let mut c5 = None;
-    let mut cw = None;
-    for ln in clean.lines() {
-        if ln.contains("Gemini") && ln.contains("Five Hour") {
-            if let Some(p) = first_percent(ln) {
-                g5 = Some(p);
-            }
-        } else if ln.contains("Gemini") && ln.contains("Weekly") {
-            if let Some(p) = first_percent(ln) {
-                gw = Some(p);
-            }
-        } else if (ln.contains("Claude") || ln.contains("GPT")) && ln.contains("Five Hour") {
-            if let Some(p) = first_percent(ln) {
-                c5 = Some(p);
-            }
-        } else if (ln.contains("Claude") || ln.contains("GPT")) && ln.contains("Weekly")
-            && let Some(p) = first_percent(ln)
-        {
-            cw = Some(p);
-        }
-    }
-    let mut parts = Vec::new();
-    if g5.is_some() || gw.is_some() {
-        let mut gp = Vec::new();
-        if let Some(v) = g5 {
-            gp.push(format!("5h {v}"));
-        }
-        if let Some(v) = gw {
-            gp.push(format!("7d {v}"));
-        }
-        parts.push(format!("Gemini {}", gp.join(" · ")));
-    }
-    if c5.is_some() || cw.is_some() {
-        if c5.is_some() && c5 == cw {
-            parts.push(format!("Claude/GPT {}", c5.unwrap_or_default()));
-        } else {
-            let mut cp = Vec::new();
-            if let Some(v) = c5 {
-                cp.push(format!("5h {v}"));
-            }
-            if let Some(v) = cw {
-                cp.push(format!("7d {v}"));
-            }
-            parts.push(format!("Claude/GPT {}", cp.join(" · ")));
-        }
-    }
-    if parts.is_empty() {
-        None
-    } else {
-        Some(parts.join("  │  "))
-    }
+    pure_common::quota::parse_quota_summary(raw)
 }
 
 pub fn write_quota_cache(raw: &str) {
