@@ -18,6 +18,24 @@ resolve_pure_bin() {
   fi
 }
 
+resolve_pure_adr_bin() {
+  if [[ -n "${PURE_ADR_BIN:-}" && -x "$PURE_ADR_BIN" ]]; then
+    printf '%s\n' "$PURE_ADR_BIN"
+  elif [[ -n "${PURE_BIN_DIR:-}" && -x "$PURE_BIN_DIR/pure-adr" ]]; then
+    printf '%s\n' "$PURE_BIN_DIR/pure-adr"
+  elif [[ -x "$HOME/.local/bin/pure-adr" ]]; then
+    printf '%s\n' "$HOME/.local/bin/pure-adr"
+  elif [[ -x "$ROOT/coo/rust/target/release/pure-adr" ]]; then
+    printf '%s\n' "$ROOT/coo/rust/target/release/pure-adr"
+  elif [[ -x "$ROOT/coo/rust/target/debug/pure-adr" ]]; then
+    printf '%s\n' "$ROOT/coo/rust/target/debug/pure-adr"
+  elif command -v pure-adr >/dev/null 2>&1; then
+    command -v pure-adr
+  else
+    return 1
+  fi
+}
+
 # 1. Secret / private-IP hygiene gate (fail-closed)
 if PURE_BIN_RESOLVED="$(resolve_pure_bin)"; then
   PURE_REPO="$ROOT" "$PURE_BIN_RESOLVED" hygiene
@@ -29,6 +47,18 @@ fi
 # 2. Deterministic FSM codegen drift gate (fail-closed)
 python3 "$ROOT/coo/scripts/gen-fsm.py" --check
 python3 "$ROOT/coo/scripts/gen-task-fsm.py" --check
+
+# 2b. Schema-first ADR gate (fail-closed when docs/adr exists or is a symlink)
+if [[ -e "$ROOT/docs/adr" || -L "$ROOT/docs/adr" ]]; then
+  if PURE_ADR_RESOLVED="$(resolve_pure_adr_bin)"; then
+    "$PURE_ADR_RESOLVED" check --repo "$ROOT"
+  elif [[ -f "$ROOT/coo/rust/Cargo.toml" ]] && command -v cargo >/dev/null 2>&1; then
+    cargo run --quiet --offline --locked --manifest-path "$ROOT/coo/rust/Cargo.toml" -p pure-adr -- check --repo "$ROOT"
+  else
+    echo "pre-push: ERROR: 'pure-adr' binary not found for ADR check (build pure-adr or set PURE_ADR_BIN)" >&2
+    exit 1
+  fi
+fi
 
 # 3. Fast regression eval suite (fail-closed; includes FSM selftest & Rust/Python conformance)
 if [[ -n "${PURE_EVAL_CI:-}" ]]; then

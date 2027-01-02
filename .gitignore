@@ -12,3 +12,7 @@ __pycache__/
 !.env.example
 *.key
 *.pem
+
+# Advisory flock files for pure-adr atomic creation
+.adr.lock
+

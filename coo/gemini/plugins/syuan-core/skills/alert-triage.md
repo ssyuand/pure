@@ -4,6 +4,7 @@ Zero-dependency playbook for handling infrastructure and service alerts without 
 
 ## 1. Investigate Silently First
 - Never forward raw alerts blindly or trigger speculative restarts before checking live evidence.
+- Run `pure-adr lookup <symptom>` (or `pure-adr context --alert-key <key>`) against the repo to immediately surface the Symptom Map 1-line check, historical ADR decision, rejected alternatives, caveats, and rollback before touching live services.
 - Verify the alert timestamp, affected service, and whether the issue is active or already cleared.
 
 ## 2. Isolate Receiver vs. Upstream

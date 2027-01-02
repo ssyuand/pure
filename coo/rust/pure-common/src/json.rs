@@ -56,15 +56,30 @@ impl fmt::Display for JsonError { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> f
 impl std::error::Error for JsonError {}
 
 pub fn parse(input: &str) -> Result<JsonValue, JsonError> {
-    let mut p = Parser { bytes: input.as_bytes(), pos: 0 };
+    parse_with_mode(input, false)
+}
+
+/// Strict RFC 8259 JSON parser that rejects duplicate object keys at every nesting level.
+pub fn parse_strict(input: &str) -> Result<JsonValue, JsonError> {
+    parse_with_mode(input, true)
+}
+
+fn parse_with_mode(input: &str, strict_keys: bool) -> Result<JsonValue, JsonError> {
+    let mut p = Parser {
+        bytes: input.as_bytes(),
+        pos: 0,
+        strict_keys,
+    };
     p.skip_ws();
     let v = p.parse_value(0)?;
     p.skip_ws();
-    if p.pos != p.bytes.len() { return Err(JsonError::new("unexpected trailing characters")); }
+    if p.pos != p.bytes.len() {
+        return Err(JsonError::new("unexpected trailing characters"));
+    }
     Ok(v)
 }
 
-struct Parser<'a> { bytes: &'a [u8], pos: usize }
+struct Parser<'a> { bytes: &'a [u8], pos: usize, strict_keys: bool }
 impl<'a> Parser<'a> {
     fn peek(&self) -> Option<u8> { self.bytes.get(self.pos).copied() }
     fn bump(&mut self) -> Option<u8> { let b = self.peek()?; self.pos += 1; Some(b) }
@@ -174,7 +189,11 @@ impl<'a> Parser<'a> {
         loop {
             self.skip_ws(); let k = self.parse_string()?; self.skip_ws();
             if self.bump() != Some(b':') { return Err(JsonError::new("expected ':' after object key")); }
-            let v = self.parse_value(depth)?; map.insert(k, v); self.skip_ws();
+            let v = self.parse_value(depth)?;
+            if self.strict_keys && map.contains_key(&k) {
+                return Err(JsonError::new(format!("duplicate object key: {k}")));
+            }
+            map.insert(k, v); self.skip_ws();
             match self.bump() { Some(b',') => continue, Some(b'}') => return Ok(JsonValue::Object(map)), _ => return Err(JsonError::new("expected ',' or '}'")) }
         }
     }
@@ -257,5 +276,24 @@ fn push_pretty(out: &mut String, val: &JsonValue, indent: usize) {
             out.push('\n'); for _ in 0..indent { out.push(' '); } out.push('}');
         }
         _ => push_json_value(out, val),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_strict_rejects_duplicate_keys_at_any_depth() {
+        let top_dup = r#"{"a": 1, "a": 2}"#;
+        assert!(parse(top_dup).is_ok());
+        assert!(parse_strict(top_dup).is_err());
+
+        let nested_dup = r#"{"outer": [{"k": "first", "k": "second"}]}"#;
+        assert!(parse(nested_dup).is_ok());
+        assert!(parse_strict(nested_dup).is_err());
+
+        let clean = r#"{"outer": [{"k": "first"}, {"k": "second"}]}"#;
+        assert!(parse_strict(clean).is_ok());
     }
 }

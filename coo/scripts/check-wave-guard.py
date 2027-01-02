@@ -175,7 +175,7 @@ _INFRA_TOP_DIRS = frozenset({"openwrt", "infra", "ops", "deploy", "systemd", "do
 _PKG_TOP_DIRS = frozenset({"packages", "crates", "libs", "apps", "modules"})
 _INFRA_EXTS = frozenset({".service", ".timer", ".path", ".plist", ".nft"})
 
-_ADR_BASENAME_RE = re.compile(r"^adr-.+\.md$", re.IGNORECASE)
+_ADR_BASENAME_RE = re.compile(r"^adr-.+\.(?:md|json)$", re.IGNORECASE)
 _TRAILER_KEY_RE = re.compile(r"^([A-Za-z][A-Za-z0-9-]*):[ \t]*(.*)$")
 _CHERRY_PICK_TRAILER_RE = re.compile(r"^\(cherry picked from commit [0-9a-f]+\)$")
 _TEMPLATE_PLACEHOLDER_RE = re.compile(r"<[^>\n]{1,120}>")
@@ -277,7 +277,7 @@ def _norm_path(rel_path: str) -> str:
 
 
 def is_adr_doc_path(rel_path: str) -> bool:
-    """Return True iff `rel_path` is `docs/DECISIONS.md` or `docs/**/ADR-*.md`."""
+    """Return True iff `rel_path` is `docs/DECISIONS.md` or `docs/**/ADR-*.{md,json}`."""
     norm = _norm_path(rel_path)
     if norm == "docs/DECISIONS.md":
         return True
@@ -311,7 +311,7 @@ def exclusion_reason(rel_path: str) -> str | None:
 
     if is_test_file(norm):
         return "test_file"
-    if ext == ".md":
+    if ext == ".md" or is_adr_doc_path(norm):
         return "docs"
     if lower_name.startswith("llms") and lower_name.endswith(".txt"):
         return "llms_bundle"
@@ -1021,7 +1021,31 @@ def _adr_diff_has_substance(repo: pathlib.Path, diff_base: str, head: str, rel_p
         for ln in txt.split("\n")
         if ln.startswith("+") and not ln.startswith("+++")
     ]
-    return _adr_added_text_has_substance(added_lines)
+    if not _adr_added_text_has_substance(added_lines):
+        return False
+    if _norm_path(rel_path).lower().endswith(".json"):
+        ok_blob, blob_txt = _git_show_utf8_strict(repo, f"{head}:{rel_path}")
+        if not ok_blob:
+            return False
+        try:
+            obj = json.loads(blob_txt)
+        except Exception:
+            return False
+        if not isinstance(obj, dict):
+            return False
+        decision = obj.get("decision")
+        tradeoff = obj.get("tradeoff_why")
+        if not isinstance(decision, str) or not isinstance(tradeoff, str):
+            return False
+        for field_val in (decision, tradeoff):
+            s = field_val.strip()
+            if len(s) < 20:
+                return False
+            if _TEMPLATE_PLACEHOLDER_RE.search(s) or _BOILERPLATE_PREFIX_RE.search(s):
+                return False
+            if not _adr_added_text_has_substance([s]):
+                return False
+    return True
 
 
 def _detect_repo_has_adr(repo: pathlib.Path, ref: str) -> bool:

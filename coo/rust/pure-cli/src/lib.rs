@@ -1048,6 +1048,7 @@ pub fn cmd_test(fast: bool, ci: bool) -> i32 {
         "pure-engine",
         "pure-portal",
         "pure-hub",
+        "pure-adr",
     ] {
         let p = home_dir().join(".local/bin").join(bin);
         if is_executable(&p) {

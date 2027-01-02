@@ -1,0 +1,9 @@
+[package]
+name = "pure-adr"
+version = "0.1.0"
+edition = "2024"
+description = "Zero-dependency schema-first ADR subsystem with bidirectional Symptom Map lookup and hook context"
+license = "MIT"
+
+[dependencies]
+pure-common = { path = "../pure-common" }

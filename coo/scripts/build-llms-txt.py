@@ -43,7 +43,7 @@ KEY_SCRIPTS: list[tuple[str, str]] = [
     ("coo/scripts/check-wave-guard.py", "Smart risk-aware wave delivery & ADR guard with dependency-ordered auto-split wave recommendations."),
     ("coo/scripts/check-worktree-isolation.py", "Single-writer git worktree isolation checker."),
     ("coo/gemini/plugins/syuan-core/scripts/pre-tool-guard.py", "Cross-harness PreToolUse hook (secrets, reply-lint, protected-paths.json)."),
-    ("coo/scripts/pre-push", "Local blocking pre-push hook (pure hygiene, gen-fsm, gen-task-fsm, ops-eval.py, check-test-ratchet.py, check-wave-guard.py)."),
+    ("coo/scripts/pre-push", "Local blocking pre-push hook (pure hygiene, gen-fsm, gen-task-fsm, pure-adr check, ops-eval.py, check-test-ratchet.py, check-wave-guard.py)."),
 ]
 
 OPTIONAL_DOCS: list[tuple[str, str]] = [

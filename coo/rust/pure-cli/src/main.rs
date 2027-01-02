@@ -16,6 +16,7 @@ fn print_usage() {
          pure chief <attach|status|logs|backup|restore|compact|restart> [OPTS]\n  \
          pure models <status|check|list>\n  \
          pure logs [--clear-stale] [--rotate] [--tail N]\n  \
+         pure adr <init|new|render|check|lookup|context|--selftest> [OPTS]\n  \
          pure --selftest"
     );
 }
@@ -240,6 +241,51 @@ fn main() -> ExitCode {
                 eprint!("{err}");
             }
             ExitCode::from(rc as u8)
+        }
+        "adr" => {
+            let is_exec = |p: &std::path::Path| -> bool {
+                let Ok(meta) = std::fs::metadata(p) else {
+                    return false;
+                };
+                if !meta.is_file() {
+                    return false;
+                }
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    meta.permissions().mode() & 0o111 != 0
+                }
+                #[cfg(not(unix))]
+                {
+                    true
+                }
+            };
+            let repo = pure_cli::detect_pure_repo();
+            let bin_opt = env::var("PURE_BIN_DIR")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+                .map(|d| std::path::PathBuf::from(d).join("pure-adr"))
+                .filter(|p| is_exec(p))
+                .or_else(|| {
+                    env::current_exe()
+                        .ok()
+                        .and_then(|p| p.parent().map(|dir| dir.join("pure-adr")))
+                        .filter(|p| is_exec(p))
+                })
+                .or_else(|| resolve_tool("pure-adr", false))
+                .or_else(|| {
+                    let rel = repo.join("coo/rust/target/release/pure-adr");
+                    is_exec(&rel).then_some(rel)
+                })
+                .or_else(|| {
+                    let dbg = repo.join("coo/rust/target/debug/pure-adr");
+                    is_exec(&dbg).then_some(dbg)
+                });
+            let Some(bin) = bin_opt else {
+                eprintln!("ERROR: pure-adr binary not found (build pure-adr or install to ~/.local/bin/pure-adr)");
+                return ExitCode::from(1);
+            };
+            passthrough(&bin.to_string_lossy(), &args[1..])
         }
         other => {
             eprintln!("ERROR: unknown command: {other}");

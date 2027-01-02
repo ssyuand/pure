@@ -27,4 +27,5 @@ members = [
     "pure-portal",
     "pure-hub",
     "pure-slim",
+    "pure-adr",
 ]

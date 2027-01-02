@@ -54,7 +54,7 @@ jobs:
         env:
           PURE_REPO: ${{ github.workspace }}
         run: |
-          cargo build --offline --locked --release --manifest-path coo/rust/Cargo.toml -p pure-cli -p pure-fsm -p pure-discord -p pure-hub -p pure-guards -p pure-engine -p pure-portal -p pure-patrol -p pure-reply-lint
+          cargo build --offline --locked --release --manifest-path coo/rust/Cargo.toml -p pure-cli -p pure-fsm -p pure-discord -p pure-hub -p pure-guards -p pure-engine -p pure-portal -p pure-patrol -p pure-reply-lint -p pure-adr
           ./coo/rust/target/release/pure hygiene
           ./coo/rust/target/release/pure-fsm verify
           ./coo/rust/target/release/pure-discord verify
@@ -64,6 +64,8 @@ jobs:
           ./coo/rust/target/release/pure-hub --selftest
           ./coo/rust/target/release/pure-patrol --selftest
           ./coo/rust/target/release/reply-lint --selftest
+          ./coo/rust/target/release/pure-adr --selftest
+          ./coo/rust/target/release/pure-adr check --repo .
 
       - name: Run deterministic codegen gate, regression eval suite, ratchet/isolation/skill-eval selftests, tasks check & hook syntax
         env:
@@ -142,10 +144,12 @@ jobs:
         env:
           PURE_REPO: ${{ github.workspace }}
         run: |
-          cargo build --offline --locked --release --manifest-path coo/rust/Cargo.toml -p pure-cli -p pure-fsm -p pure-guards
+          cargo build --offline --locked --release --manifest-path coo/rust/Cargo.toml -p pure-cli -p pure-fsm -p pure-guards -p pure-adr
           ./coo/rust/target/release/pure hygiene
           ./coo/rust/target/release/pure-fsm verify
           ./coo/rust/target/release/pure-guards --selftest
+          ./coo/rust/target/release/pure-adr --selftest
+          ./coo/rust/target/release/pure-adr check --repo .
           python3 coo/scripts/gen-fsm.py --check
           python3 coo/scripts/gen-fsm.py --selftest
           python3 coo/scripts/gen-fsm.py --verify-conformance --pure-fsm-bin ./coo/rust/target/release/pure-fsm
@@ -155,7 +159,7 @@ jobs:
 
       - name: Shell syntax (macOS /bin/bash 3.2)
         run: |
-          for f in launch.sh coo/debian/sync-agent-rules.sh coo/debian/bashrc coo/bin/pure-sync; do
+          for f in launch.sh coo/debian/sync-agent-rules.sh coo/debian/bashrc coo/bin/pure-sync coo/scripts/pre-push; do
             /bin/bash -n "$f" && echo "ok  $f"
           done
 

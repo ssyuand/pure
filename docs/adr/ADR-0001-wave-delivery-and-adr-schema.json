@@ -1,0 +1,65 @@
+{
+  "schema_version": "1.0",
+  "id": "ADR-0001",
+  "slug": "wave-delivery-and-adr-schema",
+  "title": "Enforce risk-aware wave delivery and schema-first ADR subsystem of the Symptom Map",
+  "status": "accepted",
+  "date": "2027-01-02",
+  "owner": "syuan",
+  "proactive": false,
+  "symptoms": [
+    {
+      "id": "adr-rationale-drift",
+      "summary": "Architectural decision rationale, rejected alternatives, or wave caveats lost across pushes or incident triage",
+      "symptom_ref": "symptom:Architectural decision rationale"
+    },
+    {
+      "id": "pending-decisions-forgotten",
+      "summary": "Earlier owner requests or pending decisions lost after context compaction",
+      "symptom_ref": "symptom:pending decisions forgotten"
+    }
+  ],
+  "paths": [
+    "coo/specs/adr-schema.v1.json",
+    "coo/rust/pure-adr",
+    "coo/scripts/check-wave-guard.py",
+    "coo/scripts/pre-push"
+  ],
+  "context": "Prose-only decision logs and unguarded cross-surface pushes let architectural rationale, rejected alternatives, and rollback caveats drift out of sync with live incident triage and automated hooks.",
+  "decision": "Combine risk-aware wave delivery gating (check-wave-guard.py) with a zero-dependency Rust schema-first ADR subsystem (pure-adr backed by coo/specs/adr-schema.v1.json) storing canonical JSON under docs/adr/ADR-XXXX-<slug>.json, deterministically rendered Markdown and Symptom Reverse Index, fail-closed pre-push/CI/ops-eval checks, unified lookup, and <5ms hook-ready pure-adr context.",
+  "alternatives_rejected": [
+    {
+      "option": "Freeform Markdown ADRs only",
+      "why_rejected": "Cannot mechanically validate required fields, reject secret/IP leaks, verify alert-map references, or reliably extract structured caveats/rollback for hooks."
+    },
+    {
+      "option": "Flat file-count wave cap without risk weighting",
+      "why_rejected": "Mechanically blocks cohesive single-surface refactors while missing high-risk small cross-surface critical-path changes."
+    },
+    {
+      "option": "Relying on LLMs to remember calling lookup manually",
+      "why_rejected": "Fails under context pressure; hook-invocable pure-adr context --path/--alert-key guarantees automatic context injection."
+    }
+  ],
+  "tradeoff_why": "Maintaining canonical JSON alongside rendered Markdown adds one deterministic pure-adr new/render step compared to freeform Markdown, in exchange for machine-validated fields, zero-drift rendering, secret/IP hygiene checks, bidirectional Symptom Map linkage, and automatic hook context injection.",
+  "positive_effect": "pure-adr check enforces schema, hygiene, symlink safety, supersession acyclicity, spec sync, and Markdown parity in milliseconds; pure-adr lookup and pure-adr context surface symptoms, rejected alternatives, caveats, and rollback paths without relying on LLM memory.",
+  "caveats": [
+    "Manual edits to docs/adr/ADR-*.json require running pure-adr render before push or pre-push fails closed on Markdown drift.",
+    "Semantic quality of prose rationales still relies on Dual-Axis Review; automated guards enforce structural schema, substance, and hygiene invariants."
+  ],
+  "enforced_by": [
+    "coo/rust/pure-adr/src/storage.rs:check_repo",
+    "coo/specs/adr-schema.v1.json",
+    "coo/scripts/check-wave-guard.py",
+    "coo/scripts/pre-push",
+    "coo/scripts/ops-eval.py:c_adr_schema_system"
+  ],
+  "rollback": "git revert HEAD && cargo test --offline --locked --workspace && python3 coo/scripts/ops-eval.py --ci",
+  "evidence": [
+    "cargo test --locked -p pure-adr",
+    "pure-adr --selftest",
+    "python3 coo/scripts/ops-eval.py"
+  ],
+  "supersedes": null,
+  "superseded_by": null
+}

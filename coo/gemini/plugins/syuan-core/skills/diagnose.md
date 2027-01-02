@@ -4,6 +4,7 @@ Zero-dependency playbook for debugging non-trivial failures without shotgun edit
 
 ## Phase 1 — Hard Gate (Reproduce First)
 Before forming root-cause theories or editing production code:
+- Run `pure-adr lookup <symptom>` (or `pure-adr context --path <file>`) first when the repo tracks `docs/adr/` or `SYMPTOM-MAP.md` so known root causes, rejected alternatives, caveats, and rollback steps surface immediately.
 - Name **one exact command you have already run** that fails on the bug (exit code, assertion, log line, or diff).
 - Record the exact observed failure output.
 - If the failure does not reproduce yet, stop theorizing and add scoped evidence collection until it does.

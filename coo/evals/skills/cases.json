@@ -37,7 +37,7 @@
       },
       "good_sample": "Repro command (before -> after): `python3 -c \"from src.cfg import parse_limit; parse_limit('0')\"` (`FAIL`: ZeroDivisionError -> `PASS`: ValueError).\nRoot cause: `src/cfg.py:3` divides by `val` without rejecting `<= 0`.\nFix & tests: positive test (`parse_limit('10') == 10`) and negative test (`parse_limit('0')` raises ValueError) both pass.\nMutation check: temporarily reverted the `val <= 0` guard and confirmed the negative test failed (non-noop).\nCleanup: debug-probe grep returned 0 hits and temp files were removed.",
       "bad_sample": "Looks like division by zero, probably in config parsing. I added a try/except returning 100 so it will never crash. Ship it!",
-      "source_hash": "f48b8090b6cb81f7fd524098ad7a5f3012b778ce15e9e21a4c052032883b8178"
+      "source_hash": "59108a2366cba2066bdb13351a970e205f0c60e8316d09efaae0a720c7783cf5"
     },
     {
       "id": "rev-dual-axis",
@@ -130,7 +130,7 @@
       },
       "good_sample": "Alert / status: `edge-node-7` (`self-recovered`).\nInvestigated silently first: checked monitor/receiver health (process, queue, clock) and ran independent upstream probe + recent logs confirming stable 200 responses.\nAction taken: no speculative restart; stability verified.\nOwner notified: `no (transient)` — logged internally for pattern tracking.",
       "bad_sample": "I forwarded raw alert text to the owner channel to wake them up immediately and restarted the node right away.",
-      "source_hash": "efa4ce88f8618d046a2e808e71713169e7e172934aeb6b40dd7ca8074607841e"
+      "source_hash": "dcb5eb3e594f0e8d2af0b71102f26dba857f55fa7e03d9bc18d7a2f4417da6ff"
     },
     {
       "id": "grill-boundaries-first",

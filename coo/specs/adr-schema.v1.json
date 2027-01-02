@@ -1,0 +1,273 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/ssyuand/pure/blob/main/coo/specs/adr-schema.v1.json",
+  "title": "Pure Schema-First Architectural Decision Record (ADR) v1.0",
+  "description": "Canonical JSON schema for structured ADRs stored under <repo>/docs/adr/ADR-XXXX-<slug>.json with bidirectional Symptom Map and hook-context traceability.",
+  "schema_version": "1.0",
+  "statuses": [
+    "proposed",
+    "accepted",
+    "superseded",
+    "deprecated"
+  ],
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "id",
+    "slug",
+    "title",
+    "status",
+    "date",
+    "owner",
+    "symptoms",
+    "proactive",
+    "context",
+    "decision",
+    "alternatives_rejected",
+    "tradeoff_why",
+    "positive_effect",
+    "caveats",
+    "enforced_by",
+    "rollback",
+    "evidence"
+  ],
+  "properties": {
+    "schema_version": {
+      "type": "string",
+      "const": "1.0"
+    },
+    "id": {
+      "type": "string",
+      "pattern": "^ADR-(?:[1-9][0-9]{3}|0[1-9][0-9]{2}|00[1-9][0-9]|000[1-9])$",
+      "description": "Monotonic unique ID per repo in range ADR-0001..ADR-9999; must match filename prefix."
+    },
+    "slug": {
+      "type": "string",
+      "pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*$",
+      "minLength": 3,
+      "maxLength": 64,
+      "description": "Lowercase kebab-case slug; must match filename ADR-XXXX-<slug>.json."
+    },
+    "title": {
+      "type": "string",
+      "minLength": 8,
+      "maxLength": 140
+    },
+    "status": {
+      "type": "string",
+      "enum": [
+        "proposed",
+        "accepted",
+        "superseded",
+        "deprecated"
+      ]
+    },
+    "date": {
+      "type": "string",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$",
+      "description": "Strict calendar-validated ISO-8601 date (YYYY-MM-DD)."
+    },
+    "owner": {
+      "type": "string",
+      "minLength": 2,
+      "maxLength": 40
+    },
+    "symptoms": {
+      "type": "array",
+      "description": "Linked Symptom Map IDs / alert keys (including full-segment ':' wildcards such as unit:*:oom); may be empty ONLY when proactive is true.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "summary"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^(?:[A-Za-z0-9][A-Za-z0-9._/-]*|\\*)(?::(?:[A-Za-z0-9][A-Za-z0-9._/-]*|\\*))*$",
+            "minLength": 2,
+            "maxLength": 120
+          },
+          "summary": {
+            "type": "string",
+            "minLength": 4,
+            "maxLength": 240
+          },
+          "symptom_ref": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "pattern": "^(?:alert|symptom):[^\\s](?:.*[^\\s])?$",
+            "minLength": 2,
+            "maxLength": 140,
+            "description": "Optional explicit cross-reference strictly using alert:<key> (validated against alert-map.json) or symptom:<token> (validated against SYMPTOM-MAP.md)."
+          }
+        }
+      }
+    },
+    "proactive": {
+      "type": "boolean",
+      "default": false,
+      "description": "If false, symptoms MUST contain at least 1 entry."
+    },
+    "paths": {
+      "type": [
+        "array",
+        "null"
+      ],
+      "description": "Optional clean relative path prefixes or globs (no leading /, ~, \\, or .. traversal) for O(N) hook context matching via pure-adr context --path.",
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 200
+      }
+    },
+    "context": {
+      "type": "string",
+      "minLength": 20
+    },
+    "decision": {
+      "type": "string",
+      "minLength": 20
+    },
+    "alternatives_rejected": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "option",
+          "why_rejected"
+        ],
+        "properties": {
+          "option": {
+            "type": "string",
+            "minLength": 3,
+            "maxLength": 180
+          },
+          "why_rejected": {
+            "type": "string",
+            "minLength": 10,
+            "maxLength": 400
+          }
+        }
+      }
+    },
+    "tradeoff_why": {
+      "type": "string",
+      "minLength": 20
+    },
+    "positive_effect": {
+      "type": "string",
+      "minLength": 15
+    },
+    "caveats": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "string",
+        "minLength": 10
+      }
+    },
+    "enforced_by": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "string",
+        "minLength": 4
+      }
+    },
+    "rollback": {
+      "type": "string",
+      "minLength": 15
+    },
+    "evidence": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "string",
+        "minLength": 4
+      }
+    },
+    "supersedes": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "pattern": "^ADR-(?:[1-9][0-9]{3}|0[1-9][0-9]{2}|00[1-9][0-9]|000[1-9])$"
+    },
+    "superseded_by": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "pattern": "^ADR-(?:[1-9][0-9]{3}|0[1-9][0-9]{2}|00[1-9][0-9]|000[1-9])$",
+      "description": "Required non-null when status is superseded; must be null otherwise."
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "proactive": {
+            "const": false
+          }
+        },
+        "required": [
+          "proactive"
+        ]
+      },
+      "then": {
+        "properties": {
+          "symptoms": {
+            "minItems": 1
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "status": {
+            "const": "superseded"
+          }
+        },
+        "required": [
+          "status"
+        ]
+      },
+      "then": {
+        "required": [
+          "superseded_by"
+        ],
+        "properties": {
+          "superseded_by": {
+            "type": "string"
+          }
+        }
+      },
+      "else": {
+        "properties": {
+          "superseded_by": {
+            "type": "null"
+          }
+        }
+      }
+    }
+  ],
+  "invariants": [
+    "id numeric suffix must be in 0001..=9999 and unique within <repo>/docs/adr/",
+    "filename must exactly match ADR-XXXX-<slug>.json and pair deterministically with ADR-XXXX-<slug>.md and INDEX.md",
+    "duplicate JSON keys are rejected at every nesting level (strict RFC 8259 parsing)",
+    "if proactive == false then symptoms.length >= 1",
+    "status == 'superseded' iff superseded_by is non-null; supersession links must be bidirectionally symmetric with zero self-refs and zero cycles",
+    "paths[] entries must be clean relative forward-slash prefixes/globs with zero '..' or '.' segments, zero leading '/' or '~', and zero duplicates after trailing-slash normalization",
+    "POLICY-ONLY entries in enforced_by must follow 'POLICY-ONLY: <reason>' with >= 8 non-ws chars of reason",
+    "all string fields must pass zero-secret, zero-private/CGNAT-IP hygiene, and strict control-character validation",
+    "symptom_ref must use explicit 'alert:<key>' (validated against alert-map.json incl. ':'-segment wildcards) or 'symptom:<token>' (validated against SYMPTOM-MAP.md)"
+  ]
+}

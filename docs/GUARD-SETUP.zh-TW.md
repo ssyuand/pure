@@ -43,9 +43,9 @@ chmod 600 ~/.config/pure/*.json
 
 ```bash
 cargo build --release --manifest-path coo/rust/Cargo.toml \
-  -p pure-cli -p pure-reply-lint -p pure-discord -p pure-alert-poller -p pure-hub -p pure-reflect
+  -p pure-cli -p pure-reply-lint -p pure-discord -p pure-alert-poller -p pure-hub -p pure-reflect -p pure-adr
 mkdir -p ~/.local/bin
-install -m 755 coo/rust/target/release/{pure,reply-lint,pure-discord,pure-alert-poller,pure-hub,pure-reflect} ~/.local/bin/
+install -m 755 coo/rust/target/release/{pure,reply-lint,pure-discord,pure-alert-poller,pure-hub,pure-reflect,pure-adr} ~/.local/bin/
 ```
 
 ### 步驟 3：接上 `PreToolUse` hook

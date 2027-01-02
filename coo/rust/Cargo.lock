@@ -3,6 +3,13 @@
 version = 4
 
 [[package]]
+name = "pure-adr"
+version = "0.1.0"
+dependencies = [
+ "pure-common",
+]
+
+[[package]]
 name = "pure-agy-safe"
 version = "0.1.0"
 dependencies = [
