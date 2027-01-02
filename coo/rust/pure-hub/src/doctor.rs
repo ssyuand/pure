@@ -4,11 +4,12 @@ use crate::{
     C_BLUE, C_BOLD, C_DIM, C_GREEN, C_RED, C_RESET, C_SKY, C_YELLOW, display_width, home_dir,
     is_executable, is_native_bin, pad_dw, read_key_safe, run_cmd, self_exe_path, which,
 };
+use std::ffi::OsString;
 use std::fs;
-use std::io::{self, IsTerminal, Write};
+use std::io::{self, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Level {
@@ -85,6 +86,121 @@ fn select_tmux_clients<'a>(default_out: &'a str, chief_out: &'a str) -> (&'a str
     } else {
         ("", "")
     }
+}
+
+const MAX_SYNC_DIFF_DEPTH: usize = 64;
+
+fn read_chunk_retry(file: &mut fs::File, buf: &mut [u8]) -> io::Result<usize> {
+    loop {
+        match file.read(buf) {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            other => return other,
+        }
+    }
+}
+
+fn files_bytes_equal(a: &Path, b: &Path) -> bool {
+    let (Ok(mut fa), Ok(mut fb)) = (fs::File::open(a), fs::File::open(b)) else {
+        return false;
+    };
+    let (Ok(ma), Ok(mb)) = (fa.metadata(), fb.metadata()) else {
+        return false;
+    };
+    if !ma.is_file() || !mb.is_file() || ma.len() != mb.len() {
+        return false;
+    }
+    let mut ba = [0u8; 16 * 1024];
+    let mut bb = [0u8; 16 * 1024];
+    loop {
+        let Ok(na) = read_chunk_retry(&mut fa, &mut ba) else {
+            return false;
+        };
+        if na == 0 {
+            return matches!(read_chunk_retry(&mut fb, &mut bb[..1]), Ok(0));
+        }
+        if fb.read_exact(&mut bb[..na]).is_err() {
+            return false;
+        }
+        if ba[..na] != bb[..na] {
+            return false;
+        }
+    }
+}
+
+fn collect_dir_entries(dir: &Path) -> Option<Vec<OsString>> {
+    let entries = fs::read_dir(dir).ok()?;
+    let mut names = Vec::new();
+    for entry in entries {
+        let entry = entry.ok()?;
+        let name = entry.file_name();
+        if name == "__pycache__" {
+            continue;
+        }
+        names.push(name);
+    }
+    names.sort();
+    Some(names)
+}
+
+fn has_dir_cycle(ancestors: &[PathBuf], candidate: &Path) -> bool {
+    ancestors.iter().any(|anc| anc.starts_with(candidate))
+}
+
+/// Native zero-dependency replacement for `diff -rq --exclude=__pycache__ <a_path> <b_path>`.
+/// Dereferences symlinks like `diff -rq` (so linked configs match their repo target) while
+/// failing closed (`false`) on missing entries, dangling symlinks, symlink/directory loops,
+/// type mismatches, or unreadable paths.
+fn paths_match(a: &Path, b: &Path) -> bool {
+    let mut ancestors_a = Vec::new();
+    let mut ancestors_b = Vec::new();
+    paths_match_inner(a, b, 0, &mut ancestors_a, &mut ancestors_b)
+}
+
+fn paths_match_inner(
+    a: &Path,
+    b: &Path,
+    depth: usize,
+    ancestors_a: &mut Vec<PathBuf>,
+    ancestors_b: &mut Vec<PathBuf>,
+) -> bool {
+    if depth > MAX_SYNC_DIFF_DEPTH {
+        return false;
+    }
+    let (Ok(meta_a), Ok(meta_b)) = (fs::metadata(a), fs::metadata(b)) else {
+        return false;
+    };
+    if meta_a.is_file() && meta_b.is_file() {
+        if meta_a.len() != meta_b.len() {
+            return false;
+        }
+        return files_bytes_equal(a, b);
+    }
+    if meta_a.is_dir() && meta_b.is_dir() {
+        let (Ok(canon_a), Ok(canon_b)) = (fs::canonicalize(a), fs::canonicalize(b)) else {
+            return false;
+        };
+        if has_dir_cycle(ancestors_a, &canon_a) || has_dir_cycle(ancestors_b, &canon_b) {
+            return false;
+        }
+        ancestors_a.push(canon_a);
+        ancestors_b.push(canon_b);
+        let eq = match (collect_dir_entries(a), collect_dir_entries(b)) {
+            (Some(names_a), Some(names_b)) if names_a == names_b => names_a.iter().all(|name| {
+                paths_match_inner(
+                    &a.join(name),
+                    &b.join(name),
+                    depth + 1,
+                    ancestors_a,
+                    ancestors_b,
+                )
+            }),
+            _ => false,
+        };
+        ancestors_a.pop();
+        ancestors_b.pop();
+        return eq;
+    }
+    false
 }
 
 fn resolve_pure_sync_dest(name: &str, local_deb: &Path, user_systemd: &Path) -> Option<PathBuf> {
@@ -295,25 +411,31 @@ fn count_non_mouse_root_hotkeys(keys_root: &str) -> usize {
 
 #[cfg(unix)]
 fn pty_wheel_probe(probe_name: &str) -> Result<String, String> {
-    use std::ffi::{CStr, c_char, c_int};
-    use std::os::unix::io::{FromRawFd, RawFd};
+    use crate::unix_poll::{POLLIN, PollFd, poll};
+    use std::ffi::{CStr, c_char, c_int, c_ulong};
+    use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd, RawFd};
     use std::os::unix::process::CommandExt;
 
     #[cfg(target_os = "linux")]
-    const TIOCSWINSZ: u64 = 0x5414;
+    const TIOCSWINSZ: c_ulong = 0x5414;
     #[cfg(target_os = "linux")]
-    const TIOCSCTTY: u64 = 0x540E;
+    const TIOCSCTTY: c_ulong = 0x540E;
     #[cfg(target_os = "macos")]
-    const TIOCSWINSZ: u64 = 0x8008_7467;
+    const TIOCSWINSZ: c_ulong = 0x8008_7467;
     #[cfg(target_os = "macos")]
-    const TIOCSCTTY: u64 = 0x2000_7461;
+    const TIOCSCTTY: c_ulong = 0x2000_7461;
 
     const O_RDWR: c_int = 2;
+    const F_SETFD: c_int = 2;
+    const FD_CLOEXEC: c_int = 1;
     #[cfg(target_os = "linux")]
     const O_NOCTTY: c_int = 0x100;
+    #[cfg(target_os = "linux")]
+    const O_CLOEXEC: c_int = 0x80000;
     #[cfg(target_os = "macos")]
     const O_NOCTTY: c_int = 0x20000;
-    const POLLIN: i16 = 0x1;
+    #[cfg(target_os = "macos")]
+    const O_CLOEXEC: c_int = 0x100_0000;
 
     #[repr(C)]
     struct Winsize {
@@ -322,12 +444,6 @@ fn pty_wheel_probe(probe_name: &str) -> Result<String, String> {
         ws_xpixel: u16,
         ws_ypixel: u16,
     }
-    #[repr(C)]
-    struct PollFd {
-        fd: c_int,
-        events: i16,
-        revents: i16,
-    }
 
     unsafe extern "C" {
         fn posix_openpt(flags: c_int) -> c_int;
@@ -335,11 +451,10 @@ fn pty_wheel_probe(probe_name: &str) -> Result<String, String> {
         fn unlockpt(fd: c_int) -> c_int;
         fn ptsname(fd: c_int) -> *const c_char;
         fn open(path: *const c_char, oflag: c_int, ...) -> c_int;
-        fn close(fd: c_int) -> c_int;
+        fn fcntl(fd: c_int, cmd: c_int, ...) -> c_int;
         fn dup2(oldfd: c_int, newfd: c_int) -> c_int;
         fn setsid() -> c_int;
-        fn ioctl(fd: c_int, req: u64, ...) -> c_int;
-        fn poll(fds: *mut PollFd, nfds: usize, timeout: c_int) -> c_int;
+        fn ioctl(fd: c_int, req: c_ulong, ...) -> c_int;
         fn read(fd: c_int, buf: *mut std::ffi::c_void, count: usize) -> isize;
         fn write(fd: c_int, buf: *const std::ffi::c_void, count: usize) -> isize;
     }
@@ -352,114 +467,240 @@ fn pty_wheel_probe(probe_name: &str) -> Result<String, String> {
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
-        let master: RawFd = unsafe { posix_openpt(O_RDWR | O_NOCTTY) };
-        if master < 0 {
+        let write_all_fd = |fd: RawFd, mut buf: &[u8]| -> io::Result<()> {
+            while !buf.is_empty() {
+                let n = unsafe { write(fd, buf.as_ptr().cast(), buf.len()) };
+                if n > 0 {
+                    buf = &buf[n as usize..];
+                } else if n == 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "short write to pty",
+                    ));
+                } else {
+                    let err = io::Error::last_os_error();
+                    if err.kind() == io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    return Err(err);
+                }
+            }
+            Ok(())
+        };
+
+        // Do not pass O_CLOEXEC to posix_openpt (macOS XNU rejects it with EINVAL);
+        // set FD_CLOEXEC immediately after so sibling doctor threads spawning subprocesses
+        // never inherit the master fd.
+        let master_raw: RawFd = unsafe { posix_openpt(O_RDWR | O_NOCTTY) };
+        if master_raw < 0 {
             return Err("posix_openpt failed".to_string());
         }
-        if unsafe { grantpt(master) } != 0 || unsafe { unlockpt(master) } != 0 {
-            unsafe { close(master) };
+        let master = unsafe { OwnedFd::from_raw_fd(master_raw) };
+        let master_fd = master.as_raw_fd();
+        if unsafe { fcntl(master_fd, F_SETFD, FD_CLOEXEC) } < 0 {
+            return Err("fcntl FD_CLOEXEC failed".to_string());
+        }
+        if unsafe { grantpt(master_fd) } != 0 || unsafe { unlockpt(master_fd) } != 0 {
             return Err("grantpt/unlockpt failed".to_string());
         }
-        let name_ptr = unsafe { ptsname(master) };
+        let name_ptr = unsafe { ptsname(master_fd) };
         if name_ptr.is_null() {
-            unsafe { close(master) };
             return Err("ptsname null".to_string());
         }
         let slave_name = unsafe { CStr::from_ptr(name_ptr) }.to_owned();
-        let slave = unsafe { open(slave_name.as_ptr(), O_RDWR | O_NOCTTY) };
+        let slave = unsafe { open(slave_name.as_ptr(), O_RDWR | O_NOCTTY | O_CLOEXEC) };
         if slave < 0 {
-            unsafe { close(master) };
             return Err("open slave pty failed".to_string());
         }
         let ws = Winsize { ws_row: 20, ws_col: 120, ws_xpixel: 0, ws_ypixel: 0 };
-        unsafe { ioctl(master, TIOCSWINSZ, &ws) };
+        unsafe { ioctl(master_fd, TIOCSWINSZ, &ws) };
 
         let slave_in = unsafe { std::fs::File::from_raw_fd(slave) };
-        let slave_out = match slave_in.try_clone() {
-            Ok(f) => f,
-            Err(e) => {
-                unsafe { close(master) };
-                return Err(format!("clone slave: {e}"));
-            }
-        };
-        let slave_err = match slave_in.try_clone() {
-            Ok(f) => f,
-            Err(e) => {
-                unsafe { close(master) };
-                return Err(format!("clone slave err: {e}"));
-            }
-        };
+        let slave_out = slave_in
+            .try_clone()
+            .map_err(|e| format!("clone slave: {e}"))?;
+        let slave_err = slave_in
+            .try_clone()
+            .map_err(|e| format!("clone slave err: {e}"))?;
 
         let exact_probe = format!("={probe_name}");
-        let mut cmd = workspace_tmux_command();
-        cmd.env("TERM", "xterm-256color")
-            .args(["attach-session", "-t", &exact_probe])
-            .stdin(Stdio::from(slave_in))
-            .stdout(Stdio::from(slave_out))
-            .stderr(Stdio::from(slave_err));
-        unsafe {
-            cmd.pre_exec(move || {
-                let _ = setsid();
-                let _ = ioctl(0, TIOCSCTTY, 0 as c_int);
-                let _ = dup2(0, 1);
-                let _ = dup2(0, 2);
-                Ok(())
-            });
-        }
-        let mut child = match cmd.spawn() {
-            Ok(c) => c,
-            Err(e) => {
-                unsafe { close(master) };
-                return Err(format!("spawn tmux attach: {e}"));
+        let mut child = {
+            let mut cmd = workspace_tmux_command();
+            cmd.env("TERM", "xterm-256color")
+                .args(["attach-session", "-t", &exact_probe])
+                .stdin(Stdio::from(slave_in))
+                .stdout(Stdio::from(slave_out))
+                .stderr(Stdio::from(slave_err));
+            unsafe {
+                cmd.pre_exec(move || {
+                    let _ = setsid();
+                    let _ = ioctl(0, TIOCSCTTY, 0 as c_int);
+                    let _ = dup2(0, 1);
+                    let _ = dup2(0, 2);
+                    Ok(())
+                });
             }
+            // Drop `cmd` immediately after spawn so the parent closes its CLOEXEC copies of
+            // the slave PTY fds and receives POLLHUP/EOF as soon as `tmux attach-session` exits.
+            cmd.spawn().map_err(|e| format!("spawn tmux attach: {e}"))?
         };
 
-        let drain_for = |dur_ms: u64| {
-            let end = Instant::now() + std::time::Duration::from_millis(dur_ms);
+        // Quiesce drain: wait for initial PTY output, then exit once silent for `idle_ms`
+        // (hard-capped at `max_ms` so slow CI runners or silent test stubs never hang/miss).
+        let drain_quiesce = |max_ms: u64, idle_ms: u64| {
+            let hard_end = Instant::now() + Duration::from_millis(max_ms);
+            let idle_dur = Duration::from_millis(idle_ms);
+            let mut seen_bytes = false;
+            let mut last_rx = Instant::now();
             let mut buf = [0u8; 4096];
-            while Instant::now() < end {
-                let mut pfd = PollFd { fd: master, events: POLLIN, revents: 0 };
-                if unsafe { poll(&mut pfd, 1, 50) } > 0 {
+            loop {
+                let now = Instant::now();
+                if now >= hard_end {
+                    break;
+                }
+                let target_end = if seen_bytes {
+                    let idle_end = last_rx + idle_dur;
+                    if now >= idle_end {
+                        break;
+                    }
+                    hard_end.min(idle_end)
+                } else {
+                    hard_end
+                };
+                let rem_ms = target_end
+                    .saturating_duration_since(now)
+                    .as_millis()
+                    .clamp(1, 25) as c_int;
+                let mut pfd = PollFd { fd: master_fd, events: POLLIN, revents: 0 };
+                let rc = unsafe { poll(&mut pfd, 1, rem_ms) };
+                if rc > 0 {
                     if (pfd.revents & POLLIN) != 0 {
-                        let n = unsafe { read(master, buf.as_mut_ptr().cast(), buf.len()) };
-                        if n <= 0 {
+                        let n = unsafe { read(master_fd, buf.as_mut_ptr().cast(), buf.len()) };
+                        if n > 0 {
+                            seen_bytes = true;
+                            last_rx = Instant::now();
+                        } else if n < 0
+                            && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted
+                        {
+                            continue;
+                        } else {
                             break;
                         }
                     } else {
                         break;
                     }
+                } else if rc < 0 {
+                    if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    break;
                 }
             }
         };
 
-        // Drain initial output for up to 500ms.
-        drain_for(500);
-        // Send SGR wheel-up event and keep draining so tmux never blocks writing to PTY.
+        // Wait up to `wait_ms` for the first ready PTY chunk, then drain any remaining queued
+        // bytes non-blockingly so tmux never blocks writing to the PTY.
+        let drain_ready = |wait_ms: u64| {
+            let end = Instant::now() + Duration::from_millis(wait_ms);
+            let mut buf = [0u8; 4096];
+            let mut first = true;
+            loop {
+                let now = Instant::now();
+                if now >= end {
+                    break;
+                }
+                let timeout = if first {
+                    end.saturating_duration_since(now)
+                        .as_millis()
+                        .clamp(1, wait_ms as u128) as c_int
+                } else {
+                    0
+                };
+                let mut pfd = PollFd { fd: master_fd, events: POLLIN, revents: 0 };
+                let rc = unsafe { poll(&mut pfd, 1, timeout) };
+                if rc > 0 {
+                    if (pfd.revents & POLLIN) != 0 {
+                        let n = unsafe { read(master_fd, buf.as_mut_ptr().cast(), buf.len()) };
+                        if n > 0 {
+                            first = false;
+                        } else if n < 0
+                            && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted
+                        {
+                            continue;
+                        } else {
+                            break;
+                        }
+                    } else {
+                        break;
+                    }
+                } else if rc < 0
+                    && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted
+                {
+                    continue;
+                } else {
+                    break;
+                }
+            }
+        };
+
+        // Drain initial attach + scrollback render output; break once PTY quiesces for 60ms.
+        drain_quiesce(500, 60);
+        // Send SGR wheel-up event and poll copy-mode state with a generous 400ms CI ceiling.
         let wheel = b"\x1b[<64;20;10M";
-        unsafe {
-            let _ = write(master, wheel.as_ptr().cast(), wheel.len());
-        }
-        drain_for(300);
-        let (_, pm, _) = run_workspace_tmux(&[
-            "display-message",
-            "-t",
-            &format!("={probe_name}:."),
-            "-p",
-            "#{pane_in_mode}|#{scroll_position}",
-        ]);
+        let probe_res = match write_all_fd(master_fd, wheel) {
+            Ok(()) => {
+                let target_pane = format!("={probe_name}:.");
+                let wheel_start = Instant::now();
+                let wheel_end = wheel_start + Duration::from_millis(400);
+                let mut wheel_resent = false;
+                let pm = loop {
+                    drain_ready(15);
+                    let (_, out, _) = run_workspace_tmux(&[
+                        "display-message",
+                        "-t",
+                        &target_pane,
+                        "-p",
+                        "#{pane_in_mode}|#{scroll_position}",
+                    ]);
+                    let cur = out.trim().to_string();
+                    // Wait for non-zero scroll position so we never sample between `copy-mode -e`
+                    // and `send-keys -X -N 3 scroll-up` while still preserving a full 400ms ceiling.
+                    if let Some(pos) = cur.strip_prefix("1|")
+                        && !pos.is_empty()
+                        && pos != "0"
+                    {
+                        break cur;
+                    }
+                    if Instant::now() >= wheel_end {
+                        break cur;
+                    }
+                    // Slow CI resilience: if tmux still reports `0|` past 150ms, resend wheel once.
+                    // Never resend when `1|` is seen so we cannot double-scroll `1|3 -> 1|6`.
+                    if !wheel_resent
+                        && cur.starts_with("0|")
+                        && wheel_start.elapsed() >= Duration::from_millis(150)
+                    {
+                        let _ = write_all_fd(master_fd, wheel);
+                        wheel_resent = true;
+                    }
+                };
+                Ok(pm)
+            }
+            Err(e) => Err(format!("write wheel: {e}")),
+        };
         // Clean exit copy-mode + detach, with hard timeout so doctor can never hang.
         let quit = b"q\x02d";
-        unsafe {
-            let _ = write(master, quit.as_ptr().cast(), quit.len());
+        let _ = write_all_fd(master_fd, quit);
+        drain_quiesce(80, 12);
+        if matches!(child.try_wait(), Ok(None)) {
+            let _ = run_workspace_tmux(&["detach-client", "-s", &exact_probe]);
         }
-        drain_for(80);
-        let _ = run_workspace_tmux(&["detach-client", "-s", &exact_probe]);
-        unsafe { close(master) };
-        let wait_end = Instant::now() + std::time::Duration::from_millis(500);
+        drop(master);
+        let wait_end = Instant::now() + Duration::from_millis(500);
         while Instant::now() < wait_end {
             match child.try_wait() {
                 Ok(Some(_)) => break,
-                Ok(None) => std::thread::sleep(std::time::Duration::from_millis(20)),
+                Ok(None) => std::thread::sleep(Duration::from_millis(5)),
                 Err(_) => break,
             }
         }
@@ -467,7 +708,7 @@ fn pty_wheel_probe(probe_name: &str) -> Result<String, String> {
             let _ = child.kill();
             let _ = child.wait();
         }
-        Ok(pm.trim().to_string())
+        probe_res
     }
 }
 
@@ -625,12 +866,22 @@ fn check_running_exe_deleted(proc_dir: &Path, bin_dir: &Path) -> (Level, String)
     }
 }
 
-pub fn doctor_run(is_check: bool) -> i32 {
-    let home = home_dir();
-    let self_path = self_exe_path();
-    let is_macos = cfg!(target_os = "macos");
-    let mut results: Vec<Check> = Vec::new();
+struct TmuxRoSnapshot {
+    mouse: String,
+    tf_init: String,
+    tf_all: String,
+    default_clients: String,
+    chief_clients: String,
+    keys_root: String,
+    pos: String,
+    fmt0: String,
+    fmt0_exp: String,
+    rc_cp: i32,
+    cp_keys: String,
+}
 
+fn collect_tools_and_scripts(home: &Path, self_path: &Path) -> Vec<Check> {
+    let mut results = Vec::new();
     // 1. Core tools
     let tools: &[(&str, &[&str], bool)] = &[
         ("tmux", &["tmux"], true),
@@ -657,7 +908,7 @@ pub fn doctor_run(is_check: bool) -> i32 {
     }
 
     // 2. Scripts & binary
-    check_native_or_bash(&mut results, "Scripts", "tmux-hub syntax", &self_path, "executable (native)", "bash -n ok");
+    check_native_or_bash(&mut results, "Scripts", "tmux-hub syntax", self_path, "executable (native)", "bash -n ok");
     let cw = home.join(".local/bin/chief-watch");
     push(
         &mut results,
@@ -666,176 +917,282 @@ pub fn doctor_run(is_check: bool) -> i32 {
         "chief-watch",
         if is_executable(&cw) { "executable" } else { "missing +x" },
     );
+    results
+}
 
-    // 3. Live workspace tmux server, mouse, bindings & PTY probe (isolated from inherited TMUX/-L chief)
-    if run_workspace_tmux(&["info"]).0 == 0 {
-        let mouse = run_workspace_tmux(&["show-options", "-gqv", "mouse"]).1.trim().to_string();
-        push(
-            &mut results,
-            "Mouse",
-            if mouse == "on" { Level::Pass } else { Level::Fail },
-            "global mouse",
-            format!("mouse={}", if mouse.is_empty() { "off" } else { &mouse }),
-        );
+fn collect_tmux_ro_snapshot() -> TmuxRoSnapshot {
+    std::thread::scope(|s| {
+        let h_mouse = s.spawn(|| {
+            run_workspace_tmux(&["show-options", "-gqv", "mouse"])
+                .1
+                .trim()
+                .to_string()
+        });
+        let h_tf = s.spawn(|| {
+            let tf_init = run_workspace_tmux(&["show-options", "-gqv", "@sys_tf_init"])
+                .1
+                .trim()
+                .to_string();
+            let tf_all = run_workspace_tmux(&["show-options", "-gs", "terminal-features"]).1;
+            (tf_init, tf_all)
+        });
+        let h_clients = s.spawn(|| {
+            let client_fmt = "#{client_name}|#{client_termname}|#{client_termfeatures}|#{client_flags}";
+            let default_clients = run_workspace_tmux(&["list-clients", "-F", client_fmt]).1;
+            let chief_clients = if default_clients.trim().is_empty() {
+                run_workspace_tmux(&["-L", "chief", "list-clients", "-F", client_fmt]).1
+            } else {
+                String::new()
+            };
+            (default_clients, chief_clients)
+        });
+        let h_keys = s.spawn(|| run_workspace_tmux(&["list-keys", "-T", "root"]).1);
+        let h_pos_fmt0 = s.spawn(|| {
+            let pos = run_workspace_tmux(&["show-options", "-gqv", "status-position"])
+                .1
+                .trim()
+                .to_string();
+            let fmt0 = run_workspace_tmux(&["show-options", "-gqv", "status-format[0]"]).1;
+            (pos, fmt0)
+        });
+        let h_fmt0_exp = s.spawn(|| {
+            run_workspace_tmux(&["display-message", "-p", "#{T:status-format[0]}"]).1
+        });
+        let h_cp = s.spawn(|| {
+            let (rc, out, _) = run_workspace_tmux(&["list-keys", "-T", "chief-popup"]);
+            (rc, out)
+        });
 
-        let tf_init = run_workspace_tmux(&["show-options", "-gqv", "@sys_tf_init"]).1.trim().to_string();
-        let tf_all = run_workspace_tmux(&["show-options", "-gs", "terminal-features"]).1;
-        let tf_cnt = tf_all.lines().filter(|l| !l.trim().is_empty()).count();
-        push(
-            &mut results,
-            "Mouse",
-            if tf_cnt <= 14 { Level::Pass } else { Level::Warn },
-            "terminal-features",
-            format!("{tf_cnt} rules (guard={})", if tf_init.is_empty() { "0" } else { &tf_init }),
-        );
+        let (tf_init, tf_all) = h_tf.join().expect("tmux terminal-features query panicked");
+        let (default_clients, chief_clients) =
+            h_clients.join().expect("tmux list-clients query panicked");
+        let (pos, fmt0) = h_pos_fmt0.join().expect("tmux bar options query panicked");
+        let (rc_cp, cp_keys) = h_cp.join().expect("tmux chief-popup query panicked");
+        TmuxRoSnapshot {
+            mouse: h_mouse.join().expect("tmux mouse query panicked"),
+            tf_init,
+            tf_all,
+            default_clients,
+            chief_clients,
+            keys_root: h_keys.join().expect("tmux root keys query panicked"),
+            pos,
+            fmt0,
+            fmt0_exp: h_fmt0_exp.join().expect("tmux status-format expand query panicked"),
+            rc_cp,
+            cp_keys,
+        }
+    })
+}
 
-        let client_fmt = "#{client_name}|#{client_termname}|#{client_termfeatures}|#{client_flags}";
-        let default_clients = run_workspace_tmux(&["list-clients", "-F", client_fmt]).1;
-        let chief_clients = if default_clients.trim().is_empty() {
-            run_workspace_tmux(&["-L", "chief", "list-clients", "-F", client_fmt]).1
-        } else {
-            String::new()
-        };
-        let (clients, client_src) = select_tmux_clients(&default_clients, &chief_clients);
-        if !clients.trim().is_empty() {
-            for ln in clients.lines() {
-                let parts: Vec<&str> = ln.split('|').collect();
-                if parts.len() >= 3 {
-                    let has_m = parts[2].split(',').any(|f| f == "mouse");
-                    push(
-                        &mut results,
-                        "Mouse",
-                        if has_m { Level::Pass } else { Level::Fail },
-                        format!("client {}{client_src}", parts[0]),
-                        format!("{} ({})", parts[1], if has_m { "mouse" } else { "no-mouse" }),
-                    );
+fn run_pty_wheel_check() -> Check {
+    let probe = probe_session_name(std::process::id());
+    let exact_probe = format!("={probe}");
+    let existing = run_workspace_tmux(&["list-sessions", "-F", "#{session_name}"]).1;
+    if existing.lines().any(|l| l == probe) {
+        let _ = run_workspace_tmux(&["kill-session", "-t", &exact_probe]);
+    }
+    if run_workspace_tmux(&[
+        "new-session",
+        "-d",
+        "-s",
+        &probe,
+        "i=1; while [ $i -le 40 ]; do echo $i; i=$((i+1)); done; sleep 15",
+    ])
+    .0 == 0
+    {
+        let check = match pty_wheel_probe(&probe) {
+            Ok(pm) => {
+                let ok = pm.starts_with("1|");
+                Check {
+                    group: "Mouse",
+                    level: if ok { Level::Pass } else { Level::Fail },
+                    label: "PTY wheel probe".to_string(),
+                    detail: if ok {
+                        format!("copy-mode ({pm})")
+                    } else {
+                        format!("failed ({pm})")
+                    },
                 }
             }
-        } else {
-            push(&mut results, "Mouse", Level::Warn, "clients", "no attached client");
-        }
-
-        let keys_root = run_workspace_tmux(&["list-keys", "-T", "root"]).1;
-        let missing = missing_mouse_bindings(&keys_root);
-        push(
-            &mut results,
-            "Mouse",
-            if missing.is_empty() { Level::Pass } else { Level::Fail },
-            "mouse bindings",
-            if missing.is_empty() {
-                "all 6 core bindings ok".to_string()
-            } else {
-                format!("missing: {}", missing.join(", "))
+            Err(e) => Check {
+                group: "Mouse",
+                level: Level::Fail,
+                label: "PTY wheel probe".to_string(),
+                detail: truncate_chars(&e, 40),
             },
-        );
-
-        let pos = run_workspace_tmux(&["show-options", "-gqv", "status-position"]).1.trim().to_string();
-        push(
-            &mut results,
-            "Bar",
-            if pos == "top" { Level::Pass } else { Level::Fail },
-            "status-position",
-            format!("status-position={}", if pos.is_empty() { "unset" } else { &pos }),
-        );
-
-        let fmt0 = run_workspace_tmux(&["show-options", "-gqv", "status-format[0]"]).1;
-        let fmt0_exp = run_workspace_tmux(&["display-message", "-p", "#{T:status-format[0]}"]).1;
-        let no_tab_x = !fmt0.contains('×') && !fmt0.contains("close_");
-        let cleaned_exp = strip_tmux_styles(&fmt0_exp);
-        let no_fmt_leak = !cleaned_exp.contains("bg=#");
-        push(
-            &mut results,
-            "Bar",
-            if no_tab_x && no_fmt_leak { Level::Pass } else { Level::Fail },
-            "minimal tab format",
-            if no_tab_x && no_fmt_leak { "no tab X, clean expand" } else { "format leak or tab X found" },
-        );
-
-        let orange_hex = ["#fab", "387"].concat();
-        let pure_repo = resolve_pure_repo(&home);
-        let mut orange_hits = scan_dir_for_orange(&home.join(".config/debian"), &orange_hex, "");
-        orange_hits.extend(scan_dir_for_orange(
-            &pure_repo.join("coo/debian"),
-            &orange_hex,
-            "pure/coo/debian/",
-        ));
-        push(
-            &mut results,
-            "Theme",
-            if orange_hits.is_empty() { Level::Pass } else { Level::Fail },
-            "Catppuccin cold",
-            if orange_hits.is_empty() {
-                "zero orange".to_string()
-            } else {
-                format!("orange in: {}", orange_hits.join(", "))
-            },
-        );
-
-        let non_mouse_root = count_non_mouse_root_hotkeys(&keys_root);
-        push(
-            &mut results,
-            "Keys",
-            if non_mouse_root == 16 { Level::Pass } else { Level::Fail },
-            "root hotkeys",
-            format!("{non_mouse_root} bindings (expected 16)"),
-        );
-
-        let (rc_cp, cp_keys, _) = run_workspace_tmux(&["list-keys", "-T", "chief-popup"]);
-        let cp_cnt = if rc_cp == 0 {
-            cp_keys.lines().filter(|l| !l.trim().is_empty()).count()
-        } else {
-            0
         };
-        push(
-            &mut results,
-            "Keys",
-            if cp_cnt > 0 { Level::Pass } else { Level::Fail },
-            "chief-popup table",
-            if cp_cnt > 0 { format!("{cp_cnt} bindings active") } else { "missing chief-popup table".to_string() },
-        );
-
-        let t0 = Instant::now();
-        let (rc_st, _, _) = run_cmd(&self_path.to_string_lossy(), &["--status", &home.to_string_lossy(), "190"]);
-        let ms = t0.elapsed().as_millis();
-        push(
-            &mut results,
-            "Bar",
-            if rc_st == 0 && ms < 250 { Level::Pass } else { Level::Warn },
-            "--status latency",
-            format!("{ms}ms"),
-        );
-
-        // PTY mouse wheel probe
-        let probe = probe_session_name(std::process::id());
-        let exact_probe = format!("={probe}");
-        let existing = run_workspace_tmux(&["list-sessions", "-F", "#{session_name}"]).1;
-        if existing.lines().any(|l| l == probe) {
-            let _ = run_workspace_tmux(&["kill-session", "-t", &exact_probe]);
-        }
-        if run_workspace_tmux(&["new-session", "-d", "-s", &probe, "seq 1 40; sleep 15"]).0 == 0 {
-            match pty_wheel_probe(&probe) {
-                Ok(pm) => {
-                    let ok = pm.starts_with("1|");
-                    push(
-                        &mut results,
-                        "Mouse",
-                        if ok { Level::Pass } else { Level::Fail },
-                        "PTY wheel probe",
-                        if ok { format!("copy-mode ({pm})") } else { format!("failed ({pm})") },
-                    );
-                }
-                Err(e) => {
-                    push(&mut results, "Mouse", Level::Fail, "PTY wheel probe", truncate_chars(&e, 40));
-                }
-            }
-            let _ = run_workspace_tmux(&["kill-session", "-t", &exact_probe]);
-        } else {
-            push(&mut results, "Mouse", Level::Fail, "PTY wheel probe", "failed to create probe session");
-        }
+        let _ = run_workspace_tmux(&["kill-session", "-t", &exact_probe]);
+        check
     } else {
+        Check {
+            group: "Mouse",
+            level: Level::Fail,
+            label: "PTY wheel probe".to_string(),
+            detail: "failed to create probe session".to_string(),
+        }
+    }
+}
+
+fn collect_tmux_checks(home: &Path, self_path: &Path) -> Vec<Check> {
+    let mut results = Vec::new();
+    // 3. Live workspace tmux server, mouse, bindings & PTY probe (isolated from inherited TMUX/-L chief)
+    if run_workspace_tmux(&["info"]).0 != 0 {
         push(&mut results, "Mouse", Level::Warn, "tmux server", "offline");
+        return results;
     }
 
+    // Phase 1: run read-only workspace tmux queries + orange scan concurrently, strictly before
+    // `pty_wheel_probe` attaches a temporary client (and fires `client-attached`).
+    let (ro, orange_hits) = std::thread::scope(|s| {
+        let h_orange = s.spawn(|| {
+            let orange_hex = ["#fab", "387"].concat();
+            let pure_repo = resolve_pure_repo(home);
+            let mut hits = scan_dir_for_orange(&home.join(".config/debian"), &orange_hex, "");
+            hits.extend(scan_dir_for_orange(
+                &pure_repo.join("coo/debian"),
+                &orange_hex,
+                "pure/coo/debian/",
+            ));
+            hits
+        });
+        let ro = collect_tmux_ro_snapshot();
+        (ro, h_orange.join().expect("orange scan thread panicked"))
+    });
+
+    // Phase 2: measure `--status` latency alongside `run_pty_wheel_check()` after the initial
+    // read-only tmux burst settles so latency stays uncontended without adding wall time.
+    let ((rc_st, ms), wheel_check) = std::thread::scope(|s| {
+        let h_status = s.spawn(|| {
+            let t0 = Instant::now();
+            let (rc_st, _, _) = run_cmd(
+                &self_path.to_string_lossy(),
+                &["--status", &home.to_string_lossy(), "190"],
+            );
+            (rc_st, t0.elapsed().as_millis())
+        });
+        let wheel_check = run_pty_wheel_check();
+        (
+            h_status.join().expect("status latency thread panicked"),
+            wheel_check,
+        )
+    });
+
+    push(
+        &mut results,
+        "Mouse",
+        if ro.mouse == "on" { Level::Pass } else { Level::Fail },
+        "global mouse",
+        format!("mouse={}", if ro.mouse.is_empty() { "off" } else { &ro.mouse }),
+    );
+
+    let tf_cnt = ro.tf_all.lines().filter(|l| !l.trim().is_empty()).count();
+    push(
+        &mut results,
+        "Mouse",
+        if tf_cnt <= 14 { Level::Pass } else { Level::Warn },
+        "terminal-features",
+        format!("{tf_cnt} rules (guard={})", if ro.tf_init.is_empty() { "0" } else { &ro.tf_init }),
+    );
+
+    let (clients, client_src) = select_tmux_clients(&ro.default_clients, &ro.chief_clients);
+    if !clients.trim().is_empty() {
+        for ln in clients.lines() {
+            let parts: Vec<&str> = ln.split('|').collect();
+            if parts.len() >= 3 {
+                let has_m = parts[2].split(',').any(|f| f == "mouse");
+                push(
+                    &mut results,
+                    "Mouse",
+                    if has_m { Level::Pass } else { Level::Fail },
+                    format!("client {}{client_src}", parts[0]),
+                    format!("{} ({})", parts[1], if has_m { "mouse" } else { "no-mouse" }),
+                );
+            }
+        }
+    } else {
+        push(&mut results, "Mouse", Level::Warn, "clients", "no attached client");
+    }
+
+    let missing = missing_mouse_bindings(&ro.keys_root);
+    push(
+        &mut results,
+        "Mouse",
+        if missing.is_empty() { Level::Pass } else { Level::Fail },
+        "mouse bindings",
+        if missing.is_empty() {
+            "all 6 core bindings ok".to_string()
+        } else {
+            format!("missing: {}", missing.join(", "))
+        },
+    );
+
+    push(
+        &mut results,
+        "Bar",
+        if ro.pos == "top" { Level::Pass } else { Level::Fail },
+        "status-position",
+        format!("status-position={}", if ro.pos.is_empty() { "unset" } else { &ro.pos }),
+    );
+
+    let no_tab_x = !ro.fmt0.contains('×') && !ro.fmt0.contains("close_");
+    let cleaned_exp = strip_tmux_styles(&ro.fmt0_exp);
+    let no_fmt_leak = !cleaned_exp.contains("bg=#");
+    push(
+        &mut results,
+        "Bar",
+        if no_tab_x && no_fmt_leak { Level::Pass } else { Level::Fail },
+        "minimal tab format",
+        if no_tab_x && no_fmt_leak { "no tab X, clean expand" } else { "format leak or tab X found" },
+    );
+
+    push(
+        &mut results,
+        "Theme",
+        if orange_hits.is_empty() { Level::Pass } else { Level::Fail },
+        "Catppuccin cold",
+        if orange_hits.is_empty() {
+            "zero orange".to_string()
+        } else {
+            format!("orange in: {}", orange_hits.join(", "))
+        },
+    );
+
+    let non_mouse_root = count_non_mouse_root_hotkeys(&ro.keys_root);
+    push(
+        &mut results,
+        "Keys",
+        if non_mouse_root == 16 { Level::Pass } else { Level::Fail },
+        "root hotkeys",
+        format!("{non_mouse_root} bindings (expected 16)"),
+    );
+
+    let cp_cnt = if ro.rc_cp == 0 {
+        ro.cp_keys.lines().filter(|l| !l.trim().is_empty()).count()
+    } else {
+        0
+    };
+    push(
+        &mut results,
+        "Keys",
+        if cp_cnt > 0 { Level::Pass } else { Level::Fail },
+        "chief-popup table",
+        if cp_cnt > 0 { format!("{cp_cnt} bindings active") } else { "missing chief-popup table".to_string() },
+    );
+
+    push(
+        &mut results,
+        "Bar",
+        if rc_st == 0 && ms < 250 { Level::Pass } else { Level::Warn },
+        "--status latency",
+        format!("{ms}ms"),
+    );
+
+    results.push(wheel_check);
+    results
+}
+
+fn collect_plugins_sync_and_rules(home: &Path) -> Vec<Check> {
+    let mut results = Vec::new();
     // 4. Plugins & auto-save snapshot
     let pdir = home.join(".tmux/plugins");
     for pl in ["tpm", "tmux-resurrect", "tmux-continuum"] {
@@ -853,7 +1210,7 @@ pub fn doctor_run(is_check: bool) -> i32 {
     }
 
     // 5. ~/pure sync check (compare only entries tracked in ~/pure/coo/debian so local overlays stay clean)
-    let pure_repo = resolve_pure_repo(&home);
+    let pure_repo = resolve_pure_repo(home);
     let pure_deb = pure_repo.join("coo/debian");
     if pure_deb.is_dir() {
         let local_deb = home.join(".config/debian");
@@ -870,20 +1227,7 @@ pub fn doctor_run(is_check: bool) -> i32 {
                     continue;
                 };
                 let src = pure_deb.join(&name);
-                if !dst.exists() {
-                    drifted.push(name);
-                    continue;
-                }
-                let (rc_d, _, _) = run_cmd(
-                    "diff",
-                    &[
-                        "-rq",
-                        "--exclude=__pycache__",
-                        &dst.to_string_lossy(),
-                        &src.to_string_lossy(),
-                    ],
-                );
-                if rc_d != 0 {
+                if !paths_match(&dst, &src) {
                     drifted.push(name);
                 }
             }
@@ -941,7 +1285,11 @@ pub fn doctor_run(is_check: bool) -> i32 {
         RULES_BUDGET_BYTES,
     );
     push(&mut results, "Rules", budget_lvl, "rules byte budget", budget_detail);
+    results
+}
 
+fn collect_chief_checks(home: &Path, is_macos: bool) -> Vec<Check> {
+    let mut results = Vec::new();
     // 7. Isolated Chief of Staff supervisor
     let chief_conf = home.join(".config/debian/chief-tmux.conf");
     push(&mut results, "Chief", if chief_conf.is_file() { Level::Pass } else { Level::Fail }, "chief-tmux.conf", if chief_conf.is_file() { "present" } else { "missing" });
@@ -1011,7 +1359,11 @@ pub fn doctor_run(is_check: bool) -> i32 {
         "chief launcher",
         if is_executable(&chief_bin) { "executable" } else { "missing +x" },
     );
+    results
+}
 
+fn collect_models_and_pure_checks(home: &Path, is_macos: bool) -> Vec<Check> {
+    let mut results = Vec::new();
     // 8. Model watch radar
     let mw_local = home.join(".local/bin/agy-model-watch");
     let mw_bin = if is_executable(&mw_local) { mw_local } else { home.join(".config/debian/agy-model-watch") };
@@ -1103,6 +1455,46 @@ pub fn doctor_run(is_check: bool) -> i32 {
         );
         push(&mut results, "Pure", exe_lvl, "running exe fresh", exe_det);
     }
+    results
+}
+
+fn collect_doctor_checks(home: &Path, self_path: &Path, is_macos: bool) -> Vec<Check> {
+    let (tools_scripts, tmux_checks, plugins_sync_rules, chief_checks, models_pure) =
+        std::thread::scope(|s| {
+            let h_tools = s.spawn(|| collect_tools_and_scripts(home, self_path));
+            let h_plugins = s.spawn(|| collect_plugins_sync_and_rules(home));
+            let h_chief = s.spawn(|| collect_chief_checks(home, is_macos));
+            let h_models = s.spawn(|| collect_models_and_pure_checks(home, is_macos));
+            let tmux = collect_tmux_checks(home, self_path);
+            (
+                h_tools.join().expect("tools/scripts doctor thread panicked"),
+                tmux,
+                h_plugins.join().expect("plugins/sync/rules doctor thread panicked"),
+                h_chief.join().expect("chief doctor thread panicked"),
+                h_models.join().expect("models/pure doctor thread panicked"),
+            )
+        });
+
+    let mut results = Vec::with_capacity(
+        tools_scripts.len()
+            + tmux_checks.len()
+            + plugins_sync_rules.len()
+            + chief_checks.len()
+            + models_pure.len(),
+    );
+    results.extend(tools_scripts);
+    results.extend(tmux_checks);
+    results.extend(plugins_sync_rules);
+    results.extend(chief_checks);
+    results.extend(models_pure);
+    results
+}
+
+pub fn doctor_run(is_check: bool) -> i32 {
+    let home = home_dir();
+    let self_path = self_exe_path();
+    let is_macos = cfg!(target_os = "macos");
+    let results = collect_doctor_checks(&home, &self_path, is_macos);
 
     let fails = results.iter().filter(|r| r.level == Level::Fail).count();
     let warns = results.iter().filter(|r| r.level == Level::Warn).count();
@@ -1384,5 +1776,177 @@ mod tests {
             parse_bound_key_token(r#"bind-key -N "unterminated -T root M-a cmd"#),
             None
         );
+    }
+
+    fn unit_temp_dir(label: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let dir = std::env::temp_dir().join(format!(
+            "pure-hub-doc-unit-{label}-{}-{nanos}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn paths_match_files_identical_diff_bytes_diff_size_and_missing() {
+        let root = unit_temp_dir("files");
+        let a = root.join("a.bin");
+        let b = root.join("b.bin");
+
+        // Empty files match.
+        fs::write(&a, b"").unwrap();
+        fs::write(&b, b"").unwrap();
+        assert!(paths_match(&a, &b));
+
+        // Multi-chunk (>16 KB) identical files match.
+        let mut payload = vec![0x5Au8; 40_000];
+        fs::write(&a, &payload).unwrap();
+        fs::write(&b, &payload).unwrap();
+        assert!(paths_match(&a, &b));
+
+        // Differing single byte near the end (>16 KB) is caught.
+        payload[39_999] = 0xA5;
+        fs::write(&b, &payload).unwrap();
+        assert!(!paths_match(&a, &b));
+
+        // Different sizes (prefix match) is caught.
+        fs::write(&a, b"abc").unwrap();
+        fs::write(&b, b"abcd").unwrap();
+        assert!(!paths_match(&a, &b));
+
+        // Missing dst or missing src fails closed.
+        assert!(!paths_match(&root.join("missing"), &a));
+        assert!(!paths_match(&a, &root.join("missing")));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn paths_match_recursive_dirs_and_excludes_pycache() {
+        let root = unit_temp_dir("dirs");
+        let src = root.join("src");
+        let dst = root.join("dst");
+        fs::create_dir_all(src.join("nested")).unwrap();
+        fs::create_dir_all(dst.join("nested")).unwrap();
+        fs::write(src.join("top.conf"), "k=v\n").unwrap();
+        fs::write(dst.join("top.conf"), "k=v\n").unwrap();
+        fs::write(src.join("nested/sub.txt"), "hello\n").unwrap();
+        fs::write(dst.join("nested/sub.txt"), "hello\n").unwrap();
+
+        // __pycache__ on one side only (top-level and nested) is ignored
+        // (matches `diff -rq --exclude=__pycache__`).
+        fs::create_dir_all(dst.join("__pycache__")).unwrap();
+        fs::write(dst.join("__pycache__/x.pyc"), b"\x00\x01").unwrap();
+        fs::create_dir_all(dst.join("nested/__pycache__")).unwrap();
+        fs::write(dst.join("nested/__pycache__/mod.pyc"), b"\x02\x03").unwrap();
+        assert!(paths_match(&dst, &src));
+
+        // Modified nested file detected.
+        fs::write(dst.join("nested/sub.txt"), "hello!\n").unwrap();
+        assert!(!paths_match(&dst, &src));
+        fs::write(dst.join("nested/sub.txt"), "hello\n").unwrap();
+        assert!(paths_match(&dst, &src));
+
+        // Extra file in dst detected.
+        fs::write(dst.join("nested/extra.txt"), "extra").unwrap();
+        assert!(!paths_match(&dst, &src));
+        fs::remove_file(dst.join("nested/extra.txt")).unwrap();
+        assert!(paths_match(&dst, &src));
+
+        // Missing file in dst detected.
+        fs::remove_file(dst.join("nested/sub.txt")).unwrap();
+        assert!(!paths_match(&dst, &src));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn paths_match_handles_symlinks_loops_type_mismatch_and_unreadable() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let root = unit_temp_dir("sym");
+        let src_file = root.join("src.txt");
+        fs::write(&src_file, "same content\n").unwrap();
+
+        // Symlink to identical regular file matches (mirrors ~/.config/debian -> ~/pure/coo/debian).
+        let link_file = root.join("link.txt");
+        symlink(&src_file, &link_file).unwrap();
+        assert!(paths_match(&link_file, &src_file));
+
+        // Broken symlink fails closed.
+        let broken = root.join("broken.txt");
+        symlink(root.join("nonexistent"), &broken).unwrap();
+        assert!(!paths_match(&broken, &src_file));
+        assert!(!paths_match(&broken, &broken));
+
+        // Symlink-to-symlink loop fails closed promptly without hanging.
+        let loop_a = root.join("loop_a");
+        let loop_b = root.join("loop_b");
+        symlink(&loop_b, &loop_a).unwrap();
+        symlink(&loop_a, &loop_b).unwrap();
+        assert!(!paths_match(&loop_a, &loop_b));
+
+        // Directory symlink loop (self & parent) fails closed promptly without hanging.
+        let dir_a = root.join("dir_a");
+        let dir_b = root.join("dir_b");
+        fs::create_dir_all(&dir_a).unwrap();
+        fs::create_dir_all(&dir_b).unwrap();
+        symlink(&dir_a, dir_a.join("cycle")).unwrap();
+        symlink(&dir_b, dir_b.join("cycle")).unwrap();
+        assert!(!paths_match(&dir_a, &dir_b));
+
+        fs::remove_file(dir_a.join("cycle")).unwrap();
+        fs::remove_file(dir_b.join("cycle")).unwrap();
+        symlink("..", dir_a.join("up")).unwrap();
+        symlink("..", dir_b.join("up")).unwrap();
+        assert!(!paths_match(&dir_a, &dir_b));
+
+        // Non-cyclic diamond symlinks to a shared directory match cleanly.
+        fs::remove_file(dir_a.join("up")).unwrap();
+        fs::remove_file(dir_b.join("up")).unwrap();
+        let shared = root.join("shared");
+        fs::create_dir_all(&shared).unwrap();
+        fs::write(shared.join("ok.txt"), "ok").unwrap();
+        symlink(&shared, dir_a.join("s1")).unwrap();
+        symlink(&shared, dir_a.join("s2")).unwrap();
+        symlink(&shared, dir_b.join("s1")).unwrap();
+        symlink(&shared, dir_b.join("s2")).unwrap();
+        assert!(paths_match(&dir_a, &dir_b));
+
+        // File vs directory type mismatch fails closed.
+        assert!(!paths_match(&src_file, &shared));
+        assert!(!paths_match(&shared, &src_file));
+
+        // Named pipe (FIFO) fails closed immediately without blocking on open().
+        let fifo = root.join("pipe.fifo");
+        let mk = Command::new("mkfifo").arg(&fifo).status();
+        if mk.is_ok_and(|s| s.success()) {
+            assert!(!paths_match(&fifo, &src_file));
+            assert!(!paths_match(&fifo, &fifo));
+        }
+
+        // Unreadable file & directory fail closed (skip chmod assertions when running as root).
+        let unreadable_file = root.join("secret.txt");
+        fs::write(&unreadable_file, "same content\n").unwrap();
+        fs::set_permissions(&unreadable_file, fs::Permissions::from_mode(0o000)).unwrap();
+        if fs::File::open(&unreadable_file).is_err() {
+            assert!(!paths_match(&unreadable_file, &src_file));
+        }
+        fs::set_permissions(&unreadable_file, fs::Permissions::from_mode(0o644)).unwrap();
+
+        let unreadable_dir = root.join("secret_dir");
+        fs::create_dir_all(&unreadable_dir).unwrap();
+        fs::set_permissions(&unreadable_dir, fs::Permissions::from_mode(0o000)).unwrap();
+        if fs::read_dir(&unreadable_dir).is_err() {
+            assert!(!paths_match(&unreadable_dir, &shared));
+        }
+        fs::set_permissions(&unreadable_dir, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

@@ -425,10 +425,36 @@ pub fn pad_trunc(s: &str, width: usize, color: &str) -> String {
     }
 }
 
+#[cfg(unix)]
+pub(crate) mod unix_poll {
+    use std::ffi::c_int;
+
+    #[cfg(target_os = "linux")]
+    pub(crate) type Nfds = std::ffi::c_ulong;
+    #[cfg(target_os = "macos")]
+    pub(crate) type Nfds = std::ffi::c_uint;
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    pub(crate) type Nfds = usize;
+
+    pub(crate) const POLLIN: i16 = 0x1;
+
+    #[repr(C)]
+    pub(crate) struct PollFd {
+        pub(crate) fd: c_int,
+        pub(crate) events: i16,
+        pub(crate) revents: i16,
+    }
+
+    unsafe extern "C" {
+        pub(crate) fn poll(fds: *mut PollFd, nfds: Nfds, timeout: c_int) -> c_int;
+    }
+}
+
 /// Read a single key in raw mode, draining CSI/SGR mouse escape bursts as `ESC_SEQ`.
 #[cfg(unix)]
 pub fn read_key_safe() -> Option<String> {
     use std::ffi::c_int;
+    use unix_poll::{POLLIN, PollFd, poll};
     #[repr(C)]
     #[derive(Clone, Copy)]
     struct Termios {
@@ -441,21 +467,13 @@ pub fn read_key_safe() -> Option<String> {
         c_ispeed: u32,
         c_ospeed: u32,
     }
-    #[repr(C)]
-    struct PollFd {
-        fd: c_int,
-        events: i16,
-        revents: i16,
-    }
     const ICANON: u32 = 0x2;
     const ECHO: u32 = 0x8;
     const TCSANOW: c_int = 0;
-    const POLLIN: i16 = 0x1;
 
     unsafe extern "C" {
         fn tcgetattr(fd: c_int, termios_p: *mut Termios) -> c_int;
         fn tcsetattr(fd: c_int, optional_actions: c_int, termios_p: *const Termios) -> c_int;
-        fn poll(fds: *mut PollFd, nfds: usize, timeout: c_int) -> c_int;
         fn read(fd: c_int, buf: *mut std::ffi::c_void, count: usize) -> isize;
     }
 
