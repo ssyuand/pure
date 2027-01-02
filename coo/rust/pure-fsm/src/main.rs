@@ -5,11 +5,10 @@ use pure_fsm::{
 use std::env;
 use std::path::Path;
 use std::process::ExitCode;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 fn print_usage() {
     eprintln!(
-        "usage: pure-fsm <verify|verify-specs [--repo <path>]|mermaid|demo|conformance|task-verify <path>|task-conformance>"
+        "usage: pure-fsm <verify|verify-specs [--repo <path>]|mermaid|demo|conformance|task-verify <path> [--now <epoch>]|task-conformance>"
     );
 }
 
@@ -127,14 +126,59 @@ fn main() -> ExitCode {
     }
 
     if args[0] == "task-verify" {
-        if args.len() != 2 {
+        let parse_epoch_u64 = |raw: &str| -> Option<u64> {
+            if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            raw.parse::<u64>().ok().filter(|&v| v <= i64::MAX as u64)
+        };
+        let mut path_arg: Option<&str> = None;
+        let mut now_opt: Option<u64> = None;
+        let mut i = 1usize;
+        while i < args.len() {
+            if args[i] == "--now" {
+                if now_opt.is_some() {
+                    eprintln!("task-verify failed: duplicate --now flag");
+                    return ExitCode::from(1);
+                }
+                let Some(raw) = args.get(i + 1) else {
+                    print_usage();
+                    return ExitCode::from(1);
+                };
+                match parse_epoch_u64(raw) {
+                    Some(v) => now_opt = Some(v),
+                    None => {
+                        eprintln!("task-verify failed: invalid --now epoch");
+                        return ExitCode::from(1);
+                    }
+                }
+                i += 2;
+            } else if let Some(raw) = args[i].strip_prefix("--now=") {
+                if now_opt.is_some() {
+                    eprintln!("task-verify failed: duplicate --now flag");
+                    return ExitCode::from(1);
+                }
+                match parse_epoch_u64(raw) {
+                    Some(v) => now_opt = Some(v),
+                    None => {
+                        eprintln!("task-verify failed: invalid --now epoch");
+                        return ExitCode::from(1);
+                    }
+                }
+                i += 1;
+            } else if args[i].starts_with('-') || path_arg.is_some() {
+                print_usage();
+                return ExitCode::from(1);
+            } else {
+                path_arg = Some(args[i].as_str());
+                i += 1;
+            }
+        }
+        let Some(ledger_path) = path_arg else {
             print_usage();
             return ExitCode::from(1);
-        }
-        let now_epoch_s = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs());
-        return match task_fsm::verify_jsonl(Path::new(&args[1]), now_epoch_s) {
+        };
+        return match task_fsm::verify_jsonl_opt(Path::new(ledger_path), now_opt) {
             Ok(report) => {
                 print!("{}", report.to_json());
                 if report.ok {

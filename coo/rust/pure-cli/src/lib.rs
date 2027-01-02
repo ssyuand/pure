@@ -44,6 +44,27 @@ pub fn detect_pure_repo() -> PathBuf {
     home_dir().join("pure")
 }
 
+/// Retired legacy scripts that must stay absent from the repository.
+pub const RETIRED_LEGACY_SCRIPTS: &[&str] = &[
+    ".github/scripts/hygiene-check.sh",
+    "coo/debian/project-mail.py",
+    "coo/debian/pure-learn.py",
+    "coo/debian/pure-reflect.py",
+    "coo/debian/pure-watchdog.py",
+    "coo/debian/reply-lint.py",
+    "coo/debian/tmux-ai-engine.py",
+    "coo/debian/tmux-mcp.py",
+    "coo/debian/yt-read.py",
+    "coo/debian/scp-guard.sh",
+    "coo/debian/ssh-guard.sh",
+    "coo/debian/chat_fsm_spec_gen.py",
+    "coo/scripts/pure-tasks.py",
+    "coo/scripts/pure-task-dispatcher.py",
+    "coo/scripts/gen-task-fsm.py",
+    "coo/scripts/task_fsm_spec_gen.py",
+    "coo/scripts/gen-fsm.py",
+];
+
 fn use_color() -> bool {
     if env::var("NO_COLOR").is_ok_and(|v| !v.is_empty()) {
         return false;
@@ -1027,7 +1048,23 @@ pub fn cmd_test(fast: bool, ci: bool) -> i32 {
         }
     }
 
-    // 2. Installed Rust binary selftests
+    let resolve_test_bin = |name: &str| -> Option<PathBuf> {
+        env::var("PURE_BIN_DIR")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .map(|d| PathBuf::from(d).join(name))
+            .filter(|p| is_executable(p))
+            .or_else(|| {
+                let loc = home_dir().join(".local/bin").join(name);
+                is_executable(&loc).then_some(loc)
+            })
+            .or_else(|| {
+                let rel = repo.join("coo/rust/target/release").join(name);
+                is_executable(&rel).then_some(rel)
+            })
+    };
+
+    // 2. Installed / built Rust binary selftests
     for bin in [
         "reply-lint",
         "project-mail",
@@ -1056,21 +1093,35 @@ pub fn cmd_test(fast: bool, ci: bool) -> i32 {
             exec_step(&mut results, format!("{bin} --selftest"), &ps, &["--selftest"], 60.0, None);
         }
     }
+    for bin in ["pure-tasks", "pure-task-dispatcher"] {
+        if let Some(p) = resolve_test_bin(bin) {
+            let ps = p.to_string_lossy().into_owned();
+            exec_step(&mut results, format!("{bin} --selftest"), &ps, &["--selftest"], 60.0, None);
+        } else {
+            results.push((format!("{bin} --selftest"), "SKIP", 0, "binary absent".into()));
+        }
+    }
+    if repo.join("coo/specs").is_dir() {
+        if let Some(fsm_bin) = resolve_test_bin("pure-fsm") {
+            let fs_s = fsm_bin.to_string_lossy().into_owned();
+            let repo_s = repo.to_string_lossy().into_owned();
+            exec_step(
+                &mut results,
+                "pure-fsm verify-specs".into(),
+                &fs_s,
+                &["verify-specs", "--repo", &repo_s],
+                30.0,
+                None,
+            );
+        } else {
+            results.push(("pure-fsm verify-specs".into(), "SKIP", 0, "binary absent".into()));
+        }
+    } else {
+        results.push(("pure-fsm verify-specs".into(), "SKIP", 0, "coo/specs absent".into()));
+    }
 
     // 3. Retired legacy-script regression guard (must NOT exist) + pure hygiene
-    let retired_scripts = [
-        ".github/scripts/hygiene-check.sh",
-        "coo/debian/project-mail.py",
-        "coo/debian/pure-learn.py",
-        "coo/debian/pure-reflect.py",
-        "coo/debian/pure-watchdog.py",
-        "coo/debian/reply-lint.py",
-        "coo/debian/tmux-ai-engine.py",
-        "coo/debian/tmux-mcp.py",
-        "coo/debian/yt-read.py",
-        "coo/debian/scp-guard.sh",
-        "coo/debian/ssh-guard.sh",
-    ];
+    let retired_scripts = RETIRED_LEGACY_SCRIPTS;
     let present: Vec<&str> = retired_scripts
         .iter()
         .copied()

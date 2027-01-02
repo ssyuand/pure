@@ -1,7 +1,7 @@
 //! Zero-dependency Task Lifecycle FSM + Scheduler v1 runtime.
 //!
-//! Generated spec constants and transition matrix come from `coo/specs/task-fsm.v1.json`
-//! via `coo/scripts/gen-task-fsm.py` -> `src/task_spec_gen.rs`.
+//! Spec constants and transition matrix live in `src/task_spec_gen.rs` and are
+//! verified natively against `coo/specs/task-fsm.v1.json` by `pure-fsm verify-specs`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
@@ -1556,7 +1556,7 @@ fn parse_src_msgs_fields(
 
 fn replay_lines(
     lines: impl Iterator<Item = Result<String, String>>,
-    now_epoch_s: u64,
+    now_opt: Option<u64>,
 ) -> (BTreeMap<String, TaskRecord>, LedgerReport) {
     let mut tasks: BTreeMap<String, TaskRecord> = BTreeMap::new();
     let mut total_lines = 0usize;
@@ -1870,21 +1870,23 @@ fn replay_lines(
                 .or_default()
                 .push(id.clone());
         }
-        if !rec.lease_invalid
-            && let Some(lu) = rec.lease_until
-            && lu > now_epoch_s.saturating_add(LEASE_TTL_MAX_S)
-        {
-            clock_skew.push(redact_secrets(&format!(
-                "{id}:lease_until={lu} exceeds max TTL horizon"
-            )));
-        }
-        if !rec.retry_after_invalid
-            && let Some(ra) = rec.retry_after
-            && ra > now_epoch_s.saturating_add(BACKOFF_MAX_S)
-        {
-            clock_skew.push(redact_secrets(&format!(
-                "{id}:retry_after={ra} exceeds max backoff horizon"
-            )));
+        if let Some(now_epoch_s) = now_opt {
+            if !rec.lease_invalid
+                && let Some(lu) = rec.lease_until
+                && lu > now_epoch_s.saturating_add(LEASE_TTL_MAX_S)
+            {
+                clock_skew.push(redact_secrets(&format!(
+                    "{id}:lease_until={lu} exceeds max TTL horizon"
+                )));
+            }
+            if !rec.retry_after_invalid
+                && let Some(ra) = rec.retry_after
+                && ra > now_epoch_s.saturating_add(BACKOFF_MAX_S)
+            {
+                clock_skew.push(redact_secrets(&format!(
+                    "{id}:retry_after={ra} exceeds max backoff horizon"
+                )));
+            }
         }
     }
     let wip_violations: Vec<String> = wip_by_repo
@@ -1898,7 +1900,7 @@ fn replay_lines(
         })
         .collect();
 
-    let sched = pick_next_ready(&tasks, now_epoch_s);
+    let sched = pick_next_ready(&tasks, now_opt.unwrap_or(0));
     let cycles: Vec<String> = sched
         .cycles
         .into_iter()
@@ -1927,9 +1929,11 @@ fn replay_lines(
 }
 
 /// Replays JSONL content in memory, checking missing trailing newline and splitting strictly on `\n`.
-pub fn replay_jsonl_str(
+/// When `now_opt` is `Some(now)`, checks `lease_until`/`retry_after` horizons against `now`;
+/// when `None`, omits wall-clock horizon checks while still flagging malformed timestamp fields.
+pub fn replay_jsonl_str_opt(
     content: &str,
-    now_epoch_s: u64,
+    now_opt: Option<u64>,
 ) -> (BTreeMap<String, TaskRecord>, LedgerReport) {
     let missing_nl = !content.is_empty() && !content.ends_with('\n');
     let body = content.strip_suffix('\n').unwrap_or(content);
@@ -1946,13 +1950,21 @@ pub fn replay_jsonl_str(
             })
             .collect()
     };
-    let (tasks, mut rep) = replay_lines(lines.into_iter(), now_epoch_s);
+    let (tasks, mut rep) = replay_lines(lines.into_iter(), now_opt);
     if missing_nl {
         rep.errors
             .insert(0, "missing trailing newline (possible truncated tail)".to_string());
         rep.ok = false;
     }
     (tasks, rep)
+}
+
+/// Replays JSONL content in memory, checking missing trailing newline and splitting strictly on `\n`.
+pub fn replay_jsonl_str(
+    content: &str,
+    now_epoch_s: u64,
+) -> (BTreeMap<String, TaskRecord>, LedgerReport) {
+    replay_jsonl_str_opt(content, Some(now_epoch_s))
 }
 
 /// Replays raw JSONL bytes in memory (validating UTF-8 and trailing newline fail-closed).
@@ -1998,9 +2010,14 @@ pub fn replay_jsonl_bytes(
     }
 }
 
+/// Verifies JSONL content in memory with optional wall-clock horizon checking.
+pub fn verify_jsonl_str_opt(content: &str, now_opt: Option<u64>) -> LedgerReport {
+    replay_jsonl_str_opt(content, now_opt).1
+}
+
 /// Verifies JSONL content in memory (accepts legacy `add`/`set` lines lacking new fields).
 pub fn verify_jsonl_str(content: &str, now_epoch_s: u64) -> LedgerReport {
-    replay_jsonl_str(content, now_epoch_s).1
+    replay_jsonl_str_opt(content, Some(now_epoch_s)).1
 }
 
 /// Streaming bounded JSONL reader: zero full-file buffering, exact `MAX_LEDGER_LINES` limit,
@@ -2083,9 +2100,11 @@ impl<R: BufRead> Iterator for BoundedLineReader<R> {
 /// (`O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC` + `fstat` `S_ISREG`), canonicalizing
 /// parent dir first for macOS `/var -> private/var` safety, bounding stream reads to
 /// `MAX_LEDGER_BYTES + 1`, and redacting secrets/IPs in errors.
-pub fn replay_jsonl_file(
+/// When `now_opt` is `Some(now)`, checks `lease_until`/`retry_after` horizons against `now`;
+/// when `None`, omits wall-clock horizon checks while still reporting malformed timestamps.
+pub fn replay_jsonl_file_opt(
     path: &Path,
-    now_epoch_s: u64,
+    now_opt: Option<u64>,
 ) -> Result<(BTreeMap<String, TaskRecord>, LedgerReport), TaskFsmError> {
     let meta = fs::symlink_metadata(path).map_err(|e| {
         TaskFsmError::Io(redact_secrets(&format!("cannot stat {}: {e}", path.display())))
@@ -2124,7 +2143,7 @@ pub fn replay_jsonl_file(
         ))));
     }
     let mut reader = BoundedLineReader::new(BufReader::new(file.take(MAX_LEDGER_BYTES + 1)));
-    let (tasks, mut rep) = replay_lines(&mut reader, now_epoch_s);
+    let (tasks, mut rep) = replay_lines(&mut reader, now_opt);
     if reader.exceeded_max_bytes {
         return Err(TaskFsmError::LedgerError(redact_secrets(&format!(
             "ledger exceeds max size ({MAX_LEDGER_BYTES} bytes)"
@@ -2138,10 +2157,23 @@ pub fn replay_jsonl_file(
     Ok((tasks, rep))
 }
 
+/// Bounded streaming JSONL reader + verifier with mandatory wall-clock horizon checking.
+pub fn replay_jsonl_file(
+    path: &Path,
+    now_epoch_s: u64,
+) -> Result<(BTreeMap<String, TaskRecord>, LedgerReport), TaskFsmError> {
+    replay_jsonl_file_opt(path, Some(now_epoch_s))
+}
+
+/// Bounded streaming JSONL verifier with optional wall-clock horizon checking.
+pub fn verify_jsonl_opt(path: &Path, now_opt: Option<u64>) -> Result<LedgerReport, TaskFsmError> {
+    replay_jsonl_file_opt(path, now_opt).map(|(_, rep)| rep)
+}
+
 /// Bounded streaming JSONL verifier refusing symlinks/non-regular files (with `O_NOFOLLOW | O_NONBLOCK`)
 /// and redacting all secrets and private/CGNAT IPv4 addresses in errors.
 pub fn verify_jsonl(path: &Path, now_epoch_s: u64) -> Result<LedgerReport, TaskFsmError> {
-    replay_jsonl_file(path, now_epoch_s).map(|(_, rep)| rep)
+    replay_jsonl_file_opt(path, Some(now_epoch_s)).map(|(_, rep)| rep)
 }
 
 fn push_opt_str(out: &mut String, val: Option<&str>) {
@@ -2158,7 +2190,7 @@ fn push_opt_u64(out: &mut String, val: Option<u64>) {
     }
 }
 
-/// Emits canonical sorted-key JSON matching `coo/scripts/gen-task-fsm.py --verify-conformance`.
+/// Emits canonical sorted-key JSON for `pure-fsm task-conformance` verification.
 pub fn task_conformance_report_json() -> Result<String, TaskFsmError> {
     let mut out = String::with_capacity(8192);
 
@@ -2228,7 +2260,7 @@ pub fn task_conformance_report_json() -> Result<String, TaskFsmError> {
             out.push(',');
         }
         let line_iter = lc.lines.iter().map(|s| Ok((*s).to_string()));
-        let (tasks, rep) = replay_lines(line_iter, 1_800_000_000);
+        let (tasks, rep) = replay_lines(line_iter, Some(1_800_000_000));
         if rep.ok != lc.expected_ok {
             return Err(TaskFsmError::LedgerError(format!(
                 "legacy replay mismatch for {}: got {}, expected {}",

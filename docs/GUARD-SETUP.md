@@ -43,9 +43,9 @@ Edit each file to match your own services, paths, naming rules, and timers. Do *
 
 ```bash
 cargo build --release --manifest-path coo/rust/Cargo.toml \
-  -p pure-cli -p pure-reply-lint -p pure-discord -p pure-alert-poller -p pure-hub -p pure-reflect -p pure-adr
+  -p pure-cli -p pure-reply-lint -p pure-discord -p pure-alert-poller -p pure-hub -p pure-reflect -p pure-adr -p pure-fsm -p pure-tasks
 mkdir -p ~/.local/bin
-install -m 755 coo/rust/target/release/{pure,reply-lint,pure-discord,pure-alert-poller,pure-hub,pure-reflect,pure-adr} ~/.local/bin/
+install -m 755 coo/rust/target/release/{pure,reply-lint,pure-discord,pure-alert-poller,pure-hub,pure-reflect,pure-adr,pure-fsm,pure-tasks,pure-task-dispatcher} ~/.local/bin/
 ```
 
 ### Step 3: Wire `PreToolUse` hooks

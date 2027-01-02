@@ -840,8 +840,8 @@ pub fn load_unlogged_filter_config(cfg_path: Option<&Path>) -> UnloggedFilterCon
 
 /// Normalizes a source/Discord message ID by trimming whitespace, stripping a
 /// single optional leading `discord:` prefix (case-insensitive), and enforcing
-/// `[A-Za-z0-9._-]{1,80}` with zero secrets or private/CGNAT IPv4s (3-way parity
-/// with `pure-tasks.py` and `pure-fsm`).
+/// `[A-Za-z0-9._-]{1,80}` with zero secrets or private/CGNAT IPv4s (parity
+/// with `pure-tasks` and `pure-fsm`).
 pub fn normalize_src_msg_id(raw: &str) -> Option<String> {
     let mut s = raw.trim();
     if s.len() >= 8 && s.as_bytes()[..8].eq_ignore_ascii_case(b"discord:") {

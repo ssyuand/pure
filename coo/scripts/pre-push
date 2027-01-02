@@ -7,11 +7,11 @@ ROOT="$(git rev-parse --show-toplevel)"
 ZERO_SHA="0000000000000000000000000000000000000000"
 
 resolve_pure_bin() {
-  if [[ -n "${PURE_BIN:-}" && -x "$PURE_BIN" ]]; then
+  if [[ -n "${PURE_BIN:-}" && -f "$PURE_BIN" && -x "$PURE_BIN" ]]; then
     printf '%s\n' "$PURE_BIN"
-  elif [[ -x "$HOME/.local/bin/pure" ]]; then
+  elif [[ -f "$HOME/.local/bin/pure" && -x "$HOME/.local/bin/pure" ]]; then
     printf '%s\n' "$HOME/.local/bin/pure"
-  elif [[ -x "$ROOT/coo/rust/target/release/pure" ]]; then
+  elif [[ -f "$ROOT/coo/rust/target/release/pure" && -x "$ROOT/coo/rust/target/release/pure" ]]; then
     printf '%s\n' "$ROOT/coo/rust/target/release/pure"
   else
     return 1
@@ -19,18 +19,36 @@ resolve_pure_bin() {
 }
 
 resolve_pure_adr_bin() {
-  if [[ -n "${PURE_ADR_BIN:-}" && -x "$PURE_ADR_BIN" ]]; then
+  if [[ -n "${PURE_ADR_BIN:-}" && -f "$PURE_ADR_BIN" && -x "$PURE_ADR_BIN" ]]; then
     printf '%s\n' "$PURE_ADR_BIN"
-  elif [[ -n "${PURE_BIN_DIR:-}" && -x "$PURE_BIN_DIR/pure-adr" ]]; then
+  elif [[ -n "${PURE_BIN_DIR:-}" && -f "$PURE_BIN_DIR/pure-adr" && -x "$PURE_BIN_DIR/pure-adr" ]]; then
     printf '%s\n' "$PURE_BIN_DIR/pure-adr"
-  elif [[ -x "$HOME/.local/bin/pure-adr" ]]; then
+  elif [[ -f "$HOME/.local/bin/pure-adr" && -x "$HOME/.local/bin/pure-adr" ]]; then
     printf '%s\n' "$HOME/.local/bin/pure-adr"
-  elif [[ -x "$ROOT/coo/rust/target/release/pure-adr" ]]; then
+  elif [[ -f "$ROOT/coo/rust/target/release/pure-adr" && -x "$ROOT/coo/rust/target/release/pure-adr" ]]; then
     printf '%s\n' "$ROOT/coo/rust/target/release/pure-adr"
-  elif [[ -x "$ROOT/coo/rust/target/debug/pure-adr" ]]; then
+  elif [[ -f "$ROOT/coo/rust/target/debug/pure-adr" && -x "$ROOT/coo/rust/target/debug/pure-adr" ]]; then
     printf '%s\n' "$ROOT/coo/rust/target/debug/pure-adr"
   elif command -v pure-adr >/dev/null 2>&1; then
     command -v pure-adr
+  else
+    return 1
+  fi
+}
+
+resolve_pure_fsm_bin() {
+  if [[ -n "${PURE_FSM_BIN:-}" && -f "$PURE_FSM_BIN" && -x "$PURE_FSM_BIN" ]]; then
+    printf '%s\n' "$PURE_FSM_BIN"
+  elif [[ -n "${PURE_BIN_DIR:-}" && -f "$PURE_BIN_DIR/pure-fsm" && -x "$PURE_BIN_DIR/pure-fsm" ]]; then
+    printf '%s\n' "$PURE_BIN_DIR/pure-fsm"
+  elif [[ -f "$HOME/.local/bin/pure-fsm" && -x "$HOME/.local/bin/pure-fsm" ]]; then
+    printf '%s\n' "$HOME/.local/bin/pure-fsm"
+  elif [[ -f "$ROOT/coo/rust/target/release/pure-fsm" && -x "$ROOT/coo/rust/target/release/pure-fsm" ]]; then
+    printf '%s\n' "$ROOT/coo/rust/target/release/pure-fsm"
+  elif [[ -f "$ROOT/coo/rust/target/debug/pure-fsm" && -x "$ROOT/coo/rust/target/debug/pure-fsm" ]]; then
+    printf '%s\n' "$ROOT/coo/rust/target/debug/pure-fsm"
+  elif command -v pure-fsm >/dev/null 2>&1; then
+    command -v pure-fsm
   else
     return 1
   fi
@@ -44,9 +62,15 @@ else
   exit 1
 fi
 
-# 2. Deterministic FSM codegen drift gate (fail-closed)
-python3 "$ROOT/coo/scripts/gen-fsm.py" --check
-python3 "$ROOT/coo/scripts/gen-task-fsm.py" --check
+# 2. Native Rust FSM spec verification gate (fail-closed)
+if PURE_FSM_RESOLVED="$(resolve_pure_fsm_bin)"; then
+  "$PURE_FSM_RESOLVED" verify-specs --repo "$ROOT"
+elif [[ -f "$ROOT/coo/rust/Cargo.toml" ]] && command -v cargo >/dev/null 2>&1; then
+  cargo run --quiet --offline --locked --manifest-path "$ROOT/coo/rust/Cargo.toml" -p pure-fsm -- verify-specs --repo "$ROOT"
+else
+  echo "pre-push: ERROR: 'pure-fsm' binary not found for FSM spec check (build pure-fsm or set PURE_FSM_BIN)" >&2
+  exit 1
+fi
 
 # 2b. Schema-first ADR gate (fail-closed when docs/adr exists or is a symlink)
 if [[ -e "$ROOT/docs/adr" || -L "$ROOT/docs/adr" ]]; then
@@ -60,7 +84,7 @@ if [[ -e "$ROOT/docs/adr" || -L "$ROOT/docs/adr" ]]; then
   fi
 fi
 
-# 3. Fast regression eval suite (fail-closed; includes FSM selftest & Rust/Python conformance)
+# 3. Fast regression eval suite (fail-closed; includes native FSM spec & pure-tasks verification)
 if [[ -n "${PURE_EVAL_CI:-}" ]]; then
   python3 "$ROOT/coo/scripts/ops-eval.py" --ci
 else

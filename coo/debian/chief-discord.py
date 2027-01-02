@@ -158,25 +158,58 @@ STATE_EVENTS_KEEP_LINES = 1000
 STATE_EVENTS_ROTATE_LINES = 2000
 STATE_EVENTS_ROTATE_BYTES = 512 * 1024
 
-_SCRIPT_DIR = os.path.dirname(os.path.realpath(__file__))
-if _SCRIPT_DIR not in sys.path:
-    sys.path.insert(0, _SCRIPT_DIR)
-from chat_fsm_spec_gen import (  # noqa: E402
-    CHAT_FSM_SPEC_SHA256,
-    CHAT_STATES,
-    CHAT_STATE_ACTIVE_TASKS_MAX,
-    CHAT_STATE_EVENTS,
-    CHAT_STATE_EVENT_ID_MAX_LEN,
-    CHAT_STATE_HISTORY_MAX,
-    CHAT_STATE_INITIAL,
-    CHAT_STATE_MESSAGE_ID_MAX_LEN,
-    CHAT_STATE_REASON_MAX_LEN,
-    CHAT_STATE_SEEN_EVENT_IDS_MAX,
-    CHAT_STATE_TASK_ID_MAX_LEN,
-    CHAT_STATE_TASK_PRIORITY,
-    CHAT_STATE_TRANSITIONS,
-    CHAT_STATE_VERSION,
+# Frozen legacy Chat FSM v2 constants (inlined when Python FSM codegen was retired in Wave 3B;
+# canonical spec `coo/specs/chat-fsm.v2.json` is verified natively by Rust `pure-fsm verify-specs`).
+CHAT_FSM_SPEC_SHA256 = "a912ea7809b7e2c13d0a4d3217181bfb9b202d95e71e44a6e6bb75227d377db3"
+CHAT_STATE_VERSION = 2
+CHAT_STATE_HISTORY_MAX = 32
+CHAT_STATE_ACTIVE_TASKS_MAX = 32
+CHAT_STATE_SEEN_EVENT_IDS_MAX = 128
+CHAT_STATE_TASK_ID_MAX_LEN = 64
+CHAT_STATE_EVENT_ID_MAX_LEN = 96
+CHAT_STATE_REASON_MAX_LEN = 160
+CHAT_STATE_MESSAGE_ID_MAX_LEN = 64
+CHAT_STATE_INITIAL = "IDLE"
+CHAT_STATES = (
+    "IDLE",
+    "RECEIVED",
+    "WORKING",
+    "NEED_INPUT",
+    "WARN",
+    "DONE",
 )
+CHAT_STATE_TASK_PRIORITY = (
+    "WARN",
+    "NEED_INPUT",
+    "WORKING",
+    "RECEIVED",
+)
+CHAT_STATE_TRANSITIONS = {
+    "IDLE": frozenset(("RECEIVED", "WARN", "WORKING")),
+    "RECEIVED": frozenset(("IDLE", "NEED_INPUT", "WARN", "WORKING")),
+    "WORKING": frozenset(("DONE", "IDLE", "NEED_INPUT", "WARN", "WORKING")),
+    "NEED_INPUT": frozenset(("DONE", "IDLE", "NEED_INPUT", "WARN", "WORKING")),
+    "WARN": frozenset(("DONE", "IDLE", "NEED_INPUT", "WARN", "WORKING")),
+    "DONE": frozenset(("IDLE", "RECEIVED")),
+}
+CHAT_STATE_EVENTS = {
+    "blocked": "NEED_INPUT",
+    "done": "DONE",
+    "error": "WARN",
+    "finish": "DONE",
+    "idle": "IDLE",
+    "input": "NEED_INPUT",
+    "need_input": "NEED_INPUT",
+    "receive": "RECEIVED",
+    "received": "RECEIVED",
+    "reset": "IDLE",
+    "resume": "WORKING",
+    "settle": "IDLE",
+    "start": "WORKING",
+    "warn": "WARN",
+    "work": "WORKING",
+    "working": "WORKING",
+}
 PRESENCE_TO_CHAT_STATE = {
     "working": "WORKING",
     "warn": "WARN",

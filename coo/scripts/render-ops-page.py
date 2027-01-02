@@ -6,7 +6,8 @@ Stdlib only. Read-only against all state/config/ledger inputs; writes only when
 refusing symlinks and non-regular target paths).
 
 Privacy & security:
-- Reuses audit-routines.py (build_report) and pure-tasks.py (_replay_ledger_bytes, redact).
+- Reuses audit-routines.py (build_report) and Rust pure-tasks (`list --all --json` / `check --json`)
+  with a self-contained stdlib JSONL fallback and secret/private-IP redactor.
 - Hardened ledger read: O_NOFOLLOW | O_NONBLOCK, S_ISREG, 16 MiB cap.
 - Strict CSP, zero <script> tags, zero external URLs, html.escape(..., quote=True) on all values.
 - Redacts emails, AWS/JWT/Google/Bearer/token/API-key patterns, private/CGNAT IPv4, and collapses $HOME to ~.
@@ -24,6 +25,7 @@ import json
 import math
 import os
 import re
+import shutil
 import stat
 import subprocess
 import sys
@@ -41,11 +43,292 @@ TPE_TZ = dt.timezone(dt.timedelta(hours=8))
 
 PRIORITY_RANK = {"p0": 0, "p1": 1, "p2": 2, "p3": 3}
 
+REPO_ROOT = Path(__file__).resolve().parents[2]
 EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
 AWS_KEY_RE = re.compile(r"\b(?:AKIA|ASIA|AROA|AIDA)[0-9A-Z]{16}\b")
 JWT_RE = re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]+\b")
 GOOGLE_KEY_RE = re.compile(r"\bAIza[0-9A-Za-z_-]{16,}\b")
 BEARER_RE = re.compile(r"(?i)\bbearer\s+(?!\[REDACTED)[^\s,;\"')\]}>]+")
+_PEM_KEY_RE = re.compile(
+    r"-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----.*?-----END (?:[A-Z0-9 ]+ )?PRIVATE KEY-----",
+    re.DOTALL,
+)
+_HEADER_RES = (
+    (
+        re.compile(r"(?i)(?<![A-Za-z0-9_-])(authorization\s*:\s*digest\s+)(?!\s*\[REDACTED)[^\r\n]+"),
+        r"\1[REDACTED]",
+    ),
+    (
+        re.compile(
+            r"(?i)(?<![A-Za-z0-9_-])(authorization\s*:\s*(?:(?:basic|digest|bearer|bot|token)\s+)?)"
+            r"(?!\s*\[REDACTED|\s*(?:basic|digest|bearer|bot|token)\s+\[REDACTED)[^\s,;\"'\)\]}]+"
+        ),
+        r"\1[REDACTED]",
+    ),
+    (
+        re.compile(
+            r"(?i)(?<![A-Za-z0-9_-])(set-cookie\s*:\s*)(?!\s*\[REDACTED)([^=\s;\r\n]+=[^;\r\n]+|[^;\r\n]+)"
+        ),
+        r"\1[REDACTED]",
+    ),
+    (
+        re.compile(
+            r"(?i)(?<![A-Za-z0-9_-])(cookie\s*:\s*)(?!\s*\[REDACTED)([^ \t\r\n;]+(?:;\s*[^ \t\r\n;]+)*)"
+        ),
+        r"\1[REDACTED]",
+    ),
+)
+_SECRET_RES = (
+    (
+        re.compile(r"https://(?:ptb\.|canary\.)?discord(?:app)?\.com/api/webhooks/\d+/[A-Za-z0-9_-]+"),
+        "[REDACTED]",
+    ),
+    (
+        re.compile(
+            r"https://(?:ptb\.|canary\.)?discord(?:app)?\.com/api/v\d+/interactions/\d+/[A-Za-z0-9_-]+/callback"
+        ),
+        "[REDACTED]",
+    ),
+    (re.compile(r"(?i)\bbot\s+(?!\[REDACTED)[A-Za-z0-9._\-]{16,}"), "[REDACTED]"),
+    (re.compile(r"sk-[A-Za-z0-9_-]{16,}"), "[REDACTED]"),
+    (re.compile(r"AQ\.[A-Za-z0-9._-]{16,}"), "[REDACTED]"),
+    (re.compile(r"github_pat_[A-Za-z0-9_]{16,}"), "[REDACTED]"),
+    (re.compile(r"gh[pousr]_[A-Za-z0-9]{16,}"), "[REDACTED]"),
+    (re.compile(r"(?<![A-Za-z0-9])xox[baprs]-[A-Za-z0-9_-]{16,}"), "[REDACTED]"),
+    (
+        re.compile(
+            r"(?<![A-Za-z0-9._-])[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{16,}"
+            r"(?![A-Za-z0-9_-]|\.[A-Za-z0-9_-])"
+        ),
+        "[REDACTED]",
+    ),
+    (re.compile(r"([?&]key=)(?!\[REDACTED)[^&\s\"'<>]+"), r"\1[REDACTED]"),
+)
+_SENSITIVE_KV_RE = re.compile(
+    r"(?<![A-Za-z0-9_-])"
+    r"((?:[A-Za-z0-9_-]*[_-])?(?:API[_-]?KEY|TOKEN|SECRET|PASSWORD))"
+    r"(=|:\s*)([^ \t\r\n,;\"')\]}]{6,})",
+    re.IGNORECASE,
+)
+_IPV4_CAND_RE = re.compile(r"(?<![A-Za-z0-9.])(\d+(?:\.\d+)+)(\.?)(?![A-Za-z0-9.])")
+
+
+def _is_private_or_cgnat_ipv4(token: str) -> bool:
+    parts = token.split(".")
+    if len(parts) != 4:
+        return False
+    octets: list[int] = []
+    for part in parts:
+        if not part or len(part) > 3 or not part.isascii() or not part.isdigit():
+            return False
+        val = int(part)
+        if val > 255:
+            return False
+        octets.append(val)
+    a, b = octets[0], octets[1]
+    return (
+        a == 10
+        or (a == 172 and 16 <= b <= 31)
+        or (a == 192 and b == 168)
+        or (a == 100 and 64 <= b <= 127)
+    )
+
+
+def _redact_kv_match(match: re.Match[str]) -> str:
+    val = match.group(3)
+    if val.startswith("[REDACTED"):
+        return match.group(0)
+    return f"{match.group(1)}{match.group(2)}[REDACTED]"
+
+
+def _redact_ip_match(match: re.Match[str]) -> str:
+    tok = match.group(1)
+    trail = match.group(2)
+    return f"[REDACTED_IP]{trail}" if _is_private_or_cgnat_ipv4(tok) else match.group(0)
+
+
+def _redact_secrets_and_ips(text: str) -> str:
+    if not text:
+        return text
+    out = _PEM_KEY_RE.sub("[REDACTED:PRIVATE_KEY]", text)
+    for rx, repl in _HEADER_RES:
+        out = rx.sub(repl, out)
+    for rx, repl in _SECRET_RES:
+        out = rx.sub(repl, out)
+    out = _SENSITIVE_KV_RE.sub(_redact_kv_match, out)
+    out = _IPV4_CAND_RE.sub(_redact_ip_match, out)
+    return out
+
+
+def _find_pure_tasks_bin() -> Path | None:
+    candidates: list[Path] = []
+    env_bin = os.environ.get("PURE_TASKS_BIN", "").strip()
+    if env_bin:
+        candidates.append(Path(env_bin).expanduser())
+    env_dir = os.environ.get("PURE_BIN_DIR", "").strip()
+    if env_dir:
+        candidates.append(Path(env_dir).expanduser() / "pure-tasks")
+    candidates.extend(
+        [
+            REPO_ROOT / "coo/rust/target/release/pure-tasks",
+            REPO_ROOT / "coo/rust/target/debug/pure-tasks",
+            Path.home() / ".local/bin/pure-tasks",
+        ]
+    )
+    which_bin = shutil.which("pure-tasks")
+    if which_bin:
+        candidates.append(Path(which_bin))
+    for cand in candidates:
+        if cand.is_file() and os.access(cand, os.X_OK):
+            return cand
+    return None
+
+
+VALID_TASK_STATUSES = frozenset({"backlog", "open", "review", "blocked_owner", "done", "dropped"})
+
+
+def _parse_json_object_strict(line: str) -> dict[str, Any]:
+    """Strict JSON object parser rejecting duplicate keys and NaN/Infinity constants."""
+
+    def _no_dups(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        obj: dict[str, Any] = {}
+        for k, v in pairs:
+            if k in obj:
+                raise ValueError(f"duplicate JSON key: {k}")
+            obj[k] = v
+        return obj
+
+    def _no_constants(tok: str) -> Any:
+        raise ValueError(f"invalid JSON constant: {tok}")
+
+    val = json.loads(line, object_pairs_hook=_no_dups, parse_constant=_no_constants)
+    if not isinstance(val, dict):
+        raise ValueError("JSON line is not an object")
+    return val
+
+
+def _replay_ledger_bytes_fallback(raw: bytes) -> tuple[list[dict[str, Any]], int]:
+    """Hardened stdlib JSONL reducer used strictly when the compiled Rust pure-tasks binary is absent."""
+    if not raw:
+        return [], 0
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return [], 1
+
+    corrupt_lines = 0
+    if not text.endswith("\n"):
+        corrupt_lines += 1
+        body = text
+    else:
+        body = text[:-1]
+
+    tasks: dict[str, dict[str, Any]] = {}
+    for line in body.split("\n"):
+        if not line.strip():
+            continue
+        try:
+            ev = _parse_json_object_strict(line)
+        except (json.JSONDecodeError, ValueError):
+            corrupt_lines += 1
+            continue
+        tid = ev.get("id")
+        op = ev.get("op")
+        if not isinstance(tid, str) or not tid or op not in ("add", "set"):
+            corrupt_lines += 1
+            continue
+        ts = str(ev.get("ts") or "")
+        if op == "add":
+            if tid in tasks:
+                corrupt_lines += 1
+                continue
+            raw_status = ev.get("status")
+            if raw_status is None:
+                status = "backlog"
+            elif isinstance(raw_status, str) and raw_status in VALID_TASK_STATUSES:
+                status = raw_status
+            else:
+                corrupt_lines += 1
+                continue
+            tasks[tid] = {
+                "id": tid,
+                "title": ev.get("title") or "",
+                "status": status,
+                "priority": ev.get("priority") or "p2",
+                "repo": ev.get("repo") or "",
+                "why": ev.get("why") or "",
+                "note": ev.get("note") or "",
+                "created_ts": ts,
+                "updated_ts": ts,
+            }
+        else:
+            if tid not in tasks:
+                corrupt_lines += 1
+                continue
+            raw_status = ev.get("status")
+            if "status" in ev and raw_status is not None:
+                if not isinstance(raw_status, str) or raw_status not in VALID_TASK_STATUSES:
+                    corrupt_lines += 1
+                    continue
+            rec = tasks[tid]
+            for key in ("title", "status", "priority", "repo", "why", "note"):
+                if key in ev and ev[key] is not None:
+                    rec[key] = ev[key]
+            if ts:
+                rec["updated_ts"] = ts
+    return list(tasks.values()), corrupt_lines
+
+
+def _load_records_via_rust(
+    ledger_path: Path, now_iso: str
+) -> tuple[str, list[dict[str, Any]], int, str | None]:
+    """Load task records via compiled Rust `pure-tasks` when present.
+
+    Returns `(outcome, records, corrupt_lines, error_msg)` where `outcome` is:
+    - `"absent"`: binary not found (caller may use stdlib fallback)
+    - `"ok"`: binary succeeded and returned valid JSON
+    - `"error"`: binary was present but failed/timed out/returned invalid JSON (caller MUST fail closed)
+    """
+    bin_p = _find_pure_tasks_bin()
+    if bin_p is None:
+        return "absent", [], 0, None
+    try:
+        p_list = subprocess.run(
+            [str(bin_p), "list", "--ledger", str(ledger_path), "--all", "--now", now_iso, "--json"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        p_chk = subprocess.run(
+            [str(bin_p), "check", "--ledger", str(ledger_path), "--now", now_iso, "--json"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return "error", [], 0, "pure-tasks timed out"
+    except (OSError, subprocess.SubprocessError) as exc:
+        return "error", [], 0, f"pure-tasks exec error ({_sanitize_text(exc.__class__.__name__, 60)})"
+    if p_list.returncode != 0:
+        return "error", [], 0, f"pure-tasks list failed (rc={p_list.returncode})"
+    if p_chk.returncode not in (0, 1):
+        return "error", [], 0, f"pure-tasks check failed (rc={p_chk.returncode})"
+    if not p_list.stdout.strip() or not p_chk.stdout.strip():
+        return "error", [], 0, "pure-tasks returned empty JSON output"
+    try:
+        records = json.loads(p_list.stdout)
+        chk = json.loads(p_chk.stdout)
+    except json.JSONDecodeError:
+        return "error", [], 0, "pure-tasks returned invalid JSON"
+    if not isinstance(records, list) or not isinstance(chk, dict):
+        return "error", [], 0, "pure-tasks returned unexpected JSON schema"
+    corrupt_raw = chk.get("corrupt_lines")
+    corrupt_cnt = len(corrupt_raw) if isinstance(corrupt_raw, list) else 0
+    return "ok", [r for r in records if isinstance(r, dict)], corrupt_cnt, None
 
 
 def _load_sibling_module(mod_name: str, filename: str) -> Any:
@@ -69,7 +352,6 @@ def _load_sibling_module(mod_name: str, filename: str) -> Any:
 
 
 _AUDIT_MOD = _load_sibling_module("pure_audit_routines_mod", "audit-routines.py")
-_TASKS_MOD = _load_sibling_module("pure_tasks_ledger_mod", "pure-tasks.py")
 
 
 def _parse_now(raw: str | None) -> dt.datetime:
@@ -99,7 +381,7 @@ def _sanitize_text(raw: Any, max_len: int | None = None) -> str:
     text = str(raw)
     text = "".join(ch if ch.isprintable() and ch not in "\r\n\t" else " " for ch in text)
     text = " ".join(text.split())
-    text = _TASKS_MOD.redact(text)
+    text = _redact_secrets_and_ips(text)
     text = AWS_KEY_RE.sub("[REDACTED]", text)
     text = JWT_RE.sub("[REDACTED]", text)
     text = GOOGLE_KEY_RE.sub("[REDACTED]", text)
@@ -213,11 +495,21 @@ def _load_decisions(ledger_path: Path, now: dt.datetime) -> dict[str, Any]:
             "error": _describe_read_error(exc),
         }
 
-    tasks, diag = _TASKS_MOD._replay_ledger_bytes(raw)
-    counts["corrupt_lines"] = len(diag.get("corrupt_lines", []))
+    outcome, records, corrupt_lines, rust_err = _load_records_via_rust(ledger_path, _iso_utc(now))
+    if outcome == "error":
+        return {
+            "ledger_path": _collapse_home(str(ledger_path)),
+            "exists": True,
+            "blocked_owner": [],
+            "counts": counts,
+            "error": rust_err or "pure-tasks failed",
+        }
+    if outcome == "absent":
+        records, corrupt_lines = _replay_ledger_bytes_fallback(raw)
+    counts["corrupt_lines"] = corrupt_lines
 
     blocked: list[dict[str, Any]] = []
-    for rec in tasks.values():
+    for rec in records:
         status = rec.get("status")
         if status in counts:
             counts[status] += 1

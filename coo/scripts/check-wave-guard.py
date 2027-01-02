@@ -28,7 +28,7 @@ relying on naive flat file-count limits:
   - Automatically groups changed files into dependency-ordered waves
     (foundation -> server/guards -> client/binaries -> infra/CI) and emits a
     concrete `recommended_waves` structure plus a ready-to-run
-    `pure-tasks.py plan-waves ...` command (`--suggest-plan` or on FAIL/JSON).
+    `pure-tasks plan-waves ...` command (`--suggest-plan` or on FAIL/JSON).
   - Supports an explicit, auditable commit trailer `Wave-Scope: <reason>`
     (>= 16 non-whitespace chars; rejects empty, short, space-padded, low-entropy,
     and boilerplate reasons) surfaced explicitly in both JSON and text output.
@@ -664,8 +664,7 @@ def build_recommended_waves(
         raw_slug = re.sub(r"[^A-Za-z0-9._-]+", "-", repo_name.strip().lower()).strip("-._")
         slug = (raw_slug[:48].rstrip("-._")) or "work"
         cmd_parts = [
-            "python3",
-            "coo/scripts/pure-tasks.py",
+            "pure-tasks",
             "plan-waves",
             "--prefix",
             f"{slug}-split",

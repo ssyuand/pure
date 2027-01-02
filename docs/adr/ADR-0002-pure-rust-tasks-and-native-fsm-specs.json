@@ -17,10 +17,14 @@
   "paths": [
     "coo/rust/pure-tasks",
     "coo/rust/pure-fsm",
-    "coo/rust/Cargo.toml"
+    "coo/rust/pure-cli",
+    "coo/rust/Cargo.toml",
+    "coo/scripts/pre-push",
+    "coo/scripts/ops-eval.py",
+    ".github/workflows/ci.yml"
   ],
   "context": "Task ledger operations and dispatcher wakeups previously relied on 3,838 LOC of Python (pure-tasks.py and pure-task-dispatcher.py) paired with dual-language Python/Rust FSM codegen (gen-task-fsm.py and gen-fsm.py), adding ~132ms CLI startup latency and exposing noisy 26-ID src walls in default list output.",
-  "decision": "Ship zero-third-party-dep Rust crate coo/rust/pure-tasks providing pure-tasks and pure-task-dispatcher sharing pure-fsm directly, add native pure-fsm verify-specs checking coo/specs/chat-fsm.v2.json and coo/specs/task-fsm.v1.json without Python codegen, and add OpenSpec fields (goal, scope, acceptance, adr_ref) plus aligned list, dependency tree, and show inspector views.",
+  "decision": "Ship zero-third-party-dep Rust crate coo/rust/pure-tasks providing pure-tasks and pure-task-dispatcher sharing pure-fsm directly, add native pure-fsm verify-specs checking coo/specs/chat-fsm.v2.json and coo/specs/task-fsm.v1.json without Python codegen (plus optional --now on pure-fsm task-verify so structural checks do not false-fail on synthetic future test timestamps), wire pure tasks passthrough, pre-push, ops-eval.py, and Linux/macOS CI, decouple remaining Python callers, and retire all 6 Python task/FSM scripts plus 6 redundant Python test suites.",
   "alternatives_rejected": [
     {
       "option": "Keep Python pure-tasks.py and Python FSM codegen",
@@ -31,21 +35,26 @@
       "why_rejected": "Locks out Antigravity, Codex, Claude Code, and systemd pure-task-dispatcher multi-agent orchestration."
     }
   ],
-  "tradeoff_why": "Splitting delivery into additive Wave 3A (Rust crate + pure-fsm parity + full integration tests) before Wave 3B (caller cutover and Python script retirement) keeps existing scripts green while proving full Linux and macOS CI parity and ~13x faster (~10ms) ledger operations.",
-  "positive_effect": "Release pure-tasks executes list in ~9.6ms and check in ~10.8ms on the 487-line live ledger (12.7x-13.7x faster than Python), passes all 28 workspace crates with 0 clippy warnings, enforces dirfd-pinned O_NOFOLLOW storage, lossless 64-bit snowflakes, and C0/C1 terminal escape sanitization.",
+  "tradeoff_why": "Splitting delivery into additive Wave 3A (Rust crate + pure-fsm parity + full integration tests) before Wave 3B (caller cutover, pure tasks CLI passthrough, CI/hook wiring, and retirement of 11,260 LOC of Python scripts/tests) kept existing gates green during porting while proving full Linux and macOS CI parity and ~13x faster (~10ms) ledger operations.",
+  "positive_effect": "Release pure-tasks executes list in ~9.6ms and check in ~10.8ms on the 487-line live ledger (12.7x-13.7x faster than Python), Wave 3B removes 11,260 LOC across 12 retired Python files, all 28 workspace crates pass (608/608 tests, 0 clippy warnings), and pure-tasks/pure-fsm enforce dirfd-pinned O_NOFOLLOW storage, lossless 64-bit snowflakes, and C0/C1 terminal escape sanitization.",
   "caveats": [
-    "Wave 3A leaves existing Python scripts untouched; Wave 3B performs caller cutover, ~/.local/bin atomic install, and Python codegen retirement."
+    "Legacy coo/debian/chief-discord.py retains frozen inline Chat FSM v2 constants for backward-compatible Python callers (e.g. hermes morning-brief/lead-radar) while Rust pure-fsm verify-specs owns canonical spec verification.",
+    "Post-review cutover installs rebuilt target/release/{pure,pure-fsm,pure-tasks,pure-task-dispatcher} into ~/.local/bin/ to clear local-bin-drift."
   ],
   "enforced_by": [
     "coo/rust/pure-fsm/src/verify_specs.rs",
     "coo/rust/pure-tasks/tests/fsm_lifecycle.rs",
     "coo/rust/pure-tasks/tests/mirror_and_security.rs",
     "coo/rust/pure-tasks/tests/dispatcher_and_ux.rs",
-    "coo/scripts/pre-push"
+    "coo/rust/pure-cli/tests/tasks_passthrough.rs",
+    "coo/scripts/pre-push",
+    "coo/scripts/ops-eval.py",
+    ".github/workflows/ci.yml"
   ],
-  "rollback": "git revert <wave-3a-commits> && cargo test --offline --locked --workspace && pure-adr check --repo .",
+  "rollback": "git revert <wave-3b-and-3a-commits> && cargo test --offline --locked --workspace && pure-adr check --repo .",
   "evidence": [
-    "cargo test --offline --locked -p pure-fsm -p pure-tasks (47+12 pass); cargo clippy --workspace -- -D warnings (0 warnings); Dual-Axis Review dc43cb55 APPROVE (0/0/0)"
+    "Wave 3A: cargo test --offline --locked -p pure-fsm -p pure-tasks (47+12 pass); cargo clippy --workspace -- -D warnings (0 warnings); Dual-Axis Review dc43cb55 APPROVE (0/0/0)",
+    "Wave 3B: HOME=<tmp> cargo test --offline --locked --workspace (608/608 pass, 28 crates); cargo clippy --workspace --all-targets -- -D warnings (0 warnings); ops-eval.py --ci PASS; test_check_wave_guard (27/27), test_render_ops_page (15/15), test_w2b_locks (4/4), chief-discord --selftest (44/44), hermes unittest (69/69)"
   ],
   "supersedes": null,
   "superseded_by": null

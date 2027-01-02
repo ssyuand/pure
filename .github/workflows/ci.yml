@@ -54,9 +54,13 @@ jobs:
         env:
           PURE_REPO: ${{ github.workspace }}
         run: |
-          cargo build --offline --locked --release --manifest-path coo/rust/Cargo.toml -p pure-cli -p pure-fsm -p pure-discord -p pure-hub -p pure-guards -p pure-engine -p pure-portal -p pure-patrol -p pure-reply-lint -p pure-adr
+          cargo build --offline --locked --release --manifest-path coo/rust/Cargo.toml -p pure-cli -p pure-fsm -p pure-tasks -p pure-discord -p pure-hub -p pure-guards -p pure-engine -p pure-portal -p pure-patrol -p pure-reply-lint -p pure-adr
           ./coo/rust/target/release/pure hygiene
           ./coo/rust/target/release/pure-fsm verify
+          ./coo/rust/target/release/pure-fsm verify-specs --repo .
+          ./coo/rust/target/release/pure-tasks --selftest
+          ./coo/rust/target/release/pure-task-dispatcher --selftest
+          ./coo/rust/target/release/pure-tasks check --ledger /tmp/ci-empty-tasks.jsonl
           ./coo/rust/target/release/pure-discord verify
           ./coo/rust/target/release/pure-guards --selftest
           ./coo/rust/target/release/pure-engine --selftest
@@ -67,39 +71,28 @@ jobs:
           ./coo/rust/target/release/pure-adr --selftest
           ./coo/rust/target/release/pure-adr check --repo .
 
-      - name: Run deterministic codegen gate, regression eval suite, ratchet/isolation/skill-eval selftests, tasks check & hook syntax
+      - name: Run regression eval suite, ratchet/isolation/skill-eval selftests & hook syntax
         env:
           PURE_BIN_DIR: ${{ github.workspace }}/coo/rust/target/release
         run: |
-          python3 coo/scripts/gen-fsm.py --check
-          python3 coo/scripts/gen-fsm.py --selftest
-          python3 coo/scripts/gen-fsm.py --verify-conformance --pure-fsm-bin ./coo/rust/target/release/pure-fsm
-          python3 coo/scripts/gen-task-fsm.py --check
-          python3 coo/scripts/gen-task-fsm.py --selftest
-          python3 coo/scripts/gen-task-fsm.py --verify-conformance --pure-fsm-bin ./coo/rust/target/release/pure-fsm
-          python3 coo/scripts/test_gen_task_fsm.py
           python3 coo/scripts/ops-eval.py --ci
           python3 coo/scripts/check-test-ratchet.py --selftest
           python3 coo/scripts/test_check_test_ratchet_rust_cfg_test.py
+          python3 coo/scripts/test_check_test_ratchet_retire.py
           python3 coo/scripts/check-wave-guard.py --selftest
           python3 coo/scripts/test_check_wave_guard.py
           python3 coo/scripts/check-ci-pins.py --selftest
           python3 coo/scripts/check-ci-pins.py --check
           python3 coo/scripts/test_ci_pins.py
           python3 coo/scripts/test_pre_tool_guard.py
+          python3 coo/scripts/test_render_ops_page.py
           python3 coo/scripts/check-worktree-isolation.py --selftest
           python3 coo/scripts/check-worktree-isolation.py scan
           python3 coo/evals/skills/run-skill-evals.py --selftest
-          python3 coo/scripts/pure-tasks.py check --ledger /tmp/ci-empty-tasks.jsonl
-          python3 coo/scripts/test_pure_task_fsm.py
-          python3 coo/scripts/test_pure_tasks_src_msgs.py
-          python3 coo/scripts/test_pure_task_mirror.py
-          python3 coo/scripts/test_pure_task_dispatcher.py
           python3 coo/scripts/test_w2b_locks.py
           python3 coo/scripts/test_w2d_scripts_plists_units.py
           python3 coo/scripts/test_chief_context_backup_utc.py
           python3 coo/scripts/test_chief_context_backup_rc24.py
-          python3 coo/scripts/pure-task-dispatcher.py --selftest
           bash -n coo/scripts/pre-push
 
       - name: Verify retired legacy scripts are absent
@@ -115,7 +108,13 @@ jobs:
             coo/debian/tmux-mcp.py \
             coo/debian/yt-read.py \
             coo/debian/scp-guard.sh \
-            coo/debian/ssh-guard.sh; do
+            coo/debian/ssh-guard.sh \
+            coo/debian/chat_fsm_spec_gen.py \
+            coo/scripts/pure-tasks.py \
+            coo/scripts/pure-task-dispatcher.py \
+            coo/scripts/gen-task-fsm.py \
+            coo/scripts/task_fsm_spec_gen.py \
+            coo/scripts/gen-fsm.py; do
             test ! -e "$f" || { echo "FAIL: retired legacy script still exists: $f"; exit 1; }
           done
 
@@ -140,22 +139,20 @@ jobs:
         working-directory: coo/rust
         run: cargo test --offline --locked --workspace
 
-      - name: Build pure CLI & run hygiene scan + FSM codegen gate
+      - name: Build pure CLI & run hygiene scan + native FSM/tasks gates
         env:
           PURE_REPO: ${{ github.workspace }}
         run: |
-          cargo build --offline --locked --release --manifest-path coo/rust/Cargo.toml -p pure-cli -p pure-fsm -p pure-guards -p pure-adr
+          cargo build --offline --locked --release --manifest-path coo/rust/Cargo.toml -p pure-cli -p pure-fsm -p pure-tasks -p pure-guards -p pure-adr
           ./coo/rust/target/release/pure hygiene
           ./coo/rust/target/release/pure-fsm verify
+          ./coo/rust/target/release/pure-fsm verify-specs --repo .
+          ./coo/rust/target/release/pure-tasks --selftest
+          ./coo/rust/target/release/pure-task-dispatcher --selftest
+          ./coo/rust/target/release/pure-tasks check --ledger /tmp/ci-empty-tasks.jsonl
           ./coo/rust/target/release/pure-guards --selftest
           ./coo/rust/target/release/pure-adr --selftest
           ./coo/rust/target/release/pure-adr check --repo .
-          python3 coo/scripts/gen-fsm.py --check
-          python3 coo/scripts/gen-fsm.py --selftest
-          python3 coo/scripts/gen-fsm.py --verify-conformance --pure-fsm-bin ./coo/rust/target/release/pure-fsm
-          python3 coo/scripts/gen-task-fsm.py --check
-          python3 coo/scripts/gen-task-fsm.py --selftest
-          python3 coo/scripts/gen-task-fsm.py --verify-conformance --pure-fsm-bin ./coo/rust/target/release/pure-fsm
 
       - name: Shell syntax (macOS /bin/bash 3.2)
         run: |

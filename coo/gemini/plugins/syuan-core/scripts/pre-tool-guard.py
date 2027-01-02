@@ -155,7 +155,7 @@ SECRET_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
 
 # Files allowed to contain regexes or synthetic placeholders.
 SKIP_PATH_RE = re.compile(
-    r"(?:pre-tool-guard\.py|check-worktree-isolation\.py|hygiene\.rs|pure-tasks\.py|ops-eval\.py|\.example$)"
+    r"(?:pre-tool-guard\.py|check-worktree-isolation\.py|hygiene\.rs|ops-eval\.py|\.example$)"
 )
 
 VALUE_FLAGS = {
