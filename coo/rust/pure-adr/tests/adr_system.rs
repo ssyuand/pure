@@ -968,3 +968,48 @@ fn p1_wildcard_alerts_legacy_frontmatter_ranking_non_path_noise_and_p2_escaping(
     assert!(stderr_str(&o_warn_txt).contains("WARN:"));
     fs::remove_file(&corrupt_path).expect("rm corrupt");
 }
+
+#[test]
+fn symptom_map_skips_template_placeholder_rows() {
+    let tmp = TempRepo::new("symptom-template-skip");
+    let repo_s = tmp.path().to_string_lossy().into_owned();
+    fs::create_dir_all(tmp.path().join("docs")).expect("mkdir docs");
+    fs::write(
+        tmp.path().join("docs/SYMPTOM-MAP.md"),
+        "# Symptom Map\n\n\
+         | Symptom | Root Cause | Verification | Fix | Guard |\n\
+         |---|---|---|---|---|\n\
+         | `<placeholder-row>` | Template row should be ignored | noop | noop | noop |\n\
+         | `real-symptom-row` | Real operational failure | check cmd | real fix | real guard |\n",
+    )
+    .expect("write symptom map");
+
+    let o_tpl = run_adr(&["lookup", "placeholder-row", "--repo", &repo_s, "--json"]);
+    assert_eq!(o_tpl.status.code(), Some(0));
+    let jtpl = parse_json(&stdout_str(&o_tpl)).expect("tpl json");
+    assert!(
+        jtpl.as_object()
+            .unwrap()
+            .get("symptoms")
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "template placeholder row should be skipped: {jtpl:?}"
+    );
+
+    let o_real = run_adr(&["lookup", "real-symptom-row", "--repo", &repo_s, "--json"]);
+    assert_eq!(o_real.status.code(), Some(0));
+    let jreal = parse_json(&stdout_str(&o_real)).expect("real json");
+    assert_eq!(
+        jreal
+            .as_object()
+            .unwrap()
+            .get("symptoms")
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+}
