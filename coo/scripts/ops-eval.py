@@ -2260,9 +2260,106 @@ def main() -> int:
             return "FAIL", f"gen-task-fsm --verify-conformance failed: {(r_conf.stdout + r_conf.stderr).strip()[:160]}"
         return "PASS", f"{r_chk.stdout.strip()} | {r_conf.stdout.strip()}"
 
+    # 38. Smart risk-aware wave delivery guard selftest + plan-waves WIP=1/depends_on + pre-push wiring
+    def c_wave_delivery_guard():
+        import contextlib, importlib.util, io
+        wg_script = PURE_REPO / "coo/scripts/check-wave-guard.py"
+        pt_script = PURE_REPO / "coo/scripts/pure-tasks.py"
+        pp_hook = PURE_REPO / "coo/scripts/pre-push"
+        for req_p in (wg_script, pt_script, pp_hook):
+            if not req_p.is_file():
+                return "FAIL", f"missing {req_p}"
+
+        r_st = run([sys.executable, str(wg_script), "--selftest"], timeout=20)
+        if r_st.returncode != 0 or "WAVE_GUARD_SELFTEST_OK" not in r_st.stdout:
+            return "FAIL", f"wave-guard --selftest failed: {(r_st.stdout + r_st.stderr).strip()[:160]}"
+
+        hook_txt = pp_hook.read_text(encoding="utf-8")
+        hook_lines = [
+            ln.strip()
+            for ln in hook_txt.splitlines()
+            if ln.strip() and not ln.strip().startswith("#") and "check-wave-guard.py" in ln
+        ]
+        if len(hook_lines) < 2 or any("--warn" in ln or "|| true" in ln for ln in hook_lines):
+            return "FAIL", f"pre-push missing fail-closed check-wave-guard.py wiring: {hook_lines}"
+        if "saw_stdin_ref" not in hook_txt or "refs/tags/*" not in hook_txt or "merge-base" not in hook_txt:
+            return "FAIL", "pre-push missing branch-delete/tag-push/new-branch merge-base handling"
+
+        spec = importlib.util.spec_from_file_location("pure_tasks_wave_eval", pt_script)
+        if spec is None or spec.loader is None:
+            return "FAIL", f"cannot load {pt_script}"
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        parser = mod.build_parser()
+
+        def invoke(argv: list[str]) -> tuple[int, str, str]:
+            buf_out, buf_err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(buf_out), contextlib.redirect_stderr(buf_err):
+                try:
+                    ns = parser.parse_args(argv)
+                    rc = ns.func(ns)
+                except SystemExit as exc:
+                    rc = exc.code if isinstance(exc.code, int) else 2
+            return rc, buf_out.getvalue(), buf_err.getvalue()
+
+        with tempfile.TemporaryDirectory(prefix="ops-eval-wave-guard-") as td:
+            ledger = str(pathlib.Path(td) / "tasks.jsonl")
+            # Negative: <2 waves and malformed wave rejected rc=2 with zero writes.
+            r_one = invoke(["plan-waves", "--ledger", ledger, "--prefix", "evw", "--repo", "demo", "--wave", "Only::One"])
+            r_bad = invoke(["plan-waves", "--ledger", ledger, "--prefix", "evw", "--repo", "demo", "--wave", "A::ok", "--wave", "bad"])
+            if r_one[0] != 2 or r_bad[0] != 2 or pathlib.Path(ledger).exists():
+                return "FAIL", f"plan-waves negative validation failed: one={r_one[0]} bad={r_bad[0]}"
+
+            # Positive: ordered wave chain (wave-a open, wave-b/c backlog with depends_on).
+            r_plan = invoke([
+                "plan-waves", "--ledger", ledger, "--prefix", "evw", "--repo", "demo",
+                "--src-msg", "8801", "--priority", "p1",
+                "--wave", "Wave A::Foundation", "--wave", "Wave B::Client", "--wave", "Wave C::Ops",
+                "--json",
+            ])
+            if r_plan[0] != 0:
+                return "FAIL", f"plan-waves failed: rc={r_plan[0]} {r_plan[2].strip()}"
+            planned = json.loads(r_plan[1])
+            waves = planned.get("waves", [])
+            if [w["id"] for w in waves] != ["evw-wave-a", "evw-wave-b", "evw-wave-c"] or [w["status"] for w in waves] != ["open", "backlog", "backlog"]:
+                return "FAIL", f"unexpected wave chain: {planned}"
+
+            # WIP=1: second chain in same repo starts wave-a as backlog.
+            r_wip = invoke([
+                "plan-waves", "--ledger", ledger, "--prefix", "evw2", "--repo", "Demo",
+                "--wave", "Next A::Queued", "--wave", "Next B::Queued", "--json",
+            ])
+            if r_wip[0] != 0 or json.loads(r_wip[1])["waves"][0]["status"] != "backlog":
+                return "FAIL", f"plan-waves WIP=1 violation: rc={r_wip[0]} out={r_wip[1]}"
+
+            # Atomic collision rollback: collision leaves ledger unchanged.
+            before_col = pathlib.Path(ledger).read_bytes()
+            r_col = invoke([
+                "plan-waves", "--ledger", ledger, "--prefix", "evw", "--repo", "demo",
+                "--wave", "Dup A::x", "--wave", "Dup B::y",
+            ])
+            if r_col[0] == 0 or pathlib.Path(ledger).read_bytes() != before_col:
+                return "FAIL", f"plan-waves collision did not abort atomically: rc={r_col[0]}"
+
+            # Dependency enforcement: wave-b blocked on promote even if wave-a moved to backlog!
+            r_pb1 = invoke(["promote", "--ledger", ledger, "--id", "evw-wave-b"])
+            r_mv = invoke(["set", "--ledger", ledger, "--id", "evw-wave-a", "--status", "backlog"])
+            r_pb2 = invoke(["promote", "--ledger", ledger, "--id", "evw-wave-b"])
+            if r_pb1[0] != 2 or r_mv[0] != 0 or r_pb2[0] != 2 or "evw-wave-a" not in r_pb2[2]:
+                return "FAIL", f"depends_on promote gate missed: pb1={r_pb1[0]} pb2={r_pb2[0]} err={r_pb2[2].strip()}"
+
+            # Completing wave-a with evidence unblocks wave-b promote.
+            r_done_a = invoke(["complete", "--ledger", ledger, "--id", "evw-wave-a", "--evidence", "sha:wave1"])
+            r_pb_ok = invoke(["promote", "--ledger", ledger, "--id", "evw-wave-b"])
+            r_chk = invoke(["check", "--ledger", ledger, "--json"])
+            if r_done_a[0] != 0 or r_pb_ok[0] != 0 or r_chk[0] != 0:
+                return "FAIL", f"wave unblock lifecycle failed: done={r_done_a[0]} promo={r_pb_ok[0]} chk={r_chk[0]}"
+
+        return "PASS", f"{r_st.stdout.strip()} + plan-waves pos/neg/wip/dep ok + pre-push wired"
+
     builtin_checks: list[tuple[str, object]] = []
 
-    # 38. README built-in check counts match len(builtin_checks) and active docs drop retired scripts
+    # 39. README built-in check counts match len(builtin_checks) and active docs drop retired scripts
     def c_docs_eval_sync():
         expected = len(builtin_checks)
         with tempfile.TemporaryDirectory(prefix="ops-eval-docs-sync-") as td:
@@ -2369,6 +2466,7 @@ def main() -> int:
         ("llms-txt-in-sync", c_llms_txt_in_sync),
         ("fsm-codegen-in-sync", c_fsm_codegen_in_sync),
         ("task-fsm-codegen-in-sync", c_task_fsm_codegen_in_sync),
+        ("wave-delivery-guard", c_wave_delivery_guard),
         ("docs-eval-sync", c_docs_eval_sync),
     ])
     for name, fn in builtin_checks:
