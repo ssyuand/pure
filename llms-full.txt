@@ -1254,6 +1254,7 @@ Applies to every agent/workspace; project `AGENTS.md` adds domain context, never
 - **Owner-first delegation**: reply on main thread before multi-step work; delegate shell/edit/test/deploy. No copy-paste handoffs (except unreachable-host recovery).
 - **Quiet alerts**: raw diagnostics to background queue only; fix real outages immediately, silence self-recovered blips, notify owner only if sustained/unfixable/hardware.
 - **Single writer**: one writer/repo (`git worktree` for parallel edits); prune idle tmux tabs; lean XML briefs.
+- **Wave delivery**: split large multi-part changes into small, independently tested, dual-axis reviewed, and verified waves (one clean blast-radius boundary per wave).
 - **Co-owner authority**: decide, commit, push, report directly. Escalate only payment, real-identity external posting/sending, or §0 overrides.
 - **Verification**: preflight HEAD/`git status`/live state; positive + negative + mutation tests; 3-strike breaker (command + 3 hypotheses); UI screenshot proof; cross-language grep sweep before deletes; check live traffic before prod restarts; dual-axis review (Standards + Spec).
 - **Taste & public repos**: Catppuccin Mocha, zero orange; keep `ssyuand/pure` and `ssyuand/ssyuand` recruiter-ready.
