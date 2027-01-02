@@ -22,6 +22,19 @@ implementation files change:
      `Ratchet-Skip` can NEVER bypass `test_assertions_removed`,
      `tests_modified_with_impl`, `tautology_assertion`, or
      `test_modified_after_impl`.
+  4. Whole-file legacy test retirement during migrations is permitted ONLY via
+     a strict final-paragraph RFC822 trailer `Test-Retire: <reason>` (>= 20
+     non-whitespace chars, >= 12 ASCII/CJK letters, >= 6 unique chars, no
+     placeholders/boilerplate), AND ONLY when ALL FIVE conditions hold together:
+     (a) valid final-paragraph `Test-Retire:` trailer on commit C,
+     (b) commit C touches ZERO impl files (`not i_files`),
+     (c) the retired test file has exact git diff status `'D'` in commit C
+         (under `-M`, never `'M'`/`'R'`) and stays deleted (`'D'` under `-M`)
+         across `merge-base(base, head)..head`,
+     (d) the push range (`merge-base(base, head)..head`) ALSO deletes >= 1
+         production impl file (via `diff-tree --no-commit-id --name-status -r -M`,
+         failing closed if `merge-base` does not exist),
+     (e) `tautology_assertion` is NEVER bypassed.
 """
 
 from __future__ import annotations
@@ -159,6 +172,82 @@ TAUTOLOGY_ASSERT_RE = re.compile(
 )
 RATCHET_SKIP_RE = re.compile(r"^Ratchet-Skip:\s*(\S.{11,})$", re.MULTILINE)
 HUNK_RE = re.compile(r"^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@")
+
+# Strict final-paragraph RFC822 trailer parsing & validation for `Test-Retire:` (matching check-wave-guard.py).
+_TRAILER_KEY_RE = re.compile(r"^([A-Za-z][A-Za-z0-9-]*):[ \t]*(.*)$")
+_CHERRY_PICK_TRAILER_RE = re.compile(r"^\(cherry picked from commit [0-9a-f]+\)$")
+_TEMPLATE_PLACEHOLDER_RE = re.compile(r"<[^>\n]{1,120}>")
+
+MIN_TEST_RETIRE_NON_WS = 20
+MIN_TEST_RETIRE_LETTERS = 12
+MIN_TEST_RETIRE_UNIQUE = 6
+
+_TEST_RETIRE_BOILERPLATE_EXACT = frozenset(
+    {
+        "todo",
+        "tbd",
+        "wip",
+        "fixme",
+        "xxx",
+        "placeholder",
+        "placeholderreason",
+        "placeholderreasonhere",
+        "example",
+        "examplereason",
+        "examplereasonhere",
+        "dummy",
+        "dummyreason",
+        "sample",
+        "samplereason",
+        "skip",
+        "skiptest",
+        "skiptests",
+        "skipratchet",
+        "skipcheck",
+        "bypass",
+        "bypassratchet",
+        "bypasstestratchet",
+        "override",
+        "overrideratchet",
+        "ignore",
+        "disable",
+        "none",
+        "na",
+        "idk",
+        "noreason",
+        "justbecause",
+        "trustme",
+        "temp",
+        "temporary",
+        "test",
+        "testing",
+        "cleanup",
+        "refactor",
+        "delete",
+        "deleted",
+        "retire",
+        "retired",
+        "removetests",
+        "deletetests",
+        "loremipsum",
+    }
+)
+_TEST_RETIRE_BOILERPLATE_PREFIX_RE = re.compile(
+    r"^(?:todo|tbd|wip|fixme|placeholder|example|dummy|sample|skip|none|n/?a|bypass|override|ignore|disable|no\s+reason|just\s+because|trust\s+me)\b",
+    re.IGNORECASE,
+)
+_TEST_RETIRE_PLACEHOLDER_WORD_RE = re.compile(
+    r"(?<![/._-])\b(?:todo|tbd|wip|fixme|placeholder|example|dummy|skip|none|lorem\s+ipsum)\b(?![/._-])",
+    re.IGNORECASE,
+)
+_TEST_RETIRE_BOILERPLATE_PHRASE_RE = re.compile(
+    r"\b(?:example\s+(?:reason|message|text|trailer|only)|no\s+reason|just\s+because|trust\s+me|not\s+applicable)\b",
+    re.IGNORECASE,
+)
+_TEST_RETIRE_BYPASS_RE = re.compile(
+    r"\b(?:bypass|skip|override|ignore|disable)\s+(?:the\s+)?(?:test[\s-]?)?(?:ratchet|guard|check|hook)\b",
+    re.IGNORECASE,
+)
 
 
 def is_test_file(rel_path: str) -> bool:
@@ -1710,6 +1799,131 @@ def _extract_ratchet_skip(commit_body: str) -> str | None:
     return m.group(1).strip() if m else None
 
 
+def _is_ascii_letter_or_cjk(ch: str) -> bool:
+    code = ord(ch)
+    return (
+        (0x41 <= code <= 0x5A)
+        or (0x61 <= code <= 0x7A)
+        or (0x3400 <= code <= 0x4DBF)
+        or (0x4E00 <= code <= 0x9FFF)
+        or (0xF900 <= code <= 0xFAFF)
+        or (0x20000 <= code <= 0x2A6DF)
+    )
+
+
+def extract_final_trailer_values(commit_body: str, key: str) -> list[str]:
+    """Extract values for `key` strictly from the final git trailer paragraph.
+
+    Never matches the subject line (requires a preceding blank line) or mid-body
+    prose paragraphs; every line in the final paragraph must be a valid RFC822-
+    style trailer (`Key: value`), continuation (`  ...`), or git cherry-pick note.
+    """
+    lines = (commit_body or "").replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    while lines and not lines[-1].strip():
+        lines.pop()
+    if not lines:
+        return []
+    start = len(lines)
+    while start > 0 and lines[start - 1].strip():
+        start -= 1
+    # Must be separated from the subject line by at least one blank line.
+    if start == 0:
+        return []
+    para = lines[start:]
+
+    parsed: list[tuple[str, str]] = []
+    for idx, ln in enumerate(para):
+        m = _TRAILER_KEY_RE.match(ln)
+        if m:
+            parsed.append((m.group(1), m.group(2).strip()))
+            continue
+        if _CHERRY_PICK_TRAILER_RE.match(ln.strip()):
+            continue
+        if idx > 0 and parsed and ln[:1] in (" ", "\t") and ln.strip():
+            prev_k, prev_v = parsed[-1]
+            parsed[-1] = (prev_k, f"{prev_v} {ln.strip()}".strip())
+            continue
+        # Non-trailer prose inside the final paragraph => not a git trailer block.
+        return []
+
+    if not parsed:
+        return []
+    return [val for k, val in parsed if k == key]
+
+
+def validate_test_retire_reason(
+    raw_reason: str,
+    *,
+    min_non_ws: int = MIN_TEST_RETIRE_NON_WS,
+    min_letters: int = MIN_TEST_RETIRE_LETTERS,
+    min_unique: int = MIN_TEST_RETIRE_UNIQUE,
+) -> tuple[bool, str]:
+    """Validate a `Test-Retire:` final-paragraph trailer reason fail-closed.
+
+    Requires `>= 20` non-whitespace chars, `>= 12` ASCII letters or CJK chars,
+    `>= 6` unique chars, and rejects template placeholders (`<...>`, `TODO`,
+    `TBD`, `WIP`, `FIXME`, `placeholder`, `example`, `skip`, `none`, etc.) and
+    low-diversity/boilerplate bypass text.
+    """
+    reason = (raw_reason or "").strip()
+    if not reason:
+        return False, "empty"
+    if _TEMPLATE_PLACEHOLDER_RE.search(reason):
+        return False, "template_placeholder"
+    compact = "".join(reason.split())
+    if len(compact) < min_non_ws:
+        return False, f"too_short({len(compact)}<{min_non_ws}_non_ws)"
+    letter_count = sum(1 for ch in compact if _is_ascii_letter_or_cjk(ch))
+    if letter_count < min_letters:
+        return False, f"too_few_letters({letter_count}<{min_letters})"
+    if len(set(compact.lower())) < min_unique:
+        return False, f"low_entropy(<{min_unique}_unique)"
+    words = [re.sub(r"^[^\w]+|[^\w]+$", "", w.lower()) for w in reason.split()]
+    non_empty_words = [w for w in words if w]
+    if len(non_empty_words) >= 2 and len(set(non_empty_words)) == 1:
+        return False, "repeated_tokens"
+    if len(non_empty_words) >= 4:
+        uniq_words = len(set(non_empty_words))
+        if uniq_words <= 2 or (uniq_words / len(non_empty_words)) < 0.45:
+            return False, "low_word_diversity"
+    norm_alnum = re.sub(r"[^a-z0-9]+", "", reason.lower())
+    if norm_alnum in _TEST_RETIRE_BOILERPLATE_EXACT:
+        return False, "boilerplate"
+    if _TEST_RETIRE_BOILERPLATE_PREFIX_RE.search(reason):
+        return False, "boilerplate_prefix"
+    if _TEST_RETIRE_PLACEHOLDER_WORD_RE.search(reason):
+        return False, "placeholder_keyword"
+    if _TEST_RETIRE_BOILERPLATE_PHRASE_RE.search(reason):
+        return False, "boilerplate_phrase"
+    if _TEST_RETIRE_BYPASS_RE.search(reason):
+        return False, "boilerplate_bypass"
+    return True, "ok"
+
+
+def _parse_name_status_z(raw: str) -> list[tuple[str, str | None, str]]:
+    """Parse NUL-delimited `git diff-tree --name-status -z` output."""
+    tokens = raw.split("\0")
+    out: list[tuple[str, str | None, str]] = []
+    i = 0
+    n = len(tokens)
+    while i < n:
+        st = tokens[i]
+        if not st:
+            i += 1
+            continue
+        if st[0] in ("R", "C"):
+            if i + 2 >= n:
+                break
+            out.append((st, tokens[i + 1], tokens[i + 2]))
+            i += 3
+        else:
+            if i + 1 >= n:
+                break
+            out.append((st, None, tokens[i + 1]))
+            i += 2
+    return out
+
+
 def git(repo: pathlib.Path, *args: str) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         ["git", "-C", str(repo), *args],
@@ -1761,8 +1975,41 @@ def evaluate_range(
     inline_rust_test_files: list[str] = []
     rust_cfg_test_only_files: list[str] = []
     ratchet_skipped: list[str] = []
+    retired_test_files: list[str] = []
+    test_retire_trailers: list[dict[str, str]] = []
+    rejected_test_retire_trailers: list[dict[str, str]] = []
     untested_impl_commits: list[str] = []
     assertions_removed_total = 0
+
+    # Condition (d) & net-range deletion verification: check push range (merge-base..head)
+    # with `-M` so prod-rename spoofs, split-commit test rename-and-weaken, add-then-delete
+    # spoofs, delete-then-readd weakening, and unrelated/orphan histories all fail closed.
+    r_mb = git(repo, "merge-base", base, head)
+    diff_base = r_mb.stdout.strip() if r_mb.returncode == 0 else ""
+    deleted_prod_files_in_range: list[str] = []
+    deleted_test_files_in_range: set[str] = set()
+    if commits and diff_base:
+        r_range_status = git(
+            repo,
+            "-c",
+            "core.quotePath=false",
+            "diff-tree",
+            "--no-commit-id",
+            "--name-status",
+            "-r",
+            "-M",
+            "-z",
+            diff_base,
+            head,
+        )
+        if r_range_status.returncode == 0:
+            range_rows = _parse_name_status_z(r_range_status.stdout)
+            deleted_prod_files_in_range = sorted(
+                {p for st, _old_p, p in range_rows if st == "D" and is_impl_file(p)}
+            )
+            deleted_test_files_in_range = {
+                p for st, _old_p, p in range_rows if st == "D" and is_test_file(p)
+            }
 
     for idx, entry in enumerate(commits):
         sha = entry.split("\t", 1)[0].strip()
@@ -1774,11 +2021,13 @@ def evaluate_range(
         t_files = [f for f in files if is_test_file(f)]
         raw_i_files = [f for f in files if is_impl_file(f)]
 
-        # Check commit parent count and in-place `M` statuses for fail-closed Rust `#[cfg(test)]` diff classification.
+        # Check commit parent count and exact `-M` statuses for fail-closed Rust `#[cfg(test)]`
+        # diff classification (`M`) and whole-file `Test-Retire:` deletion checks (`D`, never `M`/`R`).
         rs_candidates = [f for f in raw_i_files if f.lower().endswith(".rs")]
         has_single_parent = False
         modified_in_place_rs: set[str] = set()
-        if rs_candidates:
+        deleted_in_commit: set[str] = set()
+        if rs_candidates or t_files:
             r_parents = git(repo, "rev-list", "--parents", "-n", "1", sha)
             if r_parents.returncode == 0:
                 parts = r_parents.stdout.strip().split()
@@ -1792,13 +2041,15 @@ def evaluate_range(
                 "--name-status",
                 "-r",
                 "-M",
+                "-z",
                 sha,
             )
             if r_status.returncode == 0:
-                for st_line in r_status.stdout.splitlines():
-                    st_parts = st_line.split("\t")
-                    if len(st_parts) == 2 and st_parts[0] == "M":
-                        modified_in_place_rs.add(st_parts[1])
+                for st, _old_p, new_p in _parse_name_status_z(r_status.stdout):
+                    if st == "M":
+                        modified_in_place_rs.add(new_p)
+                    elif st == "D":
+                        deleted_in_commit.add(new_p)
 
         # Inspect `.rs` impl candidates once to partition pure `#[cfg(test)]`-only diffs from real impl diffs.
         rs_inspections: dict[str, dict] = {}
@@ -1876,14 +2127,35 @@ def evaluate_range(
         # Track assertions removed/added in standalone test files and pure `#[cfg(test)]` Rust diffs.
         commit_test_assertions_removed = 0
         commit_test_assertions_added = 0
+        retired_in_this_commit: set[str] = set()
         r_body_cache: str | None = None
 
-        def get_skip_reason() -> str | None:
+        def get_commit_body() -> str:
             nonlocal r_body_cache
             if r_body_cache is None:
                 rb = git(repo, "log", "-1", "--format=%B", sha)
                 r_body_cache = rb.stdout if rb.returncode == 0 else ""
-            return _extract_ratchet_skip(r_body_cache)
+            return r_body_cache
+
+        def get_skip_reason() -> str | None:
+            return _extract_ratchet_skip(get_commit_body())
+
+        commit_valid_test_retire_reasons: list[str] = []
+        commit_invalid_test_retire_errors: list[tuple[str, str]] = []
+        if t_files:
+            for raw_retire_val in extract_final_trailer_values(get_commit_body(), "Test-Retire"):
+                ok_retire, err_retire = validate_test_retire_reason(raw_retire_val)
+                if ok_retire:
+                    commit_valid_test_retire_reasons.append(raw_retire_val)
+                else:
+                    commit_invalid_test_retire_errors.append((raw_retire_val, err_retire))
+                    rejected_test_retire_trailers.append(
+                        {"commit": sha[:7], "reason": raw_retire_val[:80], "error": err_retire}
+                    )
+        # Fail-closed: require >= 1 valid final-paragraph `Test-Retire:` and zero invalid ones on this commit.
+        commit_has_valid_test_retire = (
+            bool(commit_valid_test_retire_reasons) and not commit_invalid_test_retire_errors
+        )
 
         for tf in t_files:
             tf_ext = pathlib.PurePosixPath(tf.replace("\\", "/")).suffix.lower()
@@ -1900,6 +2172,7 @@ def evaluate_range(
                 if r_old.returncode == 0:
                     old_code_lines = _parse_code_lines(r_old.stdout, tf)
 
+            # Condition (e): tautology_assertion is NEVER bypassed.
             real_added_asserts = []
             for ln, b in added_lines:
                 code, spans = new_code_lines.get(ln) or _fallback_scan(b, tf)
@@ -1915,7 +2188,30 @@ def evaluate_range(
                 code, spans = old_code_lines.get(ln) or _fallback_scan(b, tf)
                 if _line_has_assertion(code, spans, tf_ext):
                     removed += 1
-            commit_test_assertions_added += added
+            # Why: only surviving test files can earn `first_standalone_test_idx` credit;
+            # assertions added to a test file retired later in the same push must not unlock untested prod edits.
+            if tf not in deleted_test_files_in_range:
+                commit_test_assertions_added += added
+
+            # All 5 fail-closed conditions required together for whole-file legacy test retirement:
+            # (a) valid final-paragraph `Test-Retire:` trailer on commit C,
+            # (b) commit C touches ZERO impl files (`not i_files`),
+            # (c) `tf` has exact git diff status `'D'` in commit C (under `-M`) AND remains deleted in `base..head`,
+            # (d) push range (`base..head`) ALSO deletes >= 1 production impl file,
+            # (e) `tautology_assertion` already checked unconditionally above.
+            is_retired_whole_test = (
+                commit_has_valid_test_retire
+                and (not i_files)
+                and has_single_parent
+                and (tf in deleted_in_commit)
+                and (tf in deleted_test_files_in_range)
+                and (len(deleted_prod_files_in_range) > 0)
+            )
+            if is_retired_whole_test:
+                retired_test_files.append(tf)
+                retired_in_this_commit.add(tf)
+                continue
+
             commit_test_assertions_removed += removed
             if removed > added:
                 diff_n = removed - added
@@ -1925,6 +2221,10 @@ def evaluate_range(
                 # Mut E: catch same-count assertion rewrites in standalone test files even with no impl commit.
                 if not get_skip_reason():
                     violations.append(f"test_assertions_modified:{sha[:7]}:{tf}:{removed}")
+
+        if retired_in_this_commit:
+            for reason_val in commit_valid_test_retire_reasons:
+                test_retire_trailers.append({"commit": sha[:7], "reason": reason_val})
 
         # Inspect Rust `.rs` files (both pure `#[cfg(test)]`-only diffs and mixed impl diffs) for assertions & weakening.
         commit_has_inline_rust_test = False
@@ -1995,7 +2295,8 @@ def evaluate_range(
             first_standalone_test_idx = idx
 
         # Flag test-only commit that removes/rewrites any assertion line after an impl commit.
-        # Purely additive test-only commits (0 assertions removed) in a multi-commit push are allowed.
+        # Purely additive test-only commits (0 assertions removed) and exempted whole-file
+        # `Test-Retire:` deletions in a multi-commit push are allowed.
         if (
             effective_t_files
             and first_impl_idx is not None
@@ -2003,7 +2304,8 @@ def evaluate_range(
             and not i_files
             and commit_test_assertions_removed > 0
         ):
-            violations.append(f"test_modified_after_impl:{sha[:7]}:{','.join(effective_t_files)}")
+            flagged_after = [f for f in effective_t_files if f not in retired_in_this_commit]
+            violations.append(f"test_modified_after_impl:{sha[:7]}:{','.join(flagged_after or effective_t_files)}")
 
         # Per-commit test coverage check for impl-only commits (without prior standalone or pure #[cfg(test)] test commit).
         if i_files and not effective_t_files and not commit_has_inline_rust_test:
@@ -2028,6 +2330,10 @@ def evaluate_range(
     elif test_files_seen and not violations:
         test_before_impl = True
 
+    if violations and rejected_test_retire_trailers:
+        for rej in rejected_test_retire_trailers:
+            violations.append(f"invalid_test_retire_trailer:{rej['commit']}:{rej['error']}")
+
     ok = len(violations) == 0
     return {
         "ok": ok,
@@ -2038,6 +2344,10 @@ def evaluate_range(
         "inline_rust_tests": sorted(set(inline_rust_test_files)),
         "rust_cfg_test_only_files": sorted(set(rust_cfg_test_only_files)),
         "ratchet_skipped": ratchet_skipped,
+        "retired_test_files": sorted(set(retired_test_files)),
+        "test_retire_trailers": test_retire_trailers,
+        "rejected_test_retire_trailers": rejected_test_retire_trailers,
+        "deleted_prod_files": deleted_prod_files_in_range,
         "untested_impl_commits": untested_impl_commits,
         "assertions_removed": assertions_removed_total,
         "allow_no_tests": allow_no_tests,
@@ -2949,7 +3259,147 @@ def run_selftest() -> int:
                 print(f"SELFTEST_FAIL cfg(test) negative {neg_label} missed {expected_v}: {res_cn}", file=sys.stderr)
                 return 1
 
-    print("SELFTEST_OK positive=13 negative=14 mutation=12 opt_out=3")
+    # Scenario 26 (Whole-file legacy test retirement via strict final-paragraph `Test-Retire:`).
+    valid_retire_reason = "Retire legacy test_foo.py after foo.py migrated to Rust in Wave 3B"
+
+    # 26a (Positive): 3-commit migration push -> PASS with retired_test_files=['test_foo.py'].
+    with tempfile.TemporaryDirectory(prefix="ratchet-retire-pos-") as td:
+        repo = pathlib.Path(td)
+        _init_repo(repo)
+        (repo / "foo.py").write_text("def legacy():\n    return 1\n", encoding="utf-8")
+        (repo / "test_foo.py").write_text(
+            "def test_legacy():\n    assert 1 + 1 == 2\n    assert 2 + 2 == 4\n",
+            encoding="utf-8",
+        )
+        git(repo, "add", "foo.py", "test_foo.py")
+        git(repo, "commit", "-m", "chore: seed legacy foo and test_foo")
+        base_ret = git(repo, "rev-parse", "HEAD").stdout.strip()
+
+        (repo / "test_replacement.py").write_text("def test_new():\n    assert 3 + 3 == 6\n", encoding="utf-8")
+        git(repo, "add", "test_replacement.py")
+        git(repo, "commit", "-m", "test: add replacement tests before retiring foo.py")
+
+        git(repo, "rm", "foo.py")
+        git(repo, "commit", "-m", "refactor: delete retired legacy foo.py")
+
+        git(repo, "rm", "test_foo.py")
+        git(repo, "commit", "-m", f"test: retire legacy test_foo.py\n\nTest-Retire: {valid_retire_reason}")
+
+        res_rp = evaluate_range(repo, base_ret, "HEAD")
+        if (
+            not res_rp["ok"]
+            or not res_rp["test_commit_before_impl"]
+            or res_rp["retired_test_files"] != ["test_foo.py"]
+            or res_rp["violations"]
+        ):
+            print(f"SELFTEST_FAIL retire_pos: {res_rp}", file=sys.stderr)
+            return 1
+
+        # Mutation: exact same 3-commit push WITHOUT Test-Retire: -> FAIL (test_assertions_removed).
+        git(repo, "commit", "--amend", "-m", "test: delete legacy test_foo.py without trailer")
+        res_rmut = evaluate_range(repo, base_ret, "HEAD")
+        if (
+            res_rmut["ok"]
+            or res_rmut["retired_test_files"] != []
+            or not any(v.startswith("test_assertions_removed:") for v in res_rmut["violations"])
+        ):
+            print(f"SELFTEST_FAIL retire_mut_no_trailer: {res_rmut}", file=sys.stderr)
+            return 1
+
+        # Negative 4: invalid Test-Retire: (too short, placeholder <reason>, TODO, non-final paragraph) -> FAIL.
+        for bad_label, bad_msg in [
+            ("too_short", "test: retire\n\nTest-Retire: too short reason"),
+            ("angle_placeholder", "test: retire\n\nTest-Retire: <replace with retirement reason>"),
+            ("todo_placeholder", "test: retire\n\nTest-Retire: TODO explain why test_foo.py was deleted"),
+            (
+                "non_final_para",
+                f"test: retire\n\nTest-Retire: {valid_retire_reason}\n\nTrailing prose paragraph.",
+            ),
+        ]:
+            git(repo, "commit", "--amend", "-m", bad_msg)
+            res_rbad = evaluate_range(repo, base_ret, "HEAD")
+            if (
+                res_rbad["ok"]
+                or res_rbad["retired_test_files"] != []
+                or not any(v.startswith("test_assertions_removed:") for v in res_rbad["violations"])
+            ):
+                print(f"SELFTEST_FAIL retire_neg4_{bad_label}: {res_rbad}", file=sys.stderr)
+                return 1
+
+    # 26b (Negative 1): deleting test_foo.py with valid Test-Retire: when NO prod file was deleted -> FAIL.
+    with tempfile.TemporaryDirectory(prefix="ratchet-retire-neg1-") as td:
+        repo = pathlib.Path(td)
+        _init_repo(repo)
+        (repo / "foo.py").write_text("def legacy():\n    return 1\n", encoding="utf-8")
+        (repo / "test_foo.py").write_text("def test_legacy():\n    assert 1 + 1 == 2\n", encoding="utf-8")
+        git(repo, "add", "foo.py", "test_foo.py")
+        git(repo, "commit", "-m", "chore: seed")
+        base_rn1 = git(repo, "rev-parse", "HEAD").stdout.strip()
+        git(repo, "rm", "test_foo.py")
+        git(repo, "commit", "-m", f"test: delete test_foo without deleting prod\n\nTest-Retire: {valid_retire_reason}")
+        res_rn1 = evaluate_range(repo, base_rn1, "HEAD")
+        if (
+            res_rn1["ok"]
+            or res_rn1["retired_test_files"] != []
+            or not any(v.startswith("test_assertions_removed:") for v in res_rn1["violations"])
+        ):
+            print(f"SELFTEST_FAIL retire_neg1_no_prod_del: {res_rn1}", file=sys.stderr)
+            return 1
+
+    # 26c (Negative 2): modifying surviving test file ('M') with valid Test-Retire: even when prod deleted -> FAIL.
+    with tempfile.TemporaryDirectory(prefix="ratchet-retire-neg2-") as td:
+        repo = pathlib.Path(td)
+        _init_repo(repo)
+        (repo / "foo.py").write_text("def legacy():\n    return 1\n", encoding="utf-8")
+        (repo / "test_foo.py").write_text(
+            "def test_legacy():\n    assert 1 + 1 == 2\n    assert 2 + 2 == 4\n",
+            encoding="utf-8",
+        )
+        git(repo, "add", "foo.py", "test_foo.py")
+        git(repo, "commit", "-m", "chore: seed")
+        base_rn2 = git(repo, "rev-parse", "HEAD").stdout.strip()
+        (repo / "test_replacement.py").write_text("def test_new():\n    assert 3 + 3 == 6\n", encoding="utf-8")
+        git(repo, "add", "test_replacement.py")
+        git(repo, "commit", "-m", "test: add replacement")
+        git(repo, "rm", "foo.py")
+        git(repo, "commit", "-m", "refactor: delete foo.py")
+        (repo / "test_foo.py").write_text("def test_legacy():\n    assert 1 + 1 == 2\n", encoding="utf-8")
+        git(repo, "add", "test_foo.py")
+        git(repo, "commit", "-m", f"test: weaken surviving test_foo.py\n\nTest-Retire: {valid_retire_reason}")
+        res_rn2 = evaluate_range(repo, base_rn2, "HEAD")
+        if (
+            res_rn2["ok"]
+            or res_rn2["retired_test_files"] != []
+            or not any(v.startswith("test_assertions_removed:") for v in res_rn2["violations"])
+        ):
+            print(f"SELFTEST_FAIL retire_neg2_modified_surviving: {res_rn2}", file=sys.stderr)
+            return 1
+
+    # 26d (Negative 3): deleting test_foo.py AND foo.py in SAME commit with valid Test-Retire: -> FAIL.
+    with tempfile.TemporaryDirectory(prefix="ratchet-retire-neg3-") as td:
+        repo = pathlib.Path(td)
+        _init_repo(repo)
+        (repo / "foo.py").write_text("def legacy():\n    return 1\n", encoding="utf-8")
+        (repo / "test_foo.py").write_text("def test_legacy():\n    assert 1 + 1 == 2\n", encoding="utf-8")
+        git(repo, "add", "foo.py", "test_foo.py")
+        git(repo, "commit", "-m", "chore: seed")
+        base_rn3 = git(repo, "rev-parse", "HEAD").stdout.strip()
+        (repo / "test_replacement.py").write_text("def test_new():\n    assert 3 + 3 == 6\n", encoding="utf-8")
+        git(repo, "add", "test_replacement.py")
+        git(repo, "commit", "-m", "test: add replacement")
+        git(repo, "rm", "foo.py", "test_foo.py")
+        git(repo, "commit", "-m", f"refactor: delete both in one commit\n\nTest-Retire: {valid_retire_reason}")
+        res_rn3 = evaluate_range(repo, base_rn3, "HEAD")
+        if (
+            res_rn3["ok"]
+            or res_rn3["retired_test_files"] != []
+            or not any(v.startswith("tests_modified_with_impl:") for v in res_rn3["violations"])
+            or not any(v.startswith("test_assertions_removed:") for v in res_rn3["violations"])
+        ):
+            print(f"SELFTEST_FAIL retire_neg3_same_commit: {res_rn3}", file=sys.stderr)
+            return 1
+
+    print("SELFTEST_OK positive=14 negative=21 mutation=13 opt_out=3")
     return 0
 
 
@@ -2979,7 +3429,13 @@ def main() -> int:
             status = "WARN"
         else:
             status = "FAIL"
-        print(f"TEST_RATCHET {status} commits={res['commits']} test_before_impl={res.get('test_commit_before_impl', False)} violations={res['violations']}")
+        retired_n = len(res.get("retired_test_files") or [])
+        retired_part = f" retired={retired_n}" if retired_n > 0 else ""
+        print(
+            f"TEST_RATCHET {status} commits={res['commits']} "
+            f"test_before_impl={res.get('test_commit_before_impl', False)}"
+            f"{retired_part} violations={res['violations']}"
+        )
     if res["ok"]:
         return 0
     if args.warn and res.get("reason") != "git_log_failed":
