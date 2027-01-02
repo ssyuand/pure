@@ -6,7 +6,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "/path/to/pure/coo/gemini/plugins/syuan-core/scripts/pre-tool-guard.py",
+            "command": "~/.local/bin/pure-pre-tool-guard --adr-context",
             "timeout": 5
           }
         ]

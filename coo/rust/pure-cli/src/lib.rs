@@ -63,6 +63,7 @@ pub const RETIRED_LEGACY_SCRIPTS: &[&str] = &[
     "coo/scripts/gen-task-fsm.py",
     "coo/scripts/task_fsm_spec_gen.py",
     "coo/scripts/gen-fsm.py",
+    "coo/gemini/plugins/syuan-core/scripts/pre-tool-guard.py",
 ];
 
 fn use_color() -> bool {
@@ -1093,7 +1094,7 @@ pub fn cmd_test(fast: bool, ci: bool) -> i32 {
             exec_step(&mut results, format!("{bin} --selftest"), &ps, &["--selftest"], 60.0, None);
         }
     }
-    for bin in ["pure-tasks", "pure-task-dispatcher"] {
+    for bin in ["pure-tasks", "pure-task-dispatcher", "pure-pre-tool-guard"] {
         if let Some(p) = resolve_test_bin(bin) {
             let ps = p.to_string_lossy().into_owned();
             exec_step(&mut results, format!("{bin} --selftest"), &ps, &["--selftest"], 60.0, None);

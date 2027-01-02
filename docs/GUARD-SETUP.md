@@ -10,7 +10,7 @@
 
 | Layer | Config file (`~/.config/pure/`) | Enforced by | Failure mode | Why it behaves that way |
 |---|---|---|---|---|
-| **1. Pre-tool guard** | `protected-paths.json` | `coo/gemini/plugins/syuan-core/scripts/pre-tool-guard.py` (`agy`, Claude Code, Codex) | **Fail-open** only on missing config; **fail-closed** on malformed/unreadable `protected-paths.json`, invalid regexes (on `run_command`), `reply-lint` non-zero/error, matched rules, and nested shell `depth > 2` | Unconfigured machines run cleanly, while a corrupted lock config, bad regex, or broken linter must never silently bypass protections. |
+| **1. Pre-tool guard** | `protected-paths.json` | `pure-pre-tool-guard` (`coo/rust/pure-guards`, `agy` / Claude Code / Codex; in-process `pure-reply-lint` + opt-in Claude `--adr-context`) | **Fail-open** only on missing config; **fail-closed** on malformed/unreadable `protected-paths.json`, invalid regexes (on `run_command`), in-process `reply-lint` violation/config error, matched rules, and nested shell `depth > 2` | Unconfigured machines run cleanly, while a corrupted lock config, bad regex, or broken linter must never silently bypass protections. |
 | **2. Output / banned-term linter** | `banned-terms.json` | `pure-reply-lint` (`reply-lint`) + embedded directly inside `pure-discord` | **Skip** when the default file does not exist; **fail-closed** (`rc=2`) on explicit `PURE_BANNED_TERMS_FILE` missing/empty/dir/malformed, or malformed default file | Unconfigured machines should work cleanly, while a typo in an explicit override or a corrupted ban list must never silently disable checks. |
 | **3. Alert waivers** | `alert-waivers.json` | `pure-alert-poller` | **Fail-open** on missing/corrupt JSON, missing `reason`, missing `expires_at`, expired date, or `expires_at > 365 days` ahead | A bad or stale waiver must let real alerts come through instead of silently hiding an outage. |
 | **4. Host regression evals** | `eval-targets.json` | `coo/scripts/ops-eval.py` | **Skip** when absent or in `--ci`; **fail-closed** when a target file is missing and `required` is omitted (defaults to `true`) | Missing production files should fail loudly by default unless you explicitly mark a target `"required": false`. |
@@ -43,21 +43,21 @@ Edit each file to match your own services, paths, naming rules, and timers. Do *
 
 ```bash
 cargo build --release --manifest-path coo/rust/Cargo.toml \
-  -p pure-cli -p pure-reply-lint -p pure-discord -p pure-alert-poller -p pure-hub -p pure-reflect -p pure-adr -p pure-fsm -p pure-tasks
+  -p pure-cli -p pure-guards -p pure-reply-lint -p pure-discord -p pure-alert-poller -p pure-hub -p pure-reflect -p pure-adr -p pure-fsm -p pure-tasks
 mkdir -p ~/.local/bin
-install -m 755 coo/rust/target/release/{pure,reply-lint,pure-discord,pure-alert-poller,pure-hub,pure-reflect,pure-adr,pure-fsm,pure-tasks,pure-task-dispatcher} ~/.local/bin/
+install -m 755 coo/rust/target/release/{pure,pure-guards,pure-pre-tool-guard,reply-lint,pure-discord,pure-alert-poller,pure-hub,pure-reflect,pure-adr,pure-fsm,pure-tasks,pure-task-dispatcher} ~/.local/bin/
 ```
 
 ### Step 3: Wire `PreToolUse` hooks
 
-- **Antigravity (`agy`)**: `coo/gemini/plugins/syuan-core/hooks.json` is already wired to `./scripts/pre-tool-guard.py` (matching `run_command|write_file|edit_file|read_file`).
-- **Claude Code (`~/.claude/settings.json`)**: merge [`examples/hooks/claude-settings.PreToolUse.example.json`](../examples/hooks/claude-settings.PreToolUse.example.json) and replace `/path/to/pure` with your clone path.
-- **Codex CLI (`~/.codex/hooks.json`)**: merge [`examples/hooks/codex-hooks.example.json`](../examples/hooks/codex-hooks.example.json) and replace `/path/to/pure` with your clone path.
+- **Antigravity (`agy`)**: `coo/gemini/plugins/syuan-core/hooks.json` is already wired to `~/.local/bin/pure-pre-tool-guard` (matching `run_command|write_file|edit_file|read_file`; no `--adr-context`).
+- **Claude Code (`~/.claude/settings.json`)**: merge [`examples/hooks/claude-settings.PreToolUse.example.json`](../examples/hooks/claude-settings.PreToolUse.example.json) (`~/.local/bin/pure-pre-tool-guard --adr-context`).
+- **Codex CLI (`~/.codex/hooks.json`)**: merge [`examples/hooks/codex-hooks.example.json`](../examples/hooks/codex-hooks.example.json) (`~/.local/bin/pure-pre-tool-guard`).
 
 ### Step 4: Verify everything works
 
 ```bash
-python3 coo/gemini/plugins/syuan-core/scripts/pre-tool-guard.py --selftest
+~/.local/bin/pure-pre-tool-guard --selftest
 python3 coo/scripts/check-worktree-isolation.py --selftest
 python3 coo/scripts/check-test-ratchet.py --selftest
 python3 coo/scripts/ops-eval.py

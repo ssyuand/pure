@@ -6,7 +6,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "./scripts/pre-tool-guard.py",
+            "command": "~/.local/bin/pure-pre-tool-guard",
             "timeout": 5
           }
         ]

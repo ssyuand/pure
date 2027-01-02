@@ -10,7 +10,7 @@
 
 | 層級 | 設定檔（`~/.config/pure/`） | 執行元件 | 壞掉時的預設行為 | 為什麼這樣設計 |
 |---|---|---|---|---|
-| **1. 工具執行前守關** | `protected-paths.json` | `coo/gemini/plugins/syuan-core/scripts/pre-tool-guard.py`（`agy`、Claude Code、Codex） | 僅缺檔時 **fail-open**；`protected-paths.json` 損毀／不可讀、regex 寫錯（擋 `run_command`）、`reply-lint` 非零或執行失敗、命中規則、或巢狀 shell `depth > 2` 時一律 **fail-closed** | 沒設定的機器可正常使用；但鎖定設定檔損毀、regex 無效或 linter 異常時，絕不能靜默繞過防護。 |
+| **1. 工具執行前守關** | `protected-paths.json` | `pure-pre-tool-guard`（`coo/rust/pure-guards`，支援 `agy`、Claude Code、Codex；內嵌 `pure-reply-lint` 與 Claude Code 選配 `--adr-context`） | 僅缺檔時 **fail-open**；`protected-paths.json` 損毀／不可讀、regex 寫錯（擋 `run_command`）、內嵌 `reply-lint` 違規或設定錯誤、命中規則、或巢狀 shell `depth > 2` 時一律 **fail-closed** | 沒設定的機器可正常使用；但鎖定設定檔損毀、regex 無效或 linter 異常時，絕不能靜默繞過防護。 |
 | **2. 回覆與禁用詞檢查** | `banned-terms.json` | `pure-reply-lint`（`reply-lint`）＋直接內嵌於 `pure-discord` | 預設路徑不存在時**跳過**；只要顯式設了 `PURE_BANNED_TERMS_FILE` 卻缺檔／空檔／目錄／格式錯，或預設檔本身損毀，一律 **fail-closed（`rc=2`）** | 沒設定禁用詞的人不該被卡住；但你刻意指定的覆寫路徑打錯字，或禁詞檔壞掉時，絕不能靜默放行。 |
 | **3. 警報豁免** | `alert-waivers.json` | `pure-alert-poller` | JSON 壞掉、缺 `reason`、缺 `expires_at`、已過期，或到期日超過 **365 天**，一律 **fail-open**（不壓警報） | 過期或寫錯的豁免絕不能把真正的故障靜靜吞掉。 |
 | **4. 本機回歸檢查** | `eval-targets.json` | `coo/scripts/ops-eval.py` | 沒設定或在 `--ci` 模式時**跳過**；目標檔缺失且未標 `"required": false` 時 **fail-closed** | 正式機的關鍵檔案不見了應該大聲報錯，除非你明確標記它只是選配。 |
@@ -43,21 +43,21 @@ chmod 600 ~/.config/pure/*.json
 
 ```bash
 cargo build --release --manifest-path coo/rust/Cargo.toml \
-  -p pure-cli -p pure-reply-lint -p pure-discord -p pure-alert-poller -p pure-hub -p pure-reflect -p pure-adr -p pure-fsm -p pure-tasks
+  -p pure-cli -p pure-guards -p pure-reply-lint -p pure-discord -p pure-alert-poller -p pure-hub -p pure-reflect -p pure-adr -p pure-fsm -p pure-tasks
 mkdir -p ~/.local/bin
-install -m 755 coo/rust/target/release/{pure,reply-lint,pure-discord,pure-alert-poller,pure-hub,pure-reflect,pure-adr,pure-fsm,pure-tasks,pure-task-dispatcher} ~/.local/bin/
+install -m 755 coo/rust/target/release/{pure,pure-guards,pure-pre-tool-guard,reply-lint,pure-discord,pure-alert-poller,pure-hub,pure-reflect,pure-adr,pure-fsm,pure-tasks,pure-task-dispatcher} ~/.local/bin/
 ```
 
 ### 步驟 3：接上 `PreToolUse` hook
 
-- **Antigravity（`agy`）**：`coo/gemini/plugins/syuan-core/hooks.json` 已直接指向 `./scripts/pre-tool-guard.py`（涵蓋 `run_command|write_file|edit_file|read_file`）。
-- **Claude Code（`~/.claude/settings.json`）**：合併 [`examples/hooks/claude-settings.PreToolUse.example.json`](../examples/hooks/claude-settings.PreToolUse.example.json)，把 `/path/to/pure` 換成你的倉庫路徑。
-- **Codex CLI（`~/.codex/hooks.json`）**：合併 [`examples/hooks/codex-hooks.example.json`](../examples/hooks/codex-hooks.example.json)，把 `/path/to/pure` 換成你的倉庫路徑。
+- **Antigravity（`agy`）**：`coo/gemini/plugins/syuan-core/hooks.json` 已直接指向 `~/.local/bin/pure-pre-tool-guard`（涵蓋 `run_command|write_file|edit_file|read_file`，不帶 `--adr-context`）。
+- **Claude Code（`~/.claude/settings.json`）**：合併 [`examples/hooks/claude-settings.PreToolUse.example.json`](../examples/hooks/claude-settings.PreToolUse.example.json)（`~/.local/bin/pure-pre-tool-guard --adr-context`）。
+- **Codex CLI（`~/.codex/hooks.json`）**：合併 [`examples/hooks/codex-hooks.example.json`](../examples/hooks/codex-hooks.example.json)（`~/.local/bin/pure-pre-tool-guard`）。
 
 ### 步驟 4：跑一遍自測確認全過
 
 ```bash
-python3 coo/gemini/plugins/syuan-core/scripts/pre-tool-guard.py --selftest
+~/.local/bin/pure-pre-tool-guard --selftest
 python3 coo/scripts/check-worktree-isolation.py --selftest
 python3 coo/scripts/check-test-ratchet.py --selftest
 python3 coo/scripts/ops-eval.py

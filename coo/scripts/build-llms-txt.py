@@ -30,10 +30,18 @@ CORE_DOCS: list[tuple[str, str]] = [
     ("README.zh-TW.md", "Project overview, enforcement core, verified metrics, and bootstrap (Traditional Chinese)."),
     ("docs/GUARD-SETUP.md", "Three-minute setup guide for out-of-git guard configs and hooks (English)."),
     ("docs/GUARD-SETUP.zh-TW.md", "Three-minute setup guide for out-of-git guard configs and hooks (Traditional Chinese)."),
+    ("docs/adr/INDEX.md", "Reverse index of canonical schema-first Architectural Decision Records (pure-adr)."),
     ("docs/DECISIONS.md", "Architectural decisions, trade-offs, and rejected alternatives."),
     ("coo/gemini/plugins/syuan-core/docs/ENFORCEMENT.md", "Honest enforcement matrix distinguishing HARD-CHECKED vs POLICY-ONLY rules."),
     ("coo/gemini/plugins/syuan-core/rules/AGENTS.md", "Cross-CLI global agent standard SSOT symlinked across harnesses."),
 ]
+
+# Translated docs remain listed in llms.txt but are linked as pointers in llms-full.txt
+# so the single-file English bundle stays comfortably below the 200 KiB Gemini Gem budget.
+TRANSLATED_DOCS: set[str] = {
+    "README.zh-TW.md",
+    "docs/GUARD-SETUP.zh-TW.md",
+}
 
 # Entry scripts are linked as pointers rather than inlined to keep llms-full.txt compact.
 KEY_SCRIPTS: list[tuple[str, str]] = [
@@ -41,7 +49,6 @@ KEY_SCRIPTS: list[tuple[str, str]] = [
     ("coo/scripts/check-test-ratchet.py", "Test-first commit ratchet blocking untested impl commits and assertion removal."),
     ("coo/scripts/check-wave-guard.py", "Smart risk-aware wave delivery & ADR guard with dependency-ordered auto-split wave recommendations."),
     ("coo/scripts/check-worktree-isolation.py", "Single-writer git worktree isolation checker."),
-    ("coo/gemini/plugins/syuan-core/scripts/pre-tool-guard.py", "Cross-harness PreToolUse hook (secrets, reply-lint, protected-paths.json)."),
     ("coo/scripts/pre-push", "Local blocking pre-push hook (pure hygiene, pure-fsm verify-specs, pure-adr check, ops-eval.py, check-test-ratchet.py, check-wave-guard.py)."),
 ]
 
@@ -186,10 +193,30 @@ def build_llms_full_txt(repo: pathlib.Path) -> str:
         bin_str = ", ".join(f"`{b}`" for b in bins) if bins else "-"
         parts.append(f"| `{c['name']}` | `{c['kind']}` | {bin_str} | {c['description']} |")
 
-    bundle_files = [rel for rel, _ in CORE_DOCS if (repo / rel).is_file()] + example_jsons
+    bundle_files = [
+        rel for rel, _ in CORE_DOCS if rel not in TRANSLATED_DOCS and (repo / rel).is_file()
+    ] + example_jsons
     for rel_path in bundle_files:
         content = _normalize((repo / rel_path).read_text(encoding="utf-8"))
         parts.extend(["", f"=== FILE: {rel_path} ===", "", content.rstrip("\n")])
+
+    translated_entries = [
+        (rel, summary)
+        for rel, summary in CORE_DOCS
+        if rel in TRANSLATED_DOCS and (repo / rel).is_file()
+    ]
+    if translated_entries:
+        parts.extend(
+            [
+                "",
+                "=== TRANSLATED DOCUMENTATION (pointers only, not duplicated inline) ===",
+                "",
+            ]
+        )
+        for rel_path, summary in translated_entries:
+            parts.append(f"- {rel_path}: {summary}")
+            parts.append(f"  blob: {_blob_url(rel_path)}")
+            parts.append(f"  raw:  {_raw_url(rel_path)}")
 
     parts.extend(
         [
@@ -291,12 +318,20 @@ def run_selftest() -> int:
         outs2 = {"llms.txt": build_llms_txt(root), "llms-full.txt": build_llms_full_txt(root)}
         assert outs1 == outs2, "generation must be deterministic"
 
-        # 3. Verify dynamic crate parsing (sorted + auto-discovered src/bin) and sorted examples.
+        # 3. Verify dynamic crate parsing (sorted + auto-discovered src/bin), sorted examples,
+        # and translated docs pointer-only handling in llms-full.txt while listed in llms.txt.
+        idx_txt = outs1["llms.txt"]
         full = outs1["llms-full.txt"]
         assert "alpha" in full and "beta" in full, "src/bin auto-discovery missing"
         assert full.index("demo-lib") < full.index("demo-sup"), "crates must be sorted"
         assert full.index("examples/a.json") < full.index("examples/b.json"), "examples must be sorted"
         assert "script placeholder" not in full, "entry scripts must NOT be inlined verbatim"
+        assert "docs/adr/INDEX.md" in idx_txt and "=== FILE: docs/adr/INDEX.md ===" in full, "ADR INDEX.md must be listed and inlined"
+        for trans in sorted(TRANSLATED_DOCS):
+            assert trans in idx_txt, f"translated doc {trans} must stay listed in llms.txt"
+            assert f"=== FILE: {trans} ===" not in full, f"translated doc {trans} must NOT be inlined in llms-full.txt"
+            assert f"- {trans}:" in full, f"translated doc {trans} pointer missing in llms-full.txt"
+        assert "=== TRANSLATED DOCUMENTATION (pointers only, not duplicated inline) ===" in full
 
         # 4. Negative mutation: source doc edit must cause --check to fail.
         (root / "README.md").write_text("# README.md\n\nMutated body.\n", encoding="utf-8")

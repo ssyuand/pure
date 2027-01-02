@@ -4,8 +4,8 @@
 
 Canonical records live in `ADR-XXXX-<slug>.json` (schema v1.0). Markdown pages and this index are deterministically generated via `pure-adr render` and verified fail-closed by `pure-adr check`.
 
-- **Total ADRs**: 2
-- **Linked Symptom Mappings**: 3
+- **Total ADRs**: 3
+- **Linked Symptom Mappings**: 5
 
 ## ADR Catalog
 
@@ -13,11 +13,14 @@ Canonical records live in `ADR-XXXX-<slug>.json` (schema v1.0). Markdown pages a
 |---|---|---|---|---|---|
 | [ADR-0001](ADR-0001-wave-delivery-and-adr-schema.md) | `2027-01-02` | `accepted` | Enforce risk-aware wave delivery and schema-first ADR subsystem of the … | `adr-rationale-drift`, `pending-decisions-forgotten` | `coo/rust/pure-adr/src/storage.rs:check_repo`, `coo/specs/adr-schema.v1.json`, `coo/scripts/check-wave-guard.py` |
 | [ADR-0002](ADR-0002-pure-rust-tasks-and-native-fsm-specs.md) | `2027-01-02` | `accepted` | Port pure-tasks & pure-task-dispatcher to zero-dep Rust with native pur… | `pure-tasks-latency-and-noise` | `coo/rust/pure-fsm/src/verify_specs.rs`, `coo/rust/pure-tasks/tests/fsm_lifecycle.rs`, `coo/rust/pure-tasks/tests/mirror_and_security.rs` |
+| [ADR-0003](ADR-0003-rust-pre-tool-guard-and-parallel-eval.md) | `2027-01-03` | `accepted` | Port pre-tool-guard to zero-dep Rust with Thompson NFA regex and parall… | `pre-tool-guard-hook-latency`, `adr-hook-context-invisible` | `coo/rust/pure-common/src/regex.rs`, `coo/rust/pure-common/tests/regex_engine.rs`, `coo/rust/pure-guards/src/pre_tool_guard/mod.rs` |
 
 ## Symptom Reverse Index
 
 | Symptom ID | Summary | ADR | Status | Decision | Enforced By |
 |---|---|---|---|---|---|
+| `adr-hook-context-invisible` | Schema-first ADR caveats and rejected alternatives were not surfaced au… | [ADR-0003](ADR-0003-rust-pre-tool-guard-and-parallel-eval.md) | `accepted` | Ship Wave 4 in two phases: (4A) optimize pure-hub --doctor (~6.8x via PTY quies… | `coo/rust/pure-common/src/regex.rs` |
 | `adr-rationale-drift` | Architectural decision rationale, rejected alternatives, or wave caveat… | [ADR-0001](ADR-0001-wave-delivery-and-adr-schema.md) | `accepted` | Combine risk-aware wave delivery gating (check-wave-guard.py) with a zero-depen… | `coo/rust/pure-adr/src/storage.rs:check_repo` |
 | `pending-decisions-forgotten` | Earlier owner requests or pending decisions lost after context compacti… | [ADR-0001](ADR-0001-wave-delivery-and-adr-schema.md) | `accepted` | Combine risk-aware wave delivery gating (check-wave-guard.py) with a zero-depen… | `coo/rust/pure-adr/src/storage.rs:check_repo` |
+| `pre-tool-guard-hook-latency` | Per-tool Python hook startup (~72-84ms) and serial pure-hub/ops-eval ch… | [ADR-0003](ADR-0003-rust-pre-tool-guard-and-parallel-eval.md) | `accepted` | Ship Wave 4 in two phases: (4A) optimize pure-hub --doctor (~6.8x via PTY quies… | `coo/rust/pure-common/src/regex.rs` |
 | `pure-tasks-latency-and-noise` | High Python CLI startup overhead (~132ms), dual-language FSM codegen dr… | [ADR-0002](ADR-0002-pure-rust-tasks-and-native-fsm-specs.md) | `accepted` | Ship zero-third-party-dep Rust crate coo/rust/pure-tasks providing pure-tasks a… | `coo/rust/pure-fsm/src/verify_specs.rs` |
