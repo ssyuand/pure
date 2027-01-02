@@ -1,6 +1,6 @@
 use pure_fsm::{
     ChatSnapshot, ChatState, build_mermaid, conformance_report_json, finish_task, redact_secrets,
-    replay_events, start_task, task_fsm, verify_model,
+    replay_events, start_task, task_fsm, verify_model, verify_specs,
 };
 use std::env;
 use std::path::Path;
@@ -8,7 +8,9 @@ use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 fn print_usage() {
-    eprintln!("usage: pure-fsm <verify|mermaid|demo|conformance|task-verify <path>|task-conformance>");
+    eprintln!(
+        "usage: pure-fsm <verify|verify-specs [--repo <path>]|mermaid|demo|conformance|task-verify <path>|task-conformance>"
+    );
 }
 
 fn run_demo() -> Result<(), Box<dyn std::error::Error>> {
@@ -94,6 +96,34 @@ fn main() -> ExitCode {
     if args.is_empty() {
         print_usage();
         return ExitCode::from(1);
+    }
+
+    if args[0] == "verify-specs" {
+        let repo_arg: Option<&Path> = match args.as_slice() {
+            [_] => None,
+            [_, flag, val] if flag == "--repo" => Some(Path::new(val.as_str())),
+            [_, combined] if combined.starts_with("--repo=") => {
+                let Some(val) = combined.strip_prefix("--repo=").filter(|v| !v.is_empty()) else {
+                    print_usage();
+                    return ExitCode::from(1);
+                };
+                Some(Path::new(val))
+            }
+            _ => {
+                print_usage();
+                return ExitCode::from(1);
+            }
+        };
+        return match verify_specs::verify_specs(repo_arg) {
+            Ok(report) => {
+                println!("{}", report.summary_line());
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("verify-specs failed: {}", redact_secrets(&err));
+                ExitCode::from(1)
+            }
+        };
     }
 
     if args[0] == "task-verify" {

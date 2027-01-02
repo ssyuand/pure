@@ -33,7 +33,7 @@ For single-file ingestion (e.g. web LLMs or Gemini Gems), use [llms-full.txt](ht
 - [coo/gemini/plugins/syuan-core/scripts/pre-tool-guard.py](https://github.com/ssyuand/pure/blob/main/coo/gemini/plugins/syuan-core/scripts/pre-tool-guard.py) ([raw](https://raw.githubusercontent.com/ssyuand/pure/main/coo/gemini/plugins/syuan-core/scripts/pre-tool-guard.py)): Cross-harness PreToolUse hook (secrets, reply-lint, protected-paths.json).
 - [coo/scripts/pre-push](https://github.com/ssyuand/pure/blob/main/coo/scripts/pre-push) ([raw](https://raw.githubusercontent.com/ssyuand/pure/main/coo/scripts/pre-push)): Local blocking pre-push hook (pure hygiene, gen-fsm, gen-task-fsm, pure-adr check, ops-eval.py, check-test-ratchet.py, check-wave-guard.py).
 
-## Rust Crates (27 zero-dep workspace members)
+## Rust Crates (28 zero-dep workspace members)
 
 - [pure-adr](https://github.com/ssyuand/pure/blob/main/coo/rust/pure-adr/Cargo.toml) (lib+bin; bin: pure-adr): Zero-dependency schema-first ADR subsystem with bidirectional Symptom Map lookup and hook context
 - [pure-agy-safe](https://github.com/ssyuand/pure/blob/main/coo/rust/pure-agy-safe/Cargo.toml) (lib+bin; bin: pure-agy-safe): Zero-dependency Rust subscription-first + Gemini API key fallback wrapper for agy
@@ -57,6 +57,7 @@ For single-file ingestion (e.g. web LLMs or Gemini Gems), use [llms-full.txt](ht
 - [pure-reply-lint](https://github.com/ssyuand/pure/blob/main/coo/rust/pure-reply-lint/Cargo.toml) (lib+bin; bin: reply-lint): Zero-dependency Rust output linter for AGENTS.md §1 style rules
 - [pure-slim](https://github.com/ssyuand/pure/blob/main/coo/rust/pure-slim/Cargo.toml) (lib+bin; bin: pure-slim): Zero-dependency Rust output compressor with 0600 raw spill files
 - [pure-supervisor](https://github.com/ssyuand/pure/blob/main/coo/rust/pure-supervisor/Cargo.toml) (lib+bin; bin: chief-core, chief-watchdog): Zero-dependency Rust supervisor and watchdog for isolated Chief tmux server
+- [pure-tasks](https://github.com/ssyuand/pure/blob/main/coo/rust/pure-tasks/Cargo.toml) (lib+bin; bin: pure-task-dispatcher, pure-tasks): Zero-dependency Rust task commitment ledger CLI and event-driven dispatcher sharing pure-fsm
 - [pure-tmux-mcp](https://github.com/ssyuand/pure/blob/main/coo/rust/pure-tmux-mcp/Cargo.toml) (lib+bin; bin: pure-tmux-mcp): Zero-dependency Rust MCP stdio server for native tmux control
 - [pure-upstream-watch](https://github.com/ssyuand/pure/blob/main/coo/rust/pure-upstream-watch/Cargo.toml) (lib+bin; bin: pure-upstream-watch): Zero-token Rust upstream GitHub repo commit watcher
 - [pure-watch](https://github.com/ssyuand/pure/blob/main/coo/rust/pure-watch/Cargo.toml) (lib+bin; bin: pure-watch): Zero-dependency Rust event watcher (Discord burst coalescing, alerts, project-mail) and /proc agent PID tracker

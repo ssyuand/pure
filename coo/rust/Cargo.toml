@@ -28,4 +28,5 @@ members = [
     "pure-hub",
     "pure-slim",
     "pure-adr",
+    "pure-tasks",
 ]

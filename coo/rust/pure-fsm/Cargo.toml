@@ -6,3 +6,4 @@ description = "Zero-dependency Rust FSM v2 core, bounded model checker, and Merm
 license = "MIT"
 
 [dependencies]
+pure-common = { path = "../pure-common" }

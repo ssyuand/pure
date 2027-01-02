@@ -70,6 +70,9 @@ dependencies = [
 [[package]]
 name = "pure-fsm"
 version = "0.1.0"
+dependencies = [
+ "pure-common",
+]
 
 [[package]]
 name = "pure-guard"
@@ -143,6 +146,14 @@ name = "pure-supervisor"
 version = "0.1.0"
 dependencies = [
  "pure-common",
+]
+
+[[package]]
+name = "pure-tasks"
+version = "0.1.0"
+dependencies = [
+ "pure-common",
+ "pure-fsm",
 ]
 
 [[package]]

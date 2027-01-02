@@ -9,7 +9,7 @@ rather than inlined verbatim so this bundle stays compact for single-file LLM up
 
 === REPOSITORY OVERVIEW: coo/rust/Cargo.toml ===
 
-Zero-dependency Rust workspace (27 members, single Cargo.lock, edition 2024):
+Zero-dependency Rust workspace (28 members, single Cargo.lock, edition 2024):
 
 | Crate | Kind | Binaries | Description |
 | --- | --- | --- | --- |
@@ -35,6 +35,7 @@ Zero-dependency Rust workspace (27 members, single Cargo.lock, edition 2024):
 | `pure-reply-lint` | `lib+bin` | `reply-lint` | Zero-dependency Rust output linter for AGENTS.md §1 style rules |
 | `pure-slim` | `lib+bin` | `pure-slim` | Zero-dependency Rust output compressor with 0600 raw spill files |
 | `pure-supervisor` | `lib+bin` | `chief-core`, `chief-watchdog` | Zero-dependency Rust supervisor and watchdog for isolated Chief tmux server |
+| `pure-tasks` | `lib+bin` | `pure-task-dispatcher`, `pure-tasks` | Zero-dependency Rust task commitment ledger CLI and event-driven dispatcher sharing pure-fsm |
 | `pure-tmux-mcp` | `lib+bin` | `pure-tmux-mcp` | Zero-dependency Rust MCP stdio server for native tmux control |
 | `pure-upstream-watch` | `lib+bin` | `pure-upstream-watch` | Zero-token Rust upstream GitHub repo commit watcher |
 | `pure-watch` | `lib+bin` | `pure-watch` | Zero-dependency Rust event watcher (Discord burst coalescing, alerts, project-mail) and /proc agent PID tracker |

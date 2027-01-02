@@ -12,16 +12,11 @@ use std::path::Path;
 use std::str::FromStr;
 
 #[cfg(unix)]
-use std::ffi::c_int;
-#[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
 
-#[cfg(all(unix, any(target_os = "macos", target_os = "ios", target_os = "freebsd", target_os = "netbsd", target_os = "openbsd")))]
-const O_NOFOLLOW: c_int = 0x0100;
-#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "freebsd", target_os = "netbsd", target_os = "openbsd")), any(target_arch = "aarch64", target_arch = "arm", target_arch = "powerpc", target_arch = "powerpc64", target_arch = "m68k")))]
-const O_NOFOLLOW: c_int = 0o100000;
-#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "freebsd", target_os = "netbsd", target_os = "openbsd")), not(any(target_arch = "aarch64", target_arch = "arm", target_arch = "powerpc", target_arch = "powerpc64", target_arch = "m68k"))))]
-const O_NOFOLLOW: c_int = 0o400000;
+#[cfg(unix)]
+use pure_common::fs::{O_CLOEXEC, O_NOFOLLOW, O_NONBLOCK};
+use pure_common::json::parse_strict;
 
 use crate::{push_json_str, redact_secrets};
 
@@ -35,10 +30,34 @@ pub use crate::task_spec_gen::{
 };
 
 const DEFAULT_REPO: &str = "_default";
-const MAX_LINE_BYTES: u64 = 64 * 1024;
+pub const MAX_LINE_BYTES: u64 = 64 * 1024;
 pub const MAX_LEDGER_BYTES: u64 = 64 * 1024 * 1024;
 pub const MAX_LEDGER_LINES: usize = 100_000;
 pub const MAX_SRC_MSGS: usize = 64;
+pub const MAX_ACCEPTANCE: usize = 32;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AcceptanceItem {
+    pub text: String,
+    pub done: bool,
+}
+
+/// Validates an ADR cross-reference (`ADR-0001`..`ADR-9999`, rejecting `ADR-0000`).
+pub fn is_valid_adr_ref(raw: &str) -> bool {
+    let b = raw.as_bytes();
+    b.len() == 8
+        && b.starts_with(b"ADR-")
+        && b[4..8].iter().all(u8::is_ascii_digit)
+        && &b[4..8] != b"0000"
+}
+
+/// Returns `true` if `s` contains any C0 (`0x00..=0x1F`) or C1 (`0x7F..=0x9F`) control character.
+pub fn has_disallowed_control_chars(s: &str) -> bool {
+    s.chars().any(|c| {
+        let u = c as u32;
+        u <= 0x1F || (0x7F..=0x9F).contains(&u)
+    })
+}
 
 impl Default for Priority {
     fn default() -> Self {
@@ -220,6 +239,12 @@ pub struct TaskRecord {
     pub rejected: Vec<String>,
     pub created_ts: String,
     pub updated_ts: String,
+    pub goal: Option<String>,
+    pub scope: Option<String>,
+    pub acceptance: Vec<AcceptanceItem>,
+    pub adr_ref: Option<String>,
+    pub lease_invalid: bool,
+    pub retry_after_invalid: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -248,6 +273,7 @@ pub struct LedgerReport {
     pub total_lines: usize,
     pub task_count: usize,
     pub errors: Vec<String>,
+    pub clock_skew: Vec<String>,
     pub missing_evidence: Vec<String>,
     pub illegal_transitions: Vec<String>,
     pub wip_violations: Vec<String>,
@@ -257,7 +283,9 @@ pub struct LedgerReport {
 impl LedgerReport {
     pub fn to_json(&self) -> String {
         let mut out = String::with_capacity(256);
-        out.push_str("{\"cycles\":[");
+        out.push_str("{\"clock_skew\":[");
+        push_str_array(&mut out, &self.clock_skew);
+        out.push_str("],\"cycles\":[");
         push_str_array(&mut out, &self.cycles);
         out.push_str("],\"errors\":[");
         push_str_array(&mut out, &self.errors);
@@ -727,10 +755,11 @@ pub fn detect_cycles(tasks: &BTreeMap<String, TaskRecord>) -> BTreeSet<String> {
 }
 
 /// Deterministic next-task scheduler respecting cycles, deps, retry backoff,
-/// WIP=1 across `open`/`review`, and `(priority.rank(), created_ts, id)` ordering.
-pub fn pick_next_ready(
+/// WIP=1 across `open`/`review`, optional repo filter, and `(priority.rank(), created_ts, id)` ordering.
+pub fn pick_next_ready_filtered(
     tasks: &BTreeMap<String, TaskRecord>,
     now_epoch_s: u64,
+    repo_filter: Option<&str>,
 ) -> TaskSchedulerDecision {
     let cycles = detect_cycles(tasks);
     let wip_locked_repos: BTreeSet<String> = tasks
@@ -738,6 +767,10 @@ pub fn pick_next_ready(
         .filter(|t| t.status.is_wip_active())
         .map(|t| normalize_repo(&t.repo))
         .collect();
+    let norm_filter = repo_filter
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(normalize_repo);
 
     let mut derived: BTreeMap<String, DerivedState> = BTreeMap::new();
     let mut best: Option<(u8, i64, &str)> = None;
@@ -758,6 +791,10 @@ pub fn pick_next_ready(
             derived.insert(id.clone(), DerivedState::BlockedDep);
             continue;
         }
+        if rec.retry_after_invalid {
+            derived.insert(id.clone(), DerivedState::RetryWait);
+            continue;
+        }
         if let Some(ra) = rec.retry_after
             && now_epoch_s < ra
         {
@@ -766,7 +803,13 @@ pub fn pick_next_ready(
         }
         derived.insert(id.clone(), DerivedState::Ready);
 
-        if wip_locked_repos.contains(&normalize_repo(&rec.repo)) {
+        let repo_norm = normalize_repo(&rec.repo);
+        if wip_locked_repos.contains(&repo_norm) {
+            continue;
+        }
+        if let Some(ref rf) = norm_filter
+            && &repo_norm != rf
+        {
             continue;
         }
         let epoch = parse_rfc3339_utc(&rec.created_ts).unwrap_or(i64::MAX);
@@ -782,6 +825,15 @@ pub fn pick_next_ready(
         wip_locked_repos,
         cycles,
     }
+}
+
+/// Deterministic next-task scheduler respecting cycles, deps, retry backoff,
+/// WIP=1 across `open`/`review`, and `(priority.rank(), created_ts, id)` ordering.
+pub fn pick_next_ready(
+    tasks: &BTreeMap<String, TaskRecord>,
+    now_epoch_s: u64,
+) -> TaskSchedulerDecision {
+    pick_next_ready_filtered(tasks, now_epoch_s, None)
 }
 
 // ---- Minimal zero-dep JSON object parser for bounded JSONL ledger replay ----
@@ -838,7 +890,7 @@ impl<'a> JsonParser<'a> {
     }
 
     fn parse_value(&mut self, depth: usize) -> Result<JsonVal, String> {
-        if depth > 16 {
+        if depth > 64 {
             return Err("JSON nesting depth exceeded".to_string());
         }
         self.skip_ws();
@@ -1066,18 +1118,25 @@ fn parse_opt_str_field(
 fn parse_opt_u64_strict(
     obj: &BTreeMap<String, JsonVal>,
     key: &str,
+    tid: &str,
     line_no: usize,
     errors: &mut Vec<String>,
-) -> (bool, Option<u64>) {
+    clock_skew: &mut Vec<String>,
+    flag_clock_skew: bool,
+) -> (bool, Option<u64>, bool) {
     match obj.get(key) {
-        None => (false, None),
-        Some(JsonVal::Null) => (true, None),
-        Some(JsonVal::Int(n)) if *n >= 0 => (true, Some(*n as u64)),
+        None => (false, None, false),
+        Some(JsonVal::Null) => (true, None, false),
+        Some(JsonVal::Int(n)) if *n >= 0 => (true, Some(*n as u64), false),
         Some(_) => {
-            errors.push(redact_secrets(&format!(
+            let msg = redact_secrets(&format!(
                 "line {line_no}: field '{key}' must be non-negative integer or null"
-            )));
-            (false, None)
+            ));
+            errors.push(msg.clone());
+            if flag_clock_skew {
+                clock_skew.push(redact_secrets(&format!("{tid}:{msg}")));
+            }
+            (true, None, true)
         }
     }
 }
@@ -1101,44 +1160,206 @@ fn parse_opt_u32_strict(
     }
 }
 
-/// Strict parser for `retry_after` / `next_retry_at`; fails closed to `Some(u64::MAX)` on malformed values.
+/// Strict parser for `retry_after` / `next_retry_at`; fails closed to `Some(u64::MAX)` + `invalid=true`
+/// and records diagnostics in `clock_skew`.
 fn parse_retry_after_strict(
     obj: &BTreeMap<String, JsonVal>,
+    tid: &str,
     line_no: usize,
-    errors: &mut Vec<String>,
-) -> (bool, Option<u64>) {
-    let parse_val = |key: &str, v: &JsonVal, errs: &mut Vec<String>| -> Option<u64> {
+    clock_skew: &mut Vec<String>,
+) -> (bool, Option<u64>, bool) {
+    let parse_val = |key: &str, v: &JsonVal, skew: &mut Vec<String>| -> (Option<u64>, bool) {
         match v {
-            JsonVal::Null => None,
-            JsonVal::Int(n) if *n >= 0 => Some(*n as u64),
-            JsonVal::Str(s) if s.is_empty() => None,
+            JsonVal::Null => (None, false),
+            JsonVal::Int(n) if *n >= 0 => (Some(*n as u64), false),
+            JsonVal::Str(s) if s.is_empty() => (None, false),
             JsonVal::Str(s) => match parse_rfc3339_utc(s) {
-                Ok(ep) if ep >= 0 => Some(ep as u64),
+                Ok(ep) if ep >= 0 => (Some(ep as u64), false),
                 _ => {
-                    errs.push(redact_secrets(&format!(
-                        "line {line_no}: malformed '{key}' timestamp (holding RetryWait)"
+                    skew.push(redact_secrets(&format!(
+                        "{tid}:line {line_no}: malformed '{key}' timestamp (holding retry_wait)"
                     )));
-                    Some(u64::MAX)
+                    (Some(u64::MAX), true)
                 }
             },
             _ => {
-                errs.push(redact_secrets(&format!(
-                    "line {line_no}: malformed '{key}' value (holding RetryWait)"
+                skew.push(redact_secrets(&format!(
+                    "{tid}:line {line_no}: malformed '{key}' value (holding retry_wait)"
                 )));
-                Some(u64::MAX)
+                (Some(u64::MAX), true)
             }
         }
     };
 
-    let ra = obj.get("retry_after").map(|v| parse_val("retry_after", v, errors));
+    let ra = obj
+        .get("retry_after")
+        .map(|v| parse_val("retry_after", v, clock_skew));
     let nra = obj
         .get("next_retry_at")
-        .map(|v| parse_val("next_retry_at", v, errors));
+        .map(|v| parse_val("next_retry_at", v, clock_skew));
 
     match (ra, nra) {
-        (Some(v), None) | (Some(v), Some(_)) => (true, v),
-        (None, Some(v)) => (true, v),
-        (None, None) => (false, None),
+        (Some((v, bad)), None) | (Some((v, bad)), Some(_)) => (true, v, bad),
+        (None, Some((v, bad))) => (true, v, bad),
+        (None, None) => (false, None, false),
+    }
+}
+
+fn parse_opt_openspec_text(
+    obj: &BTreeMap<String, JsonVal>,
+    key: &str,
+    line_no: usize,
+    errors: &mut Vec<String>,
+) -> (bool, Option<String>) {
+    match obj.get(key) {
+        None => (false, None),
+        Some(JsonVal::Null) => (true, None),
+        Some(JsonVal::Str(s)) => {
+            if has_disallowed_control_chars(s) {
+                errors.push(redact_secrets(&format!(
+                    "line {line_no}: field '{key}' contains disallowed control characters"
+                )));
+                return (false, None);
+            }
+            let clean = redact_secrets(s.trim());
+            if clean.is_empty() {
+                (true, None)
+            } else {
+                (true, Some(clean))
+            }
+        }
+        Some(_) => {
+            errors.push(redact_secrets(&format!(
+                "line {line_no}: field '{key}' must be string or null"
+            )));
+            (false, None)
+        }
+    }
+}
+
+fn parse_opt_adr_ref(
+    obj: &BTreeMap<String, JsonVal>,
+    line_no: usize,
+    errors: &mut Vec<String>,
+) -> (bool, Option<String>) {
+    match obj.get("adr_ref") {
+        None => (false, None),
+        Some(JsonVal::Null) => (true, None),
+        Some(JsonVal::Str(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                (true, None)
+            } else if is_valid_adr_ref(trimmed) {
+                (true, Some(trimmed.to_string()))
+            } else {
+                errors.push(redact_secrets(&format!(
+                    "line {line_no}: invalid adr_ref '{trimmed}' (expected ADR-0001..ADR-9999)"
+                )));
+                (false, None)
+            }
+        }
+        Some(_) => {
+            errors.push(redact_secrets(&format!(
+                "line {line_no}: field 'adr_ref' must be string or null"
+            )));
+            (false, None)
+        }
+    }
+}
+
+fn parse_acceptance_field(
+    obj: &BTreeMap<String, JsonVal>,
+    line_no: usize,
+    errors: &mut Vec<String>,
+) -> (bool, Vec<AcceptanceItem>) {
+    match obj.get("acceptance") {
+        None => (false, Vec::new()),
+        Some(JsonVal::Null) => (true, Vec::new()),
+        Some(JsonVal::Arr(arr)) => {
+            if arr.len() > MAX_ACCEPTANCE {
+                errors.push(redact_secrets(&format!(
+                    "line {line_no}: too many acceptance items ({} > {MAX_ACCEPTANCE})",
+                    arr.len()
+                )));
+                return (false, Vec::new());
+            }
+            let mut items = Vec::with_capacity(arr.len());
+            let mut ok = true;
+            for item in arr {
+                match item {
+                    JsonVal::Str(s) => {
+                        if has_disallowed_control_chars(s) {
+                            errors.push(redact_secrets(&format!(
+                                "line {line_no}: acceptance item contains disallowed control characters"
+                            )));
+                            ok = false;
+                            continue;
+                        }
+                        let text = redact_secrets(s.trim());
+                        if text.is_empty() {
+                            errors.push(redact_secrets(&format!(
+                                "line {line_no}: acceptance item text must be non-empty"
+                            )));
+                            ok = false;
+                        } else {
+                            items.push(AcceptanceItem { text, done: false });
+                        }
+                    }
+                    JsonVal::Obj(m) => {
+                        let raw_text = match m.get("text") {
+                            Some(JsonVal::Str(s)) => s.as_str(),
+                            _ => {
+                                errors.push(redact_secrets(&format!(
+                                    "line {line_no}: acceptance object requires string 'text'"
+                                )));
+                                ok = false;
+                                continue;
+                            }
+                        };
+                        if has_disallowed_control_chars(raw_text) {
+                            errors.push(redact_secrets(&format!(
+                                "line {line_no}: acceptance item contains disallowed control characters"
+                            )));
+                            ok = false;
+                            continue;
+                        }
+                        let text = redact_secrets(raw_text.trim());
+                        if text.is_empty() {
+                            errors.push(redact_secrets(&format!(
+                                "line {line_no}: acceptance item text must be non-empty"
+                            )));
+                            ok = false;
+                            continue;
+                        }
+                        let done = match m.get("done") {
+                            None => false,
+                            Some(JsonVal::Bool(b)) => *b,
+                            Some(_) => {
+                                errors.push(redact_secrets(&format!(
+                                    "line {line_no}: acceptance 'done' must be boolean"
+                                )));
+                                ok = false;
+                                continue;
+                            }
+                        };
+                        items.push(AcceptanceItem { text, done });
+                    }
+                    _ => {
+                        errors.push(redact_secrets(&format!(
+                            "line {line_no}: acceptance entry must be object or string"
+                        )));
+                        ok = false;
+                    }
+                }
+            }
+            (ok, items)
+        }
+        Some(_) => {
+            errors.push(redact_secrets(&format!(
+                "line {line_no}: field 'acceptance' must be array or null"
+            )));
+            (false, Vec::new())
+        }
     }
 }
 
@@ -1340,6 +1561,7 @@ fn replay_lines(
     let mut tasks: BTreeMap<String, TaskRecord> = BTreeMap::new();
     let mut total_lines = 0usize;
     let mut errors = Vec::new();
+    let mut clock_skew = Vec::new();
     let mut missing_evidence = Vec::new();
     let mut illegal_transitions = Vec::new();
 
@@ -1363,6 +1585,14 @@ fn replay_lines(
             continue;
         }
         total_lines += 1;
+
+        // Enforce RFC 8259 strict JSON (duplicate key rejection at all depths, no NaN/Infinity).
+        if let Err(err) = parse_strict(trimmed) {
+            errors.push(redact_secrets(&format!(
+                "line {line_no}: invalid JSON: {err}"
+            )));
+            continue;
+        }
 
         let obj = match JsonParser::new(trimmed).parse_root() {
             Ok(JsonVal::Obj(m)) => m,
@@ -1433,9 +1663,17 @@ fn replay_lines(
             let depends_on = parse_deps_strict(&obj, tid, line_no, &mut errors).unwrap_or_default();
             let rejected = parse_rejected_strict(&obj, line_no, &mut errors).unwrap_or_default();
             let (_has_att, att_opt) = parse_opt_u32_strict(&obj, "attempts", line_no, &mut errors);
-            let (_has_lease, lease_until) =
-                parse_opt_u64_strict(&obj, "lease_until", line_no, &mut errors);
-            let (_has_retry, retry_after) = parse_retry_after_strict(&obj, line_no, &mut errors);
+            let (_has_lease, lease_until, lease_invalid) = parse_opt_u64_strict(
+                &obj,
+                "lease_until",
+                tid,
+                line_no,
+                &mut errors,
+                &mut clock_skew,
+                true,
+            );
+            let (_has_retry, retry_after, retry_after_invalid) =
+                parse_retry_after_strict(&obj, tid, line_no, &mut clock_skew);
             let owner = parse_opt_str_field(&obj, "owner", line_no, &mut errors)
                 .filter(|s| !s.is_empty());
             let evidence =
@@ -1454,6 +1692,10 @@ fn replay_lines(
             let falsification = parse_opt_str_field(&obj, "falsification", line_no, &mut errors)
                 .map(|s| redact_secrets(&s))
                 .unwrap_or_default();
+            let (_has_goal, goal) = parse_opt_openspec_text(&obj, "goal", line_no, &mut errors);
+            let (_has_scope, scope) = parse_opt_openspec_text(&obj, "scope", line_no, &mut errors);
+            let (_has_acc, acceptance) = parse_acceptance_field(&obj, line_no, &mut errors);
+            let (_has_adr, adr_ref) = parse_opt_adr_ref(&obj, line_no, &mut errors);
 
             let rec = TaskRecord {
                 id: tid.to_string(),
@@ -1475,6 +1717,12 @@ fn replay_lines(
                 rejected,
                 created_ts: ts.clone(),
                 updated_ts: ts,
+                goal,
+                scope,
+                acceptance,
+                adr_ref,
+                lease_invalid,
+                retry_after_invalid,
             };
             tasks.insert(tid.to_string(), rec);
         } else if op == "set" {
@@ -1526,6 +1774,23 @@ fn replay_lines(
             if let Some(fals) = parse_opt_str_field(&obj, "falsification", line_no, &mut errors) {
                 rec.falsification = redact_secrets(&fals);
             }
+            let (has_goal, goal_opt) = parse_opt_openspec_text(&obj, "goal", line_no, &mut errors);
+            if has_goal {
+                rec.goal = goal_opt;
+            }
+            let (has_scope, scope_opt) =
+                parse_opt_openspec_text(&obj, "scope", line_no, &mut errors);
+            if has_scope {
+                rec.scope = scope_opt;
+            }
+            let (has_acc, acc_items) = parse_acceptance_field(&obj, line_no, &mut errors);
+            if has_acc {
+                rec.acceptance = acc_items;
+            }
+            let (has_adr, adr_opt) = parse_opt_adr_ref(&obj, line_no, &mut errors);
+            if has_adr {
+                rec.adr_ref = adr_opt;
+            }
             match obj.get("priority") {
                 None => {}
                 Some(JsonVal::Str(p)) => match Priority::from_str(p) {
@@ -1550,14 +1815,24 @@ fn replay_lines(
                     Some(owner_raw)
                 };
             }
-            let (has_lease, lease_opt) =
-                parse_opt_u64_strict(&obj, "lease_until", line_no, &mut errors);
+            let (has_lease, lease_opt, lease_bad) = parse_opt_u64_strict(
+                &obj,
+                "lease_until",
+                tid,
+                line_no,
+                &mut errors,
+                &mut clock_skew,
+                true,
+            );
             if has_lease {
                 rec.lease_until = lease_opt;
+                rec.lease_invalid = lease_bad;
             }
-            let (has_retry, retry_opt) = parse_retry_after_strict(&obj, line_no, &mut errors);
+            let (has_retry, retry_opt, retry_bad) =
+                parse_retry_after_strict(&obj, tid, line_no, &mut clock_skew);
             if has_retry {
                 rec.retry_after = retry_opt;
+                rec.retry_after_invalid = retry_bad;
             }
             if let Some(rej) = parse_rejected_strict(&obj, line_no, &mut errors) {
                 rec.rejected = rej;
@@ -1595,6 +1870,22 @@ fn replay_lines(
                 .or_default()
                 .push(id.clone());
         }
+        if !rec.lease_invalid
+            && let Some(lu) = rec.lease_until
+            && lu > now_epoch_s.saturating_add(LEASE_TTL_MAX_S)
+        {
+            clock_skew.push(redact_secrets(&format!(
+                "{id}:lease_until={lu} exceeds max TTL horizon"
+            )));
+        }
+        if !rec.retry_after_invalid
+            && let Some(ra) = rec.retry_after
+            && ra > now_epoch_s.saturating_add(BACKOFF_MAX_S)
+        {
+            clock_skew.push(redact_secrets(&format!(
+                "{id}:retry_after={ra} exceeds max backoff horizon"
+            )));
+        }
     }
     let wip_violations: Vec<String> = wip_by_repo
         .into_iter()
@@ -1615,6 +1906,7 @@ fn replay_lines(
         .collect();
 
     let ok = errors.is_empty()
+        && clock_skew.is_empty()
         && missing_evidence.is_empty()
         && illegal_transitions.is_empty()
         && wip_violations.is_empty()
@@ -1625,6 +1917,7 @@ fn replay_lines(
         total_lines,
         task_count: tasks.len(),
         errors,
+        clock_skew,
         missing_evidence,
         illegal_transitions,
         wip_violations,
@@ -1633,19 +1926,76 @@ fn replay_lines(
     (tasks, report)
 }
 
-/// Replays JSONL content in memory, returning both the replayed task map and the report.
+/// Replays JSONL content in memory, checking missing trailing newline and splitting strictly on `\n`.
 pub fn replay_jsonl_str(
     content: &str,
     now_epoch_s: u64,
 ) -> (BTreeMap<String, TaskRecord>, LedgerReport) {
-    let lines = content.lines().map(|l| {
-        if l.len() as u64 > MAX_LINE_BYTES {
-            Err(format!("line exceeds {MAX_LINE_BYTES} bytes"))
-        } else {
-            Ok(l.to_string())
+    let missing_nl = !content.is_empty() && !content.ends_with('\n');
+    let body = content.strip_suffix('\n').unwrap_or(content);
+    let lines = if body.is_empty() {
+        Vec::new()
+    } else {
+        body.split('\n')
+            .map(|l| {
+                if l.len() as u64 > MAX_LINE_BYTES {
+                    Err(format!("line exceeds {MAX_LINE_BYTES} bytes"))
+                } else {
+                    Ok(l.to_string())
+                }
+            })
+            .collect()
+    };
+    let (tasks, mut rep) = replay_lines(lines.into_iter(), now_epoch_s);
+    if missing_nl {
+        rep.errors
+            .insert(0, "missing trailing newline (possible truncated tail)".to_string());
+        rep.ok = false;
+    }
+    (tasks, rep)
+}
+
+/// Replays raw JSONL bytes in memory (validating UTF-8 and trailing newline fail-closed).
+pub fn replay_jsonl_bytes(
+    raw: &[u8],
+    now_epoch_s: u64,
+) -> (BTreeMap<String, TaskRecord>, LedgerReport) {
+    if raw.len() as u64 > MAX_LEDGER_BYTES {
+        let rep = LedgerReport {
+            ok: false,
+            total_lines: 0,
+            task_count: 0,
+            errors: vec![format!("ledger exceeds max size ({MAX_LEDGER_BYTES} bytes)")],
+            clock_skew: Vec::new(),
+            missing_evidence: Vec::new(),
+            illegal_transitions: Vec::new(),
+            wip_violations: Vec::new(),
+            cycles: Vec::new(),
+        };
+        return (BTreeMap::new(), rep);
+    }
+    match std::str::from_utf8(raw) {
+        Ok(text) => replay_jsonl_str(text, now_epoch_s),
+        Err(err) => {
+            let mut errors = Vec::new();
+            if !raw.is_empty() && !raw.ends_with(b"\n") {
+                errors.push("missing trailing newline (possible truncated tail)".to_string());
+            }
+            errors.push(redact_secrets(&format!("invalid UTF-8 sequence: {err}")));
+            let rep = LedgerReport {
+                ok: false,
+                total_lines: 0,
+                task_count: 0,
+                errors,
+                clock_skew: Vec::new(),
+                missing_evidence: Vec::new(),
+                illegal_transitions: Vec::new(),
+                wip_violations: Vec::new(),
+                cycles: Vec::new(),
+            };
+            (BTreeMap::new(), rep)
         }
-    });
-    replay_lines(lines, now_epoch_s)
+    }
 }
 
 /// Verifies JSONL content in memory (accepts legacy `add`/`set` lines lacking new fields).
@@ -1653,12 +2003,16 @@ pub fn verify_jsonl_str(content: &str, now_epoch_s: u64) -> LedgerReport {
     replay_jsonl_str(content, now_epoch_s).1
 }
 
-/// Streaming bounded JSONL reader: zero full-file buffering, exact `MAX_LEDGER_LINES` limit.
+/// Streaming bounded JSONL reader: zero full-file buffering, exact `MAX_LEDGER_LINES` limit,
+/// streaming `MAX_LEDGER_BYTES` enforcement, and missing trailing `\n` detection.
 struct BoundedLineReader<R> {
     reader: R,
     buf: Vec<u8>,
     lines_read: usize,
+    bytes_read: u64,
+    exceeded_max_bytes: bool,
     done: bool,
+    missing_trailing_nl: bool,
 }
 
 impl<R: BufRead> BoundedLineReader<R> {
@@ -1667,7 +2021,10 @@ impl<R: BufRead> BoundedLineReader<R> {
             reader,
             buf: Vec::new(),
             lines_read: 0,
+            bytes_read: 0,
+            exceeded_max_bytes: false,
             done: false,
+            missing_trailing_nl: false,
         }
     }
 }
@@ -1692,7 +2049,15 @@ impl<R: BufRead> Iterator for BoundedLineReader<R> {
                 self.done = true;
                 None
             }
-            Ok(_) => {
+            Ok(n) => {
+                self.bytes_read = self.bytes_read.saturating_add(n as u64);
+                if self.bytes_read > MAX_LEDGER_BYTES {
+                    self.exceeded_max_bytes = true;
+                    self.done = true;
+                    return Some(Err(format!(
+                        "ledger exceeds max size ({MAX_LEDGER_BYTES} bytes)"
+                    )));
+                }
                 if self.lines_read >= MAX_LEDGER_LINES {
                     self.done = true;
                     return Some(Err(format!("line limit exceeded (max={MAX_LEDGER_LINES})")));
@@ -1700,6 +2065,9 @@ impl<R: BufRead> Iterator for BoundedLineReader<R> {
                 if self.buf.len() as u64 > MAX_LINE_BYTES && self.buf.last() != Some(&b'\n') {
                     self.done = true;
                     return Some(Err(format!("line exceeds {MAX_LINE_BYTES} bytes")));
+                }
+                if self.buf.last() != Some(&b'\n') {
+                    self.missing_trailing_nl = true;
                 }
                 self.lines_read += 1;
                 match std::str::from_utf8(&self.buf) {
@@ -1711,9 +2079,14 @@ impl<R: BufRead> Iterator for BoundedLineReader<R> {
     }
 }
 
-/// Bounded streaming JSONL verifier refusing symlinks/non-regular files (with `O_NOFOLLOW`)
-/// and redacting all secrets and private/CGNAT IPv4 addresses in errors.
-pub fn verify_jsonl(path: &Path, now_epoch_s: u64) -> Result<LedgerReport, TaskFsmError> {
+/// Bounded streaming JSONL reader + verifier refusing symlinks/non-regular files
+/// (`O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC` + `fstat` `S_ISREG`), canonicalizing
+/// parent dir first for macOS `/var -> private/var` safety, bounding stream reads to
+/// `MAX_LEDGER_BYTES + 1`, and redacting secrets/IPs in errors.
+pub fn replay_jsonl_file(
+    path: &Path,
+    now_epoch_s: u64,
+) -> Result<(BTreeMap<String, TaskRecord>, LedgerReport), TaskFsmError> {
     let meta = fs::symlink_metadata(path).map_err(|e| {
         TaskFsmError::Io(redact_secrets(&format!("cannot stat {}: {e}", path.display())))
     })?;
@@ -1722,11 +2095,19 @@ pub fn verify_jsonl(path: &Path, now_epoch_s: u64) -> Result<LedgerReport, TaskF
             "refusing non-regular or symlink ledger",
         )));
     }
+    let open_target = match (path.parent(), path.file_name()) {
+        (Some(parent), Some(leaf)) if !parent.as_os_str().is_empty() => {
+            fs::canonicalize(parent)
+                .map(|cp| cp.join(leaf))
+                .unwrap_or_else(|_| path.to_path_buf())
+        }
+        _ => path.to_path_buf(),
+    };
     let mut opts = OpenOptions::new();
     opts.read(true);
     #[cfg(unix)]
-    opts.custom_flags(O_NOFOLLOW);
-    let file = opts.open(path).map_err(|e| {
+    opts.custom_flags(O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    let file = opts.open(&open_target).map_err(|e| {
         TaskFsmError::Io(redact_secrets(&format!("cannot open {}: {e}", path.display())))
     })?;
     let fmeta = file.metadata().map_err(|e| {
@@ -1742,8 +2123,25 @@ pub fn verify_jsonl(path: &Path, now_epoch_s: u64) -> Result<LedgerReport, TaskF
             "ledger exceeds max size ({MAX_LEDGER_BYTES} bytes)"
         ))));
     }
-    let reader = BoundedLineReader::new(BufReader::new(file));
-    Ok(replay_lines(reader, now_epoch_s).1)
+    let mut reader = BoundedLineReader::new(BufReader::new(file.take(MAX_LEDGER_BYTES + 1)));
+    let (tasks, mut rep) = replay_lines(&mut reader, now_epoch_s);
+    if reader.exceeded_max_bytes {
+        return Err(TaskFsmError::LedgerError(redact_secrets(&format!(
+            "ledger exceeds max size ({MAX_LEDGER_BYTES} bytes)"
+        ))));
+    }
+    if reader.missing_trailing_nl {
+        rep.errors
+            .insert(0, "missing trailing newline (possible truncated tail)".to_string());
+        rep.ok = false;
+    }
+    Ok((tasks, rep))
+}
+
+/// Bounded streaming JSONL verifier refusing symlinks/non-regular files (with `O_NOFOLLOW | O_NONBLOCK`)
+/// and redacting all secrets and private/CGNAT IPv4 addresses in errors.
+pub fn verify_jsonl(path: &Path, now_epoch_s: u64) -> Result<LedgerReport, TaskFsmError> {
+    replay_jsonl_file(path, now_epoch_s).map(|(_, rep)| rep)
 }
 
 fn push_opt_str(out: &mut String, val: Option<&str>) {
@@ -1916,6 +2314,12 @@ pub fn task_conformance_report_json() -> Result<String, TaskFsmError> {
                     rejected: Vec::new(),
                     created_ts: t.created_ts.to_string(),
                     updated_ts: t.created_ts.to_string(),
+                    goal: None,
+                    scope: None,
+                    acceptance: Vec::new(),
+                    adr_ref: None,
+                    lease_invalid: false,
+                    retry_after_invalid: false,
                 },
             );
         }
@@ -2005,6 +2409,12 @@ pub fn task_conformance_report_json() -> Result<String, TaskFsmError> {
             rejected: Vec::new(),
             created_ts: "2026-12-30T00:00:00Z".to_string(),
             updated_ts: "2026-12-30T00:00:00Z".to_string(),
+            goal: None,
+            scope: None,
+            acceptance: Vec::new(),
+            adr_ref: None,
+            lease_invalid: false,
+            retry_after_invalid: false,
         };
         let mut all = BTreeMap::new();
         all.insert(rec.id.clone(), rec.clone());
@@ -2031,6 +2441,12 @@ pub fn task_conformance_report_json() -> Result<String, TaskFsmError> {
                     rejected: Vec::new(),
                     created_ts: "2026-12-30T00:00:00Z".to_string(),
                     updated_ts: "2026-12-30T00:00:00Z".to_string(),
+                    goal: None,
+                    scope: None,
+                    acceptance: Vec::new(),
+                    adr_ref: None,
+                    lease_invalid: false,
+                    retry_after_invalid: false,
                 },
             );
         }

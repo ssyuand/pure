@@ -1,0 +1,52 @@
+{
+  "schema_version": "1.0",
+  "id": "ADR-0002",
+  "slug": "pure-rust-tasks-and-native-fsm-specs",
+  "title": "Port pure-tasks & pure-task-dispatcher to zero-dep Rust with native pure-fsm spec verification",
+  "status": "accepted",
+  "date": "2027-01-02",
+  "owner": "syuan",
+  "proactive": false,
+  "symptoms": [
+    {
+      "id": "pure-tasks-latency-and-noise",
+      "summary": "High Python CLI startup overhead (~132ms), dual-language FSM codegen drift risk, and raw multi-ID src walls in task listings",
+      "symptom_ref": "symptom:pure-tasks-evidence-gate"
+    }
+  ],
+  "paths": [
+    "coo/rust/pure-tasks",
+    "coo/rust/pure-fsm",
+    "coo/rust/Cargo.toml"
+  ],
+  "context": "Task ledger operations and dispatcher wakeups previously relied on 3,838 LOC of Python (pure-tasks.py and pure-task-dispatcher.py) paired with dual-language Python/Rust FSM codegen (gen-task-fsm.py and gen-fsm.py), adding ~132ms CLI startup latency and exposing noisy 26-ID src walls in default list output.",
+  "decision": "Ship zero-third-party-dep Rust crate coo/rust/pure-tasks providing pure-tasks and pure-task-dispatcher sharing pure-fsm directly, add native pure-fsm verify-specs checking coo/specs/chat-fsm.v2.json and coo/specs/task-fsm.v1.json without Python codegen, and add OpenSpec fields (goal, scope, acceptance, adr_ref) plus aligned list, dependency tree, and show inspector views.",
+  "alternatives_rejected": [
+    {
+      "option": "Keep Python pure-tasks.py and Python FSM codegen",
+      "why_rejected": "Retains ~132ms startup overhead, dual-language spec drift risk, and unformatted multi-ID list noise."
+    },
+    {
+      "option": "Adopt a single-IDE native task store",
+      "why_rejected": "Locks out Antigravity, Codex, Claude Code, and systemd pure-task-dispatcher multi-agent orchestration."
+    }
+  ],
+  "tradeoff_why": "Splitting delivery into additive Wave 3A (Rust crate + pure-fsm parity + full integration tests) before Wave 3B (caller cutover and Python script retirement) keeps existing scripts green while proving full Linux and macOS CI parity and ~13x faster (~10ms) ledger operations.",
+  "positive_effect": "Release pure-tasks executes list in ~9.6ms and check in ~10.8ms on the 487-line live ledger (12.7x-13.7x faster than Python), passes all 28 workspace crates with 0 clippy warnings, enforces dirfd-pinned O_NOFOLLOW storage, lossless 64-bit snowflakes, and C0/C1 terminal escape sanitization.",
+  "caveats": [
+    "Wave 3A leaves existing Python scripts untouched; Wave 3B performs caller cutover, ~/.local/bin atomic install, and Python codegen retirement."
+  ],
+  "enforced_by": [
+    "coo/rust/pure-fsm/src/verify_specs.rs",
+    "coo/rust/pure-tasks/tests/fsm_lifecycle.rs",
+    "coo/rust/pure-tasks/tests/mirror_and_security.rs",
+    "coo/rust/pure-tasks/tests/dispatcher_and_ux.rs",
+    "coo/scripts/pre-push"
+  ],
+  "rollback": "git revert <wave-3a-commits> && cargo test --offline --locked --workspace && pure-adr check --repo .",
+  "evidence": [
+    "cargo test --offline --locked -p pure-fsm -p pure-tasks (47+12 pass); cargo clippy --workspace -- -D warnings (0 warnings); Dual-Axis Review dc43cb55 APPROVE (0/0/0)"
+  ],
+  "supersedes": null,
+  "superseded_by": null
+}

@@ -29,6 +29,7 @@ mod spec_gen;
 pub mod task_fsm;
 mod task_spec_gen;
 pub mod typestate;
+pub mod verify_specs;
 
 pub use spec_gen::{
     ALL_STATES, CHAT_FSM_SPEC_SHA256, CHAT_STATE_ACTIVE_TASKS_MAX, CHAT_STATE_EVENT_ID_MAX_LEN,
@@ -412,11 +413,13 @@ fn is_bearer_delim(b: u8) -> bool {
 }
 
 fn redact_webhooks(input: &str) -> String {
-    const PREFIXES: [&str; 4] = [
+    const PREFIXES: [&str; 6] = [
         "https://discord.com/api/webhooks/",
         "https://discordapp.com/api/webhooks/",
         "https://ptb.discord.com/api/webhooks/",
         "https://canary.discord.com/api/webhooks/",
+        "https://ptb.discordapp.com/api/webhooks/",
+        "https://canary.discordapp.com/api/webhooks/",
     ];
     let bytes = input.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
@@ -430,15 +433,195 @@ fn redact_webhooks(input: &str) -> String {
             }
         }
         if let Some(plen) = matched {
-            let mut j = i + plen;
-            let has_tail = j < bytes.len() && !bytes[j].is_ascii_whitespace();
-            if has_tail {
-                while j < bytes.len() && !bytes[j].is_ascii_whitespace() {
-                    j += 1;
+            let id_start = i + plen;
+            let mut id_end = id_start;
+            while id_end < bytes.len() && bytes[id_end].is_ascii_digit() {
+                id_end += 1;
+            }
+            if id_end > id_start && id_end < bytes.len() && bytes[id_end] == b'/' {
+                let tok_start = id_end + 1;
+                let mut tok_end = tok_start;
+                while tok_end < bytes.len() && is_ident_byte(bytes[tok_end]) {
+                    tok_end += 1;
                 }
-                out.extend_from_slice(b"[REDACTED_WEBHOOK]");
-                i = j;
-                continue;
+                if tok_end > tok_start {
+                    out.extend_from_slice(b"[REDACTED_WEBHOOK]");
+                    i = tok_end;
+                    continue;
+                }
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).expect("ASCII-boundary redaction preserves valid UTF-8")
+}
+
+fn starts_with_redacted_ws(slice: &[u8]) -> bool {
+    let mut k = 0;
+    while k < slice.len() && slice[k].is_ascii_whitespace() {
+        k += 1;
+    }
+    slice[k..].starts_with(b"[REDACTED")
+}
+
+fn match_auth_scheme(slice: &[u8]) -> Option<usize> {
+    const SCHEMES: [&[u8]; 5] = [b"digest", b"basic", b"bearer", b"bot", b"token"];
+    for scheme in SCHEMES {
+        if slice.len() > scheme.len()
+            && slice[..scheme.len()].eq_ignore_ascii_case(scheme)
+            && slice[scheme.len()].is_ascii_whitespace()
+        {
+            let mut end = scheme.len();
+            while end < slice.len() && slice[end].is_ascii_whitespace() {
+                end += 1;
+            }
+            return Some(end);
+        }
+    }
+    None
+}
+
+fn redact_http_headers(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if is_word_boundary_before(bytes, i) {
+            // 1) Authorization: (Digest <rest-of-line> | [Basic|Bearer|Bot|Token] <token>)
+            if i + 13 <= bytes.len() && bytes[i..i + 13].eq_ignore_ascii_case(b"authorization") {
+                let mut pos = i + 13;
+                while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+                    pos += 1;
+                }
+                if pos < bytes.len() && bytes[pos] == b':' {
+                    pos += 1;
+                    while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+                        pos += 1;
+                    }
+                    let after_colon = &bytes[pos..];
+                    // Digest consumes up to \r or \n.
+                    if after_colon.len() > 6
+                        && after_colon[..6].eq_ignore_ascii_case(b"digest")
+                        && after_colon[6].is_ascii_whitespace()
+                    {
+                        let mut val_start = pos + 6;
+                        while val_start < bytes.len() && bytes[val_start].is_ascii_whitespace() {
+                            val_start += 1;
+                        }
+                        if val_start < bytes.len() && !starts_with_redacted_ws(&bytes[val_start..]) {
+                            let mut val_end = val_start;
+                            while val_end < bytes.len()
+                                && bytes[val_end] != b'\r'
+                                && bytes[val_end] != b'\n'
+                            {
+                                val_end += 1;
+                            }
+                            if val_end > val_start {
+                                out.extend_from_slice(&bytes[i..val_start]);
+                                out.extend_from_slice(b"[REDACTED]");
+                                i = val_end;
+                                continue;
+                            }
+                        }
+                    } else if !starts_with_redacted_ws(after_colon) {
+                        let scheme_len = match_auth_scheme(after_colon).unwrap_or(0);
+                        let val_start = pos + scheme_len;
+                        if val_start < bytes.len()
+                            && !starts_with_redacted_ws(&bytes[val_start..])
+                            && !is_bearer_delim(bytes[val_start])
+                        {
+                            let mut val_end = val_start;
+                            while val_end < bytes.len() && !is_bearer_delim(bytes[val_end]) {
+                                val_end += 1;
+                            }
+                            if val_end > val_start {
+                                out.extend_from_slice(&bytes[i..val_start]);
+                                out.extend_from_slice(b"[REDACTED]");
+                                i = val_end;
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 2) Set-Cookie: <name=val or value up to ; / \r / \n>
+            if i + 10 <= bytes.len() && bytes[i..i + 10].eq_ignore_ascii_case(b"set-cookie") {
+                let mut pos = i + 10;
+                while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+                    pos += 1;
+                }
+                if pos < bytes.len() && bytes[pos] == b':' {
+                    pos += 1;
+                    while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+                        pos += 1;
+                    }
+                    if pos < bytes.len() && !starts_with_redacted_ws(&bytes[pos..]) {
+                        let mut val_end = pos;
+                        while val_end < bytes.len()
+                            && !matches!(bytes[val_end], b';' | b'\r' | b'\n')
+                        {
+                            val_end += 1;
+                        }
+                        if val_end > pos {
+                            out.extend_from_slice(&bytes[i..pos]);
+                            out.extend_from_slice(b"[REDACTED]");
+                            i = val_end;
+                            continue;
+                        }
+                    }
+                }
+            }
+
+            // 3) Cookie: <k1=v1; k2=v2; ...> (word boundary prevents matching Set-Cookie)
+            if i + 6 <= bytes.len() && bytes[i..i + 6].eq_ignore_ascii_case(b"cookie") {
+                let mut pos = i + 6;
+                while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+                    pos += 1;
+                }
+                if pos < bytes.len() && bytes[pos] == b':' {
+                    pos += 1;
+                    while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+                        pos += 1;
+                    }
+                    if pos < bytes.len()
+                        && !starts_with_redacted_ws(&bytes[pos..])
+                        && !matches!(bytes[pos], b' ' | b'\t' | b'\r' | b'\n' | b';')
+                    {
+                        let mut val_end = pos;
+                        while val_end < bytes.len()
+                            && !matches!(bytes[val_end], b' ' | b'\t' | b'\r' | b'\n' | b';')
+                        {
+                            val_end += 1;
+                        }
+                        loop {
+                            if val_end < bytes.len() && bytes[val_end] == b';' {
+                                let mut next = val_end + 1;
+                                while next < bytes.len() && matches!(bytes[next], b' ' | b'\t') {
+                                    next += 1;
+                                }
+                                let seg_start = next;
+                                while next < bytes.len()
+                                    && !matches!(bytes[next], b' ' | b'\t' | b'\r' | b'\n' | b';')
+                                {
+                                    next += 1;
+                                }
+                                if next > seg_start {
+                                    val_end = next;
+                                    continue;
+                                }
+                            }
+                            break;
+                        }
+                        if val_end > pos {
+                            out.extend_from_slice(&bytes[i..pos]);
+                            out.extend_from_slice(b"[REDACTED]");
+                            i = val_end;
+                            continue;
+                        }
+                    }
+                }
             }
         }
         out.push(bytes[i]);
@@ -487,18 +670,22 @@ fn redact_bot_tokens(input: &str) -> String {
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
-        if is_word_boundary_before(bytes, i) && bytes[i..].starts_with(b"Bot") {
+        if is_word_boundary_before(bytes, i)
+            && i + 3 <= bytes.len()
+            && bytes[i..i + 3].eq_ignore_ascii_case(b"bot")
+        {
             let mut ws = i + 3;
             while ws < bytes.len() && bytes[ws].is_ascii_whitespace() {
                 ws += 1;
             }
-            if ws > i + 3 {
+            if ws > i + 3 && ws < bytes.len() && !bytes[ws..].starts_with(b"[REDACTED") {
                 let mut tok_end = ws;
                 while tok_end < bytes.len() && is_token_byte(bytes[tok_end]) {
                     tok_end += 1;
                 }
-                if tok_end - ws >= 20 {
-                    out.extend_from_slice(b"Bot [REDACTED]");
+                if tok_end - ws >= 16 {
+                    out.extend_from_slice(&bytes[i..i + 3]);
+                    out.extend_from_slice(b" [REDACTED]");
                     i = tok_end;
                     continue;
                 }
@@ -518,10 +705,12 @@ fn redacted_placeholder_len(slice: &[u8]) -> Option<usize> {
     if k < slice.len() && slice[k] == b']' {
         return Some(k + 1);
     }
-    if k < slice.len() && slice[k] == b'_' {
+    if k < slice.len() && (slice[k] == b'_' || slice[k] == b':') {
         k += 1;
         let label_start = k;
-        while k < slice.len() && (slice[k].is_ascii_uppercase() || slice[k] == b'_') {
+        while k < slice.len()
+            && (slice[k].is_ascii_uppercase() || slice[k] == b'_' || slice[k] == b':')
+        {
             k += 1;
         }
         if k > label_start && k < slice.len() && slice[k] == b']' {
@@ -662,24 +851,51 @@ fn redact_key_query_param(input: &str) -> String {
     while i < bytes.len() {
         if (bytes[i] == b'?' || bytes[i] == b'&') && bytes[i + 1..].starts_with(b"key=") {
             let val_start = i + 5;
-            let mut val_end = val_start;
-            while val_end < bytes.len()
-                && bytes[val_end] != b'&'
-                && !bytes[val_end].is_ascii_whitespace()
-            {
-                val_end += 1;
-            }
-            if val_end > val_start {
-                out.extend_from_slice(&bytes[i..val_start]);
-                out.extend_from_slice(b"[REDACTED]");
-                i = val_end;
-                continue;
+            if !bytes[val_start..].starts_with(b"[REDACTED") {
+                let mut val_end = val_start;
+                while val_end < bytes.len()
+                    && !matches!(bytes[val_end], b'&' | b'"' | b'\'' | b'<' | b'>')
+                    && !bytes[val_end].is_ascii_whitespace()
+                {
+                    val_end += 1;
+                }
+                if val_end > val_start {
+                    out.extend_from_slice(&bytes[i..val_start]);
+                    out.extend_from_slice(b"[REDACTED]");
+                    i = val_end;
+                    continue;
+                }
             }
         }
         out.push(bytes[i]);
         i += 1;
     }
     String::from_utf8(out).expect("ASCII-boundary redaction preserves valid UTF-8")
+}
+
+/// Returns `true` if `input` contains any PEM private key begin marker
+/// (`-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----`), including truncated/dangling headers.
+pub fn has_pem_private_key_begin(input: &str) -> bool {
+    const BEGIN_PREFIX: &str = "-----BEGIN ";
+    const BEGIN_SUFFIX: &str = "PRIVATE KEY-----";
+    let mut rest = input;
+    while let Some(b_rel) = rest.find(BEGIN_PREFIX) {
+        let after_begin = &rest[b_rel + BEGIN_PREFIX.len()..];
+        let Some(bs_rel) = after_begin.find(BEGIN_SUFFIX) else {
+            return false;
+        };
+        let label = &after_begin[..bs_rel];
+        let valid_label = label.is_empty()
+            || (label.ends_with(' ')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b' '));
+        if valid_label {
+            return true;
+        }
+        rest = after_begin;
+    }
+    false
 }
 
 fn redact_pem_private_keys(input: &str) -> String {
@@ -743,13 +959,25 @@ fn redact_pem_private_keys(input: &str) -> String {
 
 fn is_sensitive_kv_key(key: &str) -> bool {
     let upper = key.to_ascii_uppercase();
-    upper == "API_KEY"
-        || upper.ends_with("_API_KEY")
-        || upper.ends_with("_TOKEN")
-        || upper == "SECRET"
-        || upper.ends_with("_SECRET")
-        || upper == "PASSWORD"
-        || upper.ends_with("_PASSWORD")
+    const SUFFIXES: [&str; 6] = [
+        "API_KEY",
+        "API-KEY",
+        "APIKEY",
+        "TOKEN",
+        "SECRET",
+        "PASSWORD",
+    ];
+    for suf in SUFFIXES {
+        if upper == suf {
+            return true;
+        }
+        if let Some(prefix) = upper.strip_suffix(suf)
+            && (prefix.ends_with('_') || prefix.ends_with('-'))
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn redact_sensitive_kv(input: &str) -> String {
@@ -766,15 +994,18 @@ fn redact_sensitive_kv(input: &str) -> String {
             }
             let key_str = &input[key_start..key_end];
             if !prev_is_ident && is_sensitive_kv_key(key_str) {
-                let sep_len = if bytes.get(key_end) == Some(&b'=') {
-                    1
-                } else if bytes[key_end..].starts_with(b": ") {
-                    2
+                let val_start_opt = if bytes.get(key_end) == Some(&b'=') {
+                    Some(key_end + 1)
+                } else if bytes.get(key_end) == Some(&b':') {
+                    let mut vs = key_end + 1;
+                    while vs < bytes.len() && bytes[vs].is_ascii_whitespace() {
+                        vs += 1;
+                    }
+                    Some(vs)
                 } else {
-                    0
+                    None
                 };
-                if sep_len > 0 {
-                    let val_start = key_end + sep_len;
+                if let Some(val_start) = val_start_opt {
                     let mut val_end = val_start;
                     while val_end < bytes.len()
                         && !bytes[val_end].is_ascii_whitespace()
@@ -879,6 +1110,7 @@ fn redact_private_ips(input: &str) -> String {
 /// IPv4 addresses).
 pub fn redact_secrets(input: &str) -> String {
     let s = redact_pem_private_keys(input);
+    let s = redact_http_headers(&s);
     let s = redact_webhooks(&s);
     let s = redact_interaction_callbacks(&s);
     let s = redact_bot_tokens(&s);

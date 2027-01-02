@@ -1,0 +1,18 @@
+[package]
+name = "pure-tasks"
+version = "0.1.0"
+edition = "2024"
+description = "Zero-dependency Rust task commitment ledger CLI and event-driven dispatcher sharing pure-fsm"
+license = "MIT"
+
+[[bin]]
+name = "pure-tasks"
+path = "src/main.rs"
+
+[[bin]]
+name = "pure-task-dispatcher"
+path = "src/bin/pure-task-dispatcher.rs"
+
+[dependencies]
+pure-common = { path = "../pure-common" }
+pure-fsm = { path = "../pure-fsm" }
