@@ -53,6 +53,15 @@ def _find_pre_tool_guard_bin() -> pathlib.Path | None:
     return b
 
 
+def _find_pure_guards_bin() -> pathlib.Path | None:
+    b = find_bin("pure-guards")
+    if b is None:
+        dbg = PURE_REPO / "coo/rust/target/debug/pure-guards"
+        if dbg.is_file() and os.access(dbg, os.X_OK):
+            b = dbg
+    return b
+
+
 def _eval_pre_tool_guard(
     bin_p: pathlib.Path,
     payload: dict,
@@ -343,6 +352,8 @@ RETIRED_DOC_SCRIPTS: tuple[str, ...] = (
     "chat_fsm_spec_gen.py",
     "task_fsm_spec_gen.py",
     "pre-tool-guard.py",
+    "check-ci-pins.py",
+    "check-worktree-isolation.py",
 )
 ACTIVE_DOC_FILES: tuple[str, ...] = (
     "README.md",
@@ -1232,15 +1243,23 @@ def main() -> int:
                 return "FAIL", f"link_msg failed to clear ms_unlogged: rc={r_ms_clr.returncode} {j_ms_clr}"
             return "PASS", "acks/bare-url ignored, multi-src_msg/link_msg + fail-closed + watermark ok, URL+verb caught, +0800 ok"
 
-    # 15. Worktree isolation guard selftest + scan repo test files (incl. inline Rust tests)
+    # 15. Native Rust worktree-isolation + ci-pins guards (retired Python absence + selftests + live repo scan/check)
     def c_worktree_isolation():
-        script = PURE_REPO / "coo/scripts/check-worktree-isolation.py"
-        if not script.is_file():
-            return "FAIL", f"missing {script}"
-        r_st = run([sys.executable, str(script), "--selftest"], timeout=15)
-        if r_st.returncode != 0:
+        retired_py = (
+            "coo/scripts/check-worktree-isolation.py",
+            "coo/scripts/check-ci-pins.py",
+            "coo/scripts/test_ci_pins.py",
+        )
+        still_present = [rel for rel in retired_py if (PURE_REPO / rel).exists()]
+        if still_present:
+            return "FAIL", f"retired Python guard scripts still exist: {still_present}"
+        guards_bin = _find_pure_guards_bin()
+        if guards_bin is None:
+            return "FAIL", "missing pure-guards binary (build pure-guards)"
+        r_st = run([str(guards_bin), "check-worktree-isolation", "--selftest"], timeout=15)
+        if r_st.returncode != 0 or "WORKTREE_ISOLATION_SELFTEST_OK" not in r_st.stdout:
             return "FAIL", (r_st.stdout + r_st.stderr).strip()[:160]
-        r_sc = run([sys.executable, str(script), "scan", "--repo", str(PURE_REPO), "--json"], timeout=15)
+        r_sc = run([str(guards_bin), "check-worktree-isolation", "scan", "--repo", str(PURE_REPO), "--json"], timeout=15)
         if r_sc.returncode != 0:
             return "FAIL", (r_sc.stdout + r_sc.stderr).strip()[:160]
         try:
@@ -1248,9 +1267,20 @@ def main() -> int:
         except Exception:
             return "FAIL", f"invalid scan json: {r_sc.stdout!r}"
         scanned = int(j.get("scanned", 0))
+        if not j.get("ok") or j.get("findings") != []:
+            return "FAIL", f"unexpected scan findings: {j!r}"
         if scanned < 10:
             return "FAIL", f"expected scanned >= 10 (incl. .rs #[cfg(test)]), got {scanned}"
-        return "PASS", f"{r_st.stdout.strip()} + scanned={scanned} findings=0"
+        r_ci_st = run([str(guards_bin), "check-ci-pins", "--selftest"], timeout=15)
+        if r_ci_st.returncode != 0 or "CI_PINS_SELFTEST PASS" not in r_ci_st.stdout:
+            return "FAIL", f"check-ci-pins --selftest failed: {(r_ci_st.stdout + r_ci_st.stderr).strip()[:160]}"
+        r_ci_chk = run([str(guards_bin), "check-ci-pins", "--check", "--repo", str(PURE_REPO)], timeout=15)
+        if r_ci_chk.returncode != 0 or "CI_PINS PASS" not in r_ci_chk.stdout:
+            return "FAIL", f"check-ci-pins --check failed: {(r_ci_chk.stdout + r_ci_chk.stderr).strip()[:160]}"
+        return (
+            "PASS",
+            f"{r_st.stdout.strip()} + scanned={scanned} findings=0 + {r_ci_st.stdout.strip()} + {r_ci_chk.stdout.strip()} + retired_py=absent",
+        )
 
     # 16. Offline skill behavioral eval fixture harness + source_hash lock (5 playbooks, 0 tokens)
     def c_skill_evals():

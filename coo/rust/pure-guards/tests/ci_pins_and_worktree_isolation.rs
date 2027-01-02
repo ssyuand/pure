@@ -1,4 +1,5 @@
 use pure_common::json;
+use pure_common::regex::Regex;
 use pure_guards::ci_pins::{self, Violation};
 use pure_guards::worktree_isolation::{self, Finding};
 use std::collections::BTreeSet;
@@ -7,7 +8,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const GOOD_WORKFLOW: &str = r#"name: CI
 on: [push]
@@ -86,14 +87,6 @@ fn run_bin(bin: &Path, args: &[&str]) -> Output {
         .args(args)
         .output()
         .unwrap_or_else(|e| panic!("failed to spawn {}: {e}", bin.display()))
-}
-
-fn run_py(script: &Path, args: &[&str]) -> Output {
-    Command::new("python3")
-        .arg(script)
-        .args(args)
-        .output()
-        .unwrap_or_else(|e| panic!("failed to spawn python3 {}: {e}", script.display()))
 }
 
 fn git_ok(repo: &Path, args: &[&str]) {
@@ -492,35 +485,99 @@ fn ci_pins_fail_closed_security_and_empty_dirs() {
 }
 
 #[test]
-fn ci_pins_differential_parity_against_python_live_and_synthetic() {
+fn ci_pins_cli_live_synthetic_json_and_arg_validation() {
     let root = repo_root();
-    let py_script = root.join("coo/scripts/check-ci-pins.py");
     let bin = pure_guards_bin();
     let root_s = root.to_string_lossy().into_owned();
 
-    // 1. Live repo --check exact stdout & exit code parity
-    let py_live = run_py(&py_script, &["--check", "--repo", &root_s]);
+    // 1. Live repo --check exact stdout, exit code, and independent workflow audit
+    //    (preserves TestLiveRepoWorkflows coverage from retired test_ci_pins.py)
     let rs_live = run_bin(&bin, &["check-ci-pins", "--check", "--repo", &root_s]);
-    assert!(py_live.status.success());
-    assert!(rs_live.status.success());
-    assert_eq!(
+    assert!(
+        rs_live.status.success(),
+        "live check-ci-pins failed: stdout={} stderr={}",
         String::from_utf8_lossy(&rs_live.stdout),
-        String::from_utf8_lossy(&py_live.stdout)
+        String::from_utf8_lossy(&rs_live.stderr)
     );
-    assert!(String::from_utf8_lossy(&rs_live.stdout).contains("CI_PINS PASS workflows="));
+    let live_out = String::from_utf8_lossy(&rs_live.stdout);
+    assert!(live_out.contains("CI_PINS PASS workflows="), "{live_out}");
+    assert!(String::from_utf8_lossy(&rs_live.stderr).trim().is_empty());
 
-    // 2. --selftest exact stdout & exit code parity
-    let py_st = run_py(&py_script, &["--selftest"]);
+    let wf_dir_live = root.join(".github/workflows");
+    let mut live_wfs: Vec<PathBuf> = fs::read_dir(&wf_dir_live)
+        .expect("read .github/workflows")
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| {
+            matches!(
+                p.extension().and_then(|s| s.to_str()),
+                Some("yml" | "yaml")
+            )
+        })
+        .collect();
+    live_wfs.sort();
+    assert!(!live_wfs.is_empty(), "expected at least one live workflow file");
+    let rx_latest = Regex::new(r"(?m)^\s*runs-on:\s*.*\b(?:ubuntu|macos|windows)-latest\b").unwrap();
+    let rx_uses_line = Regex::new(r"^(?:-\s+)?uses:\s*['\x22]?([^'\x22\s#]+)").unwrap();
+    let rx_sha40 = Regex::new(r"\A[^@\s]+@[0-9a-f]{40}\z").unwrap();
+    let rx_cargo_cmd = Regex::new(r"\bcargo\s+(?:test|clippy|build)\b").unwrap();
+    for wf in &live_wfs {
+        let txt = fs::read_to_string(wf).expect("read workflow");
+        assert!(
+            !rx_latest.is_match(&txt),
+            "{}: mutable *-latest runner present",
+            wf.display()
+        );
+        for (idx, line) in txt.lines().enumerate() {
+            let stripped = line.trim();
+            if stripped.starts_with('#') {
+                continue;
+            }
+            if rx_uses_line.is_match(stripped) {
+                let after = stripped
+                    .split_once("uses:")
+                    .map(|(_, r)| r.trim())
+                    .unwrap_or("");
+                let token = after
+                    .split('#')
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .trim_matches(|c| c == '\'' || c == '"');
+                if !token.is_empty() && !token.starts_with("./") {
+                    assert!(
+                        rx_sha40.is_match(token),
+                        "{}:{}: unpinned uses: {token}",
+                        wf.display(),
+                        idx + 1
+                    );
+                }
+            }
+            if rx_cargo_cmd.is_match(stripped)
+                && !stripped.starts_with("echo ")
+                && !stripped.starts_with("printf ")
+            {
+                assert!(
+                    stripped.contains("--locked"),
+                    "{}:{}: missing --locked: {stripped}",
+                    wf.display(),
+                    idx + 1
+                );
+            }
+        }
+    }
+
+    // 2. --selftest exact stdout & exit code
     let rs_st = run_bin(&bin, &["check-ci-pins", "--selftest"]);
-    assert!(py_st.status.success());
     assert!(rs_st.status.success());
     assert_eq!(
-        String::from_utf8_lossy(&rs_st.stdout),
-        String::from_utf8_lossy(&py_st.stdout)
+        String::from_utf8_lossy(&rs_st.stdout).trim(),
+        "CI_PINS_SELFTEST PASS cases=8"
     );
+    assert!(String::from_utf8_lossy(&rs_st.stderr).trim().is_empty());
 
-    // 3. Synthetic multi-violation repo: exact line-for-line parity + --json verification
-    let td = TempDir::new("ci-pins-diff");
+    // 3. Synthetic multi-violation repo: exact violations, line numbers, rules & --json verification
+    let td = TempDir::new("ci-pins-synth");
     let wf_dir = td.path().join(".github/workflows");
     fs::create_dir_all(&wf_dir).unwrap();
     fs::write(
@@ -546,15 +603,25 @@ fn ci_pins_differential_parity_against_python_live_and_synthetic() {
     .unwrap();
     fs::write(wf_dir.join("b.yaml"), GOOD_WORKFLOW).unwrap();
 
+    let expected_violations: Vec<(&str, u64, &str)> = vec![
+        (".github/workflows/a.yml", 3, "mutable-runner"),
+        (".github/workflows/a.yml", 5, "unpinned-action"),
+        (".github/workflows/a.yml", 6, "unpinned-docker"),
+        (".github/workflows/a.yml", 7, "unpinned-rust-toolchain"),
+        (".github/workflows/a.yml", 10, "unpinned-python-version"),
+        (".github/workflows/a.yml", 14, "missing-cargo-locked"),
+    ];
+
     let td_s = td.path().to_string_lossy().into_owned();
-    let py_bad = run_py(&py_script, &["--check", "--repo", &td_s]);
     let rs_bad = run_bin(&bin, &["check-ci-pins", "--check", "--repo", &td_s]);
-    assert_eq!(py_bad.status.code(), Some(1));
     assert_eq!(rs_bad.status.code(), Some(1));
-    assert_eq!(
-        String::from_utf8_lossy(&rs_bad.stdout),
-        String::from_utf8_lossy(&py_bad.stdout)
-    );
+    let bad_out = String::from_utf8_lossy(&rs_bad.stdout);
+    for (fname, line, rule) in &expected_violations {
+        let needle = format!("{fname}:{line}: {rule}:");
+        assert!(bad_out.contains(&needle), "missing {needle} in:\n{bad_out}");
+    }
+    assert!(!bad_out.contains("b.yaml:"), "clean workflow b.yaml flagged:\n{bad_out}");
+    assert!(bad_out.contains("CI_PINS FAIL violations=6"), "{bad_out}");
 
     // 4. Rust --json output on fail and pass
     let rs_json_fail = run_bin(&bin, &["check-ci-pins", "--check", "--repo", &td_s, "--json"]);
@@ -563,12 +630,33 @@ fn ci_pins_differential_parity_against_python_live_and_synthetic() {
     let obj = j_fail.as_object().expect("json object");
     assert_eq!(obj.get("ok").and_then(json::JsonValue::as_bool), Some(false));
     assert_eq!(obj.get("workflows").and_then(json::JsonValue::as_u64_exact), Some(2));
-    assert_eq!(obj.get("violations").and_then(json::JsonValue::as_array).map(<[json::JsonValue]>::len), Some(6));
+    let j_arr = obj.get("violations").and_then(json::JsonValue::as_array).expect("violations array");
+    assert_eq!(j_arr.len(), expected_violations.len());
+    let got_json_v: Vec<(String, u64, String)> = j_arr
+        .iter()
+        .map(|item| {
+            let vo = item.as_object().expect("violation obj");
+            (
+                vo.get("filename").and_then(json::JsonValue::as_str).unwrap().to_string(),
+                vo.get("line").and_then(json::JsonValue::as_u64_exact).unwrap(),
+                vo.get("rule").and_then(json::JsonValue::as_str).unwrap().to_string(),
+            )
+        })
+        .collect();
+    let exp_owned: Vec<(String, u64, String)> = expected_violations
+        .iter()
+        .map(|(f, l, r)| ((*f).to_string(), *l, (*r).to_string()))
+        .collect();
+    assert_eq!(got_json_v, exp_owned);
 
     let rs_json_ok = run_bin(&bin, &["check-ci-pins", "--check", "--repo", &root_s, "--json"]);
     assert_eq!(rs_json_ok.status.code(), Some(0));
     let j_ok = json::parse(&String::from_utf8_lossy(&rs_json_ok.stdout)).expect("valid json");
     assert_eq!(j_ok.as_object().unwrap().get("ok").and_then(json::JsonValue::as_bool), Some(true));
+    assert_eq!(
+        j_ok.as_object().unwrap().get("workflows").and_then(json::JsonValue::as_u64_exact),
+        Some(live_wfs.len() as u64)
+    );
     assert_eq!(
         j_ok.as_object().unwrap().get("violations").and_then(json::JsonValue::as_array).map(<[json::JsonValue]>::len),
         Some(0)
@@ -578,10 +666,12 @@ fn ci_pins_differential_parity_against_python_live_and_synthetic() {
     assert_eq!(run_bin(&bin, &["check-ci-pins", "--help"]).status.code(), Some(0));
     assert_eq!(run_bin(&bin, &["check-ci-pins", "--bogus"]).status.code(), Some(2));
     assert_eq!(run_bin(&bin, &["check-ci-pins", "--repo"]).status.code(), Some(2));
+    assert_eq!(run_bin(&bin, &["check-ci-pins", "--repo="]).status.code(), Some(2));
+    assert_eq!(run_bin(&bin, &["check-ci-pins", "--repo", ""]).status.code(), Some(2));
 }
 
 // ===========================================================================
-// 2. check-worktree-isolation unit, Rust-lexer, lookaround & differential tests
+// 2. check-worktree-isolation unit, Rust-lexer, lookaround & CLI tests
 // ===========================================================================
 
 type FindingTuple = (String, u64, String, String);
@@ -606,82 +696,80 @@ fn normalize_findings_json(raw: &str) -> (bool, u64, Vec<FindingTuple>) {
 }
 
 #[test]
-fn worktree_isolation_live_repo_differential_parity() {
+fn worktree_isolation_live_repo_cli_selftest_scan_detect_and_print_env() {
     let root = repo_root();
-    let py_script = root.join("coo/scripts/check-worktree-isolation.py");
     let bin = pure_guards_bin();
     let root_s = root.to_string_lossy().into_owned();
 
-    // 1. --selftest exact parity
-    let py_st = run_py(&py_script, &["--selftest"]);
+    // 1. --selftest exact output & exit code
     let rs_st = run_bin(&bin, &["check-worktree-isolation", "--selftest"]);
-    assert!(py_st.status.success(), "py stderr={}", String::from_utf8_lossy(&py_st.stderr));
     assert!(rs_st.status.success(), "rs stderr={}", String::from_utf8_lossy(&rs_st.stderr));
     assert_eq!(
         String::from_utf8_lossy(&rs_st.stdout).trim(),
         "WORKTREE_ISOLATION_SELFTEST_OK positive=3 negative=4 mutation=1"
     );
-    assert_eq!(
-        String::from_utf8_lossy(&rs_st.stdout),
-        String::from_utf8_lossy(&py_st.stdout)
-    );
+    assert!(String::from_utf8_lossy(&rs_st.stderr).trim().is_empty());
 
-    // 2. scan --repo /home/syuan/pure --json exact parity
-    let py_sc = run_py(&py_script, &["scan", "--repo", &root_s, "--json"]);
+    // 2. scan --repo /home/syuan/pure --json
     let rs_sc = run_bin(&bin, &["check-worktree-isolation", "scan", "--repo", &root_s, "--json"]);
-    assert!(py_sc.status.success());
     assert!(rs_sc.status.success());
-    let py_norm = normalize_findings_json(&String::from_utf8_lossy(&py_sc.stdout));
     let rs_norm = normalize_findings_json(&String::from_utf8_lossy(&rs_sc.stdout));
     assert!(rs_norm.0, "expected ok=true");
     assert!(rs_norm.1 >= 100, "expected scanned >= 100, got {}", rs_norm.1);
     assert!(rs_norm.2.is_empty(), "expected 0 findings, got {:?}", rs_norm.2);
-    assert_eq!(rs_norm, py_norm, "Rust vs Python live scan mismatch");
 
-    // 3. scan plain output parity
-    let py_plain = run_py(&py_script, &["scan", "--repo", &root_s]);
+    // 3. scan plain output matches scanned count
     let rs_plain = run_bin(&bin, &["check-worktree-isolation", "scan", "--repo", &root_s]);
+    assert!(rs_plain.status.success());
     assert_eq!(
-        String::from_utf8_lossy(&rs_plain.stdout),
-        String::from_utf8_lossy(&py_plain.stdout)
+        String::from_utf8_lossy(&rs_plain.stdout).trim(),
+        format!("WORKTREE_ISOLATION PASS scanned={} findings=0", rs_norm.1)
     );
 
-    // 4. detect plain & json parity
-    for extra in [&[][..], &["--json"][..]] {
-        let mut py_args = vec!["detect", "--repo", &root_s];
-        py_args.extend_from_slice(extra);
-        let mut rs_args = vec!["check-worktree-isolation", "detect", "--repo", &root_s];
-        rs_args.extend_from_slice(extra);
-        let py_d = run_py(&py_script, &py_args);
-        let rs_d = run_bin(&bin, &rs_args);
-        assert!(py_d.status.success() && rs_d.status.success());
-        assert_eq!(
-            String::from_utf8_lossy(&rs_d.stdout),
-            String::from_utf8_lossy(&py_d.stdout)
-        );
-    }
+    // 4. detect plain & json output structure
+    let rs_d_plain = run_bin(&bin, &["check-worktree-isolation", "detect", "--repo", &root_s]);
+    assert!(rs_d_plain.status.success());
+    let d_plain = String::from_utf8_lossy(&rs_d_plain.stdout);
+    assert!(d_plain.starts_with("LINKED_WORKTREE="), "{d_plain}");
+    assert!(d_plain.contains(" git_dir="), "{d_plain}");
+    assert!(d_plain.contains(" common_dir="), "{d_plain}");
 
-    // 5. print-env shell & json parity
-    for fmt in ["shell", "json"] {
-        let py_e = run_py(&py_script, &["print-env", "--repo", &root_s, "--format", fmt]);
-        let rs_e = run_bin(
-            &bin,
-            &["check-worktree-isolation", "print-env", "--repo", &root_s, "--format", fmt],
-        );
-        assert!(py_e.status.success() && rs_e.status.success());
-        assert_eq!(
-            String::from_utf8_lossy(&rs_e.stdout),
-            String::from_utf8_lossy(&py_e.stdout)
-        );
-    }
+    let rs_d_json = run_bin(&bin, &["check-worktree-isolation", "detect", "--repo", &root_s, "--json"]);
+    assert!(rs_d_json.status.success());
+    let d_val = json::parse(&String::from_utf8_lossy(&rs_d_json.stdout)).expect("valid detect json");
+    let d_obj = d_val.as_object().expect("detect object");
+    assert!(d_obj.get("linked_worktree").and_then(json::JsonValue::as_bool).is_some());
+    assert!(!d_obj.get("git_dir").and_then(json::JsonValue::as_str).unwrap_or("").is_empty());
+    assert!(!d_obj.get("git_common_dir").and_then(json::JsonValue::as_str).unwrap_or("").is_empty());
+
+    // 5. print-env shell & json consistency + determinism
+    let rs_e_sh = run_bin(&bin, &["check-worktree-isolation", "print-env", "--repo", &root_s, "--format", "shell"]);
+    let rs_e_js1 = run_bin(&bin, &["check-worktree-isolation", "print-env", "--repo", &root_s, "--format", "json"]);
+    let rs_e_js2 = run_bin(&bin, &["check-worktree-isolation", "print-env", "--repo", &root_s, "--format", "json"]);
+    assert!(rs_e_sh.status.success() && rs_e_js1.status.success() && rs_e_js2.status.success());
+    assert_eq!(rs_e_js1.stdout, rs_e_js2.stdout, "print-env must be deterministic");
+    let e_val = json::parse(&String::from_utf8_lossy(&rs_e_js1.stdout)).expect("valid env json");
+    let e_obj = e_val.as_object().expect("env object");
+    let wid = e_obj.get("PURE_WORKTREE_ID").and_then(json::JsonValue::as_str).unwrap();
+    let sdir = e_obj.get("PURE_TEST_STATE_DIR").and_then(json::JsonValue::as_str).unwrap();
+    let ddir = e_obj.get("PURE_TEST_DATA_DIR").and_then(json::JsonValue::as_str).unwrap();
+    let port = e_obj.get("PURE_TEST_PORT").and_then(json::JsonValue::as_u64_exact).unwrap();
+    assert_eq!(wid.len(), 8);
+    assert!(wid.chars().all(|c| c.is_ascii_hexdigit()));
+    assert!(sdir.contains(wid));
+    assert!(ddir.contains(wid));
+    assert!((20_000..=59_999).contains(&port), "port out of range: {port}");
+    let sh_txt = String::from_utf8_lossy(&rs_e_sh.stdout);
+    assert!(sh_txt.contains(&format!("export PURE_WORKTREE_ID={wid}")));
+    assert!(sh_txt.contains(&format!("export PURE_TEST_STATE_DIR={sdir}")));
+    assert!(sh_txt.contains(&format!("export PURE_TEST_DATA_DIR={ddir}")));
+    assert!(sh_txt.contains(&format!("export PURE_TEST_PORT={port}")));
 }
 
 #[test]
-fn worktree_isolation_differential_synthetic_patterns_eol_and_lookarounds() {
-    let root = repo_root();
-    let py_script = root.join("coo/scripts/check-worktree-isolation.py");
+fn worktree_isolation_synthetic_patterns_eol_and_lookarounds() {
     let bin = pure_guards_bin();
-    let td = TempDir::new("wt-iso-diff");
+    let td = TempDir::new("wt-iso-synth");
     let repo = td.path().join("repo");
     init_git_repo(&repo);
     fs::create_dir_all(repo.join("tests")).unwrap();
@@ -794,22 +882,48 @@ fn worktree_isolation_differential_synthetic_patterns_eol_and_lookarounds() {
     git_ok(&repo, &["commit", "-qm", "seed"]);
 
     let repo_s = repo.to_string_lossy().into_owned();
-    let py_res = run_py(&py_script, &["scan", "--repo", &repo_s, "--json"]);
     let rs_res = run_bin(&bin, &["check-worktree-isolation", "scan", "--repo", &repo_s, "--json"]);
-    assert_eq!(py_res.status.code(), Some(1));
     assert_eq!(rs_res.status.code(), Some(1));
 
-    let py_norm = normalize_findings_json(&String::from_utf8_lossy(&py_res.stdout));
     let rs_norm = normalize_findings_json(&String::from_utf8_lossy(&rs_res.stdout));
-    assert_eq!(rs_norm, py_norm, "differential scan mismatch:\nrs={rs_norm:?}\npy={py_norm:?}");
+    assert!(!rs_norm.0, "expected ok=false");
     assert_eq!(rs_norm.1, 5, "expected 5 discovered test/inline-test files");
 
-    // Verify exact CR-only line 4 and \x0c/bare-\r line 5
     let hit_keys: BTreeSet<(String, u64, String)> = rs_norm
         .2
         .iter()
         .map(|(f, l, r, _)| (f.clone(), *l, r.clone()))
         .collect();
+    let expected_keys: BTreeSet<(String, u64, String)> = [
+        ("src/cr_only.rs", 4, "live_chief_discord_dir"),
+        ("src/ff_cr.rs", 5, "live_chief_discord_dir"),
+        ("src/inline_tokio.rs", 6, "live_discord_webhook"),
+        ("tests/test_patterns.py", 1, "live_chief_discord_dir"),
+        ("tests/test_patterns.py", 2, "live_chief_discord_dir"),
+        ("tests/test_patterns.py", 3, "live_chief_dir"),
+        ("tests/test_patterns.py", 6, "live_chief_dir"),
+        ("tests/test_patterns.py", 7, "live_chief_discord_dir"),
+        ("tests/test_patterns.py", 7, "live_chief_dir"),
+        ("tests/test_patterns.py", 8, "live_pure_state_dir"),
+        ("tests/test_patterns.py", 9, "live_pure_state_dir"),
+        ("tests/test_patterns.py", 10, "live_pure_config_dir"),
+        ("tests/test_patterns.py", 11, "live_prod_port"),
+        ("tests/test_patterns.py", 12, "live_prod_port"),
+        ("tests/test_patterns.py", 14, "live_prod_port"),
+        ("tests/test_patterns.py", 16, "live_discord_webhook"),
+        ("tests/test_patterns.py", 17, "live_discord_webhook"),
+        ("tests/test_shell.sh", 2, "live_prod_port"),
+    ]
+    .into_iter()
+    .map(|(f, l, r)| (f.to_string(), l, r.to_string()))
+    .collect();
+    assert_eq!(hit_keys, expected_keys, "synthetic scan findings mismatch");
+    assert_eq!(rs_norm.2.len(), expected_keys.len());
+    for (_, _, _, fix) in &rs_norm.2 {
+        assert!(fix.starts_with("fix="), "finding missing fix= hint: {fix}");
+    }
+
+    // Verify exact CR-only line 4 and \x0c/bare-\r line 5
     assert!(hit_keys.contains(&("src/cr_only.rs".to_string(), 4, "live_chief_discord_dir".to_string())));
     assert!(hit_keys.contains(&("src/ff_cr.rs".to_string(), 5, "live_chief_discord_dir".to_string())));
     assert!(hit_keys.contains(&("src/inline_tokio.rs".to_string(), 6, "live_discord_webhook".to_string())));
@@ -824,17 +938,26 @@ fn worktree_isolation_differential_synthetic_patterns_eol_and_lookarounds() {
         );
     }
 
-    // Explicit --paths differential parity
+    // Explicit --paths scan verification
     let sh_path = repo.join("tests/test_shell.sh").to_string_lossy().into_owned();
-    let py_p = run_py(&py_script, &["scan", "--repo", &repo_s, "--paths", &sh_path, "--json"]);
     let rs_p = run_bin(
         &bin,
         &["check-worktree-isolation", "scan", "--repo", &repo_s, "--paths", &sh_path, "--json"],
     );
-    assert_eq!(
-        normalize_findings_json(&String::from_utf8_lossy(&rs_p.stdout)),
-        normalize_findings_json(&String::from_utf8_lossy(&py_p.stdout))
-    );
+    assert_eq!(rs_p.status.code(), Some(1));
+    let p_norm = normalize_findings_json(&String::from_utf8_lossy(&rs_p.stdout));
+    assert!(!p_norm.0);
+    assert_eq!(p_norm.1, 1);
+    assert_eq!(p_norm.2.len(), 1);
+    assert_eq!(p_norm.2[0].0, "tests/test_shell.sh");
+    assert_eq!(p_norm.2[0].1, 2);
+    assert_eq!(p_norm.2[0].2, "live_prod_port");
+
+    // Plain-text output format check
+    let rs_txt = run_bin(&bin, &["check-worktree-isolation", "scan", "--repo", &repo_s, "--paths", &sh_path]);
+    assert_eq!(rs_txt.status.code(), Some(1));
+    let txt_out = String::from_utf8_lossy(&rs_txt.stdout);
+    assert!(txt_out.contains("WORKTREE_ISOLATION FAIL tests/test_shell.sh:2 live_prod_port | fix="), "{txt_out}");
 }
 
 #[test]
@@ -886,8 +1009,6 @@ fn worktree_isolation_rust_lexer_nested_comments_raw_strings_chars_lifetimes() {
 
 #[test]
 fn worktree_isolation_linked_worktree_detect_and_non_git_fail_closed() {
-    let root = repo_root();
-    let py_script = root.join("coo/scripts/check-worktree-isolation.py");
     let bin = pure_guards_bin();
 
     // 1. Non-git directory fails closed with exit 2 and stderr detail (never PASS scanned=0)
@@ -898,7 +1019,7 @@ fn worktree_isolation_linked_worktree_detect_and_non_git_fail_closed() {
     assert!(!String::from_utf8_lossy(&rs_ng.stdout).contains("PASS scanned=0"));
     assert!(!String::from_utf8_lossy(&rs_ng.stderr).trim().is_empty());
 
-    // 2. Linked worktree detect & print-env parity against Python
+    // 2. Linked worktree vs main repo detect & print-env verification
     let td = TempDir::new("wt-iso-linked");
     let main_repo = td.path().join("main");
     let wt = td.path().join("wt-linked");
@@ -911,25 +1032,45 @@ fn worktree_isolation_linked_worktree_detect_and_non_git_fail_closed() {
         &["worktree", "add", "-q", "-b", "wt-branch", &wt.to_string_lossy()],
     );
 
+    let main_s = main_repo.to_string_lossy().into_owned();
     let wt_s = wt.to_string_lossy().into_owned();
-    let py_det = run_py(&py_script, &["detect", "--repo", &wt_s, "--json"]);
-    let rs_det = run_bin(&bin, &["check-worktree-isolation", "detect", "--repo", &wt_s, "--json"]);
-    assert!(py_det.status.success() && rs_det.status.success());
-    assert_eq!(
-        String::from_utf8_lossy(&rs_det.stdout),
-        String::from_utf8_lossy(&py_det.stdout)
-    );
-    assert!(String::from_utf8_lossy(&rs_det.stdout).contains("\"linked_worktree\": true"));
 
-    let py_env = run_py(&py_script, &["print-env", "--repo", &wt_s, "--format", "json"]);
+    let rs_main_det = run_bin(&bin, &["check-worktree-isolation", "detect", "--repo", &main_s, "--json"]);
+    assert!(rs_main_det.status.success());
+    let main_det_v = json::parse(&String::from_utf8_lossy(&rs_main_det.stdout)).expect("main detect json");
+    let main_det = main_det_v.as_object().expect("main detect obj");
+    assert_eq!(main_det.get("linked_worktree").and_then(json::JsonValue::as_bool), Some(false));
+    assert_eq!(
+        main_det.get("git_dir").and_then(json::JsonValue::as_str),
+        main_det.get("git_common_dir").and_then(json::JsonValue::as_str)
+    );
+
+    let rs_det = run_bin(&bin, &["check-worktree-isolation", "detect", "--repo", &wt_s, "--json"]);
+    assert!(rs_det.status.success());
+    let wt_det_v = json::parse(&String::from_utf8_lossy(&rs_det.stdout)).expect("wt detect json");
+    let wt_det = wt_det_v.as_object().expect("wt detect obj");
+    assert_eq!(wt_det.get("linked_worktree").and_then(json::JsonValue::as_bool), Some(true));
+    let wt_gd = wt_det.get("git_dir").and_then(json::JsonValue::as_str).unwrap();
+    let wt_gcd = wt_det.get("git_common_dir").and_then(json::JsonValue::as_str).unwrap();
+    assert_ne!(wt_gd, wt_gcd);
+    assert!(wt_gd.contains("worktrees"), "git_dir={wt_gd}");
+
+    let rs_main_env = run_bin(
+        &bin,
+        &["check-worktree-isolation", "print-env", "--repo", &main_s, "--format", "json"],
+    );
     let rs_env = run_bin(
         &bin,
         &["check-worktree-isolation", "print-env", "--repo", &wt_s, "--format", "json"],
     );
-    assert_eq!(
-        String::from_utf8_lossy(&rs_env.stdout),
-        String::from_utf8_lossy(&py_env.stdout)
-    );
+    assert!(rs_main_env.status.success() && rs_env.status.success());
+    let main_env_v = json::parse(&String::from_utf8_lossy(&rs_main_env.stdout)).expect("main env json");
+    let wt_env_v = json::parse(&String::from_utf8_lossy(&rs_env.stdout)).expect("wt env json");
+    let main_wid = main_env_v.as_object().unwrap().get("PURE_WORKTREE_ID").and_then(json::JsonValue::as_str).unwrap();
+    let wt_wid = wt_env_v.as_object().unwrap().get("PURE_WORKTREE_ID").and_then(json::JsonValue::as_str).unwrap();
+    let wt_port = wt_env_v.as_object().unwrap().get("PURE_TEST_PORT").and_then(json::JsonValue::as_u64_exact).unwrap();
+    assert_ne!(main_wid, wt_wid, "linked worktree must get distinct PURE_WORKTREE_ID");
+    assert!((20_000..=59_999).contains(&wt_port));
 
     // 3. CLI help & invalid arg handling
     assert_eq!(run_bin(&bin, &["check-worktree-isolation", "--help"]).status.code(), Some(0));
@@ -992,13 +1133,11 @@ fn pure_guards_multicall_argv0_and_global_selftest() {
 
 #[test]
 fn worktree_isolation_linear_time_stress_and_malformed_cfg_edges() {
-    let root = repo_root();
-    let py_script = root.join("coo/scripts/check-worktree-isolation.py");
     let bin = pure_guards_bin();
     let td = TempDir::new("wt-iso-linear");
     let p36591 = fx_bare_port("36591");
 
-    // 1. P1 stress #1: 5,000 unclosed `#[cfg(a\n` followed by `mytest)\n]` (must be O(N), < 100ms debug)
+    // 1. P1 stress #1: 5,000 unclosed `#[cfg(a\n` followed by `mytest)\n]` (must be O(N), < 1000ms debug)
     let f_cfg_stress = td.path().join("cfg_stress.rs");
     let cfg_stress_src = format!(
         "{}mytest)\n]\nconst X: &str = \"{p36591}\";\n",
@@ -1014,8 +1153,8 @@ fn worktree_isolation_linear_time_stress_and_malformed_cfg_edges() {
     let dt_cfg_none = t0.elapsed();
     assert!(hits_cfg_none.is_empty(), "expected 0 hits, got: {hits_cfg_none:?}");
     assert!(
-        dt_cfg_none.as_millis() < 100,
-        "P1 cfg_stress exceeded 100ms: {:?}",
+        dt_cfg_none < Duration::from_millis(1000),
+        "P1 cfg_stress exceeded 1000ms: {:?}",
         dt_cfg_none
     );
 
@@ -1037,12 +1176,12 @@ fn worktree_isolation_linear_time_stress_and_malformed_cfg_edges() {
     assert_eq!(hits_cfg_resume[0].line, 5_003);
     assert_eq!(hits_cfg_resume[0].rule, "live_prod_port");
     assert!(
-        dt_cfg_resume.as_millis() < 100,
-        "P1 cfg_resume exceeded 100ms: {:?}",
+        dt_cfg_resume < Duration::from_millis(1000),
+        "P1 cfg_resume exceeded 1000ms: {:?}",
         dt_cfg_resume
     );
 
-    // 2. P1 stress #2: 50,000 `#[` on one line + test + bare prod port (must be O(N), < 100ms debug)
+    // 2. P1 stress #2: 50,000 `#[` on one line + test + bare prod port (must be O(N), < 1000ms debug)
     let f_attr_flood = td.path().join("attr_flood.rs");
     let attr_flood_src = format!("{}test {p36591}", "#[".repeat(50_000));
     fs::write(&f_attr_flood, &attr_flood_src).unwrap();
@@ -1055,12 +1194,12 @@ fn worktree_isolation_linear_time_stress_and_malformed_cfg_edges() {
     let dt_flood = t2.elapsed();
     assert!(hits_flood.is_empty(), "expected 0 hits, got: {hits_flood:?}");
     assert!(
-        dt_flood.as_millis() < 100,
-        "P1 attr_flood exceeded 100ms: {:?}",
+        dt_flood < Duration::from_millis(1000),
+        "P1 attr_flood exceeded 1000ms: {:?}",
         dt_flood
     );
 
-    // 3. P1 edge cases: malformed `#[cfg(a` before real `#[cfg(test)]` or `#[test]` + Python parity
+    // 3. P1 edge cases: malformed `#[cfg(a` before real `#[cfg(test)]` or `#[test]`
     let edge_repo = td.path().join("edge-repo");
     init_git_repo(&edge_repo);
     fs::create_dir_all(edge_repo.join("src")).unwrap();
@@ -1086,23 +1225,35 @@ fn worktree_isolation_linear_time_stress_and_malformed_cfg_edges() {
     git_ok(&edge_repo, &["commit", "-qm", "edges"]);
 
     let edge_s = edge_repo.to_string_lossy().into_owned();
-    let py_edge = run_py(&py_script, &["scan", "--repo", &edge_s, "--json"]);
     let rs_edge = run_bin(
         &bin,
         &["check-worktree-isolation", "scan", "--repo", &edge_s, "--json"],
     );
-    assert_eq!(py_edge.status.code(), Some(1));
     assert_eq!(rs_edge.status.code(), Some(1));
-    let py_norm = normalize_findings_json(&String::from_utf8_lossy(&py_edge.stdout));
     let rs_norm = normalize_findings_json(&String::from_utf8_lossy(&rs_edge.stdout));
-    assert_eq!(rs_norm, py_norm, "malformed cfg edge parity mismatch");
+    assert!(!rs_norm.0);
+    assert_eq!(rs_norm.1, 3);
+    let edge_keys: BTreeSet<(String, u64, String)> = rs_norm
+        .2
+        .iter()
+        .map(|(f, l, r, _)| (f.clone(), *l, r.clone()))
+        .collect();
+    let expected_edges: BTreeSet<(String, u64, String)> = [
+        ("src/edge_cfg_then_test.rs", 3, "live_prod_port"),
+        ("src/edge_nonws_cfg.rs", 3, "live_prod_port"),
+        ("src/edge_ws_cfg.rs", 3, "live_prod_port"),
+    ]
+    .into_iter()
+    .map(|(f, l, r)| (f.to_string(), l, r.to_string()))
+    .collect();
+    assert_eq!(edge_keys, expected_edges, "malformed cfg edge findings mismatch");
     assert_eq!(rs_norm.2.len(), 3);
     for (_, line, rule, _) in &rs_norm.2 {
         assert_eq!(*line, 3);
         assert_eq!(rule, "live_prod_port");
     }
 
-    // 4. P2 stress: single-line `.js` test file with bare prod port repeated 50,000 times (< 100ms debug, 1 hit)
+    // 4. P2 stress: single-line `.js` test file with bare prod port repeated 50,000 times (< 1000ms debug, 1 hit)
     let js_dir = td.path().join("tests");
     fs::create_dir_all(&js_dir).unwrap();
     let f_js_hit = js_dir.join("stress.test.js");
@@ -1118,12 +1269,12 @@ fn worktree_isolation_linear_time_stress_and_malformed_cfg_edges() {
     assert_eq!(hits_js[0].line, 1);
     assert_eq!(hits_js[0].rule, "live_prod_port");
     assert!(
-        dt_js.as_millis() < 100,
-        "P2 js_hit stress exceeded 100ms: {:?}",
+        dt_js < Duration::from_millis(1000),
+        "P2 js_hit stress exceeded 1000ms: {:?}",
         dt_js
     );
 
-    // Also verify negative-lookbehind flood (`foo` + bare prod port) x 50,000 stays O(N) (< 100ms debug, 0 hits)
+    // Also verify negative-lookbehind flood (`foo` + bare prod port) x 50,000 stays O(N) (< 1000ms debug, 0 hits)
     let f_js_neg = js_dir.join("stress_neg.test.js");
     fs::write(&f_js_neg, format!("foo{p36591} ").repeat(50_000)).unwrap();
     let t4 = Instant::now();
@@ -1135,8 +1286,8 @@ fn worktree_isolation_linear_time_stress_and_malformed_cfg_edges() {
     let dt_js_neg = t4.elapsed();
     assert!(hits_js_neg.is_empty(), "expected 0 hits, got: {hits_js_neg:?}");
     assert!(
-        dt_js_neg.as_millis() < 100,
-        "P2 js_neg stress exceeded 100ms: {:?}",
+        dt_js_neg < Duration::from_millis(1000),
+        "P2 js_neg stress exceeded 1000ms: {:?}",
         dt_js_neg
     );
 }

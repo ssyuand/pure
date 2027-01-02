@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import ast
-import importlib.util
 import io
 import os
 import pathlib
@@ -20,47 +19,61 @@ import unittest
 from unittest import mock
 
 REPO = pathlib.Path(__file__).resolve().parents[2]
-ISO_PATH = REPO / "coo/scripts/check-worktree-isolation.py"
 MACOS_DIR = REPO / "coo/macos"
 DEBIAN_DIR = REPO / "coo/debian"
 FORBIDDEN_USER_HOME = "/home/" + "syuan"
 
 
-def _load(name: str, path: pathlib.Path):
-    spec = importlib.util.spec_from_file_location(name, path)
-    assert spec and spec.loader
-    mod = importlib.util.module_from_spec(spec)
-    sys.modules[name] = mod
-    spec.loader.exec_module(mod)
-    return mod
-
-
-iso_mod = _load("check_worktree_isolation_w2d", ISO_PATH)
+def _find_pure_guards_bin() -> pathlib.Path:
+    candidates: list[pathlib.Path] = []
+    env_dir = os.environ.get("PURE_BIN_DIR", "").strip()
+    if env_dir:
+        candidates.append(pathlib.Path(env_dir).expanduser() / "pure-guards")
+    candidates.extend([
+        REPO / "coo/rust/target/release/pure-guards",
+        REPO / "coo/rust/target/debug/pure-guards",
+        pathlib.Path.home() / ".local/bin/pure-guards",
+    ])
+    for cand in candidates:
+        if cand.is_file() and os.access(cand, os.X_OK):
+            return cand
+    raise AssertionError(f"missing compiled pure-guards binary; checked {[str(c) for c in candidates]}")
 
 
 class TestWorktreeIsolationFailClosed(unittest.TestCase):
-    def test_discover_test_files_raises_when_git_ls_files_fails(self) -> None:
-        fake = subprocess.CompletedProcess(
-            args=["git", "-C", "/nonexistent", "ls-files"],
-            returncode=128,
-            stdout="",
-            stderr="fatal: not a git repository",
+    def test_scan_cli_exits_nonzero_when_repo_is_missing(self) -> None:
+        guards_bin = _find_pure_guards_bin()
+        self.assertFalse(
+            (REPO / "coo/scripts/check-worktree-isolation.py").exists(),
+            "retired Python check-worktree-isolation.py must stay absent",
         )
-        with mock.patch.object(iso_mod.subprocess, "run", return_value=fake):
-            with self.assertRaises(RuntimeError):
-                iso_mod.discover_test_files(pathlib.Path("/nonexistent"))
+        with tempfile.TemporaryDirectory(prefix="w2d-missing-") as td:
+            missing_repo = pathlib.Path(td) / "nonexistent-repo"
+            for extra in ([], ["--json"]):
+                r = subprocess.run(
+                    [str(guards_bin), "check-worktree-isolation", "scan", "--repo", str(missing_repo), *extra],
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                )
+                self.assertEqual(r.returncode, 2, f"expected fail-closed rc=2, stdout={r.stdout!r} stderr={r.stderr!r}")
+                self.assertNotIn("PASS scanned=0", r.stdout)
+                self.assertTrue(r.stderr.strip(), "expected error detail on stderr")
 
     def test_scan_cli_exits_nonzero_on_non_git_dir(self) -> None:
+        guards_bin = _find_pure_guards_bin()
         with tempfile.TemporaryDirectory(prefix="w2d-nongit-") as td:
-            r = subprocess.run(
-                [sys.executable, str(ISO_PATH), "scan", "--repo", td],
-                capture_output=True,
-                text=True,
-                timeout=15,
-            )
-            self.assertNotEqual(r.returncode, 0, f"expected fail-closed non-zero exit, stdout={r.stdout!r}")
-            self.assertNotIn("PASS scanned=0", r.stdout)
-            self.assertTrue(r.stderr.strip(), "expected error detail on stderr")
+            for extra in ([], ["--json"]):
+                r = subprocess.run(
+                    [str(guards_bin), "check-worktree-isolation", "scan", "--repo", td, *extra],
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                )
+                self.assertNotEqual(r.returncode, 0, f"expected fail-closed non-zero exit, stdout={r.stdout!r}")
+                self.assertEqual(r.returncode, 2, f"expected rc=2, got {r.returncode} stderr={r.stderr!r}")
+                self.assertNotIn("PASS scanned=0", r.stdout)
+                self.assertTrue(r.stderr.strip(), "expected error detail on stderr")
 
 
 class TestMacosPlists(unittest.TestCase):

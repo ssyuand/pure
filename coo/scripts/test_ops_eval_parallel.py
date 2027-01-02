@@ -6,6 +6,7 @@ from __future__ import annotations
 import concurrent.futures
 import importlib.util
 import json
+import os
 import pathlib
 import re
 import subprocess
@@ -20,9 +21,33 @@ SCRIPTS_DIR = REPO_ROOT / "coo/scripts"
 OPS_EVAL = SCRIPTS_DIR / "ops-eval.py"
 TEST_RATCHET = SCRIPTS_DIR / "check-test-ratchet.py"
 WAVE_GUARD = SCRIPTS_DIR / "check-wave-guard.py"
-WORKTREE_ISO = SCRIPTS_DIR / "check-worktree-isolation.py"
 
 MS_TOKEN_RE = re.compile(r" ms=\d+$")
+
+
+def _find_pure_guards_bin() -> pathlib.Path:
+    candidates: list[pathlib.Path] = []
+    env_dir = os.environ.get("PURE_BIN_DIR", "").strip()
+    if env_dir:
+        candidates.append(pathlib.Path(env_dir).expanduser() / "pure-guards")
+    candidates.extend([
+        REPO_ROOT / "coo/rust/target/release/pure-guards",
+        REPO_ROOT / "coo/rust/target/debug/pure-guards",
+        pathlib.Path.home() / ".local/bin/pure-guards",
+    ])
+    for cand in candidates:
+        if cand.is_file() and os.access(cand, os.X_OK):
+            return cand
+    raise AssertionError(f"missing compiled pure-guards binary; checked {[str(c) for c in candidates]}")
+
+
+def _run_bin(bin_path: pathlib.Path, *args: str, timeout: int = 30) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [str(bin_path), *args],
+        text=True,
+        capture_output=True,
+        timeout=timeout,
+    )
 
 
 def _load_module(name: str, path: pathlib.Path):
@@ -130,30 +155,32 @@ class TestOpsEvalParallel(unittest.TestCase):
         self.assertTrue(all(ms >= 0.0 for _, ms in par_timings))
 
     def test_selftests_deterministic_repeated_runs(self) -> None:
+        guards_bin = _find_pure_guards_bin()
         cases = [
-            (TEST_RATCHET, "SELFTEST_OK positive=14 negative=21 mutation=13 opt_out=3"),
-            (WAVE_GUARD, "WAVE_GUARD_SELFTEST_OK positive=8 negative=9 mutation=6"),
-            (WORKTREE_ISO, "WORKTREE_ISOLATION_SELFTEST_OK positive=3 negative=4 mutation=1"),
+            ("check-test-ratchet.py", [sys.executable, str(TEST_RATCHET), "--selftest"], "SELFTEST_OK positive=14 negative=21 mutation=13 opt_out=3"),
+            ("check-wave-guard.py", [sys.executable, str(WAVE_GUARD), "--selftest"], "WAVE_GUARD_SELFTEST_OK positive=8 negative=9 mutation=6"),
+            ("pure-guards check-worktree-isolation", [str(guards_bin), "check-worktree-isolation", "--selftest"], "WORKTREE_ISOLATION_SELFTEST_OK positive=3 negative=4 mutation=1"),
+            ("pure-guards check-ci-pins", [str(guards_bin), "check-ci-pins", "--selftest"], "CI_PINS_SELFTEST PASS cases=8"),
         ]
-        for script, expected_line in cases:
+        for label, cmd, expected_line in cases:
             outputs: list[str] = []
             for _ in range(2):
-                r = _run_py(script, "--selftest")
-                self.assertEqual(r.returncode, 0, msg=f"{script.name} failed: stdout={r.stdout!r} stderr={r.stderr!r}")
+                r = subprocess.run(cmd, text=True, capture_output=True, timeout=30)
+                self.assertEqual(r.returncode, 0, msg=f"{label} failed: stdout={r.stdout!r} stderr={r.stderr!r}")
                 out = r.stdout.strip()
-                self.assertEqual(out, expected_line, msg=f"{script.name} summary mismatch: {out!r}")
+                self.assertEqual(out, expected_line, msg=f"{label} summary mismatch: {out!r}")
                 outputs.append(out)
             self.assertEqual(outputs[0], outputs[1])
 
     def test_worktree_isolation_single_pass_scan_parity(self) -> None:
-        r_live = _run_py(WORKTREE_ISO, "scan", "--repo", str(REPO_ROOT), "--json")
+        guards_bin = _find_pure_guards_bin()
+        r_live = _run_bin(guards_bin, "check-worktree-isolation", "scan", "--repo", str(REPO_ROOT), "--json")
         self.assertEqual(r_live.returncode, 0, msg=r_live.stderr)
         payload = json.loads(r_live.stdout)
         self.assertTrue(payload.get("ok"))
         self.assertEqual(payload.get("findings"), [])
         self.assertGreaterEqual(int(payload.get("scanned", 0)), 100)
 
-        iso_mod = _load_module("worktree_iso_parity_unit", WORKTREE_ISO)
         with tempfile.TemporaryDirectory(prefix="wt-iso-parity-") as td:
             repo = pathlib.Path(td)
             subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
@@ -185,24 +212,51 @@ class TestOpsEvalParallel(unittest.TestCase):
             subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True)
             subprocess.run(["git", "-C", str(repo), "commit", "-qm", "seed"], check=True)
 
-            discovered = iso_mod.discover_test_files(repo)
-            rel_names = sorted(str(p.relative_to(repo)) for p in discovered)
-            self.assertEqual(rel_names, ["src/inline_mod.rs", "tests/test_bad.py", "tests/test_ok.py"])
-
-            findings_plain = iso_mod.scan_files(discovered, repo)
             expected_hits = [
                 ("src/inline_mod.rs", 4, "live_chief_discord_dir"),
                 ("tests/test_bad.py", 1, "live_chief_discord_dir"),
             ]
-            got_hits = sorted((h["file"], h["line"], h["rule"]) for h in findings_plain)
-            self.assertEqual(got_hits, expected_hits)
 
-            r_cli = _run_py(WORKTREE_ISO, "scan", "--repo", str(repo), "--json")
+            r_cli = _run_bin(guards_bin, "check-worktree-isolation", "scan", "--repo", str(repo), "--json")
             self.assertEqual(r_cli.returncode, 1)
             cli_payload = json.loads(r_cli.stdout)
+            self.assertFalse(cli_payload["ok"])
             cli_hits = sorted((h["file"], h["line"], h["rule"]) for h in cli_payload["findings"])
             self.assertEqual(cli_hits, expected_hits)
             self.assertEqual(cli_payload["scanned"], 3)
+
+            r_inline = _run_bin(
+                guards_bin,
+                "check-worktree-isolation",
+                "scan",
+                "--repo",
+                str(repo),
+                "--paths",
+                str(repo / "src/inline_mod.rs"),
+                "--json",
+            )
+            self.assertEqual(r_inline.returncode, 1)
+            inline_payload = json.loads(r_inline.stdout)
+            self.assertEqual(inline_payload["scanned"], 1)
+            self.assertEqual(
+                [(h["file"], h["line"], h["rule"]) for h in inline_payload["findings"]],
+                [("src/inline_mod.rs", 4, "live_chief_discord_dir")],
+            )
+
+            r_prod = _run_bin(
+                guards_bin,
+                "check-worktree-isolation",
+                "scan",
+                "--repo",
+                str(repo),
+                "--paths",
+                str(repo / "src/prod_only.rs"),
+                "--json",
+            )
+            self.assertEqual(r_prod.returncode, 0)
+            prod_payload = json.loads(r_prod.stdout)
+            self.assertTrue(prod_payload["ok"])
+            self.assertEqual(prod_payload["findings"], [])
 
     def test_wave_guard_load_ratchet_module_thread_safe(self) -> None:
         wg_mod = _load_module("wave_guard_lock_unit", WAVE_GUARD)
@@ -474,7 +528,7 @@ class TestOpsEvalParallel(unittest.TestCase):
             self.assertTrue(r_ok["ok"])
 
     def test_worktree_isolation_cr_only_and_formfeed_bare_cr_parity(self) -> None:
-        iso_mod = _load_module("worktree_iso_p1_lines_unit", WORKTREE_ISO)
+        guards_bin = _find_pure_guards_bin()
         live_dir = "~/" + ".local/share/chief-discord/inbox.jsonl"
         live_port = "localhost:" + "8445"
 
@@ -509,23 +563,40 @@ class TestOpsEvalParallel(unittest.TestCase):
             subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True)
             subprocess.run(["git", "-C", str(repo), "commit", "-qm", "seed"], check=True)
 
-            files, preloaded = iso_mod._discover_test_files_with_cache(repo)
-            rel_names = sorted(str(p.relative_to(repo)) for p in files)
-            self.assertEqual(rel_names, ["src/cr_only.rs", "src/ff_cr.rs"])
-
             expected = [
                 ("src/cr_only.rs", 4, "live_chief_discord_dir"),
                 ("src/ff_cr.rs", 5, "live_chief_discord_dir"),
             ]
-            hits_cached = sorted((h["file"], h["line"], h["rule"]) for h in iso_mod.scan_files(files, repo, preloaded=preloaded))
-            hits_direct = sorted((h["file"], h["line"], h["rule"]) for h in iso_mod.scan_files(files, repo))
-            self.assertEqual(hits_cached, expected)
-            self.assertEqual(hits_direct, expected)
 
-            r_cli = _run_py(WORKTREE_ISO, "scan", "--repo", str(repo), "--json")
+            r_cli = _run_bin(guards_bin, "check-worktree-isolation", "scan", "--repo", str(repo), "--json")
             self.assertEqual(r_cli.returncode, 1)
-            cli_hits = sorted((h["file"], h["line"], h["rule"]) for h in json.loads(r_cli.stdout)["findings"])
+            cli_payload = json.loads(r_cli.stdout)
+            self.assertFalse(cli_payload["ok"])
+            self.assertEqual(cli_payload["scanned"], 2)
+            cli_hits = sorted((h["file"], h["line"], h["rule"]) for h in cli_payload["findings"])
             self.assertEqual(cli_hits, expected)
+
+            r_direct = _run_bin(
+                guards_bin,
+                "check-worktree-isolation",
+                "scan",
+                "--repo",
+                str(repo),
+                "--paths",
+                str(repo / "src/cr_only.rs"),
+                str(repo / "src/ff_cr.rs"),
+                "--json",
+            )
+            self.assertEqual(r_direct.returncode, 1)
+            direct_payload = json.loads(r_direct.stdout)
+            self.assertEqual(direct_payload["scanned"], 2)
+            direct_hits = sorted((h["file"], h["line"], h["rule"]) for h in direct_payload["findings"])
+            self.assertEqual(direct_hits, expected)
+
+            r_plain = _run_bin(guards_bin, "check-worktree-isolation", "scan", "--repo", str(repo))
+            self.assertEqual(r_plain.returncode, 1)
+            self.assertIn("WORKTREE_ISOLATION FAIL src/cr_only.rs:4 live_chief_discord_dir", r_plain.stdout)
+            self.assertIn("WORKTREE_ISOLATION FAIL src/ff_cr.rs:5 live_chief_discord_dir", r_plain.stdout)
 
 
 if __name__ == "__main__":
