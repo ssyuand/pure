@@ -706,6 +706,111 @@ class RenderOpsPageTest(unittest.TestCase):
             self.assertIsNotNone(data["audit"]["waivers"]["error"])
             self.assertEqual(data["overall_status_label"], "需留意")
 
+    def test_failing_pure_tasks_stub_fails_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            env = FixtureEnv(Path(td))
+            env.write_ledger(
+                [
+                    {
+                        "op": "add",
+                        "id": "dec-hidden",
+                        "title": "Should not silently fallback",
+                        "status": "blocked_owner",
+                        "priority": "p0",
+                        "ts": "2026-12-29T00:00:00Z",
+                    }
+                ]
+            )
+            stub = Path(td) / "failing-pure-tasks"
+            stub.write_text(
+                f"#!{sys.executable}\nimport sys\nsys.stderr.write('boom\\n')\nsys.exit(2)\n",
+                encoding="utf-8",
+            )
+            stub.chmod(0o755)
+            sub_env = os.environ.copy()
+            sub_env["PURE_TASKS_BIN"] = str(stub)
+            proc = _run_render(*env.args("--json"), env=sub_env)
+            self.assertEqual(proc.returncode, 0, f"stderr={proc.stderr}")
+            data = json.loads(proc.stdout)
+            self.assertIsNotNone(data["decisions"]["error"])
+            self.assertIn("rc=2", data["decisions"]["error"])
+            self.assertEqual(data["decisions"]["blocked_owner"], [])
+            self.assertEqual(data["overall_status"], "attention")
+            self.assertEqual(data["overall_status_label"], "需留意")
+
+            # Also test invalid JSON emitted with rc=0 fails closed
+            stub.write_text(
+                f"#!{sys.executable}\nimport sys\nsys.stdout.write('not-json\\n')\nsys.exit(0)\n",
+                encoding="utf-8",
+            )
+            proc2 = _run_render(*env.args("--json"), env=sub_env)
+            self.assertEqual(proc2.returncode, 0, f"stderr={proc2.stderr}")
+            data2 = json.loads(proc2.stdout)
+            self.assertIsNotNone(data2["decisions"]["error"])
+            self.assertEqual(data2["overall_status"], "attention")
+
+    def test_fallback_mode_strict_jsonl_corruption_checks(self) -> None:
+        import contextlib
+        import importlib.util
+        import io
+        from unittest import mock
+
+        spec = importlib.util.spec_from_file_location("render_ops_page_fb_test", SCRIPT)
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        def _eval_raw(raw_bytes: bytes) -> dict:
+            with tempfile.TemporaryDirectory() as td:
+                env = FixtureEnv(Path(td))
+                env.ledger.write_bytes(raw_bytes)
+                buf = io.StringIO()
+                with mock.patch.object(mod, "_find_pure_tasks_bin", return_value=None):
+                    with contextlib.redirect_stdout(buf):
+                        rc = mod.main(env.args("--json"))
+                self.assertEqual(rc, 0)
+                return json.loads(buf.getvalue())
+
+        # 1. Corrupt UTF-8 bytes
+        d_utf8 = _eval_raw(b'{"op":"add","id":"u1","title":"\xff\xfe","status":"open"}\n')
+        self.assertGreater(d_utf8["decisions"]["counts"]["corrupt_lines"], 0)
+        self.assertEqual(d_utf8["overall_status"], "attention")
+
+        # 2. Missing trailing newline
+        d_nonl = _eval_raw(b'{"op":"add","id":"n1","title":"no nl","status":"open"}')
+        self.assertGreater(d_nonl["decisions"]["counts"]["corrupt_lines"], 0)
+        self.assertEqual(d_nonl["overall_status"], "attention")
+
+        # 3. Duplicate JSON keys
+        d_dupkey = _eval_raw(b'{"op":"add","op":"add","id":"dk1","title":"dup","status":"open"}\n')
+        self.assertGreater(d_dupkey["decisions"]["counts"]["corrupt_lines"], 0)
+        self.assertEqual(d_dupkey["overall_status"], "attention")
+
+        # 4. NaN constant rejected
+        d_nan = _eval_raw(b'{"op":"add","id":"nan1","title":"nan","status":"open","attempts":NaN}\n')
+        self.assertGreater(d_nan["decisions"]["counts"]["corrupt_lines"], 0)
+        self.assertEqual(d_nan["overall_status"], "attention")
+
+        # 5. Duplicate add, unknown set, unsupported op:link_msg, and invalid status
+        d_ops = _eval_raw(
+            (
+                '{"op":"add","id":"t1","title":"first","status":"open","ts":"2026-12-29T00:00:00Z"}\n'
+                '{"op":"add","id":"t1","title":"dup add","status":"open","ts":"2026-12-29T01:00:00Z"}\n'
+                '{"op":"set","id":"ghost","status":"done","ts":"2026-12-29T02:00:00Z"}\n'
+                '{"op":"link_msg","id":"t1","src_msgs":["m1"],"ts":"2026-12-29T03:00:00Z"}\n'
+                '{"op":"add","id":"t2","title":"bad status","status":"bogus","ts":"2026-12-29T04:00:00Z"}\n'
+            ).encode("utf-8")
+        )
+        self.assertEqual(d_ops["decisions"]["counts"]["corrupt_lines"], 4)
+        self.assertEqual(d_ops["decisions"]["counts"]["open"], 1)
+        self.assertEqual(d_ops["overall_status"], "attention")
+
+        # 6. Omitted status on add defaults to backlog cleanly (corrupt_lines == 0)
+        d_def = _eval_raw(b'{"op":"add","id":"bl1","title":"default backlog","ts":"2026-12-29T00:00:00Z"}\n')
+        self.assertEqual(d_def["decisions"]["counts"]["corrupt_lines"], 0)
+        self.assertEqual(d_def["decisions"]["counts"]["backlog"], 1)
+        self.assertEqual(d_def["overall_status"], "ok")
+
     def test_zero_external_imports(self) -> None:
         self.assertTrue(SCRIPT.is_file(), f"missing script: {SCRIPT}")
         tree = ast.parse(SCRIPT.read_text(encoding="utf-8"), filename=str(SCRIPT))

@@ -15,7 +15,7 @@ Covers:
         multi-surface churn=1499/1500, multi-subsystem sprawl=29/30).
       * Smart auto-split wave recommender (--suggest-plan + automatic on FAIL/
         JSON): deterministic dependency ordering (foundation -> server/guards ->
-        client/binaries -> infra/CI) + ready-to-run pure-tasks.py plan-waves cmd.
+        client/binaries -> infra/CI) + ready-to-run pure-tasks plan-waves cmd.
       * Exclusions: docs (*.md), llms*.txt, test files (matching check-test-
         ratchet.py), lockfiles, binary/compressed assets, pure -M 0-diff renames
         (while renames with edits stay counted).
@@ -23,7 +23,7 @@ Covers:
         short/space-padded/low-entropy/boilerplate), NEVER silently bypassing.
       * Fail-closed git error handling, merge-base handling, --selftest, and
         empirical mutation checks.
-  - coo/scripts/pure-tasks.py plan-waves + depends_on enforcement on promote/
+  - Rust pure-tasks plan-waves + depends_on enforcement on promote/
     claim/set/next, WIP=1 compliance (open/review), --backlog-all, atomic
     all-or-nothing collision rollback, redaction, and pure-fsm parity.
   - coo/scripts/pre-push fail-closed wiring for check-wave-guard.py.
@@ -37,6 +37,7 @@ import importlib.util
 import json
 import os
 import pathlib
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -44,8 +45,33 @@ import unittest
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 WAVE_GUARD_PATH = REPO_ROOT / "coo/scripts/check-wave-guard.py"
-PURE_TASKS_PATH = REPO_ROOT / "coo/scripts/pure-tasks.py"
 PRE_PUSH_PATH = REPO_ROOT / "coo/scripts/pre-push"
+
+
+def _find_pure_tasks_bin() -> pathlib.Path:
+    env_bin = os.environ.get("PURE_TASKS_BIN", "").strip()
+    if env_bin:
+        p = pathlib.Path(env_bin).expanduser()
+        if p.is_file() and os.access(p, os.X_OK):
+            return p
+    env_dir = os.environ.get("PURE_BIN_DIR", "").strip()
+    if env_dir:
+        p = pathlib.Path(env_dir).expanduser() / "pure-tasks"
+        if p.is_file() and os.access(p, os.X_OK):
+            return p
+    for cand in (
+        REPO_ROOT / "coo/rust/target/release/pure-tasks",
+        REPO_ROOT / "coo/rust/target/debug/pure-tasks",
+        pathlib.Path.home() / ".local/bin/pure-tasks",
+    ):
+        if cand.is_file() and os.access(cand, os.X_OK):
+            return cand
+    which_bin = shutil.which("pure-tasks")
+    if which_bin:
+        p = pathlib.Path(which_bin)
+        if p.is_file() and os.access(p, os.X_OK):
+            return p
+    raise AssertionError("missing compiled Rust pure-tasks binary (build pure-tasks or set PURE_TASKS_BIN)")
 
 
 def _load_wave_guard_module():
@@ -115,7 +141,7 @@ def _run_wave_guard(args: list[str]) -> subprocess.CompletedProcess[str]:
 
 def _run_tasks(args: list[str]) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
-        [sys.executable, str(PURE_TASKS_PATH), *args],
+        [str(_find_pure_tasks_bin()), *args],
         text=True,
         capture_output=True,
         timeout=30,
@@ -383,8 +409,10 @@ class TestSmartRiskAwareWaveGuard(unittest.TestCase):
         self.assertEqual(waves[0]["depends_on"], [])
         self.assertEqual(waves[1]["depends_on"], [waves[0]["wave"]])
         self.assertEqual(waves[2]["depends_on"], [waves[1]["wave"]])
-        self.assertIn("pure-tasks.py plan-waves", res["suggested_plan_cmd"])
-        self.assertIn("pure-tasks.py plan-waves", txt)
+        self.assertIn("pure-tasks plan-waves", res["suggested_plan_cmd"])
+        self.assertNotIn("pure-tasks.py", res["suggested_plan_cmd"])
+        self.assertIn("pure-tasks plan-waves", txt)
+        self.assertNotIn("pure-tasks.py", txt)
         self.assertIn("server", txt)
         self.assertIn("client", txt)
         self.assertIn("infra", txt)
@@ -492,7 +520,8 @@ class TestSmartRiskAwareWaveGuard(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertTrue(res["ok"])
         self.assertEqual([w["surface"] for w in res["recommended_waves"]], ["rust-bin:pure-common", "rust-bin:pure-discord"])
-        self.assertIn("pure-tasks.py plan-waves", txt)
+        self.assertIn("pure-tasks plan-waves", txt)
+        self.assertNotIn("pure-tasks.py", txt)
         self.assertIn("rust-bin:pure-common", txt)
 
     def test_wave_scope_trailer_validation_and_auditable_override(self) -> None:
@@ -585,7 +614,7 @@ class TestSmartRiskAwareWaveGuard(unittest.TestCase):
         prefix = tokens[pfx_idx]
         self.assertLessEqual(len(f"{prefix}-wave-a"), 80)
 
-        # Feed generated --prefix and --wave args directly into pure-tasks.py plan-waves!
+        # Feed generated --prefix and --wave args directly into Rust pure-tasks plan-waves!
         wave_args: list[str] = []
         for idx, tok in enumerate(tokens):
             if tok == "--wave":
@@ -946,14 +975,19 @@ class TestPureTasksPlanWavesAndDepsEnforcement(unittest.TestCase):
             self.assertEqual(chk.returncode, 0, chk.stdout + chk.stderr)
             self._assert_fsm_verify_ok(ledger)
 
-            # Verify _count_ledger_lines counts true physical JSONL lines (not deduplicated task count).
-            spec = importlib.util.spec_from_file_location("pure_tasks_linecount", PURE_TASKS_PATH)
-            assert spec is not None and spec.loader is not None
-            pt_mod = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(pt_mod)
+            # Verify physical JSONL line count exceeds deduplicated task count (append-only events).
             physical_lines = len(ledger.read_text(encoding="utf-8").splitlines())
-            self.assertEqual(pt_mod._count_ledger_lines(ledger), physical_lines)
             self.assertGreater(physical_lines, len(self._list_by_id(ledger)))
+            fsm_bin = _find_pure_fsm_bin()
+            if fsm_bin is not None:
+                p_fv = subprocess.run(
+                    [str(fsm_bin), "task-verify", str(ledger)],
+                    text=True,
+                    capture_output=True,
+                    timeout=20,
+                )
+                self.assertEqual(p_fv.returncode, 0, p_fv.stdout + p_fv.stderr)
+                self.assertEqual(json.loads(p_fv.stdout)["total_lines"], physical_lines)
 
 
 class TestSmartAdrEnforcement(unittest.TestCase):
@@ -1427,16 +1461,18 @@ class TestPrePushHookWiring(unittest.TestCase):
         scripts_dir.mkdir(parents=True, exist_ok=True)
         for name in ("pre-push", "check-test-ratchet.py", "check-wave-guard.py"):
             shutil.copy2(REPO_ROOT / "coo/scripts" / name, scripts_dir / name)
-        for stub in ("gen-fsm.py", "gen-task-fsm.py", "ops-eval.py"):
-            (scripts_dir / stub).write_text("#!/usr/bin/env python3\nimport sys\nsys.exit(0)\n", encoding="utf-8")
+        (scripts_dir / "ops-eval.py").write_text("#!/usr/bin/env python3\nimport sys\nsys.exit(0)\n", encoding="utf-8")
         stub_pure = root / "pure-stub"
         stub_pure.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
         stub_pure.chmod(0o755)
+        stub_fsm = root / "pure-fsm-stub"
+        stub_fsm.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+        stub_fsm.chmod(0o755)
 
         _git(work, "add", "-A")
         _git(work, "commit", "-m", "chore: install hook sandbox")
         _git(work, "push", "-u", "origin", "main")
-        env = {**os.environ, "PURE_BIN": str(stub_pure)}
+        env = {**os.environ, "PURE_BIN": str(stub_pure), "PURE_FSM_BIN": str(stub_fsm)}
         return work, bare, env
 
     def test_pre_push_invokes_wave_guard_fail_closed(self) -> None:

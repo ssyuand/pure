@@ -668,6 +668,88 @@ fn verify_jsonl_file_and_cli_subcommands() {
 }
 
 #[test]
+fn task_verify_cli_optional_now_horizon_and_malformed_always_reported() {
+    let dir = temp_dir("cli-now-opt");
+    let bin = env!("CARGO_BIN_EXE_pure-fsm");
+
+    // 1. Valid synthetic future lease_until=1800000601 (and retry_after=1800000601):
+    //    omitting --now skips wall-clock horizon check so CI runners never false-fail.
+    let ledger = dir.join("future-lease.jsonl");
+    fs::write(
+        &ledger,
+        "{\"op\":\"add\",\"id\":\"t-lease\",\"title\":\"leased\",\"status\":\"open\",\"repo\":\"pure\",\"owner\":\"w1\",\"lease_until\":1800000601,\"ts\":\"2027-01-02T00:00:00Z\"}\n\
+         {\"op\":\"add\",\"id\":\"t-retry\",\"title\":\"retry\",\"status\":\"backlog\",\"repo\":\"pure\",\"retry_after\":1800000601,\"ts\":\"2027-01-02T00:00:00Z\"}\n",
+    )
+    .unwrap();
+
+    let out_no_now = Command::new(bin)
+        .args(["task-verify", ledger.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        out_no_now.status.success(),
+        "task-verify without --now should pass on synthetic future lease_until: stdout={} stderr={}",
+        String::from_utf8_lossy(&out_no_now.stdout),
+        String::from_utf8_lossy(&out_no_now.stderr),
+    );
+    let stdout_no_now = String::from_utf8_lossy(&out_no_now.stdout);
+    assert!(stdout_no_now.contains("\"ok\":true"), "got {stdout_no_now}");
+    assert!(stdout_no_now.contains("\"clock_skew\":[]"), "got {stdout_no_now}");
+
+    // 2. Explicit --now 1770000000 (and --now=1770000000) flags both lease_until and retry_after as clock_skew!
+    for now_args in [
+        vec!["task-verify", ledger.to_str().unwrap(), "--now", "1770000000"],
+        vec!["task-verify", ledger.to_str().unwrap(), "--now=1770000000"],
+    ] {
+        let out_with_now = Command::new(bin).args(&now_args).output().unwrap();
+        assert!(
+            !out_with_now.status.success(),
+            "task-verify with --now 1770000000 must flag clock_skew: stdout={}",
+            String::from_utf8_lossy(&out_with_now.stdout),
+        );
+        let s = String::from_utf8_lossy(&out_with_now.stdout);
+        assert!(s.contains("\"ok\":false"), "got {s}");
+        assert!(s.contains("t-lease:lease_until=1800000601"), "got {s}");
+        assert!(s.contains("t-retry:retry_after=1800000601"), "got {s}");
+    }
+
+    // 3. Malformed lease_until / retry_after ALWAYS fail even when --now is omitted!
+    let bad_ts = dir.join("malformed-ts.jsonl");
+    fs::write(
+        &bad_ts,
+        "{\"op\":\"add\",\"id\":\"t-bad\",\"title\":\"bad\",\"status\":\"backlog\",\"repo\":\"pure\",\"retry_after\":\"not-a-timestamp\",\"ts\":\"2027-01-02T00:00:00Z\"}\n",
+    )
+    .unwrap();
+    let out_bad = Command::new(bin)
+        .args(["task-verify", bad_ts.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!out_bad.status.success(), "malformed retry_after must fail even without --now");
+    let bad_s = String::from_utf8_lossy(&out_bad.stdout);
+    assert!(bad_s.contains("clock_skew") && bad_s.contains("t-bad"), "got {bad_s}");
+
+    // 4. Invalid --now (non-numeric, leading '+', empty) and duplicate --now fail closed with exit 1
+    let ledger_s = ledger.to_str().unwrap();
+    for bad_args in [
+        vec!["task-verify", ledger_s, "--now", "bogus"],
+        vec!["task-verify", ledger_s, "--now", "+1800000000"],
+        vec!["task-verify", ledger_s, "--now=+1800000000"],
+        vec!["task-verify", ledger_s, "--now="],
+        vec!["task-verify", ledger_s, "--now", "1770000000", "--now", "1800000000"],
+        vec!["task-verify", ledger_s, "--now=1770000000", "--now=1800000000"],
+    ] {
+        let out_inv = Command::new(bin).args(&bad_args).output().unwrap();
+        assert!(
+            !out_inv.status.success(),
+            "expected failure for {bad_args:?}, got stdout={}",
+            String::from_utf8_lossy(&out_inv.stdout)
+        );
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn replay_jsonl_parses_and_unions_multi_src_msgs_across_add_and_link_msg() {
     use pure_fsm::task_fsm::{MAX_SRC_MSGS, normalize_src_msg_id};
 

@@ -280,7 +280,15 @@ def eval_readme_links(
 README_EN_COUNT_RE = re.compile(r"\b(\d+)\s+built-in\s+regression\s+checks\b")
 README_EN_ZH_COUNT_RE = re.compile(r"ops-eval\.py`[^|\n]*?（(\d+)\s*項內建檢查")
 README_ZHTW_COUNT_RE = re.compile(r"(?<!\d)(\d+)\s*項內建回歸檢查")
-RETIRED_DOC_SCRIPTS: tuple[str, ...] = ("hygiene-check.sh",)
+RETIRED_DOC_SCRIPTS: tuple[str, ...] = (
+    "hygiene-check.sh",
+    "pure-tasks.py",
+    "pure-task-dispatcher.py",
+    "gen-fsm.py",
+    "gen-task-fsm.py",
+    "chat_fsm_spec_gen.py",
+    "task_fsm_spec_gen.py",
+)
 ACTIVE_DOC_FILES: tuple[str, ...] = (
     "README.md",
     "README.zh-TW.md",
@@ -783,30 +791,21 @@ def main() -> int:
             return "FAIL", "ENFORCEMENT.md missing HARD-CHECKED / POLICY-ONLY classifications"
         return "PASS", f"ENFORCEMENT.md present ({len(txt.splitlines())} lines)"
 
-    # 13. Task commitment ledger evidence hard gate (isolated tempdir, never touches live ledger)
+    # 13. Task commitment ledger evidence hard gate (Rust pure-tasks in isolated tempdir, never touches live ledger)
     def c_pure_tasks_gate():
-        import contextlib, importlib.util, io
-        script = PURE_REPO / "coo/scripts/pure-tasks.py"
-        if not script.is_file():
-            return "FAIL", f"missing {script}"
-        spec = importlib.util.spec_from_file_location("pure_tasks", script)
-        if spec is None or spec.loader is None:
-            return "FAIL", f"cannot load {script}"
-        mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(mod)
-        parser = mod.build_parser()
+        pt_bin = find_bin("pure-tasks")
+        if pt_bin is None:
+            dbg_p = PURE_REPO / "coo/rust/target/debug/pure-tasks"
+            if dbg_p.is_file() and os.access(dbg_p, os.X_OK):
+                pt_bin = dbg_p
+        if pt_bin is None:
+            return "FAIL", "missing pure-tasks binary (build pure-tasks)"
         with tempfile.TemporaryDirectory(prefix="ops-eval-tasks-") as td:
             ledger = str(pathlib.Path(td) / "tasks.jsonl")
 
             def invoke(argv: list[str]) -> tuple[int, str, str]:
-                buf_out, buf_err = io.StringIO(), io.StringIO()
-                with contextlib.redirect_stdout(buf_out), contextlib.redirect_stderr(buf_err):
-                    try:
-                        ns = parser.parse_args(argv)
-                        rc = ns.func(ns)
-                    except SystemExit as exc:
-                        rc = exc.code if isinstance(exc.code, int) else 2
-                return rc, buf_out.getvalue(), buf_err.getvalue()
+                r = run([str(pt_bin), *argv], timeout=10)
+                return r.returncode, r.stdout, r.stderr
 
             r1 = invoke(["add", "--ledger", ledger, "--id", "t-open", "--title", "Open item", "--status", "open"])
             r2 = invoke(["add", "--ledger", ledger, "--id", "t-blk", "--title", "Blocked item", "--status", "blocked_owner"])
@@ -1906,7 +1905,22 @@ def main() -> int:
         import hashlib
         if ci_mode:
             return "SKIP", "ci mode"
-        bins = ("pure-guards", "pure-engine", "pure-portal", "pure-discord", "pure-alert-poller", "reply-lint", "pure-adr")
+        bins = (
+            "pure",
+            "pure-hub",
+            "pure-patrol",
+            "pure-reflect",
+            "pure-guards",
+            "pure-engine",
+            "pure-portal",
+            "pure-discord",
+            "pure-alert-poller",
+            "reply-lint",
+            "pure-adr",
+            "pure-fsm",
+            "pure-tasks",
+            "pure-task-dispatcher",
+        )
         drifted: list[str] = []
         matched = 0
         for name in bins:
@@ -2212,63 +2226,116 @@ def main() -> int:
             return "FAIL", f"llms drift check failed: {(r.stdout + r.stderr).strip()[:160]}"
         return "PASS", f"in sync (llms.txt={idx_size}B llms-full.txt={full_size}B <= {max_bytes}B)"
 
-    # 36. Deterministic Chat FSM v2 codegen drift, selftest, and Rust/Python conformance gate
+    # 36. Native Rust Chat & Task FSM spec verification (`pure-fsm verify-specs` + `verify` + `conformance` + pre-push wiring)
     def c_fsm_codegen_in_sync():
-        spec = PURE_REPO / "coo/specs/chat-fsm.v2.json"
-        script = PURE_REPO / "coo/scripts/gen-fsm.py"
-        if not spec.is_file() or not script.is_file():
-            return "FAIL", f"missing {spec} or {script}"
-        r_st = run([sys.executable, str(script), "--selftest"], timeout=20)
-        if r_st.returncode != 0:
-            return "FAIL", f"gen-fsm --selftest failed: {(r_st.stdout + r_st.stderr).strip()[:160]}"
-        r_chk = run([sys.executable, str(script), "--check"], timeout=15)
-        if r_chk.returncode != 0:
-            return "FAIL", f"gen-fsm --check drift: {(r_chk.stdout + r_chk.stderr).strip()[:160]}"
-        conf_cmd = [sys.executable, str(script), "--verify-conformance"]
-        env_bin_dir = os.environ.get("PURE_BIN_DIR", "").strip()
-        if env_bin_dir:
-            fsm_bin = find_bin("pure-fsm")
-            env_root = pathlib.Path(env_bin_dir).expanduser().resolve()
-            if fsm_bin is not None and fsm_bin.resolve().parent == env_root:
-                conf_cmd.extend(["--pure-fsm-bin", str(fsm_bin)])
-        r_conf = run(conf_cmd, timeout=60)
-        if r_conf.returncode != 0:
-            return "FAIL", f"gen-fsm --verify-conformance failed: {(r_conf.stdout + r_conf.stderr).strip()[:160]}"
-        return "PASS", f"{r_chk.stdout.strip()} | {r_conf.stdout.strip()}"
+        chat_spec = PURE_REPO / "coo/specs/chat-fsm.v2.json"
+        task_spec = PURE_REPO / "coo/specs/task-fsm.v1.json"
+        pp_hook = PURE_REPO / "coo/scripts/pre-push"
+        for req_p in (chat_spec, task_spec, pp_hook):
+            if not req_p.is_file():
+                return "FAIL", f"missing {req_p}"
+        fsm_bin = find_bin("pure-fsm")
+        if fsm_bin is None:
+            dbg_p = PURE_REPO / "coo/rust/target/debug/pure-fsm"
+            if dbg_p.is_file() and os.access(dbg_p, os.X_OK):
+                fsm_bin = dbg_p
+        if fsm_bin is None:
+            return "FAIL", "missing pure-fsm binary (build pure-fsm)"
 
-    # 37. Deterministic Task Lifecycle FSM + Scheduler v1 codegen drift, selftest, and conformance gate
-    def c_task_fsm_codegen_in_sync():
-        spec = PURE_REPO / "coo/specs/task-fsm.v1.json"
-        script = PURE_REPO / "coo/scripts/gen-task-fsm.py"
-        if not spec.is_file() or not script.is_file():
-            return "FAIL", f"missing {spec} or {script}"
-        r_st = run([sys.executable, str(script), "--selftest"], timeout=20)
-        if r_st.returncode != 0:
-            return "FAIL", f"gen-task-fsm --selftest failed: {(r_st.stdout + r_st.stderr).strip()[:160]}"
-        r_chk = run([sys.executable, str(script), "--check"], timeout=15)
-        if r_chk.returncode != 0:
-            return "FAIL", f"gen-task-fsm --check drift: {(r_chk.stdout + r_chk.stderr).strip()[:160]}"
-        conf_cmd = [sys.executable, str(script), "--verify-conformance"]
-        env_bin_dir = os.environ.get("PURE_BIN_DIR", "").strip()
-        if env_bin_dir:
-            fsm_bin = find_bin("pure-fsm")
-            env_root = pathlib.Path(env_bin_dir).expanduser().resolve()
-            if fsm_bin is not None and fsm_bin.resolve().parent == env_root:
-                conf_cmd.extend(["--pure-fsm-bin", str(fsm_bin)])
-        r_conf = run(conf_cmd, timeout=60)
+        r_specs = run([str(fsm_bin), "verify-specs", "--repo", str(PURE_REPO)], timeout=15)
+        if r_specs.returncode != 0 or "FSM_SPECS_OK" not in r_specs.stdout:
+            return "FAIL", f"pure-fsm verify-specs failed: {(r_specs.stdout + r_specs.stderr).strip()[:160]}"
+        r_ver = run([str(fsm_bin), "verify"], timeout=15)
+        if r_ver.returncode != 0 or "ok=true" not in r_ver.stdout:
+            return "FAIL", f"pure-fsm verify failed: {(r_ver.stdout + r_ver.stderr).strip()[:160]}"
+        r_conf = run([str(fsm_bin), "conformance"], timeout=15)
         if r_conf.returncode != 0:
-            return "FAIL", f"gen-task-fsm --verify-conformance failed: {(r_conf.stdout + r_conf.stderr).strip()[:160]}"
-        return "PASS", f"{r_chk.stdout.strip()} | {r_conf.stdout.strip()}"
+            return "FAIL", f"pure-fsm conformance failed: {(r_conf.stdout + r_conf.stderr).strip()[:160]}"
+        try:
+            conf_obj = json.loads(r_conf.stdout)
+        except json.JSONDecodeError as exc:
+            return "FAIL", f"pure-fsm conformance invalid JSON: {exc}"
+        if not isinstance(conf_obj, dict) or not conf_obj.get("spec_sha256") or not conf_obj.get("transition_steps"):
+            return "FAIL", "pure-fsm conformance missing spec_sha256 or transition_steps"
+
+        hook_txt = pp_hook.read_text(encoding="utf-8")
+        fsm_lines = [
+            ln.strip()
+            for ln in hook_txt.splitlines()
+            if ln.strip() and not ln.strip().startswith("#") and "verify-specs" in ln
+        ]
+        if not fsm_lines or any("--warn" in ln or "|| true" in ln for ln in fsm_lines):
+            return "FAIL", f"pre-push missing fail-closed pure-fsm verify-specs wiring: {fsm_lines}"
+
+        return "PASS", f"{r_specs.stdout.strip()} | {r_ver.stdout.strip()}"
+
+    # 37. Native Rust Task FSM conformance + pure-tasks/dispatcher selftests + retired Python script absence
+    def c_task_fsm_codegen_in_sync():
+        task_spec = PURE_REPO / "coo/specs/task-fsm.v1.json"
+        if not task_spec.is_file():
+            return "FAIL", f"missing {task_spec}"
+
+        def _find_rust_bin(name: str) -> pathlib.Path | None:
+            b = find_bin(name)
+            if b is None:
+                dbg = PURE_REPO / "coo/rust/target/debug" / name
+                if dbg.is_file() and os.access(dbg, os.X_OK):
+                    b = dbg
+            return b
+
+        fsm_bin = _find_rust_bin("pure-fsm")
+        pt_bin = _find_rust_bin("pure-tasks")
+        disp_bin = _find_rust_bin("pure-task-dispatcher")
+        if fsm_bin is None or pt_bin is None or disp_bin is None:
+            missing = [n for n, p in (("pure-fsm", fsm_bin), ("pure-tasks", pt_bin), ("pure-task-dispatcher", disp_bin)) if p is None]
+            return "FAIL", f"missing Rust binaries: {missing}"
+
+        r_tc = run([str(fsm_bin), "task-conformance"], timeout=15)
+        if r_tc.returncode != 0:
+            return "FAIL", f"pure-fsm task-conformance failed: {(r_tc.stdout + r_tc.stderr).strip()[:160]}"
+        try:
+            tc_obj = json.loads(r_tc.stdout)
+        except json.JSONDecodeError as exc:
+            return "FAIL", f"pure-fsm task-conformance invalid JSON: {exc}"
+        if not isinstance(tc_obj, dict) or not tc_obj.get("spec_sha256") or not tc_obj.get("schedule_cases"):
+            return "FAIL", "pure-fsm task-conformance missing spec_sha256 or schedule_cases"
+
+        r_pt = run([str(pt_bin), "--selftest"], timeout=20)
+        if r_pt.returncode != 0 or "SELFTEST PASS pure-tasks" not in r_pt.stdout:
+            return "FAIL", f"pure-tasks --selftest failed: {(r_pt.stdout + r_pt.stderr).strip()[:160]}"
+
+        r_disp = run([str(disp_bin), "--selftest"], timeout=20)
+        if r_disp.returncode != 0 or "SELFTEST PASS pure-task-dispatcher" not in r_disp.stdout:
+            return "FAIL", f"pure-task-dispatcher --selftest failed: {(r_disp.stdout + r_disp.stderr).strip()[:160]}"
+
+        retired_py = (
+            "coo/scripts/pure-tasks.py",
+            "coo/scripts/pure-task-dispatcher.py",
+            "coo/scripts/gen-task-fsm.py",
+            "coo/scripts/task_fsm_spec_gen.py",
+            "coo/scripts/gen-fsm.py",
+            "coo/debian/chat_fsm_spec_gen.py",
+        )
+        still_present = [rel for rel in retired_py if (PURE_REPO / rel).exists()]
+        if still_present:
+            return "FAIL", f"retired Python task/FSM scripts still exist: {still_present}"
+
+        return "PASS", f"task-conformance ok ({tc_obj['spec_sha256'][:12]}) + pure-tasks & dispatcher selftest PASS + 0/{len(retired_py)} retired scripts"
 
     # 38. Smart risk-aware wave delivery guard selftest + plan-waves WIP=1/depends_on + pre-push wiring
     def c_wave_delivery_guard():
-        import contextlib, importlib.util, io
         wg_script = PURE_REPO / "coo/scripts/check-wave-guard.py"
-        pt_script = PURE_REPO / "coo/scripts/pure-tasks.py"
         pp_hook = PURE_REPO / "coo/scripts/pre-push"
-        for req_p in (wg_script, pt_script, pp_hook):
+        for req_p in (wg_script, pp_hook):
             if not req_p.is_file():
                 return "FAIL", f"missing {req_p}"
+        pt_bin = find_bin("pure-tasks")
+        if pt_bin is None:
+            dbg_p = PURE_REPO / "coo/rust/target/debug/pure-tasks"
+            if dbg_p.is_file() and os.access(dbg_p, os.X_OK):
+                pt_bin = dbg_p
+        if pt_bin is None:
+            return "FAIL", "missing pure-tasks binary (build pure-tasks)"
 
         r_st = run([sys.executable, str(wg_script), "--selftest"], timeout=20)
         if r_st.returncode != 0 or "WAVE_GUARD_SELFTEST_OK" not in r_st.stdout:
@@ -2285,22 +2352,9 @@ def main() -> int:
         if "saw_stdin_ref" not in hook_txt or "refs/tags/*" not in hook_txt or "merge-base" not in hook_txt:
             return "FAIL", "pre-push missing branch-delete/tag-push/new-branch merge-base handling"
 
-        spec = importlib.util.spec_from_file_location("pure_tasks_wave_eval", pt_script)
-        if spec is None or spec.loader is None:
-            return "FAIL", f"cannot load {pt_script}"
-        mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(mod)
-        parser = mod.build_parser()
-
         def invoke(argv: list[str]) -> tuple[int, str, str]:
-            buf_out, buf_err = io.StringIO(), io.StringIO()
-            with contextlib.redirect_stdout(buf_out), contextlib.redirect_stderr(buf_err):
-                try:
-                    ns = parser.parse_args(argv)
-                    rc = ns.func(ns)
-                except SystemExit as exc:
-                    rc = exc.code if isinstance(exc.code, int) else 2
-            return rc, buf_out.getvalue(), buf_err.getvalue()
+            r = run([str(pt_bin), *argv], timeout=10)
+            return r.returncode, r.stdout, r.stderr
 
         with tempfile.TemporaryDirectory(prefix="ops-eval-wave-guard-") as td:
             ledger = str(pathlib.Path(td) / "tasks.jsonl")

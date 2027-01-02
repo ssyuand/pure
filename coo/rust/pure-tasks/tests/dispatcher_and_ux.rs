@@ -210,6 +210,54 @@ fn dispatcher_ready_dedup_rearm_lease_expiry_and_fail_closed() {
             ]).status.code(),
             Some(1)
         );
+        // FIFO state.json and events.jsonl must also fail closed without blocking (W4 FIFO parity)
+        let fifo_state = root.join("fifo-state.json");
+        let fifo_events = root.join("fifo-events.jsonl");
+        let s4 = root.join("s4.json");
+        let t0_s = t0.to_string();
+        assert!(Command::new("mkfifo").arg(&fifo_state).status().unwrap().success());
+        assert!(Command::new("mkfifo").arg(&fifo_events).status().unwrap().success());
+        let r_fifo_st = run_disp(&[
+            "--ledger",
+            ledger.to_str().unwrap(),
+            "--events",
+            events.to_str().unwrap(),
+            "--state",
+            fifo_state.to_str().unwrap(),
+            "--now",
+            &t0_s,
+        ]);
+        assert_eq!(r_fifo_st.status.code(), Some(1));
+        let st_err = String::from_utf8_lossy(&r_fifo_st.stderr);
+        assert!(
+            st_err.contains("non-regular") && st_err.contains("state"),
+            "expected non-regular state FIFO error, got: {st_err}"
+        );
+
+        let r_fifo_ev = run_disp(&[
+            "--ledger",
+            ledger.to_str().unwrap(),
+            "--events",
+            fifo_events.to_str().unwrap(),
+            "--state",
+            s4.to_str().unwrap(),
+            "--now",
+            &t0_s,
+        ]);
+        assert_eq!(r_fifo_ev.status.code(), Some(1));
+        let ev_err = String::from_utf8_lossy(&r_fifo_ev.stderr);
+        assert!(
+            ev_err.contains("non-regular") && ev_err.contains("events"),
+            "expected non-regular events FIFO error, got: {ev_err}"
+        );
+        assert!(
+            !root.join("fifo-events.jsonl.lock").exists(),
+            "FIFO events target must fail before creating lockfile"
+        );
+        assert!(
+            !s4.exists(),
+            "FIFO events failure must not advance/write state file s4.json"
+        );
     }
 
     let _ = fs::remove_dir_all(&root);

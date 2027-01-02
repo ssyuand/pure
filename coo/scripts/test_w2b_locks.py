@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
-"""Wave-2 Batch B regressions for pure-tasks.py and coo/debian/pure_lib.py."""
+"""Wave-2 Batch B regressions for coo/debian/pure_lib.py.
+
+Note: pure-tasks W2B regressions are covered natively in Rust by
+`coo/rust/pure-tasks/tests/mirror_and_security.rs`.
+"""
 
 from __future__ import annotations
 
 import errno
 import importlib.util
-import json
 import os
 import pathlib
 import stat
@@ -15,7 +18,6 @@ import unittest
 from unittest import mock
 
 REPO = pathlib.Path(__file__).resolve().parents[2]
-PURE_TASKS_PATH = REPO / "coo/scripts/pure-tasks.py"
 PURE_LIB_PATH = REPO / "coo/debian/pure_lib.py"
 
 
@@ -28,44 +30,7 @@ def _load(name: str, path: pathlib.Path):
     return mod
 
 
-pure_tasks = _load("pure_tasks_w2b", PURE_TASKS_PATH)
 pure_lib = _load("pure_lib_w2b", PURE_LIB_PATH)
-
-
-class TestPureTasksW2B(unittest.TestCase):
-    def test_replay_ledger_rejects_symlink_with_eloop(self) -> None:
-        with tempfile.TemporaryDirectory(prefix="pure-tasks-w2b-") as td:
-            root = pathlib.Path(td)
-            real = root / "real.jsonl"
-            real.write_text(
-                json.dumps({"op": "add", "id": "t1", "title": "hi", "status": "open"}) + "\n",
-                encoding="utf-8",
-            )
-            link = root / "tasks.jsonl"
-            link.symlink_to(real)
-            with self.assertRaises(OSError) as ctx:
-                pure_tasks.replay_ledger(link)
-            self.assertEqual(ctx.exception.errno, errno.ELOOP)
-
-    def test_append_event_unlocked_handles_short_writes(self) -> None:
-        with tempfile.TemporaryDirectory(prefix="pure-tasks-short-") as td:
-            ledger = pathlib.Path(td) / "tasks.jsonl"
-            event = {"op": "add", "id": "short-1", "title": "payload-text-check", "status": "open"}
-            real_write = os.write
-            calls = []
-
-            def partial_write(fd: int, buf) -> int:
-                view = bytes(buf)
-                chunk = view[:5]
-                calls.append(len(chunk))
-                return real_write(fd, chunk)
-
-            with mock.patch("os.write", side_effect=partial_write):
-                pure_tasks._append_event_unlocked(ledger, event)
-
-            self.assertGreater(len(calls), 1)
-            loaded = json.loads(ledger.read_text(encoding="utf-8").strip())
-            self.assertEqual(loaded, event)
 
 
 class TestPureLibW2B(unittest.TestCase):
@@ -135,6 +100,23 @@ class TestPureLibW2B(unittest.TestCase):
                 pure_lib.rotate_jsonl(link, keep_lines=5, max_bytes=50)
             self.assertEqual(ctx.exception.errno, errno.ELOOP)
             self.assertFalse(lock_path.exists(), "rotate_jsonl must not create lock for symlink path")
+
+    def test_atomic_write_0600_permissions_and_rotate_noop_below_limit(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="pure-lib-perms-") as td:
+            root = pathlib.Path(td)
+            nested = root / "sub" / "state.json"
+            pure_lib.atomic_write_0600(nested, '{"v":1}\n')
+            self.assertEqual(stat.S_IMODE(nested.stat().st_mode), 0o600)
+            self.assertEqual(nested.read_text(encoding="utf-8"), '{"v":1}\n')
+
+            lock_file = root / "sub" / "state.lock"
+            with pure_lib.flock_guard(lock_file):
+                self.assertEqual(stat.S_IMODE(lock_file.stat().st_mode), 0o600)
+
+            small = root / "small.jsonl"
+            small.write_text('{"i":1}\n', encoding="utf-8")
+            self.assertFalse(pure_lib.rotate_jsonl(small, keep_lines=5, max_bytes=4096))
+            self.assertEqual(small.read_text(encoding="utf-8"), '{"i":1}\n')
 
 
 if __name__ == "__main__":

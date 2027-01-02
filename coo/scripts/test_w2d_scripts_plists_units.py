@@ -223,6 +223,25 @@ class TestTrackedSystemdUnits(unittest.TestCase):
             txt = p.read_text(encoding="utf-8")
             self.assertIn("TimeoutStartSec=90s", txt, f"{name} missing TimeoutStartSec=90s")
 
+    def test_pure_task_dispatcher_service_and_path_units(self) -> None:
+        svc_p = DEBIAN_DIR / "pure-task-dispatcher.service"
+        path_p = DEBIAN_DIR / "pure-task-dispatcher.path"
+        self.assertTrue(svc_p.is_file(), f"missing tracked unit: {svc_p}")
+        self.assertTrue(path_p.is_file(), f"missing tracked unit: {path_p}")
+
+        svc_txt = svc_p.read_text(encoding="utf-8")
+        path_txt = path_p.read_text(encoding="utf-8")
+        self.assertIn("StartLimitAction=none", svc_txt)
+        self.assertIn("--arm-wakeup", svc_txt)
+        self.assertIn("ExecStart=%h/.local/bin/pure-task-dispatcher", svc_txt)
+        self.assertIn("PathChanged=%h/.local/share/chief/tasks.jsonl", path_txt)
+        self.assertIn("Unit=pure-task-dispatcher.service", path_txt)
+        for name, txt in (("pure-task-dispatcher.service", svc_txt), ("pure-task-dispatcher.path", path_txt)):
+            self.assertIsNone(
+                re.search(r"/home/[A-Za-z0-9._-]+", txt),
+                f"{name} must use %h instead of hardcoded /home/<user>",
+            )
+
 
 class TestP2Hardening(unittest.TestCase):
     def test_agy_safe_trailing_settings_and_json_timeout(self) -> None:

@@ -36,7 +36,7 @@ fn normalize_src_msg_id_strips_single_discord_prefix_and_rejects_empty() {
     assert_eq!(normalize_src_msg_id("   "), None);
     assert_eq!(normalize_src_msg_id("discord:"), None);
     assert_eq!(normalize_src_msg_id("DISCORD:   "), None);
-    // 3-way parity with pure-tasks.py & pure-fsm: reject nested prefix, commas, spaces, slashes, >80 chars, secrets/IPs
+    // Parity with pure-tasks & pure-fsm: reject nested prefix, commas, spaces, slashes, >80 chars, secrets/IPs
     assert_eq!(normalize_src_msg_id("discord:discord:1004"), None);
     assert_eq!(normalize_src_msg_id("a,b"), None);
     assert_eq!(normalize_src_msg_id("bad id"), None);
