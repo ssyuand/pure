@@ -1,9 +1,10 @@
 use pure_discord::config::Config;
 use pure_discord::daemon::{
-    DEFAULT_NO_SETTLE_GUARD_SECS, DaemonOptions, STOP_REQUESTED, clear_pending_seen_for_message,
-    evaluate_health, format_history_human, format_history_json, install_signal_handlers,
-    mark_no_settle_window, read_history_tail, run_daemon_dry_run, run_daemon_loop,
-    update_pending_seen_status, update_pending_seen_status_with_target, write_typing_stop_signal,
+    DEFAULT_NO_SETTLE_GUARD_SECS, DaemonOptions, STOP_REQUESTED, clear_no_settle_window,
+    clear_pending_seen_for_message, clear_thinking_seen_for_message, evaluate_health,
+    format_history_human, format_history_json, install_signal_handlers, mark_no_settle_window,
+    read_history_tail, run_daemon_dry_run, run_daemon_loop, update_pending_seen_status,
+    update_pending_seen_status_with_target, write_typing_stop_signal,
 };
 use pure_discord::discord::{
     CHANNEL_TOPIC_MIN_INTERVAL_S, KeepAliveTransport, MAX_CHUNK_CHARS, build_send_payload,
@@ -640,6 +641,9 @@ fn main() -> ExitCode {
             msg_id,
         } => match apply_status(&cfg, &status_key, &reason) {
             Ok(res) => {
+                if status_key == "done" {
+                    clear_no_settle_window(&cfg.data_dir);
+                }
                 if let Some(token) = load_bot_token(&cfg) {
                     let transport = KeepAliveTransport::new();
                     let _ = update_pending_seen_status_with_target(
@@ -838,8 +842,11 @@ fn main() -> ExitCode {
                 return ExitCode::from(1);
             };
             let transport = KeepAliveTransport::new();
+            let send_started_ts = now_unix_secs();
             if no_settle {
-                mark_no_settle_window(&cfg.data_dir, DEFAULT_NO_SETTLE_GUARD_SECS, now_unix_secs());
+                mark_no_settle_window(&cfg.data_dir, DEFAULT_NO_SETTLE_GUARD_SECS, send_started_ts);
+            } else {
+                clear_no_settle_window(&cfg.data_dir);
             }
             match send_message_with_attachments_opts(
                 &cfg,
@@ -848,15 +855,30 @@ fn main() -> ExitCode {
                 &message_text,
                 reply_to.as_deref(),
                 &attachments,
-                now_unix_secs(),
+                send_started_ts,
                 !no_settle,
             ) {
                 Ok(res) => {
-                    let now_ts = now_unix_secs();
+                    // Anchor typing-stop.ts and pending-seen cleanup to send_started_ts (captured
+                    // BEFORE the HTTP roundtrip) so a brand-new user message arriving mid-HTTP is
+                    // never suppressed by a post-HTTP timestamp.
+                    write_typing_stop_signal(&cfg.data_dir, send_started_ts);
                     if !no_settle {
-                        write_typing_stop_signal(&cfg.data_dir, now_ts);
-                        let _ =
-                            update_pending_seen_status(&cfg, &token, &transport, "done", now_ts);
+                        let _ = update_pending_seen_status(
+                            &cfg,
+                            &token,
+                            &transport,
+                            "done",
+                            send_started_ts,
+                        );
+                    } else if let Some(ref target_mid) = reply_to {
+                        let _ = clear_thinking_seen_for_message(
+                            &cfg,
+                            &token,
+                            &transport,
+                            target_mid,
+                            send_started_ts,
+                        );
                     }
                     let mut react_ok: Option<bool> = None;
                     let mut resolved_react_emojis: Vec<String> = Vec::new();
@@ -884,7 +906,11 @@ fn main() -> ExitCode {
                             }
                         }
                         let _ = clear_pending_seen_for_message(
-                            &cfg, &token, &transport, target_mid, now_ts,
+                            &cfg,
+                            &token,
+                            &transport,
+                            target_mid,
+                            send_started_ts,
                         );
                     }
                     let with_react = append_json_react_outcome(

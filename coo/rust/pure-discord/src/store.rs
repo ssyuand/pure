@@ -933,6 +933,13 @@ pub fn reconcile_presence(
     presence_path: &Path,
 ) -> Result<ReconcileResult, FsmError> {
     let _lock = FileLock::acquire(presence_path)?;
+    reconcile_presence_unlocked(snap, presence_path)
+}
+
+fn reconcile_presence_unlocked(
+    snap: &ChatSnapshot,
+    presence_path: &Path,
+) -> Result<ReconcileResult, FsmError> {
     let (desired_key, desired_status, desired_text) = presence_spec_for_state(snap.state);
     let actual_opt = try_read_valid_presence(presence_path);
 
@@ -1083,13 +1090,46 @@ pub fn should_settle_on_bot_echo(
     true
 }
 
-/// Auto-settles `WORKING` or `RECEIVED` back to `IDLE` after an outbound Discord send,
-/// ONLY when `active_tasks` is empty. Preserves `WARN`, `NEED_INPUT`, `IDLE`, and active tasks.
+/// Result of attempting to settle FSM state on an outbound send.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettleOutcome {
+    /// Transitioned FSM state (`WORKING`, `RECEIVED`, or `DONE`) to `IDLE`.
+    Transitioned,
+    /// FSM was already `IDLE` with no active tasks (e.g. daemon Gateway echo
+    /// settled the turn before HTTP 200 returned, or quick reply while idle).
+    AlreadyIdle,
+    /// Preserved a non-idle state (`WARN`, `NEED_INPUT`, active tasks, or echo guard).
+    Preserved(ChatState),
+}
+
+impl SettleOutcome {
+    /// Returns `true` when the postcondition of a settling send is satisfied
+    /// (FSM is cleanly in `IDLE` with no active tasks).
+    #[inline]
+    pub const fn is_settled(self) -> bool {
+        matches!(self, SettleOutcome::Transitioned | SettleOutcome::AlreadyIdle)
+    }
+}
+
+/// Auto-settles `WORKING`, `RECEIVED`, or `DONE` back to `IDLE` after an outbound
+/// Discord send, ONLY when `active_tasks` is empty. Returns `Ok(true)` iff an FSM
+/// state transition occurred. Preserves `WARN`, `NEED_INPUT`, `IDLE`, and active tasks.
 pub fn settle_state_on_send(cfg: &Config) -> Result<bool, FsmError> {
     settle_state_on_send_at(cfg, now_unix_secs())
 }
 
 pub fn settle_state_on_send_at(cfg: &Config, now_ts: f64) -> Result<bool, FsmError> {
+    Ok(matches!(
+        settle_state_for_send_at(cfg, now_ts)?,
+        SettleOutcome::Transitioned
+    ))
+}
+
+/// Richer send-settle helper returning [`SettleOutcome`] so `pure-discord send`
+/// distinguishes a clean already-`IDLE` settle (including when the daemon's own-bot
+/// Gateway echo won the lock race) from preserved non-idle states (`WARN`,
+/// `NEED_INPUT`, or active background tasks).
+pub fn settle_state_for_send_at(cfg: &Config, now_ts: f64) -> Result<SettleOutcome, FsmError> {
     settle_state_inner(cfg, None, 0, false, now_ts)
 }
 
@@ -1101,6 +1141,21 @@ pub fn settle_state_on_bot_echo_at(
     unread_count: u64,
     now_ts: f64,
 ) -> Result<bool, FsmError> {
+    Ok(matches!(
+        settle_state_for_bot_echo_at(cfg, ref_id, unread_count, now_ts)?,
+        SettleOutcome::Transitioned
+    ))
+}
+
+/// Richer bot-echo settle helper returning [`SettleOutcome`] so the daemon can
+/// distinguish `Preserved(ChatState::Received)` (newer unread owner message waiting)
+/// before writing `typing-stop.ts` or clearing pending `💭` reactions.
+pub fn settle_state_for_bot_echo_at(
+    cfg: &Config,
+    ref_id: Option<&str>,
+    unread_count: u64,
+    now_ts: f64,
+) -> Result<SettleOutcome, FsmError> {
     settle_state_inner(cfg, ref_id, unread_count, true, now_ts)
 }
 
@@ -1110,16 +1165,16 @@ fn settle_state_inner(
     unread_count: u64,
     check_echo_guards: bool,
     now_ts: f64,
-) -> Result<bool, FsmError> {
+) -> Result<SettleOutcome, FsmError> {
     let clean_ts = safe_ts(now_ts);
-    {
+    let (outcome, idle_snap_to_reconcile) = {
         let _snap_lock = FileLock::acquire(&cfg.state_snapshot_file)?;
         let snap = read_snapshot_or_default(&cfg.state_snapshot_file);
         if check_echo_guards && !should_settle_on_bot_echo(&snap, ref_id, unread_count) {
-            return Ok(false);
+            return Ok(SettleOutcome::Preserved(snap.state));
         }
         if !snap.active_tasks.is_empty() {
-            return Ok(false);
+            return Ok(SettleOutcome::Preserved(snap.state));
         }
         match snap.state {
             ChatState::Working => {
@@ -1146,6 +1201,7 @@ fn settle_state_inner(
                 if let Some(e) = evt2 {
                     append_event_jsonl(&cfg.state_events_file, &e)?;
                 }
+                (SettleOutcome::Transitioned, None)
             }
             ChatState::Received => {
                 let (idle_snap, evt1, _) = compute_transition(
@@ -1160,11 +1216,43 @@ fn settle_state_inner(
                 if let Some(e) = evt1 {
                     append_event_jsonl(&cfg.state_events_file, &e)?;
                 }
+                (SettleOutcome::Transitioned, None)
             }
-            ChatState::Idle | ChatState::Done | ChatState::Warn | ChatState::NeedInput => {
-                return Ok(false);
+            ChatState::Done => {
+                let (idle_snap, evt1, _) = compute_transition(
+                    &snap,
+                    ChatState::Idle,
+                    "settled",
+                    clean_ts,
+                    Some(""),
+                    "",
+                )?;
+                write_snapshot_atomic(&cfg.state_snapshot_file, &idle_snap)?;
+                if let Some(e) = evt1 {
+                    append_event_jsonl(&cfg.state_events_file, &e)?;
+                }
+                (SettleOutcome::Transitioned, None)
+            }
+            ChatState::Idle => (SettleOutcome::AlreadyIdle, Some(snap)),
+            ChatState::Warn | ChatState::NeedInput => {
+                return Ok(SettleOutcome::Preserved(snap.state));
             }
         }
+    };
+
+    // Release `_snap_lock` before acquiring `presence.json.lock` to preserve strict single-lock ordering.
+    // Skip healing if a concurrent newer transition already updated `presence.json` (`actual.ts > snap.ts`)
+    // so we never revert a fresher state written between lock drop and presence reconcile.
+    if let Some(idle_snap) = idle_snap_to_reconcile {
+        if !check_echo_guards && cfg.presence_file.exists() {
+            let _pres_lock = FileLock::acquire(&cfg.presence_file)?;
+            let has_newer_presence = try_read_valid_presence(&cfg.presence_file)
+                .is_some_and(|actual| actual.ts > safe_ts(idle_snap.ts));
+            if !has_newer_presence {
+                let _ = reconcile_presence_unlocked(&idle_snap, &cfg.presence_file);
+            }
+        }
+        return Ok(SettleOutcome::AlreadyIdle);
     }
 
     let presence = PresenceState {
@@ -1174,7 +1262,7 @@ fn settle_state_inner(
         ts: clean_ts,
     };
     write_presence_atomic(&cfg.presence_file, &presence)?;
-    Ok(true)
+    Ok(outcome)
 }
 
 /// Applies `status <working|warn|done> [--reason TEXT]` atomically to snapshot (`0600`),

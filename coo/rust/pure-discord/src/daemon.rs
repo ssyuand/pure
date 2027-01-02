@@ -1021,10 +1021,14 @@ pub const SILENCE_NUDGE_COOLDOWN_S: f64 = 60.0;
 
 static ACTIVE_MESSAGE_GEN: AtomicU64 = AtomicU64::new(0);
 
+fn strip_vs16(s: &str) -> String {
+    s.trim().replace('\u{FE0F}', "")
+}
+
 fn is_status_emoji(emoji: &str) -> bool {
     matches!(
-        emoji,
-        SEEN_EMOJI_THINKING | SEEN_EMOJI_WORKING | SEEN_EMOJI_WARN
+        strip_vs16(emoji).as_str(),
+        "💭" | "\u{2699}" | "\u{26A0}"
     )
 }
 
@@ -1166,6 +1170,13 @@ pub fn mark_no_settle_window(data_dir: &Path, duration_s: f64, now_ts: f64) {
     push_json_f64(&mut out, until);
     out.push_str("}\n");
     let _ = write_atomic_private(&path, out.as_bytes());
+}
+
+/// Clears `<data_dir>/no-settle-guard.json` immediately so a normal settling `send`
+/// or `status done` within the 10s guard window is never suppressed by a stale guard.
+pub fn clear_no_settle_window(data_dir: &Path) {
+    let path = data_dir.join("no-settle-guard.json");
+    let _ = fs::remove_file(path);
 }
 
 /// Returns `true` when `<data_dir>/no-settle-guard.json` is active at `now_ts`.
@@ -1996,6 +2007,55 @@ pub fn clear_pending_seen_for_message<T: HttpTransport>(
     Ok(true)
 }
 
+/// Clears ONLY `💭` (thinking) on a specific replied message while preserving `⚙️`
+/// working gear, `⚠️` warn, media receipts, and all other pending messages.
+/// Used by `--no-settle --reply-to <id>` so immediate acks drop hanging `💭` without
+/// disturbing active `WORKING` status reactions.
+pub fn clear_thinking_seen_for_message<T: HttpTransport>(
+    cfg: &Config,
+    token: &SecretToken,
+    transport: &T,
+    msg_id: &str,
+    now_ts: f64,
+) -> Result<bool, DaemonError> {
+    let target = msg_id.trim();
+    if target.is_empty() {
+        return Ok(false);
+    }
+    let path = cfg.data_dir.join("pending-seen.json");
+    if !path.exists() {
+        return Ok(false);
+    }
+    let _lock = FileLock::acquire(&path)
+        .map_err(|e| DaemonError::Storage(format!("pending-seen lock failed: {e}")))?;
+    let now_s = safe_ts(now_ts);
+    let items = read_pending_seen_items(&path, now_s);
+    if items.is_empty() {
+        let _ = fs::remove_file(&path);
+        return Ok(false);
+    }
+
+    let mut cleared = false;
+    let mut kept = Vec::with_capacity(items.len());
+    for item in items {
+        if item.0 == target && item.2 == SEEN_EMOJI_THINKING {
+            let _ = delete_reaction(cfg, token, transport, &item.0, SEEN_EMOJI_THINKING);
+            cleared = true;
+        } else {
+            kept.push(item);
+        }
+    }
+    if !cleared {
+        return Ok(false);
+    }
+    if kept.is_empty() {
+        let _ = fs::remove_file(&path);
+    } else {
+        write_pending_seen_items(&path, &kept, now_s)?;
+    }
+    Ok(true)
+}
+
 /// Auto-clears stale pending `💭` reactions when state is `Idle` or `Done`
 /// past `timeout_s` (parity with `chief-discord.py` commit `f01fce6`, without stamping `👌`).
 pub fn reconcile_stale_thinking_reaction<T: HttpTransport>(
@@ -2582,6 +2642,121 @@ fn spawn_attachment_downloads(cfg: &Config, data: &JsonValue, msg_id: &str, is_t
         });
 }
 
+const MAX_AUTO_INTAKE_REACTIONS: usize = 64;
+static AUTO_INTAKE_REACTIONS: std::sync::Mutex<VecDeque<(String, String)>> =
+    std::sync::Mutex::new(VecDeque::new());
+
+fn is_media_receipt_emoji(emoji: &str) -> bool {
+    matches!(strip_vs16(emoji).as_str(), "\u{1F5BC}" | "🎧" | "📎")
+}
+
+/// Records a daemon-generated auto-intake reaction `(msg_id, emoji)` (VS16-normalized)
+/// so its own `MESSAGE_REACTION_ADD` echo is never mistaken for an explicit Chief reply/ack.
+pub fn record_auto_intake_reaction(msg_id: &str, emoji: &str) {
+    let mid = msg_id.trim();
+    let em = strip_vs16(emoji);
+    if mid.is_empty() || em.is_empty() {
+        return;
+    }
+    if let Ok(mut q) = AUTO_INTAKE_REACTIONS.lock() {
+        q.push_back((mid.to_string(), em));
+        while q.len() > MAX_AUTO_INTAKE_REACTIONS {
+            q.pop_front();
+        }
+    }
+}
+
+/// Consumes a recorded auto-intake reaction `(msg_id, emoji)` (VS16-normalized) once.
+pub fn take_auto_intake_reaction(msg_id: &str, emoji: &str) -> bool {
+    let mid = msg_id.trim();
+    let em = strip_vs16(emoji);
+    if mid.is_empty() || em.is_empty() {
+        return false;
+    }
+    if let Ok(mut q) = AUTO_INTAKE_REACTIONS.lock()
+        && let Some(pos) = q.iter().position(|(m, e)| m == mid && e == &em)
+    {
+        q.remove(pos);
+        return true;
+    }
+    false
+}
+
+/// Extracts `(message_id, emoji_name)` when a `MESSAGE_REACTION_ADD` payload was
+/// authored by this bot inside the configured target channel.
+pub fn extract_own_bot_channel_reaction<'a>(
+    cfg: &Config,
+    data: &'a JsonValue,
+    bot_user_id: &str,
+) -> Option<(&'a str, &'a str)> {
+    let bot_uid = bot_user_id.trim();
+    let expected_ch = cfg.channel_id.trim();
+    if bot_uid.is_empty() || expected_ch.is_empty() {
+        return None;
+    }
+    let obj = data.as_object()?;
+    let ev_ch = obj
+        .get("channel_id")
+        .and_then(JsonValue::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if ev_ch != expected_ch {
+        return None;
+    }
+    let user_id = obj
+        .get("user_id")
+        .and_then(JsonValue::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if user_id != bot_uid {
+        return None;
+    }
+    let mid = obj
+        .get("message_id")
+        .and_then(JsonValue::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let emoji = obj
+        .get("emoji")
+        .and_then(JsonValue::as_object)
+        .and_then(|e| e.get("name"))
+        .and_then(JsonValue::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    Some((mid, emoji))
+}
+
+/// Persists `pending-seen.json` and emits the intake reaction ONLY if `typing-stop.ts`
+/// is NOT strictly newer than `arrival_ts` (for `💭`), ensuring skipped late `💭`
+/// reactions never leave a ghost entry poisoning 10s burst-dedup.
+pub fn execute_instant_auto_react_at<T: HttpTransport>(
+    cfg: &Config,
+    token: &SecretToken,
+    transport: &T,
+    msg_id: &str,
+    emoji: &str,
+    arrival_ts: f64,
+) -> bool {
+    let mid = msg_id.trim();
+    let em = emoji.trim();
+    if mid.is_empty() || em.is_empty() {
+        return false;
+    }
+    let clean_arrival = safe_ts(arrival_ts);
+    if strip_vs16(em) == strip_vs16(SEEN_EMOJI_THINKING)
+        && read_typing_stop_signal(&cfg.data_dir) > clean_arrival
+    {
+        return false;
+    }
+    let pending_path = cfg.data_dir.join("pending-seen.json");
+    let _ = save_pending_seen(&pending_path, mid, em, clean_arrival);
+    if !is_status_emoji(em) && !is_media_receipt_emoji(em) {
+        record_auto_intake_reaction(mid, em);
+    }
+    let _ = send_reactions(cfg, token, transport, mid, &[em.to_string()], 0);
+    true
+}
+
 fn spawn_instant_auto_react(
     cfg: &Config,
     token: &SecretToken,
@@ -2589,6 +2764,7 @@ fn spawn_instant_auto_react(
     record: &InboxRecord,
     is_test_gateway: bool,
     msg_gen: u64,
+    arrival_ts: f64,
 ) {
     let env_val = std::env::var("PURE_DISCORD_AUTO_REACT").ok();
     if !should_auto_react(is_test_gateway, env_val.as_deref()) {
@@ -2598,13 +2774,17 @@ fn spawn_instant_auto_react(
     if msg_id.is_empty() || should_skip_closing_ack_react(record) {
         return;
     }
+    let clean_arrival = safe_ts(arrival_ts);
     let kind = classify_intake_kind(record);
     let pending_path = cfg.data_dir.join("pending-seen.json");
-    let now_s = now_unix_secs();
-    if kind == IntakeKind::Thinking
-        && has_recent_pending_thinking(&pending_path, now_s, DEFAULT_THINKING_BURST_DEDUP_SECS)
-    {
-        return;
+    if kind == IntakeKind::Thinking {
+        if read_typing_stop_signal(&cfg.data_dir) > clean_arrival {
+            return;
+        }
+        if has_recent_pending_thinking(&pending_path, clean_arrival, DEFAULT_THINKING_BURST_DEDUP_SECS)
+        {
+            return;
+        }
     }
 
     let Some(permit) = try_acquire_side_worker() else {
@@ -2614,13 +2794,18 @@ fn spawn_instant_auto_react(
         return;
     };
     let emoji = pick_intake_emoji(record, &cfg.data_dir, msg_gen as usize);
-    let _ = save_pending_seen(&pending_path, &msg_id, &emoji, now_s);
     let cfg_clone = cfg.clone();
     let tok_clone = token.clone();
     let tr_clone = Arc::clone(transport);
-    let emoji_owned = emoji;
     spawn_with_permit("pure-seen-put", permit, move || {
-        let _ = send_reactions(&cfg_clone, &tok_clone, &tr_clone, &msg_id, &[emoji_owned], 0);
+        let _ = execute_instant_auto_react_at(
+            &cfg_clone,
+            &tok_clone,
+            &tr_clone,
+            &msg_id,
+            &emoji,
+            clean_arrival,
+        );
     });
 }
 
@@ -2640,6 +2825,8 @@ pub struct HealthTelemetry {
     pub heartbeat_ms: Option<u64>,
     pub last_reply_lag_s: Option<f64>,
     pub reply_lag_samples: Vec<f64>,
+    pub last_work_turn_s: Option<f64>,
+    pub work_turn_samples: Vec<f64>,
     pub last_hb_sent_ts: Option<f64>,
     pub last_ack_ts: Option<f64>,
     pub missed_acks: u32,
@@ -2668,6 +2855,8 @@ impl HealthTelemetry {
             heartbeat_ms: None,
             last_reply_lag_s: None,
             reply_lag_samples: Vec::new(),
+            last_work_turn_s: None,
+            work_turn_samples: Vec::new(),
             last_hb_sent_ts: None,
             last_ack_ts: None,
             missed_acks: 0,
@@ -2710,6 +2899,19 @@ impl HealthTelemetry {
         if self.reply_lag_samples.len() > REPLY_LAG_WINDOW_CAP {
             let excess = self.reply_lag_samples.len() - REPLY_LAG_WINDOW_CAP;
             self.reply_lag_samples.drain(0..excess);
+        }
+    }
+
+    pub fn record_work_turn(&mut self, duration_s: f64) {
+        if !duration_s.is_finite() || duration_s < 0.0 {
+            return;
+        }
+        let rounded = (duration_s * 1000.0).round() / 1000.0;
+        self.last_work_turn_s = Some(rounded);
+        self.work_turn_samples.push(rounded);
+        if self.work_turn_samples.len() > WORK_TURN_WINDOW_CAP {
+            let excess = self.work_turn_samples.len() - WORK_TURN_WINDOW_CAP;
+            self.work_turn_samples.drain(0..excess);
         }
     }
 
@@ -2777,6 +2979,31 @@ impl HealthTelemetry {
         }
         out.push_str(",\"reply_lag_p95_s\":");
         match lag_p95 {
+            Some(v) => push_json_f64(&mut out, v),
+            None => out.push_str("null"),
+        }
+        out.push_str(",\"last_work_turn_s\":");
+        match self.last_work_turn_s {
+            Some(v) => push_json_f64(&mut out, (v * 1000.0).round() / 1000.0),
+            None => out.push_str("null"),
+        }
+        let (wt_count, wt_p50, wt_p95) = reply_lag_percentiles(&self.work_turn_samples);
+        out.push_str(",\"work_turn_samples\":[");
+        for (i, v) in self.work_turn_samples.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            push_json_f64(&mut out, (v * 1000.0).round() / 1000.0);
+        }
+        out.push_str("],\"work_turn_count\":");
+        out.push_str(&wt_count.to_string());
+        out.push_str(",\"work_turn_p50_s\":");
+        match wt_p50 {
+            Some(v) => push_json_f64(&mut out, v),
+            None => out.push_str("null"),
+        }
+        out.push_str(",\"work_turn_p95_s\":");
+        match wt_p95 {
             Some(v) => push_json_f64(&mut out, v),
             None => out.push_str("null"),
         }
@@ -3116,6 +3343,9 @@ pub const HEALTH_REPLY_LAG_P50_SLOW_S: f64 = 8.0;
 pub const HEALTH_REPLY_LAG_MIN_SAMPLES: usize = 3;
 pub const REPLY_LAG_WINDOW_CAP: usize = 20;
 pub const HEALTH_REPLY_LAG_MAX_PAIR_S: f64 = 300.0;
+pub const HEALTH_REPLY_LAG_BURST_GAP_S: f64 = 15.0;
+pub const HEALTH_WORK_TURN_MAX_S: f64 = 7200.0;
+pub const WORK_TURN_WINDOW_CAP: usize = 20;
 pub const COMPACT_FLAG_COOLDOWN_S: f64 = 300.0;
 pub const COMPACT_NEEDED_FLAG_FILE: &str = "compact-needed.flag";
 
@@ -3211,6 +3441,248 @@ pub fn consume_reply_lag(
     }
 }
 
+/// Unacked inbound user message awaiting its FIRST bot response.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PendingUserMsg {
+    pub id: String,
+    pub arrival_ts: f64,
+}
+
+/// Already-acked owner turn currently executing background work (`--no-settle` ack
+/// sent, awaiting final settling completion report).
+#[derive(Debug, Clone, PartialEq)]
+pub struct AckedWorkTurn {
+    pub id: String,
+    pub burst_ids: Vec<String>,
+    pub arrival_ts: f64,
+    pub acked_ts: f64,
+}
+
+/// Separated latency measurement produced when an own-bot message echoes on Gateway:
+/// - `reply_lag_s`: interactive first-response lag (`inbound msg -> FIRST bot reply/ack`).
+/// - `work_turn_s`: total background work-turn duration (`inbound msg -> final settling report`
+///   for an already-acked turn), tracked separately so long multi-minute tasks never poison
+///   interactive `slow_reply_lag` health alerts.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct LagObservation {
+    pub reply_lag_s: Option<f64>,
+    pub work_turn_s: Option<f64>,
+}
+
+/// Separates interactive first-ack lag from background work-turn completion time
+/// and coalesces multi-message human typing bursts (`<= HEALTH_REPLY_LAG_BURST_GAP_S`)
+/// so unanswered burst bubbles never cascade into 150s+ phantom lag.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ReplyLagTracker {
+    pub pending_unacked: VecDeque<PendingUserMsg>,
+    pub active_work_turns: VecDeque<AckedWorkTurn>,
+}
+
+impl ReplyLagTracker {
+    fn evict_stale(&mut self, now_ts: f64) {
+        if !now_ts.is_finite() {
+            return;
+        }
+        self.pending_unacked.retain(|m| {
+            m.arrival_ts.is_finite() && (now_ts - m.arrival_ts) <= HEALTH_REPLY_LAG_MAX_PAIR_S
+        });
+        self.active_work_turns.retain(|t| {
+            t.arrival_ts.is_finite() && (now_ts - t.arrival_ts) <= HEALTH_WORK_TURN_MAX_S
+        });
+    }
+
+    fn push_work_turn(&mut self, anchor_id: String, burst_ids: Vec<String>, arrival_ts: f64, acked_ts: f64) {
+        if !anchor_id.is_empty() {
+            self.active_work_turns.retain(|t| t.id != anchor_id);
+        }
+        self.active_work_turns.push_back(AckedWorkTurn {
+            id: anchor_id,
+            burst_ids,
+            arrival_ts,
+            acked_ts,
+        });
+        while self.active_work_turns.len() > PENDING_USER_MSGS_CAP {
+            self.active_work_turns.pop_front();
+        }
+    }
+
+    pub fn on_user_msg(&mut self, msg_id: &str, ts: f64) {
+        if !ts.is_finite() || ts <= 0.0 {
+            return;
+        }
+        self.evict_stale(ts);
+        if !msg_id.is_empty() && self.pending_unacked.iter().any(|m| m.id == msg_id) {
+            return;
+        }
+        self.pending_unacked.push_back(PendingUserMsg {
+            id: msg_id.to_string(),
+            arrival_ts: ts,
+        });
+        while self.pending_unacked.len() > PENDING_USER_MSGS_CAP {
+            self.pending_unacked.pop_front();
+        }
+    }
+
+    /// Observes an own-bot channel reply echo (`is_no_settle = true` when
+    /// `no-settle-guard.json` is active).
+    /// - First reply to an unacked inbound message ALWAYS records `reply_lag_s`
+    ///   (even for `--no-settle` immediate acks), keeping `slow_reply_lag` strictly
+    ///   fail-closed on genuinely slow first responses.
+    /// - If `is_no_settle` is true, moves the acked turn into `active_work_turns`
+    ///   so later progress updates do not re-record `reply_lag_s` and the final
+    ///   settling completion report records `work_turn_s` instead.
+    pub fn on_bot_reply(
+        &mut self,
+        reply_to_msg_id: Option<&str>,
+        is_no_settle: bool,
+        bot_ts: f64,
+    ) -> LagObservation {
+        if !bot_ts.is_finite() {
+            return LagObservation::default();
+        }
+        self.evict_stale(bot_ts);
+        let ref_id = reply_to_msg_id.map(str::trim).filter(|s| !s.is_empty());
+
+        // Step 1: Match against unacked inbound user messages (interactive first-ack lag).
+        if let Some(rid) = ref_id {
+            if let Some(idx) = self.pending_unacked.iter().position(|m| m.id == rid) {
+                let anchor = self.pending_unacked[idx].clone();
+                // Absorb contiguous preceding burst bubbles (<= BURST_GAP) so replying
+                // to the last bubble of a human multi-message burst leaves 0 orphans.
+                let mut burst_start = idx;
+                while burst_start > 0
+                    && (self.pending_unacked[burst_start].arrival_ts
+                        - self.pending_unacked[burst_start - 1].arrival_ts)
+                        <= HEALTH_REPLY_LAG_BURST_GAP_S
+                {
+                    burst_start -= 1;
+                }
+                let mut burst_ids = Vec::with_capacity(idx - burst_start + 1);
+                for removed in self.pending_unacked.drain(burst_start..=idx) {
+                    if !removed.id.is_empty() {
+                        burst_ids.push(removed.id);
+                    }
+                }
+                let lag = bot_ts - anchor.arrival_ts;
+                let reply_lag_s = if (0.0..=HEALTH_REPLY_LAG_MAX_PAIR_S).contains(&lag) {
+                    Some((lag * 1000.0).round() / 1000.0)
+                } else {
+                    None
+                };
+                if is_no_settle {
+                    self.push_work_turn(anchor.id, burst_ids, anchor.arrival_ts, bot_ts);
+                }
+                return LagObservation {
+                    reply_lag_s,
+                    work_turn_s: None,
+                };
+            }
+            // Referenced ID is not in pending_unacked (already acked or unknown):
+            // do NOT steal another pending message; fall through to work-turn completion.
+        } else if !self.pending_unacked.is_empty() {
+            // Unreferenced reply covers all pending unacked messages up to bot_ts.
+            // Measure from the end of the first contiguous typing burst so fast bursts
+            // aren't penalized while an impatient user nudge after long silence (> BURST_GAP)
+            // cannot mask genuine slowness.
+            let mut burst_end = 0usize;
+            while burst_end + 1 < self.pending_unacked.len()
+                && (self.pending_unacked[burst_end + 1].arrival_ts
+                    - self.pending_unacked[burst_end].arrival_ts)
+                    <= HEALTH_REPLY_LAG_BURST_GAP_S
+            {
+                burst_end += 1;
+            }
+            let anchor = self.pending_unacked[burst_end].clone();
+            let burst_ids: Vec<String> = self
+                .pending_unacked
+                .drain(..)
+                .filter_map(|m| (!m.id.is_empty()).then_some(m.id))
+                .collect();
+            let lag = bot_ts - anchor.arrival_ts;
+            let reply_lag_s = if (0.0..=HEALTH_REPLY_LAG_MAX_PAIR_S).contains(&lag) {
+                Some((lag * 1000.0).round() / 1000.0)
+            } else {
+                None
+            };
+            if is_no_settle {
+                self.push_work_turn(anchor.id, burst_ids, anchor.arrival_ts, bot_ts);
+            }
+            return LagObservation {
+                reply_lag_s,
+                work_turn_s: None,
+            };
+        }
+
+        // Step 2: Background work-turn completion (only on settling reports for already-acked turns).
+        if is_no_settle {
+            return LagObservation::default();
+        }
+        let turn_arrival = if let Some(rid) = ref_id {
+            let pos = self
+                .active_work_turns
+                .iter()
+                .position(|t| t.id == rid || t.burst_ids.iter().any(|b| b == rid));
+            pos.and_then(|idx| self.active_work_turns.remove(idx))
+                .map(|t| t.arrival_ts)
+        } else {
+            let oldest = self.active_work_turns.front().map(|t| t.arrival_ts);
+            self.active_work_turns.clear();
+            oldest
+        };
+        let work_turn_s = turn_arrival.and_then(|arrival| {
+            let dur = bot_ts - arrival;
+            if (0.0..=HEALTH_WORK_TURN_MAX_S).contains(&dur) {
+                Some((dur * 1000.0).round() / 1000.0)
+            } else {
+                None
+            }
+        });
+        LagObservation {
+            reply_lag_s: None,
+            work_turn_s,
+        }
+    }
+
+    /// Observes an explicit Chief reaction (`pure-discord react <MID> <EMOJI>`),
+    /// rejecting transient status emojis (`💭`/`⚙️`/`⚠️`) and media receipts (`🖼️`/`🎧`/`📎`)
+    /// so daemon auto-reactions never spoof fast reply lag.
+    pub fn on_bot_explicit_reaction(
+        &mut self,
+        target_msg_id: &str,
+        emoji: &str,
+        now_ts: f64,
+    ) -> Option<f64> {
+        let mid = target_msg_id.trim();
+        let em = emoji.trim();
+        if mid.is_empty()
+            || em.is_empty()
+            || !now_ts.is_finite()
+            || is_status_emoji(em)
+            || is_media_receipt_emoji(em)
+        {
+            return None;
+        }
+        self.evict_stale(now_ts);
+        let idx = self.pending_unacked.iter().position(|m| m.id == mid)?;
+        let anchor = self.pending_unacked[idx].clone();
+        let mut burst_start = idx;
+        while burst_start > 0
+            && (self.pending_unacked[burst_start].arrival_ts
+                - self.pending_unacked[burst_start - 1].arrival_ts)
+                <= HEALTH_REPLY_LAG_BURST_GAP_S
+        {
+            burst_start -= 1;
+        }
+        self.pending_unacked.drain(burst_start..=idx);
+        let lag = now_ts - anchor.arrival_ts;
+        if (0.0..=HEALTH_REPLY_LAG_MAX_PAIR_S).contains(&lag) {
+            Some((lag * 1000.0).round() / 1000.0)
+        } else {
+            None
+        }
+    }
+}
+
 /// Atomically writes `<data_dir>/compact-needed.flag` (mode `0600`) when
 /// the rolling reply-lag window breaches P50/P95 thresholds (`count >= 3` and
 /// `p95 > 12.0s` or `p50 > 8.0s`) and outside the 5-minute cooldown.
@@ -3293,6 +3765,10 @@ pub struct HealthReport {
     pub reply_lag_count: usize,
     pub reply_lag_p50_s: Option<f64>,
     pub reply_lag_p95_s: Option<f64>,
+    pub last_work_turn_s: Option<f64>,
+    pub work_turn_count: usize,
+    pub work_turn_p50_s: Option<f64>,
+    pub work_turn_p95_s: Option<f64>,
     pub ack_age_s: Option<f64>,
     pub missed_acks: u32,
     pub reconnects: u64,
@@ -3364,6 +3840,23 @@ impl HealthReport {
             Some(v) => push_json_f64(&mut out, (v * 1000.0).round() / 1000.0),
             None => out.push_str("null"),
         }
+        out.push_str(",\"last_work_turn_s\":");
+        match self.last_work_turn_s {
+            Some(v) => push_json_f64(&mut out, (v * 1000.0).round() / 1000.0),
+            None => out.push_str("null"),
+        }
+        out.push_str(",\"work_turn_count\":");
+        out.push_str(&self.work_turn_count.to_string());
+        out.push_str(",\"work_turn_p50_s\":");
+        match self.work_turn_p50_s {
+            Some(v) => push_json_f64(&mut out, (v * 1000.0).round() / 1000.0),
+            None => out.push_str("null"),
+        }
+        out.push_str(",\"work_turn_p95_s\":");
+        match self.work_turn_p95_s {
+            Some(v) => push_json_f64(&mut out, (v * 1000.0).round() / 1000.0),
+            None => out.push_str("null"),
+        }
         out.push_str(",\"ack_age_s\":");
         match self.ack_age_s {
             Some(v) => push_json_f64(&mut out, (v * 10.0).round() / 10.0),
@@ -3415,6 +3908,10 @@ impl HealthReport {
         let rlag_s = self
             .last_reply_lag_s
             .map_or_else(|| "n/a".to_string(), |v| format!("{v:.1}s"));
+        let wt_part = match self.last_work_turn_s {
+            Some(v) => format!(" work_turn={v:.1}s"),
+            None => String::new(),
+        };
         let ack_s = self
             .ack_age_s
             .map_or_else(|| "n/a".to_string(), |v| format!("{v:.0}s"));
@@ -3429,7 +3926,7 @@ impl HealthReport {
             "DOWN"
         };
         let mut out = format!(
-            "[{status}] service={} state={} pid={pid_s} uptime={up_s} hb={hb_s} reply_lag={rlag_s} ack_age={ack_s} missed={} reconnects={} listener={listener_s} unread={} (lag={:.0}s)\n",
+            "[{status}] service={} state={} pid={pid_s} uptime={up_s} hb={hb_s} reply_lag={rlag_s}{wt_part} ack_age={ack_s} missed={} reconnects={} listener={listener_s} unread={} (lag={:.0}s)\n",
             self.service,
             self.state,
             self.missed_acks,
@@ -3691,6 +4188,10 @@ pub fn evaluate_health_with_listener(
     let mut reply_lag_count: usize = 0;
     let mut reply_lag_p50_s: Option<f64> = None;
     let mut reply_lag_p95_s: Option<f64> = None;
+    let mut last_work_turn_s: Option<f64> = None;
+    let mut work_turn_count: usize = 0;
+    let mut work_turn_p50_s: Option<f64> = None;
+    let mut work_turn_p95_s: Option<f64> = None;
     let mut ack_age_s: Option<f64> = None;
     let mut missed_acks: u32 = 0;
     let mut reconnects: u64 = 0;
@@ -3775,6 +4276,29 @@ pub fn evaluate_health_with_listener(
                     "slow_reply_lag (n={reply_lag_count} p50={p50_val:.1}s p95={p95_val:.1}s; thr p50>{HEALTH_REPLY_LAG_P50_SLOW_S:.0}s or p95>{HEALTH_REPLY_LAG_SLOW_S:.0}s)"
                 ));
             }
+            last_work_turn_s = obj
+                .get("last_work_turn_s")
+                .and_then(JsonValue::as_f64)
+                .filter(|v| v.is_finite() && *v >= 0.0)
+                .map(|v| (v * 1000.0).round() / 1000.0);
+            let mut work_samples: Vec<f64> = obj
+                .get("work_turn_samples")
+                .and_then(JsonValue::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(JsonValue::as_f64)
+                        .filter(|v| v.is_finite() && *v >= 0.0)
+                        .collect()
+                })
+                .unwrap_or_default();
+            if work_samples.len() > WORK_TURN_WINDOW_CAP {
+                let excess = work_samples.len() - WORK_TURN_WINDOW_CAP;
+                work_samples.drain(0..excess);
+            }
+            let (wt_cnt, wt_p50, wt_p95) = reply_lag_percentiles(&work_samples);
+            work_turn_count = wt_cnt;
+            work_turn_p50_s = wt_p50;
+            work_turn_p95_s = wt_p95;
             reconnects = obj
                 .get("reconnects")
                 .and_then(JsonValue::as_f64)
@@ -3864,6 +4388,10 @@ pub fn evaluate_health_with_listener(
         reply_lag_count,
         reply_lag_p50_s,
         reply_lag_p95_s,
+        last_work_turn_s,
+        work_turn_count,
+        work_turn_p50_s,
+        work_turn_p95_s,
         ack_age_s,
         missed_acks,
         reconnects,
@@ -4212,7 +4740,7 @@ pub fn run_daemon_loop<T: HttpTransport>(
     let mut session = GatewaySession::with_backoff(opts.initial_backoff_s, opts.max_backoff_s);
     let mut hb = HeartbeatTracker::new(MAX_MISSED_HEARTBEAT_ACKS);
     let mut health = HealthTelemetry::new(now_unix_secs());
-    let mut pending_user_msgs: VecDeque<(String, f64)> = VecDeque::new();
+    let mut reply_lag_tracker = ReplyLagTracker::default();
     let mut last_compact_flag_ts: Option<f64> = None;
     let mut liveness_state = LivenessState::default();
     let deaf_alert_enabled = parse_deaf_alert_enabled(
@@ -4616,6 +5144,7 @@ pub fn run_daemon_loop<T: HttpTransport>(
                                                 &rec,
                                                 is_test_gw,
                                                 msg_gen,
+                                                arrival_ts,
                                             );
                                             spawn_typing_indicator(
                                                 cfg,
@@ -4643,11 +5172,7 @@ pub fn run_daemon_loop<T: HttpTransport>(
                                             );
                                             health.messages_in =
                                                 health.messages_in.saturating_add(1);
-                                            record_user_msg(
-                                                &mut pending_user_msgs,
-                                                &rec.id,
-                                                arrival_ts,
-                                            );
+                                            reply_lag_tracker.on_user_msg(&rec.id, arrival_ts);
                                             health.sync_from_runtime(&session, &hb, ts);
                                             let _ =
                                                 write_health_telemetry(&cfg.health_file, &health);
@@ -4670,51 +5195,16 @@ pub fn run_daemon_loop<T: HttpTransport>(
                                             ) && !consume_non_settling_bot_echo(
                                                 bot_msg_id,
                                                 ref_id,
-                                            ) && !is_no_settle_active(&cfg.data_dir, ts) {
-                                                let mut ws_broken = false;
-                                                let cursor_path = resolve_inbox_cursor_path(cfg);
-                                                let unread_count = get_inbox_stats(
-                                                    &cfg.inbox_file,
-                                                    &cursor_path,
-                                                    ts,
-                                                )
-                                                .unread_count;
-                                                match crate::store::settle_state_on_bot_echo_at(
-                                                    cfg,
+                                            ) {
+                                                let no_settle_active =
+                                                    is_no_settle_active(&cfg.data_dir, ts);
+                                                let obs = reply_lag_tracker.on_bot_reply(
                                                     ref_id,
-                                                    unread_count,
+                                                    no_settle_active,
                                                     ts,
-                                                ) {
-                                                    Ok(true) => {
-                                                        if let Err(err) =
-                                                            sync_presence_op3_if_changed(
-                                                                cfg,
-                                                                deaf_override.as_ref(),
-                                                                &mut tick_state.last_presence_sig,
-                                                                |op3| ws.send_text(op3),
-                                                            )
-                                                        {
-                                                            health.set_error(&err.to_string());
-                                                            ws_broken = true;
-                                                        }
-                                                    }
-                                                    Ok(false) => {}
-                                                    Err(err) => {
-                                                        health.set_error(&format!(
-                                                            "fsm settle transition failed: {err}"
-                                                        ));
-                                                        health.sync_from_runtime(&session, &hb, ts);
-                                                        let _ = write_health_telemetry(
-                                                            &cfg.health_file,
-                                                            &health,
-                                                        );
-                                                    }
-                                                }
-                                                if let Some(lag) = consume_reply_lag(
-                                                    &mut pending_user_msgs,
-                                                    ref_id,
-                                                    ts,
-                                                ) {
+                                                );
+                                                let mut health_dirty = false;
+                                                if let Some(lag) = obs.reply_lag_s {
                                                     health.record_reply_lag(lag);
                                                     let _ = maybe_write_compact_needed_flag(
                                                         &cfg.data_dir,
@@ -4723,31 +5213,94 @@ pub fn run_daemon_loop<T: HttpTransport>(
                                                         health.heartbeat_ms,
                                                         &mut last_compact_flag_ts,
                                                     );
+                                                    health_dirty = true;
+                                                }
+                                                if let Some(work_s) = obs.work_turn_s {
+                                                    health.record_work_turn(work_s);
+                                                    health_dirty = true;
+                                                }
+                                                if health_dirty {
                                                     health.sync_from_runtime(&session, &hb, ts);
                                                     let _ = write_health_telemetry(
                                                         &cfg.health_file,
                                                         &health,
                                                     );
                                                 }
-                                                write_typing_stop_signal(&cfg.data_dir, ts);
-                                                let cfg_c = cfg.clone();
-                                                let tok_c = token.clone();
-                                                let tr_c = Arc::clone(&hot_transport);
-                                                spawn_side_worker(
-                                                    "pure-bot-echo-clear",
-                                                    move || {
-                                                        let _ = update_pending_seen_status(
-                                                            &cfg_c, &tok_c, &tr_c, "done", ts,
+                                                if !no_settle_active {
+                                                    let mut ws_broken = false;
+                                                    let mut skip_echo_clear = false;
+                                                    let cursor_path = resolve_inbox_cursor_path(cfg);
+                                                    let unread_count = get_inbox_stats(
+                                                        &cfg.inbox_file,
+                                                        &cursor_path,
+                                                        ts,
+                                                    )
+                                                    .unread_count;
+                                                    match crate::store::settle_state_for_bot_echo_at(
+                                                        cfg,
+                                                        ref_id,
+                                                        unread_count,
+                                                        ts,
+                                                    ) {
+                                                        Ok(outcome) => {
+                                                            // Preserve typing and pending 💭 when a newer unread user message arrived.
+                                                            if outcome
+                                                                == crate::store::SettleOutcome::Preserved(
+                                                                    ChatState::Received,
+                                                                )
+                                                            {
+                                                                skip_echo_clear = true;
+                                                            }
+                                                            // Always sync OP 3 on change (even if CLI `send` settled state first).
+                                                            if let Err(err) =
+                                                                sync_presence_op3_if_changed(
+                                                                    cfg,
+                                                                    deaf_override.as_ref(),
+                                                                    &mut tick_state
+                                                                        .last_presence_sig,
+                                                                    |op3| ws.send_text(op3),
+                                                                )
+                                                            {
+                                                                health.set_error(&err.to_string());
+                                                                ws_broken = true;
+                                                            }
+                                                        }
+                                                        Err(err) => {
+                                                            health.set_error(&format!(
+                                                                "fsm settle transition failed: {err}"
+                                                            ));
+                                                            health.sync_from_runtime(
+                                                                &session, &hb, ts,
+                                                            );
+                                                            let _ = write_health_telemetry(
+                                                                &cfg.health_file,
+                                                                &health,
+                                                            );
+                                                        }
+                                                    }
+                                                    if !skip_echo_clear {
+                                                        write_typing_stop_signal(&cfg.data_dir, ts);
+                                                        let cfg_c = cfg.clone();
+                                                        let tok_c = token.clone();
+                                                        let tr_c = Arc::clone(&hot_transport);
+                                                        spawn_side_worker(
+                                                            "pure-bot-echo-clear",
+                                                            move || {
+                                                                let _ = update_pending_seen_status(
+                                                                    &cfg_c, &tok_c, &tr_c, "done",
+                                                                    ts,
+                                                                );
+                                                            },
                                                         );
-                                                    },
-                                                );
-                                                if ws_broken {
-                                                    health.sync_from_runtime(&session, &hb, ts);
-                                                    let _ = write_health_telemetry(
-                                                        &cfg.health_file,
-                                                        &health,
-                                                    );
-                                                    break;
+                                                    }
+                                                    if ws_broken {
+                                                        health.sync_from_runtime(&session, &hb, ts);
+                                                        let _ = write_health_telemetry(
+                                                            &cfg.health_file,
+                                                            &health,
+                                                        );
+                                                        break;
+                                                    }
                                                 }
                                             }
                                         }
@@ -4768,6 +5321,34 @@ pub fn run_daemon_loop<T: HttpTransport>(
                                             health.sync_from_runtime(&session, &hb, ts);
                                             let _ =
                                                 write_health_telemetry(&cfg.health_file, &health);
+                                        }
+                                        Ok(ReactionAction::IgnoredBot) => {
+                                            if let Some((target_mid, emoji)) =
+                                                extract_own_bot_channel_reaction(
+                                                    cfg,
+                                                    &data,
+                                                    &session.bot_user_id,
+                                                )
+                                                && !take_auto_intake_reaction(target_mid, emoji)
+                                                && let Some(lag) = reply_lag_tracker
+                                                    .on_bot_explicit_reaction(
+                                                        target_mid, emoji, ts,
+                                                    )
+                                            {
+                                                health.record_reply_lag(lag);
+                                                let _ = maybe_write_compact_needed_flag(
+                                                    &cfg.data_dir,
+                                                    ts,
+                                                    &health.reply_lag_samples,
+                                                    health.heartbeat_ms,
+                                                    &mut last_compact_flag_ts,
+                                                );
+                                                health.sync_from_runtime(&session, &hb, ts);
+                                                let _ = write_health_telemetry(
+                                                    &cfg.health_file,
+                                                    &health,
+                                                );
+                                            }
                                         }
                                         Ok(_) => {}
                                         Err(err) => {

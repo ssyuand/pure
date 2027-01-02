@@ -15,7 +15,7 @@ use crate::json::{self, JsonValue, push_json_f64, push_json_str, safe_ts};
 use crate::lock::FileLock;
 use crate::store::{
     HistoryRecord, TopicState, collapse_whitespace_truncate, extract_embeds_summary,
-    read_topic_state, record_history_best_effort, settle_state_on_send_at,
+    read_topic_state, record_history_best_effort, settle_state_for_send_at,
     write_topic_state_unlocked,
 };
 use pure_fsm::{ChatSnapshot, ChatState, redact_secrets, write_atomic_private};
@@ -2872,8 +2872,9 @@ pub fn send_message_with_attachments_opts<T: HttpTransport>(
     }
 
     let settled = if settle {
-        settle_state_on_send_at(cfg, now_ts)
+        settle_state_for_send_at(cfg, now_ts)
             .map_err(|e| DiscordError::Storage(e.to_string()))?
+            .is_settled()
     } else {
         false
     };
