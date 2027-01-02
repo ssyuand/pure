@@ -10,6 +10,7 @@ iff zero checks FAIL.
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import datetime
 import json
 import math
@@ -544,21 +545,85 @@ def eval_watchdog_preventive_probes(data: dict) -> tuple[str, str]:
     return "PASS", f"probes={probe_count} interval_targets={interval_count} valid"
 
 
+def _run_one_check(name: str, fn) -> tuple[tuple[str, str, str], float]:
+    c0 = time.monotonic()
+    try:
+        status, detail = fn()
+    except Exception as exc:
+        status, detail = "FAIL", f"exception: {exc}"
+    return (status, name, detail), (time.monotonic() - c0) * 1000.0
+
+
+# Longest-processing-time-first priority hints so heavy selftests start at t=0
+# instead of trailing at the end of registration order (output order stays exact).
+_HEAVY_CHECK_PRIORITY: dict[str, int] = {
+    "test-ratchet-selftest": 0,
+    "wave-delivery-guard": 1,
+    "skill-behavioral-evals": 2,
+    "worktree-isolation-guard": 3,
+    "agy-pre-tool-guard": 4,
+    "local:syuan-core-plugin-valid": 5,
+}
+
+
+def run_checks_parallel(
+    checks: list[tuple[str, object]],
+    jobs: int = 1,
+) -> tuple[list[tuple[str, str, str]], list[tuple[str, float]]]:
+    """Execute `(name, fn)` checks with up to `jobs` workers, preserving registration order."""
+    if jobs < 1:
+        raise ValueError(f"jobs must be >= 1, got {jobs}")
+    if not checks:
+        return [], []
+    if jobs == 1 or len(checks) == 1:
+        ordered = [_run_one_check(name, fn) for name, fn in checks]
+    else:
+        max_workers = min(jobs, len(checks))
+        submit_order = sorted(
+            range(len(checks)),
+            key=lambda idx: (_HEAVY_CHECK_PRIORITY.get(checks[idx][0], 100), idx),
+        )
+        futures: list[concurrent.futures.Future | None] = [None] * len(checks)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
+            for idx in submit_order:
+                name, fn = checks[idx]
+                futures[idx] = pool.submit(_run_one_check, name, fn)
+            ordered = [fut.result() for fut in futures if fut is not None]
+    results = [res for res, _ in ordered]
+    timings = [(res[1], ms) for res, ms in ordered]
+    return results, timings
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Fast regression eval suite for historical pitfalls & hard guards.")
     parser.add_argument("--ci", action="store_true", help="Skip live-host-only checks (systemd/daemon/local private config).")
+    parser.add_argument(
+        "--jobs",
+        type=int,
+        default=None,
+        help="Max parallel worker threads (default: min(8, max(6, cpu_count)); 1 = sequential).",
+    )
+    parser.add_argument(
+        "--timings",
+        action="store_true",
+        help="Print top slowest check durations to stderr without altering stdout.",
+    )
     args = parser.parse_args()
     ci_mode = bool(args.ci)
+    if args.jobs is None:
+        # Why: ops-eval mixes 4 subprocess-heavy selftests with 60+ I/O-bound checks;
+        # >=6 workers lets fast/I/O checks drain concurrently instead of starving behind the 4 heavy checks.
+        jobs = min(8, max(6, os.cpu_count() or 4))
+    else:
+        if args.jobs < 1:
+            parser.error("--jobs must be >= 1")
+        jobs = args.jobs
 
     t0 = time.monotonic()
-    results: list[tuple[str, str, str]] = []
+    registered_checks: list[tuple[str, object]] = []
 
     def check(name: str, fn) -> None:
-        try:
-            status, detail = fn()
-        except Exception as exc:
-            status, detail = "FAIL", f"exception: {exc}"
-        results.append((status, name, detail))
+        registered_checks.append((name, fn))
 
     # 1. reply-lint built-in selftest
     def c_reply_lint_selftest():
@@ -2586,8 +2651,9 @@ def main() -> int:
 
     # Optional private host-specific invariants from ~/.config/pure/eval-targets.json
     targets_file = HOME / ".config/pure/eval-targets.json"
+    trailing_skips: list[tuple[str, str, str]] = []
     if ci_mode:
-        results.append(("SKIP", "local:eval-targets.json", "ci mode"))
+        trailing_skips.append(("SKIP", "local:eval-targets.json", "ci mode"))
     elif targets_file.is_file():
         cfg = json.loads(targets_file.read_text(encoding="utf-8"))
         for spec in cfg.get("targets", []):
@@ -2596,7 +2662,10 @@ def main() -> int:
             tname = spec.get("name", "unnamed-target")
             check(f"local:{tname}", lambda s=spec: eval_local_target(s))
     else:
-        results.append(("SKIP", "local:eval-targets.json", "not configured"))
+        trailing_skips.append(("SKIP", "local:eval-targets.json", "not configured"))
+
+    results, timings = run_checks_parallel(registered_checks, jobs=jobs)
+    results.extend(trailing_skips)
 
     elapsed_ms = (time.monotonic() - t0) * 1000.0
     passed = sum(1 for s, _, _ in results if s == "PASS")
@@ -2605,6 +2674,11 @@ def main() -> int:
     for status, name, detail in results:
         print(f"[{status}] {name}: {detail}")
     print(f"OPS_EVAL {'PASS' if failed == 0 else 'FAIL'} pass={passed} fail={failed} skip={skipped} ms={elapsed_ms:.0f}")
+    if args.timings:
+        top = sorted(timings, key=lambda item: (-item[1], item[0]))[:15]
+        print(f"OPS_EVAL_TIMINGS jobs={jobs} total_ms={elapsed_ms:.0f} top={len(top)}", file=sys.stderr)
+        for name, ms in top:
+            print(f"  {ms:7.1f} ms  {name}", file=sys.stderr)
     return 0 if failed == 0 else 1
 
 

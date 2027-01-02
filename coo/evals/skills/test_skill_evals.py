@@ -3,7 +3,10 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
+import importlib.util
+import io
 import json
 import pathlib
 import shutil
@@ -16,6 +19,18 @@ EVAL_DIR = pathlib.Path(__file__).resolve().parent
 SCRIPT = EVAL_DIR / "run-skill-evals.py"
 LIVE_CASES = EVAL_DIR / "cases.json"
 LIVE_SKILLS = EVAL_DIR.parents[2] / "coo/gemini/plugins/syuan-core/skills"
+_RUNNER_MOD = None
+
+
+def _get_runner_mod():
+    global _RUNNER_MOD
+    if _RUNNER_MOD is None:
+        spec = importlib.util.spec_from_file_location("run_skill_evals_inproc", SCRIPT)
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        _RUNNER_MOD = mod
+    return _RUNNER_MOD
 
 
 def sha256_file(path: pathlib.Path) -> str:
@@ -23,12 +38,24 @@ def sha256_file(path: pathlib.Path) -> str:
 
 
 def run_cli(*args: str) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        [sys.executable, str(SCRIPT), *args],
-        text=True,
-        capture_output=True,
-        timeout=15,
-    )
+    # Why: invoke run-skill-evals.py main() in-process with captured argv/stdout/stderr to avoid
+    # 9 redundant Python interpreter startups (~600ms) while still testing full argparse/IO/exit codes.
+    mod = _get_runner_mod()
+    out_buf = io.StringIO()
+    err_buf = io.StringIO()
+    old_argv = sys.argv
+    rc = 0
+    try:
+        sys.argv = [str(SCRIPT), *args]
+        with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
+            try:
+                res = mod.main()
+                rc = int(res) if res is not None else 0
+            except SystemExit as exc:
+                rc = int(exc.code) if isinstance(exc.code, int) else (1 if exc.code else 0)
+    finally:
+        sys.argv = old_argv
+    return subprocess.CompletedProcess([sys.executable, str(SCRIPT), *args], rc, out_buf.getvalue(), err_buf.getvalue())
 
 
 def make_fixture_case(skill_name: str, source_hash: str | None) -> dict:

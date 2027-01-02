@@ -40,9 +40,13 @@ implementation files change:
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import json
+import os
 import pathlib
 import re
+import secrets
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -1935,19 +1939,133 @@ def git(repo: pathlib.Path, *args: str) -> subprocess.CompletedProcess[str]:
     )
 
 
-def _git_show_text_strict(repo: pathlib.Path, rev_path: str) -> tuple[bool, str]:
-    """Read a git blob as strict UTF-8 text; fail closed on non-zero exit, NUL bytes, or invalid UTF-8."""
+_OID_RE = re.compile(r"^[0-9a-f]{40,64}$")
+
+
+def _git_show_raw_blob(repo: pathlib.Path, spec: str) -> bytes | None:
+    if "\x00" in spec:
+        return None
     r = subprocess.run(
-        ["git", "-C", str(repo), "show", rev_path],
+        ["git", "-C", str(repo), "show", spec],
         capture_output=True,
         timeout=15,
     )
-    if r.returncode != 0 or b"\x00" in r.stdout:
+    return r.stdout if r.returncode == 0 else None
+
+
+def _git_cat_files_batch(repo: pathlib.Path, specs: list[str]) -> dict[str, bytes | None]:
+    """Read multiple git blobs in one `git cat-file --batch` subprocess (fail-closed fallback)."""
+    unique = list(dict.fromkeys(specs))
+    if not unique:
+        return {}
+    batch_specs: list[str] = []
+    single_specs: list[str] = []
+    for spec in unique:
+        # Exclude specs containing CR/LF/NUL from line-delimited `--batch` stdin so they cannot desync sibling specs.
+        if "\n" in spec or "\r" in spec or "\x00" in spec:
+            single_specs.append(spec)
+        else:
+            batch_specs.append(spec)
+
+    out: dict[str, bytes | None] = {}
+    for spec in single_specs:
+        out[spec] = _git_show_raw_blob(repo, spec)
+
+    if not batch_specs:
+        return out
+
+    payload = ("\n".join(batch_specs) + "\n").encode("utf-8")
+    r = subprocess.run(
+        ["git", "-C", str(repo), "cat-file", "--batch"],
+        input=payload,
+        capture_output=True,
+        timeout=15,
+    )
+    if r.returncode != 0:
+        for spec in batch_specs:
+            out[spec] = _git_show_raw_blob(repo, spec)
+        return out
+
+    buf = r.stdout
+    pos = 0
+    n = len(buf)
+    desynced_from: int | None = None
+    for idx, spec in enumerate(batch_specs):
+        nl = buf.find(b"\n", pos)
+        if nl == -1:
+            desynced_from = idx
+            break
+        header = buf[pos:nl].decode("utf-8", errors="replace")
+        pos = nl + 1
+        if header.endswith(" missing") or header.endswith(" ambiguous"):
+            out[spec] = None
+            continue
+        parts = header.split()
+        if len(parts) != 3 or not parts[2].isdigit():
+            desynced_from = idx
+            break
+        size = int(parts[2])
+        if pos + size >= n or buf[pos + size : pos + size + 1] != b"\n":
+            desynced_from = idx
+            break
+        if parts[1] == "blob":
+            out[spec] = buf[pos : pos + size]
+        else:
+            out[spec] = None
+        pos += size + 1
+
+    if desynced_from is not None:
+        for spec in batch_specs[desynced_from:]:
+            out[spec] = _git_show_raw_blob(repo, spec)
+    return out
+
+
+def _decode_blob_strict_utf8(raw: bytes | None) -> tuple[bool, str]:
+    if raw is None or b"\x00" in raw:
         return False, ""
     try:
-        return True, r.stdout.decode("utf-8")
+        return True, raw.decode("utf-8")
     except UnicodeDecodeError:
         return False, ""
+
+
+def _git_show_text_strict(repo: pathlib.Path, rev_path: str) -> tuple[bool, str]:
+    """Read a git blob as strict UTF-8 text; fail closed on non-zero exit, NUL bytes, or invalid UTF-8."""
+    return _decode_blob_strict_utf8(_git_show_raw_blob(repo, rev_path))
+
+
+def _parse_git_log_records(
+    raw: str,
+    nonce: str,
+) -> tuple[bool, list[tuple[str, str, str, list[tuple[str, str | None, str]]]], str]:
+    """Strictly parse `git log -M --name-status -z --pretty=tformat:%x00<nonce>%x00%H%x00%P%x00%B%x00`."""
+    if not raw:
+        return True, [], ""
+    marker = f"\x00{nonce}\x00"
+    recs = raw.split(marker)
+    if recs[0] != "":
+        return False, [], f"unexpected leading bytes before first record marker: {recs[0][:60]!r}"
+    commits: list[tuple[str, str, str, list[tuple[str, str | None, str]]]] = []
+    for idx, rec in enumerate(recs[1:], start=1):
+        parts = rec.split("\x00", 3)
+        if len(parts) != 4:
+            return False, [], f"record {idx}: expected 4 NUL-separated fields, got {len(parts)}"
+        sha_s, parents_s, body_s, rest = parts
+        if not _OID_RE.fullmatch(sha_s):
+            return False, [], f"record {idx}: invalid commit OID {sha_s!r}"
+        parent_tokens = parents_s.split(" ") if parents_s else []
+        if any(not _OID_RE.fullmatch(tok) for tok in parent_tokens):
+            return False, [], f"record {idx}: invalid parent OIDs {parents_s!r}"
+        if rest == "\x00":
+            diff_section = ""
+        elif rest.startswith("\x00\n") and rest.endswith("\x00"):
+            diff_section = rest[2:]
+        else:
+            return False, [], f"record {idx}: unexpected name-status separator {rest[:32]!r}"
+        # Match `git diff-tree <sha>` (without `--root`/`-m`): only single-parent commits have diff rows.
+        rows = _parse_name_status_z(diff_section) if len(parent_tokens) == 1 and diff_section else []
+        commits.append((sha_s, parents_s, body_s, rows))
+    return True, commits, ""
 
 
 def evaluate_range(
@@ -1956,7 +2074,22 @@ def evaluate_range(
     head: str,
     allow_no_tests: bool = False,
 ) -> dict:
-    r_log = git(repo, "log", "--reverse", "--format=%H%x09%s", f"{base}..{head}")
+    # Why: fetch SHA, parent SHAs (%P), full body (%B), and per-commit `-M --name-status -z`
+    # rows in a single `git log` call framed with a per-invocation 128-bit nonce + NULs so
+    # arbitrary control bytes (\x1e/\x1f/\r/\n) in commit messages can never forge or drop records.
+    nonce = f"RATCHET_REC_{secrets.token_hex(16)}"
+    r_log = git(
+        repo,
+        "-c",
+        "core.quotePath=false",
+        "log",
+        "--reverse",
+        "-M",
+        "--name-status",
+        "-z",
+        f"--pretty=tformat:%x00{nonce}%x00%H%x00%P%x00%B%x00",
+        f"{base}..{head}",
+    )
     if r_log.returncode != 0:
         return {
             "ok": False,
@@ -1966,7 +2099,16 @@ def evaluate_range(
             "commits": 0,
         }
 
-    commits = [ln for ln in r_log.stdout.splitlines() if ln.strip()]
+    parse_ok, commits, parse_err = _parse_git_log_records(r_log.stdout, nonce)
+    if not parse_ok:
+        return {
+            "ok": False,
+            "reason": "git_log_parse_failed",
+            "detail": parse_err[:200],
+            "violations": ["git_log_parse_failed"],
+            "commits": 0,
+        }
+
     violations: list[str] = []
     first_standalone_test_idx: int | None = None
     first_impl_idx: int | None = None
@@ -1984,55 +2126,19 @@ def evaluate_range(
     # Condition (d) & net-range deletion verification: check push range (merge-base..head)
     # with `-M` so prod-rename spoofs, split-commit test rename-and-weaken, add-then-delete
     # spoofs, delete-then-readd weakening, and unrelated/orphan histories all fail closed.
-    r_mb = git(repo, "merge-base", base, head)
-    diff_base = r_mb.stdout.strip() if r_mb.returncode == 0 else ""
+    # Fast-path: if every commit in `base..head` is single-parent and zero commits deleted/renamed
+    # any path, then `merge-base..head` cannot have any `'D'` entries either.
+    may_have_range_deletions = any(
+        len(parents_s.split()) != 1 or any(st == "D" or st.startswith("R") for st, _, _ in rows)
+        for _sha, parents_s, _body, rows in commits
+    )
     deleted_prod_files_in_range: list[str] = []
     deleted_test_files_in_range: set[str] = set()
-    if commits and diff_base:
-        r_range_status = git(
-            repo,
-            "-c",
-            "core.quotePath=false",
-            "diff-tree",
-            "--no-commit-id",
-            "--name-status",
-            "-r",
-            "-M",
-            "-z",
-            diff_base,
-            head,
-        )
-        if r_range_status.returncode == 0:
-            range_rows = _parse_name_status_z(r_range_status.stdout)
-            deleted_prod_files_in_range = sorted(
-                {p for st, _old_p, p in range_rows if st == "D" and is_impl_file(p)}
-            )
-            deleted_test_files_in_range = {
-                p for st, _old_p, p in range_rows if st == "D" and is_test_file(p)
-            }
-
-    for idx, entry in enumerate(commits):
-        sha = entry.split("\t", 1)[0].strip()
-        r_files = git(repo, "-c", "core.quotePath=false", "diff-tree", "--no-commit-id", "--name-only", "-r", sha)
-        if r_files.returncode != 0:
-            violations.append(f"diff_tree_failed:{sha[:7]}")
-            continue
-        files = [f.strip() for f in r_files.stdout.splitlines() if f.strip()]
-        t_files = [f for f in files if is_test_file(f)]
-        raw_i_files = [f for f in files if is_impl_file(f)]
-
-        # Check commit parent count and exact `-M` statuses for fail-closed Rust `#[cfg(test)]`
-        # diff classification (`M`) and whole-file `Test-Retire:` deletion checks (`D`, never `M`/`R`).
-        rs_candidates = [f for f in raw_i_files if f.lower().endswith(".rs")]
-        has_single_parent = False
-        modified_in_place_rs: set[str] = set()
-        deleted_in_commit: set[str] = set()
-        if rs_candidates or t_files:
-            r_parents = git(repo, "rev-list", "--parents", "-n", "1", sha)
-            if r_parents.returncode == 0:
-                parts = r_parents.stdout.strip().split()
-                has_single_parent = len(parts) == 2
-            r_status = git(
+    if commits and may_have_range_deletions:
+        r_mb = git(repo, "merge-base", base, head)
+        diff_base = r_mb.stdout.strip() if r_mb.returncode == 0 else ""
+        if diff_base:
+            r_range_status = git(
                 repo,
                 "-c",
                 "core.quotePath=false",
@@ -2042,14 +2148,61 @@ def evaluate_range(
                 "-r",
                 "-M",
                 "-z",
-                sha,
+                diff_base,
+                head,
             )
-            if r_status.returncode == 0:
-                for st, _old_p, new_p in _parse_name_status_z(r_status.stdout):
-                    if st == "M":
-                        modified_in_place_rs.add(new_p)
-                    elif st == "D":
-                        deleted_in_commit.add(new_p)
+            if r_range_status.returncode == 0:
+                range_rows = _parse_name_status_z(r_range_status.stdout)
+                deleted_prod_files_in_range = sorted(
+                    {p for st, _old_p, p in range_rows if st == "D" and is_impl_file(p)}
+                )
+                deleted_test_files_in_range = {
+                    p for st, _old_p, p in range_rows if st == "D" and is_test_file(p)
+                }
+
+    # Pre-fetch all needed blob contents across all commits in one `git cat-file --batch` call.
+    blob_specs: list[str] = []
+    commit_file_sets: list[tuple[list[str], list[str], set[str], set[str], set[str], bool]] = []
+    for sha, parents_str, _commit_body, status_rows in commits:
+        files_set: set[str] = set()
+        modified_in_place_rs: set[str] = set()
+        deleted_in_commit: set[str] = set()
+        added_in_commit: set[str] = set()
+        for st, old_p, new_p in status_rows:
+            if new_p:
+                files_set.add(new_p)
+            if st.startswith("R") and old_p:
+                files_set.add(old_p)
+            if st == "M":
+                modified_in_place_rs.add(new_p)
+            elif st == "D":
+                deleted_in_commit.add(new_p)
+            elif st == "A":
+                added_in_commit.add(new_p)
+        files = sorted(files_set)
+        t_files = [f for f in files if is_test_file(f)]
+        raw_i_files = [f for f in files if is_impl_file(f)]
+        has_single_parent = len(parents_str.split()) == 1
+        commit_file_sets.append(
+            (t_files, raw_i_files, modified_in_place_rs, deleted_in_commit, added_in_commit, has_single_parent)
+        )
+        for tf in t_files:
+            if tf not in deleted_in_commit:
+                blob_specs.append(f"{sha}:{tf}")
+            if has_single_parent and tf not in added_in_commit:
+                blob_specs.append(f"{sha}^:{tf}")
+        for rf in raw_i_files:
+            if rf.lower().endswith(".rs"):
+                if has_single_parent and rf not in added_in_commit:
+                    blob_specs.append(f"{sha}^:{rf}")
+                if rf not in deleted_in_commit:
+                    blob_specs.append(f"{sha}:{rf}")
+    blob_cache = _git_cat_files_batch(repo, blob_specs)
+
+    for idx, (sha, _parents_str, commit_body, _status_rows) in enumerate(commits):
+        t_files, raw_i_files, modified_in_place_rs, deleted_in_commit, added_in_commit, has_single_parent = (
+            commit_file_sets[idx]
+        )
 
         # Inspect `.rs` impl candidates once to partition pure `#[cfg(test)]`-only diffs from real impl diffs.
         rs_inspections: dict[str, dict] = {}
@@ -2059,25 +2212,65 @@ def evaluate_range(
             if not rf.lower().endswith(".rs"):
                 i_files.append(rf)
                 continue
-            is_binary = False
-            r_numstat = git(repo, "show", "--numstat", "--format=", sha, "--", rf)
-            if r_numstat.returncode == 0:
-                for ns_line in r_numstat.stdout.splitlines():
-                    if ns_line.startswith("-\t-\t"):
-                        is_binary = True
-                        break
-
-            r_diff = git(repo, "show", "--unified=0", "--format=", sha, "--", rf)
-            removed_lines, added_lines = ([], []) if is_binary else _parse_diff_lines(r_diff.stdout)
-            if not is_binary and "\x00" in r_diff.stdout:
-                is_binary = True
-
-            if is_binary:
+            raw_new_rf = blob_cache.get(f"{sha}:{rf}")
+            raw_old_rf = blob_cache.get(f"{sha}^:{rf}")
+            if has_single_parent and rf in added_in_commit and rf not in deleted_in_commit and raw_new_rf is not None:
+                is_binary = b"\x00" in raw_new_rf
+                diff_ok = True
                 old_ok_git, old_src = False, ""
+                new_ok_git, new_src = (False, "") if is_binary else _decode_blob_strict_utf8(raw_new_rf)
+                removed_lines = []
+                added_lines = (
+                    []
+                    if is_binary
+                    else list(enumerate(_split_lf_lines(raw_new_rf.decode("utf-8", errors="replace")), start=1))
+                )
+            elif has_single_parent and rf in deleted_in_commit and rf not in added_in_commit and raw_old_rf is not None:
+                is_binary = b"\x00" in raw_old_rf
+                diff_ok = True
+                old_ok_git, old_src = (False, "") if is_binary else _decode_blob_strict_utf8(raw_old_rf)
                 new_ok_git, new_src = False, ""
+                removed_lines = (
+                    []
+                    if is_binary
+                    else list(enumerate(_split_lf_lines(raw_old_rf.decode("utf-8", errors="replace")), start=1))
+                )
+                added_lines = []
             else:
-                old_ok_git, old_src = _git_show_text_strict(repo, f"{sha}^:{rf}") if has_single_parent else (False, "")
-                new_ok_git, new_src = _git_show_text_strict(repo, f"{sha}:{rf}")
+                r_diff = git(repo, "show", "--numstat", "-p", "--unified=0", "--format=", sha, "--", rf)
+                diff_ok = r_diff.returncode == 0
+                is_binary = False
+                if diff_ok:
+                    for ns_line in r_diff.stdout.splitlines():
+                        if ns_line.startswith("diff --git "):
+                            break
+                        if ns_line.startswith("-\t-\t"):
+                            is_binary = True
+                            break
+                removed_lines, added_lines = ([], []) if is_binary else _parse_diff_lines(r_diff.stdout)
+                if not is_binary and "\x00" in r_diff.stdout:
+                    is_binary = True
+
+                if is_binary:
+                    old_ok_git, old_src = False, ""
+                    new_ok_git, new_src = False, ""
+                else:
+                    if has_single_parent and rf not in added_in_commit:
+                        old_ok_git, old_src = (
+                            _decode_blob_strict_utf8(raw_old_rf)
+                            if raw_old_rf is not None
+                            else _git_show_text_strict(repo, f"{sha}^:{rf}")
+                        )
+                    else:
+                        old_ok_git, old_src = False, ""
+                    if rf not in deleted_in_commit:
+                        new_ok_git, new_src = (
+                            _decode_blob_strict_utf8(raw_new_rf)
+                            if raw_new_rf is not None
+                            else _git_show_text_strict(repo, f"{sha}:{rf}")
+                        )
+                    else:
+                        new_ok_git, new_src = False, ""
 
             old_info = parse_rust_cfg_test_info(old_src) if (old_ok_git and not is_binary) else None
             new_info = parse_rust_cfg_test_info(new_src) if (new_ok_git and not is_binary) else None
@@ -2085,7 +2278,7 @@ def evaluate_range(
                 has_single_parent
                 and rf in modified_in_place_rs
                 and not is_binary
-                and r_diff.returncode == 0
+                and diff_ok
                 and old_ok_git
                 and new_ok_git
                 and is_pure_rust_cfg_test_diff(
@@ -2128,17 +2321,12 @@ def evaluate_range(
         commit_test_assertions_removed = 0
         commit_test_assertions_added = 0
         retired_in_this_commit: set[str] = set()
-        r_body_cache: str | None = None
 
         def get_commit_body() -> str:
-            nonlocal r_body_cache
-            if r_body_cache is None:
-                rb = git(repo, "log", "-1", "--format=%B", sha)
-                r_body_cache = rb.stdout if rb.returncode == 0 else ""
-            return r_body_cache
+            return commit_body
 
         def get_skip_reason() -> str | None:
-            return _extract_ratchet_skip(get_commit_body())
+            return _extract_ratchet_skip(commit_body)
 
         commit_valid_test_retire_reasons: list[str] = []
         commit_invalid_test_retire_errors: list[tuple[str, str]] = []
@@ -2159,18 +2347,39 @@ def evaluate_range(
 
         for tf in t_files:
             tf_ext = pathlib.PurePosixPath(tf.replace("\\", "/")).suffix.lower()
-            r_diff = git(repo, "show", "--unified=0", "--format=", sha, "--", tf)
-            removed_lines, added_lines = _parse_diff_lines(r_diff.stdout)
+            raw_new_tf = blob_cache.get(f"{sha}:{tf}")
+            raw_old_tf = blob_cache.get(f"{sha}^:{tf}")
+            if has_single_parent and tf in added_in_commit and tf not in deleted_in_commit and raw_new_tf is not None:
+                removed_lines = []
+                if b"\x00" in raw_new_tf:
+                    added_lines = []
+                else:
+                    added_lines = list(enumerate(_split_lf_lines(raw_new_tf.decode("utf-8", errors="replace")), start=1))
+            elif has_single_parent and tf in deleted_in_commit and tf not in added_in_commit and raw_old_tf is not None:
+                added_lines = []
+                if b"\x00" in raw_old_tf:
+                    removed_lines = []
+                else:
+                    removed_lines = list(enumerate(_split_lf_lines(raw_old_tf.decode("utf-8", errors="replace")), start=1))
+            else:
+                r_diff = git(repo, "show", "--unified=0", "--format=", sha, "--", tf)
+                removed_lines, added_lines = _parse_diff_lines(r_diff.stdout)
             new_code_lines: dict[int, tuple[str, list[tuple[int, int]]]] = {}
             old_code_lines: dict[int, tuple[str, list[tuple[int, int]]]] = {}
             if added_lines:
-                r_new = git(repo, "show", f"{sha}:{tf}")
-                if r_new.returncode == 0:
-                    new_code_lines = _parse_code_lines(r_new.stdout, tf)
+                if raw_new_tf is not None:
+                    new_code_lines = _parse_code_lines(raw_new_tf.decode("utf-8", errors="replace"), tf)
+                else:
+                    r_new = git(repo, "show", f"{sha}:{tf}")
+                    if r_new.returncode == 0:
+                        new_code_lines = _parse_code_lines(r_new.stdout, tf)
             if removed_lines:
-                r_old = git(repo, "show", f"{sha}^:{tf}")
-                if r_old.returncode == 0:
-                    old_code_lines = _parse_code_lines(r_old.stdout, tf)
+                if raw_old_tf is not None:
+                    old_code_lines = _parse_code_lines(raw_old_tf.decode("utf-8", errors="replace"), tf)
+                else:
+                    r_old = git(repo, "show", f"{sha}^:{tf}")
+                    if r_old.returncode == 0:
+                        old_code_lines = _parse_code_lines(r_old.stdout, tf)
 
             # Condition (e): tautology_assertion is NEVER bypassed.
             real_added_asserts = []
@@ -2355,1049 +2564,1330 @@ def evaluate_range(
     }
 
 
-def _init_repo(repo: pathlib.Path) -> str:
-    git(repo, "init")
-    git(repo, "config", "user.name", "Selftest")
-    git(repo, "config", "user.email", "selftest@example.invalid")
-    (repo / "README.md").write_text("# demo\n", encoding="utf-8")
-    git(repo, "add", "README.md")
-    git(repo, "commit", "-m", "init")
-    return git(repo, "rev-parse", "HEAD").stdout.strip()
+def _fast_import_commits(
+    repo: pathlib.Path,
+    commits: list[tuple[str, str | None, str, dict[str, str], list[str], int | None]],
+) -> None:
+    """Populate real git commits/trees/blobs in one `git fast-import` call (selftest speedup)."""
+    chunks: list[bytes] = []
+    ts = 1700000001
+    for idx, (ref, parent, msg, files, deletes, mark) in enumerate(commits):
+        msg_norm = msg if msg.endswith("\n") else (msg + "\n")
+        msg_b = msg_norm.encode("utf-8")
+        chunks.append(f"commit {ref}\n".encode("utf-8"))
+        if mark is not None:
+            chunks.append(f"mark :{mark}\n".encode("utf-8"))
+        chunks.append(f"committer Selftest <selftest@example.invalid> {ts + idx} +0000\n".encode("utf-8"))
+        chunks.append(f"data {len(msg_b)}\n".encode("utf-8"))
+        chunks.append(msg_b + b"\n")
+        if parent:
+            chunks.append(f"from {parent}\n".encode("utf-8"))
+        for path in deletes:
+            chunks.append(f"D {path}\n".encode("utf-8"))
+        for path, content in files.items():
+            cb = content.encode("utf-8")
+            chunks.append(f"M 100644 inline {path}\n".encode("utf-8"))
+            chunks.append(f"data {len(cb)}\n".encode("utf-8"))
+            chunks.append(cb + b"\n")
+    r = subprocess.run(
+        ["git", "-C", str(repo), "fast-import", "--quiet"],
+        input=b"".join(chunks),
+        capture_output=True,
+        timeout=15,
+    )
+    if r.returncode != 0:
+        raise RuntimeError(f"git fast-import failed: {r.stderr.decode('utf-8', errors='replace')}")
+
+
+def _clone_seed_repo(seed_repo: pathlib.Path, seed_head: str, dst: pathlib.Path) -> str:
+    shutil.copytree(seed_repo, dst, dirs_exist_ok=True)
+    return seed_head
 
 
 def run_selftest() -> int:
-    # Scenario 1 (Positive): test committed first, then impl-only commit -> PASS.
-    with tempfile.TemporaryDirectory(prefix="ratchet-pos-") as td:
-        repo = pathlib.Path(td)
-        base = _init_repo(repo)
-        (repo / "tests").mkdir()
-        (repo / "src").mkdir()
-        (repo / "tests/test_calc.py").write_text("def test_add():\n    assert 1 + 1 == 2\n", encoding="utf-8")
-        git(repo, "add", "tests/test_calc.py")
-        git(repo, "commit", "-m", "test: lock add behavior")
-        (repo / "src/calc.py").write_text("def add(a, b):\n    return a + b\n", encoding="utf-8")
-        git(repo, "add", "src/calc.py")
-        git(repo, "commit", "-m", "feat: implement add")
-        res_pos = evaluate_range(repo, base, "HEAD")
-        if not res_pos["ok"] or not res_pos["test_commit_before_impl"]:
-            print(f"SELFTEST_FAIL pos: {res_pos}", file=sys.stderr)
-            return 1
-
-    # Scenario 2 (Negative 1): impl modifies locked test file and weakens assertion -> FAIL.
-    with tempfile.TemporaryDirectory(prefix="ratchet-neg1-") as td:
-        repo = pathlib.Path(td)
-        base = _init_repo(repo)
-        (repo / "tests").mkdir()
-        (repo / "src").mkdir()
-        (repo / "tests/test_calc.py").write_text(
-            "def test_add():\n    assert 1 + 1 == 2\n    assert 2 + 2 == 4\n",
-            encoding="utf-8",
+    # Why: initialize one read-only bare template repo once, copytree per isolated scenario,
+    # and build each scenario's commit graph in a single `git fast-import` inside ThreadPoolExecutor.
+    with tempfile.TemporaryDirectory(prefix="ratchet-seed-") as seed_td:
+        seed_repo = pathlib.Path(seed_td) / "seed.git"
+        subprocess.run(
+            ["git", "init", "--bare", "--template=", "-q", str(seed_repo)],
+            check=True,
+            capture_output=True,
+            timeout=15,
         )
-        git(repo, "add", "tests/test_calc.py")
-        git(repo, "commit", "-m", "test: lock add")
-        (repo / "src/calc.py").write_text("def add(a, b):\n    return a + b\n", encoding="utf-8")
-        (repo / "tests/test_calc.py").write_text("def test_add():\n    pass\n", encoding="utf-8")
-        git(repo, "add", "src/calc.py", "tests/test_calc.py")
-        git(repo, "commit", "-m", "feat: impl weakens locked test")
-        res_n1 = evaluate_range(repo, base, "HEAD")
-        if res_n1["ok"] or not any(v.startswith("tests_modified_with_impl:") for v in res_n1["violations"]):
-            print(f"SELFTEST_FAIL neg1 missing tests_modified_with_impl: {res_n1}", file=sys.stderr)
-            return 1
-        if not any(v.startswith("test_assertions_removed:") for v in res_n1["violations"]):
-            print(f"SELFTEST_FAIL neg1 missing test_assertions_removed: {res_n1}", file=sys.stderr)
-            return 1
-
-    # Scenario 3 (Negative 2): impl-only commit with zero test files -> FAIL; opt-out -> PASS.
-    with tempfile.TemporaryDirectory(prefix="ratchet-neg2-") as td:
-        repo = pathlib.Path(td)
-        base = _init_repo(repo)
-        (repo / "src").mkdir()
-        (repo / "src/calc.py").write_text("def sub(a, b):\n    return a - b\n", encoding="utf-8")
-        git(repo, "add", "src/calc.py")
-        git(repo, "commit", "-m", "feat: impl without test")
-        res_n2 = evaluate_range(repo, base, "HEAD")
-        if res_n2["ok"] or "no_test_first_commit" not in res_n2["violations"]:
-            print(f"SELFTEST_FAIL neg2: {res_n2}", file=sys.stderr)
-            return 1
-        res_opt = evaluate_range(repo, base, "HEAD", allow_no_tests=True)
-        if not res_opt["ok"]:
-            print(f"SELFTEST_FAIL neg2 opt-out: {res_opt}", file=sys.stderr)
-            return 1
-
-    # Scenario 4 (Positive comment cleanup): removing `# assert ...` comment is NOT flagged.
-    with tempfile.TemporaryDirectory(prefix="ratchet-cmt-") as td:
-        repo = pathlib.Path(td)
-        base = _init_repo(repo)
-        (repo / "tests").mkdir()
-        (repo / "tests/test_calc.py").write_text(
-            "# assert old comment\ndef test_ok():\n    assert 1 == 1\n",
-            encoding="utf-8",
+        _fast_import_commits(
+            seed_repo,
+            [("refs/heads/main", None, "init", {"README.md": "# demo\n"}, [], 1)],
         )
-        git(repo, "add", "tests/test_calc.py")
-        git(repo, "commit", "-m", "test: init")
-        base_cmt = git(repo, "rev-parse", "HEAD").stdout.strip()
-        (repo / "tests/test_calc.py").write_text("def test_ok():\n    assert 1 == 1\n", encoding="utf-8")
-        git(repo, "add", "tests/test_calc.py")
-        git(repo, "commit", "-m", "chore: drop comment")
-        res_cmt = evaluate_range(repo, base_cmt, "HEAD")
-        if res_cmt["assertions_removed"] != 0:
-            print(f"SELFTEST_FAIL comment cleanup false positive: {res_cmt}", file=sys.stderr)
+        r_seed = git(seed_repo, "rev-parse", "refs/heads/main")
+        if r_seed.returncode != 0:
+            print(f"SELFTEST_FAIL seed rev-parse failed: {r_seed.stderr}", file=sys.stderr)
             return 1
+        seed_head = r_seed.stdout.strip()
 
-    # Scenario 5 (Positive inline Rust #[cfg(test)]): impl + new #[test] in same .rs passes.
-    with tempfile.TemporaryDirectory(prefix="ratchet-rs-pos-") as td:
-        repo = pathlib.Path(td)
-        base = _init_repo(repo)
-        (repo / "src").mkdir()
-        (repo / "src/lib.rs").write_text(
-            "pub fn add(a: i32, b: i32) -> i32 {\n"
-            "    a + b\n"
-            "}\n\n"
-            "#[cfg(test)]\n"
-            "mod tests {\n"
-            "    use super::*;\n"
-            "    #[test]\n"
-            "    fn adds() {\n"
-            "        assert_eq!(add(1, 2), 3);\n"
-            "    }\n"
-            "}\n",
-            encoding="utf-8",
-        )
-        git(repo, "add", "src/lib.rs")
-        git(repo, "commit", "-m", "feat: add with inline rust test")
-        res_rs = evaluate_range(repo, base, "HEAD")
-        if not res_rs["ok"] or "src/lib.rs" not in res_rs["inline_rust_tests"]:
-            print(f"SELFTEST_FAIL rs_pos: {res_rs}", file=sys.stderr)
-            return 1
+        def _s1() -> str | None:
+            # Scenario 1 (Positive): test committed first, then impl-only commit -> PASS.
+            with tempfile.TemporaryDirectory(prefix="ratchet-pos-") as td:
+                repo = pathlib.Path(td)
+                base = _clone_seed_repo(seed_repo, seed_head, repo)
+                _fast_import_commits(
+                    repo,
+                    [
+                        ("refs/heads/main", base, "test: lock add behavior", {"tests/test_calc.py": "def test_add():\n    assert 1 + 1 == 2\n"}, [], 10),
+                        ("refs/heads/main", ":10", "feat: implement add", {"src/calc.py": "def add(a, b):\n    return a + b\n"}, [], 11),
+                    ],
+                )
+                res_pos = evaluate_range(repo, base, "refs/heads/main")
+                if not res_pos["ok"] or not res_pos["test_commit_before_impl"]:
+                    return f"SELFTEST_FAIL pos: {res_pos}"
+            return None
 
-    # Scenario 6 (Negative inline Rust weakening): removing assert_eq! in #[cfg(test)] fails closed.
-    with tempfile.TemporaryDirectory(prefix="ratchet-rs-neg-") as td:
-        repo = pathlib.Path(td)
-        _init_repo(repo)
-        (repo / "src").mkdir()
-        (repo / "src/lib.rs").write_text(
-            "pub fn add(a: i32, b: i32) -> i32 { a + b }\n\n"
-            "#[cfg(test)]\n"
-            "mod tests {\n"
-            "    use super::*;\n"
-            "    #[test]\n"
-            "    fn adds() {\n"
-            "        assert_eq!(add(1, 2), 3);\n"
-            "        assert_eq!(add(2, 2), 4);\n"
-            "    }\n"
-            "}\n",
-            encoding="utf-8",
-        )
-        git(repo, "add", "src/lib.rs")
-        git(repo, "commit", "-m", "feat: init rust lib")
-        base_rs = git(repo, "rev-parse", "HEAD").stdout.strip()
-        (repo / "src/lib.rs").write_text(
-            "pub fn add(a: i32, b: i32) -> i32 { a + b + 0 }\n\n"
-            "#[cfg(test)]\n"
-            "mod tests {\n"
-            "    use super::*;\n"
-            "    #[test]\n"
-            "    fn adds() {\n"
-            "        assert_eq!(add(1, 2), 3);\n"
-            "    }\n"
-            "}\n",
-            encoding="utf-8",
-        )
-        git(repo, "add", "src/lib.rs")
-        git(repo, "commit", "-m", "refactor: drop rust assert\n\nRatchet-Skip: refactor attempt")
-        res_rs_neg = evaluate_range(repo, base_rs, "HEAD")
-        if res_rs_neg["ok"] or not any(v.startswith("test_assertions_removed:") for v in res_rs_neg["violations"]):
-            print(f"SELFTEST_FAIL rs_neg (must block even with Ratchet-Skip): {res_rs_neg}", file=sys.stderr)
-            return 1
+        def _s2() -> str | None:
+            # Scenario 2 (Negative 1): impl modifies locked test file and weakens assertion -> FAIL.
+            with tempfile.TemporaryDirectory(prefix="ratchet-neg1-") as td:
+                repo = pathlib.Path(td)
+                base = _clone_seed_repo(seed_repo, seed_head, repo)
+                _fast_import_commits(
+                    repo,
+                    [
+                        (
+                            "refs/heads/main",
+                            base,
+                            "test: lock add",
+                            {"tests/test_calc.py": "def test_add():\n    assert 1 + 1 == 2\n    assert 2 + 2 == 4\n"},
+                            [],
+                            10,
+                        ),
+                        (
+                            "refs/heads/main",
+                            ":10",
+                            "feat: impl weakens locked test",
+                            {
+                                "src/calc.py": "def add(a, b):\n    return a + b\n",
+                                "tests/test_calc.py": "def test_add():\n    pass\n",
+                            },
+                            [],
+                            11,
+                        ),
+                    ],
+                )
+                res_n1 = evaluate_range(repo, base, "refs/heads/main")
+                if res_n1["ok"] or not any(v.startswith("tests_modified_with_impl:") for v in res_n1["violations"]):
+                    return f"SELFTEST_FAIL neg1 missing tests_modified_with_impl: {res_n1}"
+                if not any(v.startswith("test_assertions_removed:") for v in res_n1["violations"]):
+                    return f"SELFTEST_FAIL neg1 missing test_assertions_removed: {res_n1}"
+            return None
 
-    # Scenario 7 (Mutation comment gaming): `// #[test]` + `// assert!(true)` must NOT count as inline test.
-    with tempfile.TemporaryDirectory(prefix="ratchet-rs-mut-") as td:
-        repo = pathlib.Path(td)
-        base = _init_repo(repo)
-        (repo / "src").mkdir()
-        (repo / "src/lib.rs").write_text(
-            "pub fn stub() -> i32 {\n"
-            "    // #[test]\n"
-            "    // assert!(true);\n"
-            "    42\n"
-            "}\n",
-            encoding="utf-8",
-        )
-        git(repo, "add", "src/lib.rs")
-        git(repo, "commit", "-m", "feat: fake commented test")
-        res_rs_mut = evaluate_range(repo, base, "HEAD")
-        if res_rs_mut["ok"] or "no_test_first_commit" not in res_rs_mut["violations"]:
-            print(f"SELFTEST_FAIL rs_mut (comment gaming passed): {res_rs_mut}", file=sys.stderr)
-            return 1
+        def _s3() -> str | None:
+            # Scenario 3 (Negative 2): impl-only commit with zero test files -> FAIL; opt-out -> PASS.
+            with tempfile.TemporaryDirectory(prefix="ratchet-neg2-") as td:
+                repo = pathlib.Path(td)
+                base = _clone_seed_repo(seed_repo, seed_head, repo)
+                _fast_import_commits(
+                    repo,
+                    [("refs/heads/main", base, "feat: impl without test", {"src/calc.py": "def sub(a, b):\n    return a - b\n"}, [], 10)],
+                )
+                res_n2 = evaluate_range(repo, base, "refs/heads/main")
+                if res_n2["ok"] or "no_test_first_commit" not in res_n2["violations"]:
+                    return f"SELFTEST_FAIL neg2: {res_n2}"
+                res_opt = evaluate_range(repo, base, "refs/heads/main", allow_no_tests=True)
+                if not res_opt["ok"]:
+                    return f"SELFTEST_FAIL neg2 opt-out: {res_opt}"
+            return None
 
-    # Scenario 8 (Positive docs/config-only commit): `.md` + `.yml` passes with zero tests.
-    with tempfile.TemporaryDirectory(prefix="ratchet-docs-") as td:
-        repo = pathlib.Path(td)
-        base = _init_repo(repo)
-        (repo / "ENFORCEMENT.md").write_text("# Enforcement\n", encoding="utf-8")
-        (repo / ".github/workflows").mkdir(parents=True)
-        (repo / ".github/workflows/ci.yml").write_text("name: ci\n", encoding="utf-8")
-        git(repo, "add", "ENFORCEMENT.md", ".github/workflows/ci.yml")
-        git(repo, "commit", "-m", "docs: update enforcement and ci")
-        res_docs = evaluate_range(repo, base, "HEAD")
-        if not res_docs["ok"]:
-            print(f"SELFTEST_FAIL docs: {res_docs}", file=sys.stderr)
-            return 1
+        def _s4() -> str | None:
+            # Scenario 4 (Positive comment cleanup): removing `# assert ...` comment is NOT flagged.
+            with tempfile.TemporaryDirectory(prefix="ratchet-cmt-") as td:
+                repo = pathlib.Path(td)
+                base = _clone_seed_repo(seed_repo, seed_head, repo)
+                _fast_import_commits(
+                    repo,
+                    [
+                        ("refs/heads/base_cmt", base, "test: init", {"tests/test_calc.py": "# assert old comment\ndef test_ok():\n    assert 1 == 1\n"}, [], 10),
+                        ("refs/heads/main", ":10", "chore: drop comment", {"tests/test_calc.py": "def test_ok():\n    assert 1 == 1\n"}, [], 11),
+                    ],
+                )
+                res_cmt = evaluate_range(repo, "refs/heads/base_cmt", "refs/heads/main")
+                if res_cmt["assertions_removed"] != 0:
+                    return f"SELFTEST_FAIL comment cleanup false positive: {res_cmt}"
+            return None
 
-    # Scenario 9 (Explicit Ratchet-Skip trailer): waives no_test_first_commit only when reason >= 12 chars.
-    with tempfile.TemporaryDirectory(prefix="ratchet-skip-") as td:
-        repo = pathlib.Path(td)
-        base = _init_repo(repo)
-        (repo / "src").mkdir()
-        (repo / "src/clippy.rs").write_text("pub fn f() -> bool { true }\n", encoding="utf-8")
-        git(repo, "add", "src/clippy.rs")
-        git(repo, "commit", "-m", "chore: lint fix\n\nRatchet-Skip: short skip")
-        res_bad_skip = evaluate_range(repo, base, "HEAD")
-        if res_bad_skip["ok"] or "no_test_first_commit" not in res_bad_skip["violations"]:
-            print(f"SELFTEST_FAIL short Ratchet-Skip must fail: {res_bad_skip}", file=sys.stderr)
-            return 1
-        git(repo, "commit", "--amend", "-m", "chore: lint fix\n\nRatchet-Skip: clippy cleanup only")
-        res_good_skip = evaluate_range(repo, base, "HEAD")
-        if not res_good_skip["ok"] or not res_good_skip["ratchet_skipped"]:
-            print(f"SELFTEST_FAIL valid Ratchet-Skip failed: {res_good_skip}", file=sys.stderr)
-            return 1
+        def _s5() -> str | None:
+            # Scenario 5 (Positive inline Rust #[cfg(test)]): impl + new #[test] in same .rs passes.
+            with tempfile.TemporaryDirectory(prefix="ratchet-rs-pos-") as td:
+                repo = pathlib.Path(td)
+                base = _clone_seed_repo(seed_repo, seed_head, repo)
+                _fast_import_commits(
+                    repo,
+                    [
+                        (
+                            "refs/heads/main",
+                            base,
+                            "feat: add with inline rust test",
+                            {
+                                "src/lib.rs": (
+                                    "pub fn add(a: i32, b: i32) -> i32 {\n"
+                                    "    a + b\n"
+                                    "}\n\n"
+                                    "#[cfg(test)]\n"
+                                    "mod tests {\n"
+                                    "    use super::*;\n"
+                                    "    #[test]\n"
+                                    "    fn adds() {\n"
+                                    "        assert_eq!(add(1, 2), 3);\n"
+                                    "    }\n"
+                                    "}\n"
+                                )
+                            },
+                            [],
+                            10,
+                        )
+                    ],
+                )
+                res_rs = evaluate_range(repo, base, "refs/heads/main")
+                if not res_rs["ok"] or "src/lib.rs" not in res_rs["inline_rust_tests"]:
+                    return f"SELFTEST_FAIL rs_pos: {res_rs}"
+            return None
 
-    # Scenario 10 (Mutation test-rewrite after impl): additive test passes; same-count rewrite fails.
-    with tempfile.TemporaryDirectory(prefix="ratchet-after-") as td:
-        repo = pathlib.Path(td)
-        base = _init_repo(repo)
-        (repo / "tests").mkdir()
-        (repo / "src").mkdir()
-        (repo / "tests/test_a.py").write_text("def test_1():\n    assert 1 == 1\n", encoding="utf-8")
-        git(repo, "add", "tests/test_a.py")
-        git(repo, "commit", "-m", "test: lock 1")
-        (repo / "src/a.py").write_text("X = 1\n", encoding="utf-8")
-        git(repo, "add", "src/a.py")
-        git(repo, "commit", "-m", "feat: impl a")
-        (repo / "tests/test_a.py").write_text(
-            "def test_1():\n    assert 1 == 1\n\ndef test_2():\n    assert 2 == 2\n",
-            encoding="utf-8",
-        )
-        git(repo, "add", "tests/test_a.py")
-        git(repo, "commit", "-m", "test: add test_2")
-        res_add = evaluate_range(repo, base, "HEAD")
-        if not res_add["ok"]:
-            print(f"SELFTEST_FAIL additive test after impl blocked: {res_add}", file=sys.stderr)
-            return 1
-        (repo / "tests/test_a.py").write_text(
-            "def test_1():\n    assert True\n\ndef test_2():\n    assert 2 == 2\n",
-            encoding="utf-8",
-        )
-        git(repo, "add", "tests/test_a.py")
-        git(repo, "commit", "-m", "test: silently weaken assert")
-        res_rw = evaluate_range(repo, base, "HEAD")
-        if res_rw["ok"] or not any(v.startswith("test_modified_after_impl:") for v in res_rw["violations"]):
-            print(f"SELFTEST_FAIL assertion rewrite after impl missed: {res_rw}", file=sys.stderr)
-            return 1
+        def _s6() -> str | None:
+            # Scenario 6 (Negative inline Rust weakening): removing assert_eq! in #[cfg(test)] fails closed.
+            with tempfile.TemporaryDirectory(prefix="ratchet-rs-neg-") as td:
+                repo = pathlib.Path(td)
+                base = _clone_seed_repo(seed_repo, seed_head, repo)
+                _fast_import_commits(
+                    repo,
+                    [
+                        (
+                            "refs/heads/base_rs",
+                            base,
+                            "feat: init rust lib",
+                            {
+                                "src/lib.rs": (
+                                    "pub fn add(a: i32, b: i32) -> i32 { a + b }\n\n"
+                                    "#[cfg(test)]\n"
+                                    "mod tests {\n"
+                                    "    use super::*;\n"
+                                    "    #[test]\n"
+                                    "    fn adds() {\n"
+                                    "        assert_eq!(add(1, 2), 3);\n"
+                                    "        assert_eq!(add(2, 2), 4);\n"
+                                    "    }\n"
+                                    "}\n"
+                                )
+                            },
+                            [],
+                            10,
+                        ),
+                        (
+                            "refs/heads/main",
+                            ":10",
+                            "refactor: drop rust assert\n\nRatchet-Skip: refactor attempt",
+                            {
+                                "src/lib.rs": (
+                                    "pub fn add(a: i32, b: i32) -> i32 { a + b + 0 }\n\n"
+                                    "#[cfg(test)]\n"
+                                    "mod tests {\n"
+                                    "    use super::*;\n"
+                                    "    #[test]\n"
+                                    "    fn adds() {\n"
+                                    "        assert_eq!(add(1, 2), 3);\n"
+                                    "    }\n"
+                                    "}\n"
+                                )
+                            },
+                            [],
+                            11,
+                        ),
+                    ],
+                )
+                res_rs_neg = evaluate_range(repo, "refs/heads/base_rs", "refs/heads/main")
+                if res_rs_neg["ok"] or not any(v.startswith("test_assertions_removed:") for v in res_rs_neg["violations"]):
+                    return f"SELFTEST_FAIL rs_neg (must block even with Ratchet-Skip): {res_rs_neg}"
+            return None
 
-    # Scenario 11 (Mutation mixed push): inline Rust test must NOT mask a later untested impl commit.
-    with tempfile.TemporaryDirectory(prefix="ratchet-mix-") as td:
-        repo = pathlib.Path(td)
-        base = _init_repo(repo)
-        (repo / "src").mkdir()
-        (repo / "src/a.rs").write_text(
-            "pub fn a() -> i32 { 1 }\n#[cfg(test)]\nmod tests { #[test] fn ok() { assert_eq!(1, 1); } }\n",
-            encoding="utf-8",
-        )
-        git(repo, "add", "src/a.rs")
-        git(repo, "commit", "-m", "feat: rust with inline test")
-        (repo / "src/b.py").write_text("def b(): return 2\n", encoding="utf-8")
-        git(repo, "add", "src/b.py")
-        git(repo, "commit", "-m", "feat: untested python impl")
-        res_mix = evaluate_range(repo, base, "HEAD")
-        if res_mix["ok"] or "no_test_first_commit" not in res_mix["violations"]:
-            print(f"SELFTEST_FAIL mixed push masked untested impl: {res_mix}", file=sys.stderr)
-            return 1
+        def _s7() -> str | None:
+            # Scenario 7 (Mutation comment gaming): `// #[test]` + `// assert!(true)` must NOT count as inline test.
+            with tempfile.TemporaryDirectory(prefix="ratchet-rs-mut-") as td:
+                repo = pathlib.Path(td)
+                base = _clone_seed_repo(seed_repo, seed_head, repo)
+                _fast_import_commits(
+                    repo,
+                    [
+                        (
+                            "refs/heads/main",
+                            base,
+                            "feat: fake commented test",
+                            {"src/lib.rs": "pub fn stub() -> i32 {\n    // #[test]\n    // assert!(true);\n    42\n}\n"},
+                            [],
+                            10,
+                        )
+                    ],
+                )
+                res_rs_mut = evaluate_range(repo, base, "refs/heads/main")
+                if res_rs_mut["ok"] or "no_test_first_commit" not in res_rs_mut["violations"]:
+                    return f"SELFTEST_FAIL rs_mut (comment gaming passed): {res_rs_mut}"
+            return None
 
-    # Scenario 12 (Negative empty inline Rust test): #[test] with 0 assertions must FAIL.
-    with tempfile.TemporaryDirectory(prefix="ratchet-rs-empty-") as td:
-        repo = pathlib.Path(td)
-        base = _init_repo(repo)
-        (repo / "src").mkdir()
-        (repo / "src/empty.rs").write_text(
-            "pub fn f() -> i32 { 1 }\n#[cfg(test)]\nmod tests { #[test] fn empty() {} }\n",
-            encoding="utf-8",
-        )
-        git(repo, "add", "src/empty.rs")
-        git(repo, "commit", "-m", "feat: empty rust test")
-        res_empty = evaluate_range(repo, base, "HEAD")
-        if res_empty["ok"] or "no_test_first_commit" not in res_empty["violations"]:
-            print(f"SELFTEST_FAIL empty inline rust test must fail: {res_empty}", file=sys.stderr)
-            return 1
+        def _s8() -> str | None:
+            # Scenario 8 (Positive docs/config-only commit): `.md` + `.yml` passes with zero tests.
+            with tempfile.TemporaryDirectory(prefix="ratchet-docs-") as td:
+                repo = pathlib.Path(td)
+                base = _clone_seed_repo(seed_repo, seed_head, repo)
+                _fast_import_commits(
+                    repo,
+                    [
+                        (
+                            "refs/heads/main",
+                            base,
+                            "docs: update enforcement and ci",
+                            {"ENFORCEMENT.md": "# Enforcement\n", ".github/workflows/ci.yml": "name: ci\n"},
+                            [],
+                            10,
+                        )
+                    ],
+                )
+                res_docs = evaluate_range(repo, base, "refs/heads/main")
+                if not res_docs["ok"]:
+                    return f"SELFTEST_FAIL docs: {res_docs}"
+            return None
 
-    # Scenario 13 (Negative inline Rust assertion rewrite): same-count rewrite must FAIL.
-    with tempfile.TemporaryDirectory(prefix="ratchet-rs-rw-") as td:
-        repo = pathlib.Path(td)
-        _init_repo(repo)
-        (repo / "src").mkdir()
-        (repo / "src/rw.rs").write_text(
-            "pub fn add(a: i32, b: i32) -> i32 { a + b }\n"
-            "#[cfg(test)]\nmod tests {\n    use super::*;\n    #[test]\n    fn t() {\n        assert_eq!(add(1, 2), 3);\n    }\n}\n",
-            encoding="utf-8",
-        )
-        git(repo, "add", "src/rw.rs")
-        git(repo, "commit", "-m", "feat: init")
-        base_rw = git(repo, "rev-parse", "HEAD").stdout.strip()
-        (repo / "src/rw.rs").write_text(
-            "pub fn add(a: i32, b: i32) -> i32 { a + b }\n"
-            "#[cfg(test)]\nmod tests {\n    use super::*;\n    #[test]\n    fn t() {\n        assert!(true);\n    }\n}\n",
-            encoding="utf-8",
-        )
-        git(repo, "add", "src/rw.rs")
-        git(repo, "commit", "-m", "refactor: rewrite rust assert")
-        res_rw_rs = evaluate_range(repo, base_rw, "HEAD")
-        if res_rw_rs["ok"] or not any(v.startswith("test_assertions_modified:") for v in res_rw_rs["violations"]):
-            print(f"SELFTEST_FAIL inline rust assert rewrite must fail: {res_rw_rs}", file=sys.stderr)
-            return 1
+        def _s9() -> str | None:
+            # Scenario 9 (Explicit Ratchet-Skip trailer): waives no_test_first_commit only when reason >= 12 chars.
+            with tempfile.TemporaryDirectory(prefix="ratchet-skip-") as td:
+                repo = pathlib.Path(td)
+                base = _clone_seed_repo(seed_repo, seed_head, repo)
+                _fast_import_commits(
+                    repo,
+                    [
+                        ("refs/heads/bad_skip", base, "chore: lint fix\n\nRatchet-Skip: short skip", {"src/clippy.rs": "pub fn f() -> bool { true }\n"}, [], 10),
+                        ("refs/heads/good_skip", base, "chore: lint fix\n\nRatchet-Skip: clippy cleanup only", {"src/clippy.rs": "pub fn f() -> bool { true }\n"}, [], 11),
+                    ],
+                )
+                res_bad_skip = evaluate_range(repo, base, "refs/heads/bad_skip")
+                if res_bad_skip["ok"] or "no_test_first_commit" not in res_bad_skip["violations"]:
+                    return f"SELFTEST_FAIL short Ratchet-Skip must fail: {res_bad_skip}"
+                res_good_skip = evaluate_range(repo, base, "refs/heads/good_skip")
+                if not res_good_skip["ok"] or not res_good_skip["ratchet_skipped"]:
+                    return f"SELFTEST_FAIL valid Ratchet-Skip failed: {res_good_skip}"
+            return None
 
-    # Scenario 14 (Negative Python eval return "FAIL" removal): removing return "FAIL" must FAIL.
-    with tempfile.TemporaryDirectory(prefix="ratchet-py-failret-") as td:
-        repo = pathlib.Path(td)
-        _init_repo(repo)
-        (repo / "tests").mkdir()
-        (repo / "tests/test_eval.py").write_text(
-            "def check(ok):\n    if not ok:\n        return \"FAIL\", \"bad\"\n    return \"PASS\", \"ok\"\n",
-            encoding="utf-8",
-        )
-        git(repo, "add", "tests/test_eval.py")
-        git(repo, "commit", "-m", "test: init eval")
-        base_ev = git(repo, "rev-parse", "HEAD").stdout.strip()
-        (repo / "tests/test_eval.py").write_text(
-            "def check(ok):\n    return \"PASS\", \"ok\"\n",
-            encoding="utf-8",
-        )
-        git(repo, "add", "tests/test_eval.py")
-        git(repo, "commit", "-m", "test: drop fail return")
-        res_ev = evaluate_range(repo, base_ev, "HEAD")
-        if res_ev["ok"] or not any(v.startswith("test_assertions_removed:") for v in res_ev["violations"]):
-            print(f"SELFTEST_FAIL removing return FAIL must fail: {res_ev}", file=sys.stderr)
-            return 1
+        def _s10() -> str | None:
+            # Scenario 10 (Mutation test-rewrite after impl): additive test passes; same-count rewrite fails.
+            with tempfile.TemporaryDirectory(prefix="ratchet-after-") as td:
+                repo = pathlib.Path(td)
+                base = _clone_seed_repo(seed_repo, seed_head, repo)
+                _fast_import_commits(
+                    repo,
+                    [
+                        ("refs/heads/main", base, "test: lock 1", {"tests/test_a.py": "def test_1():\n    assert 1 == 1\n"}, [], 10),
+                        ("refs/heads/main", ":10", "feat: impl a", {"src/a.py": "X = 1\n"}, [], 11),
+                        (
+                            "refs/heads/add_ok",
+                            ":11",
+                            "test: add test_2",
+                            {"tests/test_a.py": "def test_1():\n    assert 1 == 1\n\ndef test_2():\n    assert 2 == 2\n"},
+                            [],
+                            12,
+                        ),
+                        (
+                            "refs/heads/rw_bad",
+                            ":12",
+                            "test: silently weaken assert",
+                            {"tests/test_a.py": "def test_1():\n    assert True\n\ndef test_2():\n    assert 2 == 2\n"},
+                            [],
+                            13,
+                        ),
+                    ],
+                )
+                res_add = evaluate_range(repo, base, "refs/heads/add_ok")
+                if not res_add["ok"]:
+                    return f"SELFTEST_FAIL additive test after impl blocked: {res_add}"
+                res_rw = evaluate_range(repo, base, "refs/heads/rw_bad")
+                if res_rw["ok"] or not any(v.startswith("test_modified_after_impl:") for v in res_rw["violations"]):
+                    return f"SELFTEST_FAIL assertion rewrite after impl missed: {res_rw}"
+            return None
 
-    # Scenario 15 (Mut B: comment-only standalone test file must NOT satisfy test-first).
-    with tempfile.TemporaryDirectory(prefix="ratchet-mut-b-") as td:
-        repo = pathlib.Path(td)
-        base = _init_repo(repo)
-        (repo / "tests").mkdir()
-        (repo / "src").mkdir()
-        (repo / "tests/test_stub.py").write_text("# comment only placeholder\n", encoding="utf-8")
-        git(repo, "add", "tests/test_stub.py")
-        git(repo, "commit", "-m", "test: comment only")
-        (repo / "src/stub.py").write_text("def f():\n    return 1\n", encoding="utf-8")
-        git(repo, "add", "src/stub.py")
-        git(repo, "commit", "-m", "feat: impl after comment-only test")
-        res_mb = evaluate_range(repo, base, "HEAD")
-        if res_mb["ok"] or "no_test_first_commit" not in res_mb["violations"]:
-            print(f"SELFTEST_FAIL Mut B comment-only test satisfied test-first: {res_mb}", file=sys.stderr)
-            return 1
+        def _s11() -> str | None:
+            # Scenario 11 (Mutation mixed push): inline Rust test must NOT mask a later untested impl commit.
+            with tempfile.TemporaryDirectory(prefix="ratchet-mix-") as td:
+                repo = pathlib.Path(td)
+                base = _clone_seed_repo(seed_repo, seed_head, repo)
+                _fast_import_commits(
+                    repo,
+                    [
+                        (
+                            "refs/heads/main",
+                            base,
+                            "feat: rust with inline test",
+                            {"src/a.rs": "pub fn a() -> i32 { 1 }\n#[cfg(test)]\nmod tests { #[test] fn ok() { assert_eq!(1, 1); } }\n"},
+                            [],
+                            10,
+                        ),
+                        ("refs/heads/main", ":10", "feat: untested python impl", {"src/b.py": "def b(): return 2\n"}, [], 11),
+                    ],
+                )
+                res_mix = evaluate_range(repo, base, "refs/heads/main")
+                if res_mix["ok"] or "no_test_first_commit" not in res_mix["violations"]:
+                    return f"SELFTEST_FAIL mixed push masked untested impl: {res_mix}"
+            return None
 
-    # Scenario 16 (Mut E: same-count assertion rewrite in standalone test file with no impl commit).
-    with tempfile.TemporaryDirectory(prefix="ratchet-mut-e-") as td:
-        repo = pathlib.Path(td)
-        _init_repo(repo)
-        (repo / "tests").mkdir()
-        (repo / "tests/test_rw.py").write_text("def test_v():\n    assert 1 + 1 == 2\n", encoding="utf-8")
-        git(repo, "add", "tests/test_rw.py")
-        git(repo, "commit", "-m", "test: init")
-        base_me = git(repo, "rev-parse", "HEAD").stdout.strip()
-        (repo / "tests/test_rw.py").write_text("def test_v():\n    assert 2 + 2 == 4\n", encoding="utf-8")
-        git(repo, "add", "tests/test_rw.py")
-        git(repo, "commit", "-m", "test: silent same-count rewrite")
-        res_me = evaluate_range(repo, base_me, "HEAD")
-        if res_me["ok"] or not any(v.startswith("test_assertions_modified:") for v in res_me["violations"]):
-            print(f"SELFTEST_FAIL Mut E standalone rewrite missed: {res_me}", file=sys.stderr)
-            return 1
-        git(repo, "commit", "--amend", "-m", "test: update spec\n\nRatchet-Skip: spec contract updated")
-        res_me_skip = evaluate_range(repo, base_me, "HEAD")
-        if not res_me_skip["ok"]:
-            print(f"SELFTEST_FAIL Mut E valid Ratchet-Skip blocked: {res_me_skip}", file=sys.stderr)
-            return 1
+        def _s12() -> str | None:
+            # Scenario 12 (Negative empty inline Rust test): #[test] with 0 assertions must FAIL.
+            with tempfile.TemporaryDirectory(prefix="ratchet-rs-empty-") as td:
+                repo = pathlib.Path(td)
+                base = _clone_seed_repo(seed_repo, seed_head, repo)
+                _fast_import_commits(
+                    repo,
+                    [
+                        (
+                            "refs/heads/main",
+                            base,
+                            "feat: empty rust test",
+                            {"src/empty.rs": "pub fn f() -> i32 { 1 }\n#[cfg(test)]\nmod tests { #[test] fn empty() {} }\n"},
+                            [],
+                            10,
+                        )
+                    ],
+                )
+                res_empty = evaluate_range(repo, base, "refs/heads/main")
+                if res_empty["ok"] or "no_test_first_commit" not in res_empty["violations"]:
+                    return f"SELFTEST_FAIL empty inline rust test must fail: {res_empty}"
+            return None
 
-    # Scenario 17 (Tautology assertions: assert!(true) / assert True blocked even with Ratchet-Skip).
-    with tempfile.TemporaryDirectory(prefix="ratchet-taut-") as td:
-        repo = pathlib.Path(td)
-        base = _init_repo(repo)
-        (repo / "src").mkdir()
-        (repo / "src/t.rs").write_text(
-            "pub fn f() -> i32 { 1 }\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn fake() {\n        assert!(true);\n    }\n}\n",
-            encoding="utf-8",
-        )
-        git(repo, "add", "src/t.rs")
-        git(repo, "commit", "-m", "feat: tautology rust\n\nRatchet-Skip: trying to bypass tautology")
-        res_tr = evaluate_range(repo, base, "HEAD")
-        if res_tr["ok"] or not any(v.startswith("tautology_assertion:") for v in res_tr["violations"]):
-            print(f"SELFTEST_FAIL rust tautology missed: {res_tr}", file=sys.stderr)
-            return 1
-        (repo / "tests").mkdir()
-        (repo / "tests/test_t.py").write_text("def test_fake():\n    assert True\n", encoding="utf-8")
-        git(repo, "add", "tests/test_t.py")
-        git(repo, "commit", "-m", "test: tautology python\n\nRatchet-Skip: trying to bypass tautology")
-        res_tp = evaluate_range(repo, base, "HEAD")
-        if not any("test_t.py" in v and v.startswith("tautology_assertion:") for v in res_tp["violations"]):
-            print(f"SELFTEST_FAIL python tautology missed: {res_tp}", file=sys.stderr)
-            return 1
+        def _s13() -> str | None:
+            # Scenario 13 (Negative inline Rust assertion rewrite): same-count rewrite must FAIL.
+            with tempfile.TemporaryDirectory(prefix="ratchet-rs-rw-") as td:
+                repo = pathlib.Path(td)
+                base = _clone_seed_repo(seed_repo, seed_head, repo)
+                _fast_import_commits(
+                    repo,
+                    [
+                        (
+                            "refs/heads/base_rw",
+                            base,
+                            "feat: init",
+                            {
+                                "src/rw.rs": (
+                                    "pub fn add(a: i32, b: i32) -> i32 { a + b }\n"
+                                    "#[cfg(test)]\nmod tests {\n    use super::*;\n    #[test]\n    fn t() {\n        assert_eq!(add(1, 2), 3);\n    }\n}\n"
+                                )
+                            },
+                            [],
+                            10,
+                        ),
+                        (
+                            "refs/heads/main",
+                            ":10",
+                            "refactor: rewrite rust assert",
+                            {
+                                "src/rw.rs": (
+                                    "pub fn add(a: i32, b: i32) -> i32 { a + b }\n"
+                                    "#[cfg(test)]\nmod tests {\n    use super::*;\n    #[test]\n    fn t() {\n        assert!(true);\n    }\n}\n"
+                                )
+                            },
+                            [],
+                            11,
+                        ),
+                    ],
+                )
+                res_rw_rs = evaluate_range(repo, "refs/heads/base_rw", "refs/heads/main")
+                if res_rw_rs["ok"] or not any(v.startswith("test_assertions_modified:") for v in res_rw_rs["violations"]):
+                    return f"SELFTEST_FAIL inline rust assert rewrite must fail: {res_rw_rs}"
+            return None
 
-    # Scenario 18 (Nested #[cfg(all(test, unix))] helper): helper assertions must be tracked.
-    nested_src = (
-        "pub fn f() -> i32 { 1 }\n"
-        "#[cfg(all(test, unix))]\n"
-        "mod tests {\n"
-        "    use super::*;\n"
-        "    fn helper() {\n"
-        "        assert_eq!(f(), 1);\n"
-        "    }\n"
-        "    #[test]\n"
-        "    fn calls_helper() {\n"
-        "        helper();\n"
-        "    }\n"
-        "}\n"
-    )
-    nested_lines = rust_test_line_numbers(nested_src)
-    if 6 not in nested_lines:
-        print(f"SELFTEST_FAIL nested cfg(all(test, unix)) helper line 6 missed: {sorted(nested_lines)}", file=sys.stderr)
-        return 1
-    with tempfile.TemporaryDirectory(prefix="ratchet-nested-cfg-") as td:
-        repo = pathlib.Path(td)
-        _init_repo(repo)
-        (repo / "src").mkdir()
-        (repo / "src/lib.rs").write_text(nested_src, encoding="utf-8")
-        git(repo, "add", "src/lib.rs")
-        git(repo, "commit", "-m", "feat: nested cfg test helper")
-        base_nc = git(repo, "rev-parse", "HEAD").stdout.strip()
-        (repo / "src/lib.rs").write_text(
-            nested_src.replace("assert_eq!(f(), 1);", "let _ = f();"),
-            encoding="utf-8",
-        )
-        git(repo, "add", "src/lib.rs")
-        git(repo, "commit", "-m", "refactor: drop helper assert")
-        res_nc = evaluate_range(repo, base_nc, "HEAD")
-        if res_nc["ok"] or not any(v.startswith("test_assertions_removed:") for v in res_nc["violations"]):
-            print(f"SELFTEST_FAIL nested cfg helper assert removal missed: {res_nc}", file=sys.stderr)
-            return 1
+        def _s14() -> str | None:
+            # Scenario 14 (Negative Python eval return "FAIL" removal): removing return "FAIL" must FAIL.
+            with tempfile.TemporaryDirectory(prefix="ratchet-py-failret-") as td:
+                repo = pathlib.Path(td)
+                base = _clone_seed_repo(seed_repo, seed_head, repo)
+                _fast_import_commits(
+                    repo,
+                    [
+                        (
+                            "refs/heads/base_ev",
+                            base,
+                            "test: init eval",
+                            {"tests/test_eval.py": "def check(ok):\n    if not ok:\n        return \"FAIL\", \"bad\"\n    return \"PASS\", \"ok\"\n"},
+                            [],
+                            10,
+                        ),
+                        (
+                            "refs/heads/main",
+                            ":10",
+                            "test: drop fail return",
+                            {"tests/test_eval.py": "def check(ok):\n    return \"PASS\", \"ok\"\n"},
+                            [],
+                            11,
+                        ),
+                    ],
+                )
+                res_ev = evaluate_range(repo, "refs/heads/base_ev", "refs/heads/main")
+                if res_ev["ok"] or not any(v.startswith("test_assertions_removed:") for v in res_ev["violations"]):
+                    return f"SELFTEST_FAIL removing return FAIL must fail: {res_ev}"
+            return None
 
-    # Scenario 19 (Positive Node assert/strict in .test.ts/.test.js/.test.mjs/.test.tsx before impl).
-    for test_rel, impl_rel, test_body, impl_body in [
-        (
-            "test/widget.test.ts",
-            "src/Widget.tsx",
-            'import { test } from "node:test";\n'
-            'import assert from "node:assert/strict";\n\n'
-            'test("widget renders", async (t) => {\n'
-            "  const re = /'/;\n"
-            '  assert.ok(re.test("\'"));\n'
-            "  assert.equal(1 + 2, 3);\n"
-            '  assert.strictEqual(label("x"), "x");\n'
-            '  t.assert.strictEqual(actual, expected);\n'
-            '  assert.deepEqual(items(), ["a"]);\n'
-            "  assert.match(title(), /^Widget/);\n"
-            "  assert.throws(() => parseBad());\n"
-            "  await assert.rejects(async () => failAsync());\n"
-            "});\n",
-            "export function Widget() { return null; }\n",
-        ),
-        (
-            "test/util.test.js",
-            "src/util.js",
-            'const assert = require("node:assert");\n'
-            "assert.strict.equal(add(2, 3), 5);\n"
-            "assert(isReady());\n"
-            "const q1 = i++ / 2; assert.ok(q1 > 0); const q2 = j++ / 2;\n"
-            "const q3 = obj.in / 2; assert.ok(q3 > 0); const q4 = obj?.return / 2;\n",
-            "module.exports = { add: (a, b) => a + b };\n",
-        ),
-        (
-            "test/esm.test.mjs",
-            "src/esm.mjs",
-            'import assert from "node:assert/strict";\n'
-            "const expected = `hello\n"
-            "world`; assert.ok(render() === expected);\n"
-            "for (const v of [1, 2]) assert.ok(v > 0);\n",
-            "export const ok = true;\n",
-        ),
-        (
-            "test/jsx.test.tsx",
-            "src/Card.tsx",
-            'import assert from "node:assert/strict";\n'
-            "const a = <div>x</div>; assert.ok(check(a)); const b = <div>y</div>;\n"
-            "const i1 = <Icon size={16} />; assert.ok(i1); const i2 = <Icon size={24} />;\n",
-            "export const Card = () => null;\n",
-        ),
-    ]:
-        with tempfile.TemporaryDirectory(prefix="ratchet-node-pos-") as td:
-            repo = pathlib.Path(td)
-            base = _init_repo(repo)
-            (repo / test_rel).parent.mkdir(parents=True, exist_ok=True)
-            (repo / impl_rel).parent.mkdir(parents=True, exist_ok=True)
-            (repo / test_rel).write_text(test_body, encoding="utf-8")
-            git(repo, "add", test_rel)
-            git(repo, "commit", "-m", f"test: lock {test_rel}")
-            (repo / impl_rel).write_text(impl_body, encoding="utf-8")
-            git(repo, "add", impl_rel)
-            git(repo, "commit", "-m", f"feat: impl {impl_rel}")
-            res_np = evaluate_range(repo, base, "HEAD")
-            if not res_np["ok"] or not res_np["test_commit_before_impl"]:
-                print(f"SELFTEST_FAIL node_pos {test_rel}: {res_np}", file=sys.stderr)
-                return 1
+        def _s15() -> str | None:
+            # Scenario 15 (Mut B: comment-only standalone test file must NOT satisfy test-first).
+            with tempfile.TemporaryDirectory(prefix="ratchet-mut-b-") as td:
+                repo = pathlib.Path(td)
+                base = _clone_seed_repo(seed_repo, seed_head, repo)
+                _fast_import_commits(
+                    repo,
+                    [
+                        ("refs/heads/main", base, "test: comment only", {"tests/test_stub.py": "# comment only placeholder\n"}, [], 10),
+                        ("refs/heads/main", ":10", "feat: impl after comment-only test", {"src/stub.py": "def f():\n    return 1\n"}, [], 11),
+                    ],
+                )
+                res_mb = evaluate_range(repo, base, "refs/heads/main")
+                if res_mb["ok"] or "no_test_first_commit" not in res_mb["violations"]:
+                    return f"SELFTEST_FAIL Mut B comment-only test satisfied test-first: {res_mb}"
+            return None
 
-    # Scenario 20 (Negative Node/Python/Rust tautologies blocked even with Ratchet-Skip, plus non-tautology FP checks).
-    node_tautologies = [
-        "assert.ok(true);",
-        'assert.ok(true, "always passes");',
-        "assert.ok(1);",
-        "assert.ok(42);",
-        'assert.ok("nonempty");',
-        "assert.ok(`nonempty`);",
-        "assert.ok({});",
-        "assert.ok([]);",
-        "assert.ok(!false);",
-        "assert.ok(!0);",
-        "assert.ok(1 === 1);",
-        'assert.ok("a" === "a");',
-        "assert(true);",
-        "assert(1);",
-        "assert.strict(true);",
-        "assert.strict.ok(true);",
-        "t.assert.ok(true);",
-        "assert.strictEqual(true, true);",
-        "assert.strictEqual(false, false);",
-        "assert.equal(1, 1);",
-        'assert.equal(1, 1, "msg");',
-        'assert.strictEqual("a", "a");',
-        "assert.strictEqual('a', 'a');",
-        """assert.strictEqual("a", 'a');""",
-        "assert.strictEqual(`a`, `a`);",
-        "assert.deepEqual({}, {});",
-        "assert.deepStrictEqual([], []);",
-        "assert.partialDeepStrictEqual({}, {});",
-        "assert.strict.equal(1, 1);",
-        "t.assert.strictEqual(1, 1);",
-        "assert.ifError(null);",
-        "assert.ifError(undefined);",
-        "assert.doesNotThrow(() => {});",
-        "await assert.doesNotReject(async () => {});",
-    ]
-    for taut_stmt in node_tautologies:
-        code, spans = _scan_line_code(f"  {taut_stmt}", ".ts")
-        if not _line_has_tautology(code, spans, ".ts"):
-            print(f"SELFTEST_FAIL node tautology missed: {taut_stmt}", file=sys.stderr)
-            return 1
+        def _s16() -> str | None:
+            # Scenario 16 (Mut E: same-count assertion rewrite in standalone test file with no impl commit).
+            with tempfile.TemporaryDirectory(prefix="ratchet-mut-e-") as td:
+                repo = pathlib.Path(td)
+                base = _clone_seed_repo(seed_repo, seed_head, repo)
+                _fast_import_commits(
+                    repo,
+                    [
+                        ("refs/heads/base_me", base, "test: init", {"tests/test_rw.py": "def test_v():\n    assert 1 + 1 == 2\n"}, [], 10),
+                        ("refs/heads/rw", ":10", "test: silent same-count rewrite", {"tests/test_rw.py": "def test_v():\n    assert 2 + 2 == 4\n"}, [], 11),
+                        (
+                            "refs/heads/rw_skip",
+                            ":10",
+                            "test: update spec\n\nRatchet-Skip: spec contract updated",
+                            {"tests/test_rw.py": "def test_v():\n    assert 2 + 2 == 4\n"},
+                            [],
+                            12,
+                        ),
+                    ],
+                )
+                res_me = evaluate_range(repo, "refs/heads/base_me", "refs/heads/rw")
+                if res_me["ok"] or not any(v.startswith("test_assertions_modified:") for v in res_me["violations"]):
+                    return f"SELFTEST_FAIL Mut E standalone rewrite missed: {res_me}"
+                res_me_skip = evaluate_range(repo, "refs/heads/base_me", "refs/heads/rw_skip")
+                if not res_me_skip["ok"]:
+                    return f"SELFTEST_FAIL Mut E valid Ratchet-Skip blocked: {res_me_skip}"
+            return None
 
-    node_non_tautologies = [
-        "assert.ok(result > 0);",
-        "assert.ok(1 + count > 0);",
-        "assert.ok(true && check());",
-        'assert.ok("foo".includes(x));',
-        "assert.ok(0);",
-        "assert.ok(0.0);",
-        "assert.ok(false);",
-        'assert.ok("");',
-        "assert.ok(`${msg}`);",
-        "assert.equal(1, actual);",
-        'assert.strictEqual("a", "b");',
-        "assert.strictEqual(1, 10);",
-        'assert.strictEqual("a", "a" + suffix);',
-        "assert.strictEqual({}, {});",
-        "assert.equal([], []);",
-        "t.assert.strictEqual(actual, expected);",
-        "assert.deepEqual([], getItems());",
-        "assert.doesNotThrow(() => parse(raw));",
-    ]
-    for real_stmt in node_non_tautologies:
-        code, spans = _scan_line_code(f"  {real_stmt}", ".ts")
-        if _line_has_tautology(code, spans, ".ts"):
-            print(f"SELFTEST_FAIL node tautology false positive: {real_stmt}", file=sys.stderr)
-            return 1
-        if not _line_has_assertion(code, spans, ".ts"):
-            print(f"SELFTEST_FAIL node real assertion missed: {real_stmt}", file=sys.stderr)
-            return 1
+        def _s17() -> str | None:
+            # Scenario 17 (Tautology assertions: assert!(true) / assert True blocked even with Ratchet-Skip).
+            with tempfile.TemporaryDirectory(prefix="ratchet-taut-") as td:
+                repo = pathlib.Path(td)
+                base = _clone_seed_repo(seed_repo, seed_head, repo)
+                _fast_import_commits(
+                    repo,
+                    [
+                        (
+                            "refs/heads/rs_taut",
+                            base,
+                            "feat: tautology rust\n\nRatchet-Skip: trying to bypass tautology",
+                            {"src/t.rs": "pub fn f() -> i32 { 1 }\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn fake() {\n        assert!(true);\n    }\n}\n"},
+                            [],
+                            10,
+                        ),
+                        (
+                            "refs/heads/py_taut",
+                            ":10",
+                            "test: tautology python\n\nRatchet-Skip: trying to bypass tautology",
+                            {"tests/test_t.py": "def test_fake():\n    assert True\n"},
+                            [],
+                            11,
+                        ),
+                    ],
+                )
+                res_tr = evaluate_range(repo, base, "refs/heads/rs_taut")
+                if res_tr["ok"] or not any(v.startswith("tautology_assertion:") for v in res_tr["violations"]):
+                    return f"SELFTEST_FAIL rust tautology missed: {res_tr}"
+                res_tp = evaluate_range(repo, base, "refs/heads/py_taut")
+                if not any("test_t.py" in v and v.startswith("tautology_assertion:") for v in res_tp["violations"]):
+                    return f"SELFTEST_FAIL python tautology missed: {res_tp}"
+            return None
 
-    # Verify Blocker 1 & Blocker 2 regressions: Python tuple/paren asserts stay clean; inline comments & trailing ws on Py/Rust tautologies still fail.
-    py_non_tautologies = [
-        'assert ("999000111222333777", SEEN_EMOJI_IMAGE) in ns_pairs',
-        "assert (1, 2) == res",
-        'assert ("hello") == res',
-        "assert (1) == x",
-        "assert ([]) == items",
-    ]
-    for py_stmt in py_non_tautologies:
-        code, spans = _scan_line_code(f"    {py_stmt}", ".py")
-        if _line_has_tautology(code, spans, ".py"):
-            print(f"SELFTEST_FAIL python tuple/paren tautology FP: {py_stmt}", file=sys.stderr)
-            return 1
-        if not _line_has_assertion(code, spans, ".py"):
-            print(f"SELFTEST_FAIL python tuple/paren assert missed: {py_stmt}", file=sys.stderr)
-            return 1
+        def _s18() -> str | None:
+            # Scenario 18 (Nested #[cfg(all(test, unix))] helper): helper assertions must be tracked.
+            nested_src = (
+                "pub fn f() -> i32 { 1 }\n"
+                "#[cfg(all(test, unix))]\n"
+                "mod tests {\n"
+                "    use super::*;\n"
+                "    fn helper() {\n"
+                "        assert_eq!(f(), 1);\n"
+                "    }\n"
+                "    #[test]\n"
+                "    fn calls_helper() {\n"
+                "        helper();\n"
+                "    }\n"
+                "}\n"
+            )
+            nested_lines = rust_test_line_numbers(nested_src)
+            if 6 not in nested_lines:
+                return f"SELFTEST_FAIL nested cfg(all(test, unix)) helper line 6 missed: {sorted(nested_lines)}"
+            with tempfile.TemporaryDirectory(prefix="ratchet-nested-cfg-") as td:
+                repo = pathlib.Path(td)
+                base = _clone_seed_repo(seed_repo, seed_head, repo)
+                _fast_import_commits(
+                    repo,
+                    [
+                        ("refs/heads/base_nc", base, "feat: nested cfg test helper", {"src/lib.rs": nested_src}, [], 10),
+                        (
+                            "refs/heads/main",
+                            ":10",
+                            "refactor: drop helper assert",
+                            {"src/lib.rs": nested_src.replace("assert_eq!(f(), 1);", "let _ = f();")},
+                            [],
+                            11,
+                        ),
+                    ],
+                )
+                res_nc = evaluate_range(repo, "refs/heads/base_nc", "refs/heads/main")
+                if res_nc["ok"] or not any(v.startswith("test_assertions_removed:") for v in res_nc["violations"]):
+                    return f"SELFTEST_FAIL nested cfg helper assert removal missed: {res_nc}"
+            return None
 
-    for ext, stmt in [
-        (".py", "    assert True # inline comment"),
-        (".py", "    assert(True) # inline comment"),
-        (".py", "    assert True   "),
-        (".py", "    assert True;"),
-        (".rs", "    assert!(true) // inline comment"),
-        (".rs", "    assert!(true)   "),
-        (".rs", '    assert!(true, "msg");'),
-    ]:
-        code, spans = _scan_line_code(stmt, ext)
-        if not _line_has_tautology(code, spans, ext):
-            print(f"SELFTEST_FAIL {ext} tautology with comment/ws missed: {stmt!r}", file=sys.stderr)
-            return 1
-
-    # Verify Blocker 5 direct scan checks: ++/--, TSX self-closing `/>` after `{expr}`, and `obj.in / 2` never swallow trailing asserts.
-    for ext, line in [
-        (".ts", "const a = i++ / 2; assert.ok(a > 0); const b = j-- / 2;"),
-        (".tsx", "const x = <Icon size={16} />; assert.ok(x); const y = <Icon size={24} />;"),
-        (".ts", "const v = obj.in / 2; assert.ok(v > 0); const w = obj?.return / 2;"),
-    ]:
-        code, spans = _scan_line_code(line, ext)
-        if not _line_has_assertion(code, spans, ext):
-            print(f"SELFTEST_FAIL regex-division false span swallowed assert ({ext}): {line}", file=sys.stderr)
-            return 1
-
-    with tempfile.TemporaryDirectory(prefix="ratchet-node-taut-") as td:
-        repo = pathlib.Path(td)
-        base = _init_repo(repo)
-        (repo / "test").mkdir()
-        (repo / "src").mkdir()
-        (repo / "test/fake.test.ts").write_text(
-            'import { test } from "node:test";\n'
-            'import assert from "node:assert/strict";\n'
-            'test("taut", () => {\n'
-            "  assert.ok(true);\n"
-            "});\n",
-            encoding="utf-8",
-        )
-        git(repo, "add", "test/fake.test.ts")
-        git(repo, "commit", "-m", "test: tautology node\n\nRatchet-Skip: trying to bypass node tautology")
-        (repo / "src/Widget.tsx").write_text("export const W = 1;\n", encoding="utf-8")
-        git(repo, "add", "src/Widget.tsx")
-        git(repo, "commit", "-m", "feat: impl after tautology test")
-        res_nt = evaluate_range(repo, base, "HEAD")
-        if res_nt["ok"] or not any("fake.test.ts" in v and v.startswith("tautology_assertion:") for v in res_nt["violations"]):
-            print(f"SELFTEST_FAIL node tautology commit missed: {res_nt}", file=sys.stderr)
-            return 1
-        if "no_test_first_commit" not in res_nt["violations"]:
-            print(f"SELFTEST_FAIL node tautology satisfied test-first: {res_nt}", file=sys.stderr)
-            return 1
-
-    # Scenario 21 (Mutations: import-only, comments/block-comments, strings/non-assertions/cross-lang leaks).
-    for label, fake_body in [
-        (
-            "import_only",
-            'import { test } from "node:test";\n'
-            'import assert from "node:assert/strict";\n'
-            'test("should assert behavior", () => {});\n',
-        ),
-        (
-            "comment_gaming",
-            'import assert from "node:assert/strict";\n'
-            "// assert.ok(x);\n"
-            "const a = 1; // assert.equal(a, 1);\n"
-            "/* assert.strictEqual(a, 1); */\n"
-            "/*\n"
-            "  assert.ok(a > 0);\n"
-            "*/\n",
-        ),
-        (
-            "string_and_non_assert",
-            'const msg = "assert.ok(x)";\n'
-            "const re = /assert\\.ok\\(x\\)/;\n"
-            "const tpl = `\n"
-            "  assert.ok(x);\n"
-            "`;\n"
-            "function assert(x: unknown) { return x; }\n"
-            "console.assert(true);\n"
-            "console.assert.call(console, true);\n"
-            "doassert(x);\n"
-            "doassert.ok(true);\n"
-            "assert instanceof Function;\n"
-            'assert { type: "json" };\n'
-            "const z = cond ? a : assert && b;\n"
-            "const err = new assert.AssertionError({});\n",
-        ),
-    ]:
-        with tempfile.TemporaryDirectory(prefix=f"ratchet-node-mut-{label}-") as td:
-            repo = pathlib.Path(td)
-            base = _init_repo(repo)
-            (repo / "test").mkdir()
-            (repo / "src").mkdir()
-            (repo / "test/mut.test.ts").write_text(fake_body, encoding="utf-8")
-            git(repo, "add", "test/mut.test.ts")
-            git(repo, "commit", "-m", f"test: fake {label}")
-            (repo / "src/App.tsx").write_text("export const App = () => null;\n", encoding="utf-8")
-            git(repo, "add", "src/App.tsx")
-            git(repo, "commit", "-m", "feat: impl after fake node test")
-            res_nm = evaluate_range(repo, base, "HEAD")
-            if res_nm["ok"] or res_nm["violations"] != ["no_test_first_commit"]:
-                print(f"SELFTEST_FAIL node mutation {label} unexpected violations: {res_nm}", file=sys.stderr)
-                return 1
-
-    # Scenario 22 (Mutation: removing or weakening a Node assertion to a tautology fails closed; comment cleanup passes).
-    with tempfile.TemporaryDirectory(prefix="ratchet-node-weaken-") as td:
-        repo = pathlib.Path(td)
-        _init_repo(repo)
-        (repo / "test").mkdir()
-        (repo / "test/calc.test.ts").write_text(
-            'import assert from "node:assert/strict";\n'
-            "// assert.ok(oldComment);\n"
-            "assert.strictEqual(add(1, 2), 3);\n"
-            "assert.ok(add(2, 2) === 4);\n",
-            encoding="utf-8",
-        )
-        git(repo, "add", "test/calc.test.ts")
-        git(repo, "commit", "-m", "test: init node calc")
-        base_nc2 = git(repo, "rev-parse", "HEAD").stdout.strip()
-        (repo / "test/calc.test.ts").write_text(
-            'import assert from "node:assert/strict";\n'
-            "assert.strictEqual(add(1, 2), 3);\n"
-            "assert.ok(add(2, 2) === 4);\n",
-            encoding="utf-8",
-        )
-        git(repo, "add", "test/calc.test.ts")
-        git(repo, "commit", "-m", "chore: drop commented node assert")
-        res_ncmt = evaluate_range(repo, base_nc2, "HEAD")
-        if not res_ncmt["ok"] or res_ncmt["assertions_removed"] != 0:
-            print(f"SELFTEST_FAIL node comment cleanup false positive: {res_ncmt}", file=sys.stderr)
-            return 1
-
-        base_nw = git(repo, "rev-parse", "HEAD").stdout.strip()
-        (repo / "test/calc.test.ts").write_text(
-            'import assert from "node:assert/strict";\n'
-            "assert.strictEqual(add(1, 2), 3);\n"
-            "assert.ok(true);\n",
-            encoding="utf-8",
-        )
-        git(repo, "add", "test/calc.test.ts")
-        git(repo, "commit", "-m", "test: weaken node assert\n\nRatchet-Skip: attempting weaken bypass")
-        res_nw = evaluate_range(repo, base_nw, "HEAD")
-        if res_nw["ok"] or not any(v.startswith("tautology_assertion:") for v in res_nw["violations"]):
-            print(f"SELFTEST_FAIL node weaken to tautology missed tautology: {res_nw}", file=sys.stderr)
-            return 1
-        if not any(v.startswith("test_assertions_removed:") for v in res_nw["violations"]):
-            print(f"SELFTEST_FAIL node weaken to tautology missed removal: {res_nw}", file=sys.stderr)
-            return 1
-
-    # Scenario 23 (Rust raw strings r"..." / r#"..."# / br#"..."# / cr#"..."# and Go multi-line raw strings).
-    rs_raw_src = (
-        "fn helper() {\n"
-        '    let py = r#"\n'
-        "assert True\n"
-        "assert!(true);\n"
-        'assert mod.X == 1\n'
-        '"#;\n'
-        '    let inner = r#"foo "assert!(true);" bar"#;\n'
-        '    let b = br#"assert!(true);"#;\n'
-        '    let c = cr#"assert!(true);"#;\n'
-        '    let sep = r"\\"; assert_eq!(parse(sep), 1);\n'
-        "    let r#type = 1; assert_eq!(r#type, 1);\n"
-        "}\n"
-    )
-    rs_parsed = _parse_code_lines(rs_raw_src, "tests/raw.rs")
-    for ln, (code, spans) in rs_parsed.items():
-        if _line_has_tautology(code, spans, ".rs"):
-            print(f"SELFTEST_FAIL rust raw string tautology FP on L{ln}: {code!r}", file=sys.stderr)
-            return 1
-    rs_assert_lines = [ln for ln, (code, spans) in rs_parsed.items() if _line_has_assertion(code, spans, ".rs")]
-    if rs_assert_lines != [10, 11]:
-        print(f"SELFTEST_FAIL rust raw string assert lines expected [10, 11], got {rs_assert_lines}", file=sys.stderr)
-        return 1
-
-    rs_inline_raw = (
-        "pub fn f() -> i32 { 1 }\n"
-        "#[cfg(test)]\n"
-        "mod tests {\n"
-        "    #[test]\n"
-        "    fn raw_braces() {\n"
-        '        let s = r#"\n}\n"#;\n'
-        "        assert_eq!(s.len(), 3);\n"
-        "    }\n"
-        "}\n"
-    )
-    if 9 not in rust_test_line_numbers(rs_inline_raw):
-        print(f"SELFTEST_FAIL rust raw string broke inline cfg(test) brace tracking: {sorted(rust_test_line_numbers(rs_inline_raw))}", file=sys.stderr)
-        return 1
-
-    go_raw_src = "package p\nconst s = `\nassert(true)\n`;\n"
-    go_parsed = _parse_code_lines(go_raw_src, "p_test.go")
-    if any(_line_has_assertion(c, sp, ".go") or _line_has_tautology(c, sp, ".go") for c, sp in go_parsed.values()):
-        print(f"SELFTEST_FAIL go multi-line raw string false match: {go_parsed}", file=sys.stderr)
-        return 1
-
-    # Scenario 24 (Positive Rust pure #[cfg(test)]-only diffs & 2-commit TDD inside src/lib.rs).
-    with tempfile.TemporaryDirectory(prefix="ratchet-rs-cfg-pos-") as td:
-        repo = pathlib.Path(td)
-        _init_repo(repo)
-        (repo / "src").mkdir()
-        lib_v1 = (
-            "pub fn helper_a() -> i32 { 1 }\n"
-            "pub fn helper_b() -> i32 { 2 }\n\n"
-            "#[cfg(test)]\n"
-            "#[allow(dead_code)]\n"
-            "mod lifecycle_tests {\n"
-            "    use super::{helper_a};\n"
-            '    const RAW: &str = r#"}"#;\n'
-            "    const CH: char = '}';\n"
-            "    // }\n"
-            "    #[test]\n"
-            "    fn checks_a() {\n"
-            "        assert_eq!(helper_a(), 1);\n"
-            "    }\n"
-            "}\n"
-        )
-        (repo / "src/lib.rs").write_text(lib_v1, encoding="utf-8")
-        git(repo, "add", "src/lib.rs")
-        git(repo, "commit", "-m", "feat: init rust lib")
-        base_cfg_pos = git(repo, "rev-parse", "HEAD").stdout.strip()
-
-        # 1-commit pure #[cfg(test)] import fix (zero new assertions, zero prod edits) -> PASS.
-        lib_v2 = lib_v1.replace("use super::{helper_a};", "use super::{helper_a, helper_b};")
-        (repo / "src/lib.rs").write_text(lib_v2, encoding="utf-8")
-        git(repo, "add", "src/lib.rs")
-        git(repo, "commit", "-m", "fix(test): import helper_b in cfg(test)")
-        res_cfg_1c = evaluate_range(repo, base_cfg_pos, "HEAD")
-        if not res_cfg_1c["ok"] or not res_cfg_1c["test_commit_before_impl"] or res_cfg_1c["violations"]:
-            print(f"SELFTEST_FAIL pure cfg(test) 1-commit import fix failed: {res_cfg_1c}", file=sys.stderr)
-            return 1
-
-        # 2-commit sequence: Commit 1 adds #[test] inside #[cfg(test)], Commit 2 edits prod code -> PASS.
-        base_cfg_2c = git(repo, "rev-parse", "HEAD").stdout.strip()
-        lib_v3 = lib_v2.replace(
-            "    #[test]\n    fn checks_a() {\n        assert_eq!(helper_a(), 1);\n    }\n",
-            "    #[test]\n    fn checks_a() {\n        assert_eq!(helper_a(), 1);\n    }\n"
-            "    #[test]\n    fn checks_b() {\n        assert_eq!(helper_b(), 3);\n    }\n",
-        )
-        (repo / "src/lib.rs").write_text(lib_v3, encoding="utf-8")
-        git(repo, "add", "src/lib.rs")
-        git(repo, "commit", "-m", "test: lock helper_b inside cfg(test)")
-        lib_v4 = lib_v3.replace("pub fn helper_b() -> i32 { 2 }", "pub fn helper_b() -> i32 { 3 }")
-        (repo / "src/lib.rs").write_text(lib_v4, encoding="utf-8")
-        git(repo, "add", "src/lib.rs")
-        git(repo, "commit", "-m", "fix: return 3 from helper_b")
-        res_cfg_2c = evaluate_range(repo, base_cfg_2c, "HEAD")
-        if not res_cfg_2c["ok"] or not res_cfg_2c["test_commit_before_impl"] or res_cfg_2c["violations"]:
-            print(f"SELFTEST_FAIL 2-commit cfg(test)-then-prod failed: {res_cfg_2c}", file=sys.stderr)
-            return 1
-
-        # Standalone `#[cfg(test)] use ...;` edit -> PASS.
-        base_cfg_use = git(repo, "rev-parse", "HEAD").stdout.strip()
-        lib_v5 = "#[cfg(test)]\nuse std::fmt;\n" + lib_v4
-        (repo / "src/lib.rs").write_text(lib_v5, encoding="utf-8")
-        git(repo, "add", "src/lib.rs")
-        git(repo, "commit", "-m", "test: add cfg(test) use item")
-        res_cfg_use = evaluate_range(repo, base_cfg_use, "HEAD")
-        if not res_cfg_use["ok"] or not res_cfg_use["test_commit_before_impl"]:
-            print(f"SELFTEST_FAIL cfg(test) use item failed: {res_cfg_use}", file=sys.stderr)
-            return 1
-
-    # Scenario 25 (Negative & Mutation Rust #[cfg(test)] fail-closed checks).
-    for neg_label, old_rs, new_rs, expected_v in [
-        (
-            "mixed_prod_and_cfg_test",
-            "pub fn f() -> i32 { 1 }\n#[cfg(test)]\nmod tests {\n    use super::f;\n}\n",
-            "pub fn f() -> i32 { 2 }\n#[cfg(test)]\nmod tests {\n    use super::*;\n}\n",
-            "no_test_first_commit",
-        ),
-        (
-            "cfg_not_test",
-            "#[cfg(not(test))]\npub fn prod_only() -> i32 { 1 }\n",
-            "#[cfg(not(test))]\npub fn prod_only() -> i32 { 2 }\n",
-            "no_test_first_commit",
-        ),
-        (
-            "cfg_any_test_unix",
-            "#[cfg(any(test, unix))]\npub fn prod_unix() -> i32 { 1 }\n",
-            "#[cfg(any(test, unix))]\npub fn prod_unix() -> i32 { 2 }\n",
-            "no_test_first_commit",
-        ),
-        (
-            "spoofed_comment_cfg_test",
-            "// #[cfg(test)]\npub fn f() -> i32 { 1 }\n",
-            "// #[cfg(test)]\npub fn f() -> i32 { 2 }\n",
-            "no_test_first_commit",
-        ),
-        (
-            "spoofed_string_cfg_test",
-            'pub fn f() -> &\'static str { "#[cfg(test)] mod x {" }\n',
-            'pub fn f() -> &\'static str { "#[cfg(test)] mod y {" }\n',
-            "no_test_first_commit",
-        ),
-        (
-            "unbalanced_braces_fail_closed",
-            "pub fn f() -> i32 { 1 }\n#[cfg(test)]\nmod tests { fn h() -> i32 { 1 } }\n",
-            "pub fn f() -> i32 { 1 }\n#[cfg(test)]\nmod tests { fn h() -> i32 { 2 }\n",
-            "no_test_first_commit",
-        ),
-        (
-            "delete_cfg_test_escape",
-            "pub fn f() -> i32 { 1 }\n#[cfg(test)]\npub fn sneaky() -> i32 { 9 }\n",
-            "pub fn f() -> i32 { 1 }\npub fn sneaky() -> i32 { 9 }\n",
-            "no_test_first_commit",
-        ),
-        (
-            "pure_cfg_test_assert_removed",
-            "pub fn f() -> i32 { 1 }\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn t() {\n        assert_eq!(1, 1);\n        assert!(true == (1 == 1));\n    }\n}\n",
-            "pub fn f() -> i32 { 1 }\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn t() {\n        assert_eq!(1, 1);\n    }\n}\n",
-            "test_assertions_removed:",
-        ),
-    ]:
-        with tempfile.TemporaryDirectory(prefix=f"ratchet-rs-cfg-neg-{neg_label}-") as td:
-            repo = pathlib.Path(td)
-            _init_repo(repo)
-            (repo / "src").mkdir()
-            (repo / "src/lib.rs").write_text(old_rs, encoding="utf-8")
-            git(repo, "add", "src/lib.rs")
-            git(repo, "commit", "-m", "feat: init")
-            base_cn = git(repo, "rev-parse", "HEAD").stdout.strip()
-            (repo / "src/lib.rs").write_text(new_rs, encoding="utf-8")
-            git(repo, "add", "src/lib.rs")
-            git(repo, "commit", "-m", f"fix: {neg_label}")
-            res_cn = evaluate_range(repo, base_cn, "HEAD")
-            if res_cn["ok"] or not any(v.startswith(expected_v) for v in res_cn["violations"]):
-                print(f"SELFTEST_FAIL cfg(test) negative {neg_label} missed {expected_v}: {res_cn}", file=sys.stderr)
-                return 1
-
-    # Scenario 26 (Whole-file legacy test retirement via strict final-paragraph `Test-Retire:`).
-    valid_retire_reason = "Retire legacy test_foo.py after foo.py migrated to Rust in Wave 3B"
-
-    # 26a (Positive): 3-commit migration push -> PASS with retired_test_files=['test_foo.py'].
-    with tempfile.TemporaryDirectory(prefix="ratchet-retire-pos-") as td:
-        repo = pathlib.Path(td)
-        _init_repo(repo)
-        (repo / "foo.py").write_text("def legacy():\n    return 1\n", encoding="utf-8")
-        (repo / "test_foo.py").write_text(
-            "def test_legacy():\n    assert 1 + 1 == 2\n    assert 2 + 2 == 4\n",
-            encoding="utf-8",
-        )
-        git(repo, "add", "foo.py", "test_foo.py")
-        git(repo, "commit", "-m", "chore: seed legacy foo and test_foo")
-        base_ret = git(repo, "rev-parse", "HEAD").stdout.strip()
-
-        (repo / "test_replacement.py").write_text("def test_new():\n    assert 3 + 3 == 6\n", encoding="utf-8")
-        git(repo, "add", "test_replacement.py")
-        git(repo, "commit", "-m", "test: add replacement tests before retiring foo.py")
-
-        git(repo, "rm", "foo.py")
-        git(repo, "commit", "-m", "refactor: delete retired legacy foo.py")
-
-        git(repo, "rm", "test_foo.py")
-        git(repo, "commit", "-m", f"test: retire legacy test_foo.py\n\nTest-Retire: {valid_retire_reason}")
-
-        res_rp = evaluate_range(repo, base_ret, "HEAD")
-        if (
-            not res_rp["ok"]
-            or not res_rp["test_commit_before_impl"]
-            or res_rp["retired_test_files"] != ["test_foo.py"]
-            or res_rp["violations"]
-        ):
-            print(f"SELFTEST_FAIL retire_pos: {res_rp}", file=sys.stderr)
-            return 1
-
-        # Mutation: exact same 3-commit push WITHOUT Test-Retire: -> FAIL (test_assertions_removed).
-        git(repo, "commit", "--amend", "-m", "test: delete legacy test_foo.py without trailer")
-        res_rmut = evaluate_range(repo, base_ret, "HEAD")
-        if (
-            res_rmut["ok"]
-            or res_rmut["retired_test_files"] != []
-            or not any(v.startswith("test_assertions_removed:") for v in res_rmut["violations"])
-        ):
-            print(f"SELFTEST_FAIL retire_mut_no_trailer: {res_rmut}", file=sys.stderr)
-            return 1
-
-        # Negative 4: invalid Test-Retire: (too short, placeholder <reason>, TODO, non-final paragraph) -> FAIL.
-        for bad_label, bad_msg in [
-            ("too_short", "test: retire\n\nTest-Retire: too short reason"),
-            ("angle_placeholder", "test: retire\n\nTest-Retire: <replace with retirement reason>"),
-            ("todo_placeholder", "test: retire\n\nTest-Retire: TODO explain why test_foo.py was deleted"),
+        # Scenario 19 (Positive Node assert/strict in .test.ts/.test.js/.test.mjs/.test.tsx before impl).
+        node_pos_cases = [
             (
-                "non_final_para",
-                f"test: retire\n\nTest-Retire: {valid_retire_reason}\n\nTrailing prose paragraph.",
+                "test/widget.test.ts",
+                "src/Widget.tsx",
+                'import { test } from "node:test";\n'
+                'import assert from "node:assert/strict";\n\n'
+                'test("widget renders", async (t) => {\n'
+                "  const re = /'/;\n"
+                '  assert.ok(re.test("\'"));\n'
+                "  assert.equal(1 + 2, 3);\n"
+                '  assert.strictEqual(label("x"), "x");\n'
+                '  t.assert.strictEqual(actual, expected);\n'
+                '  assert.deepEqual(items(), ["a"]);\n'
+                "  assert.match(title(), /^Widget/);\n"
+                "  assert.throws(() => parseBad());\n"
+                "  await assert.rejects(async () => failAsync());\n"
+                "});\n",
+                "export function Widget() { return null; }\n",
             ),
-        ]:
-            git(repo, "commit", "--amend", "-m", bad_msg)
-            res_rbad = evaluate_range(repo, base_ret, "HEAD")
-            if (
-                res_rbad["ok"]
-                or res_rbad["retired_test_files"] != []
-                or not any(v.startswith("test_assertions_removed:") for v in res_rbad["violations"])
-            ):
-                print(f"SELFTEST_FAIL retire_neg4_{bad_label}: {res_rbad}", file=sys.stderr)
+            (
+                "test/util.test.js",
+                "src/util.js",
+                'const assert = require("node:assert");\n'
+                "assert.strict.equal(add(2, 3), 5);\n"
+                "assert(isReady());\n"
+                "const q1 = i++ / 2; assert.ok(q1 > 0); const q2 = j++ / 2;\n"
+                "const q3 = obj.in / 2; assert.ok(q3 > 0); const q4 = obj?.return / 2;\n",
+                "module.exports = { add: (a, b) => a + b };\n",
+            ),
+            (
+                "test/esm.test.mjs",
+                "src/esm.mjs",
+                'import assert from "node:assert/strict";\n'
+                "const expected = `hello\n"
+                "world`; assert.ok(render() === expected);\n"
+                "for (const v of [1, 2]) assert.ok(v > 0);\n",
+                "export const ok = true;\n",
+            ),
+            (
+                "test/jsx.test.tsx",
+                "src/Card.tsx",
+                'import assert from "node:assert/strict";\n'
+                "const a = <div>x</div>; assert.ok(check(a)); const b = <div>y</div>;\n"
+                "const i1 = <Icon size={16} />; assert.ok(i1); const i2 = <Icon size={24} />;\n",
+                "export const Card = () => null;\n",
+            ),
+        ]
+
+        def _make_s19(test_rel: str, impl_rel: str, test_body: str, impl_body: str):
+            def _run() -> str | None:
+                with tempfile.TemporaryDirectory(prefix="ratchet-node-pos-") as td:
+                    repo = pathlib.Path(td)
+                    base = _clone_seed_repo(seed_repo, seed_head, repo)
+                    _fast_import_commits(
+                        repo,
+                        [
+                            ("refs/heads/main", base, f"test: lock {test_rel}", {test_rel: test_body}, [], 10),
+                            ("refs/heads/main", ":10", f"feat: impl {impl_rel}", {impl_rel: impl_body}, [], 11),
+                        ],
+                    )
+                    res_np = evaluate_range(repo, base, "refs/heads/main")
+                    if not res_np["ok"] or not res_np["test_commit_before_impl"]:
+                        return f"SELFTEST_FAIL node_pos {test_rel}: {res_np}"
+                return None
+
+            return _run
+
+        def _s20() -> str | None:
+            # Scenario 20 (Negative Node/Python/Rust tautologies blocked even with Ratchet-Skip, plus non-tautology FP checks).
+            node_tautologies = [
+                "assert.ok(true);",
+                'assert.ok(true, "always passes");',
+                "assert.ok(1);",
+                "assert.ok(42);",
+                'assert.ok("nonempty");',
+                "assert.ok(`nonempty`);",
+                "assert.ok({});",
+                "assert.ok([]);",
+                "assert.ok(!false);",
+                "assert.ok(!0);",
+                "assert.ok(1 === 1);",
+                'assert.ok("a" === "a");',
+                "assert(true);",
+                "assert(1);",
+                "assert.strict(true);",
+                "assert.strict.ok(true);",
+                "t.assert.ok(true);",
+                "assert.strictEqual(true, true);",
+                "assert.strictEqual(false, false);",
+                "assert.equal(1, 1);",
+                'assert.equal(1, 1, "msg");',
+                'assert.strictEqual("a", "a");',
+                "assert.strictEqual('a', 'a');",
+                """assert.strictEqual("a", 'a');""",
+                "assert.strictEqual(`a`, `a`);",
+                "assert.deepEqual({}, {});",
+                "assert.deepStrictEqual([], []);",
+                "assert.partialDeepStrictEqual({}, {});",
+                "assert.strict.equal(1, 1);",
+                "t.assert.strictEqual(1, 1);",
+                "assert.ifError(null);",
+                "assert.ifError(undefined);",
+                "assert.doesNotThrow(() => {});",
+                "await assert.doesNotReject(async () => {});",
+            ]
+            for taut_stmt in node_tautologies:
+                code, spans = _scan_line_code(f"  {taut_stmt}", ".ts")
+                if not _line_has_tautology(code, spans, ".ts"):
+                    return f"SELFTEST_FAIL node tautology missed: {taut_stmt}"
+
+            node_non_tautologies = [
+                "assert.ok(result > 0);",
+                "assert.ok(1 + count > 0);",
+                "assert.ok(true && check());",
+                'assert.ok("foo".includes(x));',
+                "assert.ok(0);",
+                "assert.ok(0.0);",
+                "assert.ok(false);",
+                'assert.ok("");',
+                "assert.ok(`${msg}`);",
+                "assert.equal(1, actual);",
+                'assert.strictEqual("a", "b");',
+                "assert.strictEqual(1, 10);",
+                'assert.strictEqual("a", "a" + suffix);',
+                "assert.strictEqual({}, {});",
+                "assert.equal([], []);",
+                "t.assert.strictEqual(actual, expected);",
+                "assert.deepEqual([], getItems());",
+                "assert.doesNotThrow(() => parse(raw));",
+            ]
+            for real_stmt in node_non_tautologies:
+                code, spans = _scan_line_code(f"  {real_stmt}", ".ts")
+                if _line_has_tautology(code, spans, ".ts"):
+                    return f"SELFTEST_FAIL node tautology false positive: {real_stmt}"
+                if not _line_has_assertion(code, spans, ".ts"):
+                    return f"SELFTEST_FAIL node real assertion missed: {real_stmt}"
+
+            # Verify Blocker 1 & Blocker 2 regressions: Python tuple/paren asserts stay clean; inline comments & trailing ws on Py/Rust tautologies still fail.
+            py_non_tautologies = [
+                'assert ("999000111222333777", SEEN_EMOJI_IMAGE) in ns_pairs',
+                "assert (1, 2) == res",
+                'assert ("hello") == res',
+                "assert (1) == x",
+                "assert ([]) == items",
+            ]
+            for py_stmt in py_non_tautologies:
+                code, spans = _scan_line_code(f"    {py_stmt}", ".py")
+                if _line_has_tautology(code, spans, ".py"):
+                    return f"SELFTEST_FAIL python tuple/paren tautology FP: {py_stmt}"
+                if not _line_has_assertion(code, spans, ".py"):
+                    return f"SELFTEST_FAIL python tuple/paren assert missed: {py_stmt}"
+
+            for ext, stmt in [
+                (".py", "    assert True # inline comment"),
+                (".py", "    assert(True) # inline comment"),
+                (".py", "    assert True   "),
+                (".py", "    assert True;"),
+                (".rs", "    assert!(true) // inline comment"),
+                (".rs", "    assert!(true)   "),
+                (".rs", '    assert!(true, "msg");'),
+            ]:
+                code, spans = _scan_line_code(stmt, ext)
+                if not _line_has_tautology(code, spans, ext):
+                    return f"SELFTEST_FAIL {ext} tautology with comment/ws missed: {stmt!r}"
+
+            # Verify Blocker 5 direct scan checks: ++/--, TSX self-closing `/>` after `{expr}`, and `obj.in / 2` never swallow trailing asserts.
+            for ext, line in [
+                (".ts", "const a = i++ / 2; assert.ok(a > 0); const b = j-- / 2;"),
+                (".tsx", "const x = <Icon size={16} />; assert.ok(x); const y = <Icon size={24} />;"),
+                (".ts", "const v = obj.in / 2; assert.ok(v > 0); const w = obj?.return / 2;"),
+            ]:
+                code, spans = _scan_line_code(line, ext)
+                if not _line_has_assertion(code, spans, ext):
+                    return f"SELFTEST_FAIL regex-division false span swallowed assert ({ext}): {line}"
+
+            with tempfile.TemporaryDirectory(prefix="ratchet-node-taut-") as td:
+                repo = pathlib.Path(td)
+                base = _clone_seed_repo(seed_repo, seed_head, repo)
+                _fast_import_commits(
+                    repo,
+                    [
+                        (
+                            "refs/heads/main",
+                            base,
+                            "test: tautology node\n\nRatchet-Skip: trying to bypass node tautology",
+                            {
+                                "test/fake.test.ts": (
+                                    'import { test } from "node:test";\n'
+                                    'import assert from "node:assert/strict";\n'
+                                    'test("taut", () => {\n'
+                                    "  assert.ok(true);\n"
+                                    "});\n"
+                                )
+                            },
+                            [],
+                            10,
+                        ),
+                        ("refs/heads/main", ":10", "feat: impl after tautology test", {"src/Widget.tsx": "export const W = 1;\n"}, [], 11),
+                    ],
+                )
+                res_nt = evaluate_range(repo, base, "refs/heads/main")
+                if res_nt["ok"] or not any("fake.test.ts" in v and v.startswith("tautology_assertion:") for v in res_nt["violations"]):
+                    return f"SELFTEST_FAIL node tautology commit missed: {res_nt}"
+                if "no_test_first_commit" not in res_nt["violations"]:
+                    return f"SELFTEST_FAIL node tautology satisfied test-first: {res_nt}"
+            return None
+
+        # Scenario 21 (Mutations: import-only, comments/block-comments, strings/non-assertions/cross-lang leaks).
+        node_mut_cases = [
+            (
+                "import_only",
+                'import { test } from "node:test";\n'
+                'import assert from "node:assert/strict";\n'
+                'test("should assert behavior", () => {});\n',
+            ),
+            (
+                "comment_gaming",
+                'import assert from "node:assert/strict";\n'
+                "// assert.ok(x);\n"
+                "const a = 1; // assert.equal(a, 1);\n"
+                "/* assert.strictEqual(a, 1); */\n"
+                "/*\n"
+                "  assert.ok(a > 0);\n"
+                "*/\n",
+            ),
+            (
+                "string_and_non_assert",
+                'const msg = "assert.ok(x)";\n'
+                "const re = /assert\\.ok\\(x\\)/;\n"
+                "const tpl = `\n"
+                "  assert.ok(x);\n"
+                "`;\n"
+                "function assert(x: unknown) { return x; }\n"
+                "console.assert(true);\n"
+                "console.assert.call(console, true);\n"
+                "doassert(x);\n"
+                "doassert.ok(true);\n"
+                "assert instanceof Function;\n"
+                'assert { type: "json" };\n'
+                "const z = cond ? a : assert && b;\n"
+                "const err = new assert.AssertionError({});\n",
+            ),
+        ]
+
+        def _make_s21(label: str, fake_body: str):
+            def _run() -> str | None:
+                with tempfile.TemporaryDirectory(prefix=f"ratchet-node-mut-{label}-") as td:
+                    repo = pathlib.Path(td)
+                    base = _clone_seed_repo(seed_repo, seed_head, repo)
+                    _fast_import_commits(
+                        repo,
+                        [
+                            ("refs/heads/main", base, f"test: fake {label}", {"test/mut.test.ts": fake_body}, [], 10),
+                            ("refs/heads/main", ":10", "feat: impl after fake node test", {"src/App.tsx": "export const App = () => null;\n"}, [], 11),
+                        ],
+                    )
+                    res_nm = evaluate_range(repo, base, "refs/heads/main")
+                    if res_nm["ok"] or res_nm["violations"] != ["no_test_first_commit"]:
+                        return f"SELFTEST_FAIL node mutation {label} unexpected violations: {res_nm}"
+                return None
+
+            return _run
+
+        def _s22() -> str | None:
+            # Scenario 22 (Mutation: removing or weakening a Node assertion to a tautology fails closed; comment cleanup passes).
+            with tempfile.TemporaryDirectory(prefix="ratchet-node-weaken-") as td:
+                repo = pathlib.Path(td)
+                base = _clone_seed_repo(seed_repo, seed_head, repo)
+                _fast_import_commits(
+                    repo,
+                    [
+                        (
+                            "refs/heads/base_nc2",
+                            base,
+                            "test: init node calc",
+                            {
+                                "test/calc.test.ts": (
+                                    'import assert from "node:assert/strict";\n'
+                                    "// assert.ok(oldComment);\n"
+                                    "assert.strictEqual(add(1, 2), 3);\n"
+                                    "assert.ok(add(2, 2) === 4);\n"
+                                )
+                            },
+                            [],
+                            10,
+                        ),
+                        (
+                            "refs/heads/base_nw",
+                            ":10",
+                            "chore: drop commented node assert",
+                            {
+                                "test/calc.test.ts": (
+                                    'import assert from "node:assert/strict";\n'
+                                    "assert.strictEqual(add(1, 2), 3);\n"
+                                    "assert.ok(add(2, 2) === 4);\n"
+                                )
+                            },
+                            [],
+                            11,
+                        ),
+                        (
+                            "refs/heads/main",
+                            ":11",
+                            "test: weaken node assert\n\nRatchet-Skip: attempting weaken bypass",
+                            {
+                                "test/calc.test.ts": (
+                                    'import assert from "node:assert/strict";\n'
+                                    "assert.strictEqual(add(1, 2), 3);\n"
+                                    "assert.ok(true);\n"
+                                )
+                            },
+                            [],
+                            12,
+                        ),
+                    ],
+                )
+                res_ncmt = evaluate_range(repo, "refs/heads/base_nc2", "refs/heads/base_nw")
+                if not res_ncmt["ok"] or res_ncmt["assertions_removed"] != 0:
+                    return f"SELFTEST_FAIL node comment cleanup false positive: {res_ncmt}"
+                res_nw = evaluate_range(repo, "refs/heads/base_nw", "refs/heads/main")
+                if res_nw["ok"] or not any(v.startswith("tautology_assertion:") for v in res_nw["violations"]):
+                    return f"SELFTEST_FAIL node weaken to tautology missed tautology: {res_nw}"
+                if not any(v.startswith("test_assertions_removed:") for v in res_nw["violations"]):
+                    return f"SELFTEST_FAIL node weaken to tautology missed removal: {res_nw}"
+            return None
+
+        def _s23() -> str | None:
+            # Scenario 23 (Rust raw strings r"..." / r#"..."# / br#"..."# / cr#"..."# and Go multi-line raw strings).
+            rs_raw_src = (
+                "fn helper() {\n"
+                '    let py = r#"\n'
+                "assert True\n"
+                "assert!(true);\n"
+                'assert mod.X == 1\n'
+                '"#;\n'
+                '    let inner = r#"foo "assert!(true);" bar"#;\n'
+                '    let b = br#"assert!(true);"#;\n'
+                '    let c = cr#"assert!(true);"#;\n'
+                '    let sep = r"\\"; assert_eq!(parse(sep), 1);\n'
+                "    let r#type = 1; assert_eq!(r#type, 1);\n"
+                "}\n"
+            )
+            rs_parsed = _parse_code_lines(rs_raw_src, "tests/raw.rs")
+            for ln, (code, spans) in rs_parsed.items():
+                if _line_has_tautology(code, spans, ".rs"):
+                    return f"SELFTEST_FAIL rust raw string tautology FP on L{ln}: {code!r}"
+            rs_assert_lines = [ln for ln, (code, spans) in rs_parsed.items() if _line_has_assertion(code, spans, ".rs")]
+            if rs_assert_lines != [10, 11]:
+                return f"SELFTEST_FAIL rust raw string assert lines expected [10, 11], got {rs_assert_lines}"
+
+            rs_inline_raw = (
+                "pub fn f() -> i32 { 1 }\n"
+                "#[cfg(test)]\n"
+                "mod tests {\n"
+                "    #[test]\n"
+                "    fn raw_braces() {\n"
+                '        let s = r#"\n}\n"#;\n'
+                "        assert_eq!(s.len(), 3);\n"
+                "    }\n"
+                "}\n"
+            )
+            if 9 not in rust_test_line_numbers(rs_inline_raw):
+                return f"SELFTEST_FAIL rust raw string broke inline cfg(test) brace tracking: {sorted(rust_test_line_numbers(rs_inline_raw))}"
+
+            go_raw_src = "package p\nconst s = `\nassert(true)\n`;\n"
+            go_parsed = _parse_code_lines(go_raw_src, "p_test.go")
+            if any(_line_has_assertion(c, sp, ".go") or _line_has_tautology(c, sp, ".go") for c, sp in go_parsed.values()):
+                return f"SELFTEST_FAIL go multi-line raw string false match: {go_parsed}"
+            return None
+
+        def _s24() -> str | None:
+            # Scenario 24 (Positive Rust pure #[cfg(test)]-only diffs & 2-commit TDD inside src/lib.rs).
+            with tempfile.TemporaryDirectory(prefix="ratchet-rs-cfg-pos-") as td:
+                repo = pathlib.Path(td)
+                base = _clone_seed_repo(seed_repo, seed_head, repo)
+                lib_v1 = (
+                    "pub fn helper_a() -> i32 { 1 }\n"
+                    "pub fn helper_b() -> i32 { 2 }\n\n"
+                    "#[cfg(test)]\n"
+                    "#[allow(dead_code)]\n"
+                    "mod lifecycle_tests {\n"
+                    "    use super::{helper_a};\n"
+                    '    const RAW: &str = r#"}"#;\n'
+                    "    const CH: char = '}';\n"
+                    "    // }\n"
+                    "    #[test]\n"
+                    "    fn checks_a() {\n"
+                    "        assert_eq!(helper_a(), 1);\n"
+                    "    }\n"
+                    "}\n"
+                )
+                lib_v2 = lib_v1.replace("use super::{helper_a};", "use super::{helper_a, helper_b};")
+                lib_v3 = lib_v2.replace(
+                    "    #[test]\n    fn checks_a() {\n        assert_eq!(helper_a(), 1);\n    }\n",
+                    "    #[test]\n    fn checks_a() {\n        assert_eq!(helper_a(), 1);\n    }\n"
+                    "    #[test]\n    fn checks_b() {\n        assert_eq!(helper_b(), 3);\n    }\n",
+                )
+                lib_v4 = lib_v3.replace("pub fn helper_b() -> i32 { 2 }", "pub fn helper_b() -> i32 { 3 }")
+                lib_v5 = "#[cfg(test)]\nuse std::fmt;\n" + lib_v4
+                _fast_import_commits(
+                    repo,
+                    [
+                        ("refs/heads/base_cfg_pos", base, "feat: init rust lib", {"src/lib.rs": lib_v1}, [], 10),
+                        ("refs/heads/cfg_1c", ":10", "fix(test): import helper_b in cfg(test)", {"src/lib.rs": lib_v2}, [], 11),
+                        ("refs/heads/cfg_2c_t", ":11", "test: lock helper_b inside cfg(test)", {"src/lib.rs": lib_v3}, [], 12),
+                        ("refs/heads/cfg_2c", ":12", "fix: return 3 from helper_b", {"src/lib.rs": lib_v4}, [], 13),
+                        ("refs/heads/cfg_use", ":13", "test: add cfg(test) use item", {"src/lib.rs": lib_v5}, [], 14),
+                    ],
+                )
+                # 1-commit pure #[cfg(test)] import fix (zero new assertions, zero prod edits) -> PASS.
+                res_cfg_1c = evaluate_range(repo, "refs/heads/base_cfg_pos", "refs/heads/cfg_1c")
+                if not res_cfg_1c["ok"] or not res_cfg_1c["test_commit_before_impl"] or res_cfg_1c["violations"]:
+                    return f"SELFTEST_FAIL pure cfg(test) 1-commit import fix failed: {res_cfg_1c}"
+                # 2-commit sequence: Commit 1 adds #[test] inside #[cfg(test)], Commit 2 edits prod code -> PASS.
+                res_cfg_2c = evaluate_range(repo, "refs/heads/cfg_1c", "refs/heads/cfg_2c")
+                if not res_cfg_2c["ok"] or not res_cfg_2c["test_commit_before_impl"] or res_cfg_2c["violations"]:
+                    return f"SELFTEST_FAIL 2-commit cfg(test)-then-prod failed: {res_cfg_2c}"
+                # Standalone `#[cfg(test)] use ...;` edit -> PASS.
+                res_cfg_use = evaluate_range(repo, "refs/heads/cfg_2c", "refs/heads/cfg_use")
+                if not res_cfg_use["ok"] or not res_cfg_use["test_commit_before_impl"]:
+                    return f"SELFTEST_FAIL cfg(test) use item failed: {res_cfg_use}"
+            return None
+
+        # Scenario 25 (Negative & Mutation Rust #[cfg(test)] fail-closed checks).
+        cfg_neg_cases = [
+            (
+                "mixed_prod_and_cfg_test",
+                "pub fn f() -> i32 { 1 }\n#[cfg(test)]\nmod tests {\n    use super::f;\n}\n",
+                "pub fn f() -> i32 { 2 }\n#[cfg(test)]\nmod tests {\n    use super::*;\n}\n",
+                "no_test_first_commit",
+            ),
+            (
+                "cfg_not_test",
+                "#[cfg(not(test))]\npub fn prod_only() -> i32 { 1 }\n",
+                "#[cfg(not(test))]\npub fn prod_only() -> i32 { 2 }\n",
+                "no_test_first_commit",
+            ),
+            (
+                "cfg_any_test_unix",
+                "#[cfg(any(test, unix))]\npub fn prod_unix() -> i32 { 1 }\n",
+                "#[cfg(any(test, unix))]\npub fn prod_unix() -> i32 { 2 }\n",
+                "no_test_first_commit",
+            ),
+            (
+                "spoofed_comment_cfg_test",
+                "// #[cfg(test)]\npub fn f() -> i32 { 1 }\n",
+                "// #[cfg(test)]\npub fn f() -> i32 { 2 }\n",
+                "no_test_first_commit",
+            ),
+            (
+                "spoofed_string_cfg_test",
+                'pub fn f() -> &\'static str { "#[cfg(test)] mod x {" }\n',
+                'pub fn f() -> &\'static str { "#[cfg(test)] mod y {" }\n',
+                "no_test_first_commit",
+            ),
+            (
+                "unbalanced_braces_fail_closed",
+                "pub fn f() -> i32 { 1 }\n#[cfg(test)]\nmod tests { fn h() -> i32 { 1 } }\n",
+                "pub fn f() -> i32 { 1 }\n#[cfg(test)]\nmod tests { fn h() -> i32 { 2 }\n",
+                "no_test_first_commit",
+            ),
+            (
+                "delete_cfg_test_escape",
+                "pub fn f() -> i32 { 1 }\n#[cfg(test)]\npub fn sneaky() -> i32 { 9 }\n",
+                "pub fn f() -> i32 { 1 }\npub fn sneaky() -> i32 { 9 }\n",
+                "no_test_first_commit",
+            ),
+            (
+                "pure_cfg_test_assert_removed",
+                "pub fn f() -> i32 { 1 }\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn t() {\n        assert_eq!(1, 1);\n        assert!(true == (1 == 1));\n    }\n}\n",
+                "pub fn f() -> i32 { 1 }\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn t() {\n        assert_eq!(1, 1);\n    }\n}\n",
+                "test_assertions_removed:",
+            ),
+        ]
+
+        def _make_s25(neg_label: str, old_rs: str, new_rs: str, expected_v: str):
+            def _run() -> str | None:
+                with tempfile.TemporaryDirectory(prefix=f"ratchet-rs-cfg-neg-{neg_label}-") as td:
+                    repo = pathlib.Path(td)
+                    base = _clone_seed_repo(seed_repo, seed_head, repo)
+                    _fast_import_commits(
+                        repo,
+                        [
+                            ("refs/heads/base_cn", base, "feat: init", {"src/lib.rs": old_rs}, [], 10),
+                            ("refs/heads/main", ":10", f"fix: {neg_label}", {"src/lib.rs": new_rs}, [], 11),
+                        ],
+                    )
+                    res_cn = evaluate_range(repo, "refs/heads/base_cn", "refs/heads/main")
+                    if res_cn["ok"] or not any(v.startswith(expected_v) for v in res_cn["violations"]):
+                        return f"SELFTEST_FAIL cfg(test) negative {neg_label} missed {expected_v}: {res_cn}"
+                return None
+
+            return _run
+
+        # Scenario 26 (Whole-file legacy test retirement via strict final-paragraph `Test-Retire:`).
+        valid_retire_reason = "Retire legacy test_foo.py after foo.py migrated to Rust in Wave 3B"
+
+        def _s26a() -> str | None:
+            # 26a (Positive + Mutation + Negative 4): 3-commit migration push and invalid trailer variants.
+            with tempfile.TemporaryDirectory(prefix="ratchet-retire-pos-") as td:
+                repo = pathlib.Path(td)
+                base = _clone_seed_repo(seed_repo, seed_head, repo)
+                bad_variants = [
+                    ("too_short", "test: retire\n\nTest-Retire: too short reason"),
+                    ("angle_placeholder", "test: retire\n\nTest-Retire: <replace with retirement reason>"),
+                    ("todo_placeholder", "test: retire\n\nTest-Retire: TODO explain why test_foo.py was deleted"),
+                    (
+                        "non_final_para",
+                        f"test: retire\n\nTest-Retire: {valid_retire_reason}\n\nTrailing prose paragraph.",
+                    ),
+                ]
+                fi_commits = [
+                    (
+                        "refs/heads/base_ret",
+                        base,
+                        "chore: seed legacy foo and test_foo",
+                        {
+                            "foo.py": "def legacy():\n    return 1\n",
+                            "test_foo.py": "def test_legacy():\n    assert 1 + 1 == 2\n    assert 2 + 2 == 4\n",
+                        },
+                        [],
+                        10,
+                    ),
+                    (
+                        "refs/heads/step2",
+                        ":10",
+                        "test: add replacement tests before retiring foo.py",
+                        {"test_replacement.py": "def test_new():\n    assert 3 + 3 == 6\n"},
+                        [],
+                        11,
+                    ),
+                    (
+                        "refs/heads/step3",
+                        ":11",
+                        "refactor: delete retired legacy foo.py",
+                        {},
+                        ["foo.py"],
+                        12,
+                    ),
+                    (
+                        "refs/heads/pos",
+                        ":12",
+                        f"test: retire legacy test_foo.py\n\nTest-Retire: {valid_retire_reason}",
+                        {},
+                        ["test_foo.py"],
+                        13,
+                    ),
+                    (
+                        "refs/heads/mut_no_trailer",
+                        ":12",
+                        "test: delete legacy test_foo.py without trailer",
+                        {},
+                        ["test_foo.py"],
+                        14,
+                    ),
+                ]
+                for b_idx, (bad_label, bad_msg) in enumerate(bad_variants, start=20):
+                    fi_commits.append((f"refs/heads/bad_{bad_label}", ":12", bad_msg, {}, ["test_foo.py"], b_idx))
+                _fast_import_commits(repo, fi_commits)
+
+                res_rp = evaluate_range(repo, "refs/heads/base_ret", "refs/heads/pos")
+                if (
+                    not res_rp["ok"]
+                    or not res_rp["test_commit_before_impl"]
+                    or res_rp["retired_test_files"] != ["test_foo.py"]
+                    or res_rp["violations"]
+                ):
+                    return f"SELFTEST_FAIL retire_pos: {res_rp}"
+
+                # Mutation: exact same 3-commit push WITHOUT Test-Retire: -> FAIL (test_assertions_removed).
+                res_rmut = evaluate_range(repo, "refs/heads/base_ret", "refs/heads/mut_no_trailer")
+                if (
+                    res_rmut["ok"]
+                    or res_rmut["retired_test_files"] != []
+                    or not any(v.startswith("test_assertions_removed:") for v in res_rmut["violations"])
+                ):
+                    return f"SELFTEST_FAIL retire_mut_no_trailer: {res_rmut}"
+
+                # Negative 4: invalid Test-Retire: (too short, placeholder <reason>, TODO, non-final paragraph) -> FAIL.
+                for bad_label, _bad_msg in bad_variants:
+                    res_rbad = evaluate_range(repo, "refs/heads/base_ret", f"refs/heads/bad_{bad_label}")
+                    if (
+                        res_rbad["ok"]
+                        or res_rbad["retired_test_files"] != []
+                        or not any(v.startswith("test_assertions_removed:") for v in res_rbad["violations"])
+                    ):
+                        return f"SELFTEST_FAIL retire_neg4_{bad_label}: {res_rbad}"
+            return None
+
+        def _s26b() -> str | None:
+            # 26b (Negative 1): deleting test_foo.py with valid Test-Retire: when NO prod file was deleted -> FAIL.
+            with tempfile.TemporaryDirectory(prefix="ratchet-retire-neg1-") as td:
+                repo = pathlib.Path(td)
+                base = _clone_seed_repo(seed_repo, seed_head, repo)
+                _fast_import_commits(
+                    repo,
+                    [
+                        (
+                            "refs/heads/base_rn1",
+                            base,
+                            "chore: seed",
+                            {"foo.py": "def legacy():\n    return 1\n", "test_foo.py": "def test_legacy():\n    assert 1 + 1 == 2\n"},
+                            [],
+                            10,
+                        ),
+                        (
+                            "refs/heads/main",
+                            ":10",
+                            f"test: delete test_foo without deleting prod\n\nTest-Retire: {valid_retire_reason}",
+                            {},
+                            ["test_foo.py"],
+                            11,
+                        ),
+                    ],
+                )
+                res_rn1 = evaluate_range(repo, "refs/heads/base_rn1", "refs/heads/main")
+                if (
+                    res_rn1["ok"]
+                    or res_rn1["retired_test_files"] != []
+                    or not any(v.startswith("test_assertions_removed:") for v in res_rn1["violations"])
+                ):
+                    return f"SELFTEST_FAIL retire_neg1_no_prod_del: {res_rn1}"
+            return None
+
+        def _s26c() -> str | None:
+            # 26c (Negative 2): modifying surviving test file ('M') with valid Test-Retire: even when prod deleted -> FAIL.
+            with tempfile.TemporaryDirectory(prefix="ratchet-retire-neg2-") as td:
+                repo = pathlib.Path(td)
+                base = _clone_seed_repo(seed_repo, seed_head, repo)
+                _fast_import_commits(
+                    repo,
+                    [
+                        (
+                            "refs/heads/base_rn2",
+                            base,
+                            "chore: seed",
+                            {
+                                "foo.py": "def legacy():\n    return 1\n",
+                                "test_foo.py": "def test_legacy():\n    assert 1 + 1 == 2\n    assert 2 + 2 == 4\n",
+                            },
+                            [],
+                            10,
+                        ),
+                        ("refs/heads/step2", ":10", "test: add replacement", {"test_replacement.py": "def test_new():\n    assert 3 + 3 == 6\n"}, [], 11),
+                        ("refs/heads/step3", ":11", "refactor: delete foo.py", {}, ["foo.py"], 12),
+                        (
+                            "refs/heads/main",
+                            ":12",
+                            f"test: weaken surviving test_foo.py\n\nTest-Retire: {valid_retire_reason}",
+                            {"test_foo.py": "def test_legacy():\n    assert 1 + 1 == 2\n"},
+                            [],
+                            13,
+                        ),
+                    ],
+                )
+                res_rn2 = evaluate_range(repo, "refs/heads/base_rn2", "refs/heads/main")
+                if (
+                    res_rn2["ok"]
+                    or res_rn2["retired_test_files"] != []
+                    or not any(v.startswith("test_assertions_removed:") for v in res_rn2["violations"])
+                ):
+                    return f"SELFTEST_FAIL retire_neg2_modified_surviving: {res_rn2}"
+            return None
+
+        def _s26d() -> str | None:
+            # 26d (Negative 3): deleting test_foo.py AND foo.py in SAME commit with valid Test-Retire: -> FAIL.
+            with tempfile.TemporaryDirectory(prefix="ratchet-retire-neg3-") as td:
+                repo = pathlib.Path(td)
+                base = _clone_seed_repo(seed_repo, seed_head, repo)
+                _fast_import_commits(
+                    repo,
+                    [
+                        (
+                            "refs/heads/base_rn3",
+                            base,
+                            "chore: seed",
+                            {"foo.py": "def legacy():\n    return 1\n", "test_foo.py": "def test_legacy():\n    assert 1 + 1 == 2\n"},
+                            [],
+                            10,
+                        ),
+                        ("refs/heads/step2", ":10", "test: add replacement", {"test_replacement.py": "def test_new():\n    assert 3 + 3 == 6\n"}, [], 11),
+                        (
+                            "refs/heads/main",
+                            ":11",
+                            f"refactor: delete both in one commit\n\nTest-Retire: {valid_retire_reason}",
+                            {},
+                            ["foo.py", "test_foo.py"],
+                            12,
+                        ),
+                    ],
+                )
+                res_rn3 = evaluate_range(repo, "refs/heads/base_rn3", "refs/heads/main")
+                if (
+                    res_rn3["ok"]
+                    or res_rn3["retired_test_files"] != []
+                    or not any(v.startswith("tests_modified_with_impl:") for v in res_rn3["violations"])
+                    or not any(v.startswith("test_assertions_removed:") for v in res_rn3["violations"])
+                ):
+                    return f"SELFTEST_FAIL retire_neg3_same_commit: {res_rn3}"
+            return None
+
+        cases = [
+            _s1,
+            _s2,
+            _s3,
+            _s4,
+            _s5,
+            _s6,
+            _s7,
+            _s8,
+            _s9,
+            _s10,
+            _s11,
+            _s12,
+            _s13,
+            _s14,
+            _s15,
+            _s16,
+            _s17,
+            _s18,
+            *(_make_s19(*args) for args in node_pos_cases),
+            _s20,
+            *(_make_s21(*args) for args in node_mut_cases),
+            _s22,
+            _s23,
+            _s24,
+            *(_make_s25(*args) for args in cfg_neg_cases),
+            _s26a,
+            _s26b,
+            _s26c,
+            _s26d,
+        ]
+        max_workers = min(8, os.cpu_count() or 4)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
+            futures = [pool.submit(fn) for fn in cases]
+            errors = [fut.result() for fut in futures]
+
+        for err in errors:
+            if err is not None:
+                print(err, file=sys.stderr)
                 return 1
-
-    # 26b (Negative 1): deleting test_foo.py with valid Test-Retire: when NO prod file was deleted -> FAIL.
-    with tempfile.TemporaryDirectory(prefix="ratchet-retire-neg1-") as td:
-        repo = pathlib.Path(td)
-        _init_repo(repo)
-        (repo / "foo.py").write_text("def legacy():\n    return 1\n", encoding="utf-8")
-        (repo / "test_foo.py").write_text("def test_legacy():\n    assert 1 + 1 == 2\n", encoding="utf-8")
-        git(repo, "add", "foo.py", "test_foo.py")
-        git(repo, "commit", "-m", "chore: seed")
-        base_rn1 = git(repo, "rev-parse", "HEAD").stdout.strip()
-        git(repo, "rm", "test_foo.py")
-        git(repo, "commit", "-m", f"test: delete test_foo without deleting prod\n\nTest-Retire: {valid_retire_reason}")
-        res_rn1 = evaluate_range(repo, base_rn1, "HEAD")
-        if (
-            res_rn1["ok"]
-            or res_rn1["retired_test_files"] != []
-            or not any(v.startswith("test_assertions_removed:") for v in res_rn1["violations"])
-        ):
-            print(f"SELFTEST_FAIL retire_neg1_no_prod_del: {res_rn1}", file=sys.stderr)
-            return 1
-
-    # 26c (Negative 2): modifying surviving test file ('M') with valid Test-Retire: even when prod deleted -> FAIL.
-    with tempfile.TemporaryDirectory(prefix="ratchet-retire-neg2-") as td:
-        repo = pathlib.Path(td)
-        _init_repo(repo)
-        (repo / "foo.py").write_text("def legacy():\n    return 1\n", encoding="utf-8")
-        (repo / "test_foo.py").write_text(
-            "def test_legacy():\n    assert 1 + 1 == 2\n    assert 2 + 2 == 4\n",
-            encoding="utf-8",
-        )
-        git(repo, "add", "foo.py", "test_foo.py")
-        git(repo, "commit", "-m", "chore: seed")
-        base_rn2 = git(repo, "rev-parse", "HEAD").stdout.strip()
-        (repo / "test_replacement.py").write_text("def test_new():\n    assert 3 + 3 == 6\n", encoding="utf-8")
-        git(repo, "add", "test_replacement.py")
-        git(repo, "commit", "-m", "test: add replacement")
-        git(repo, "rm", "foo.py")
-        git(repo, "commit", "-m", "refactor: delete foo.py")
-        (repo / "test_foo.py").write_text("def test_legacy():\n    assert 1 + 1 == 2\n", encoding="utf-8")
-        git(repo, "add", "test_foo.py")
-        git(repo, "commit", "-m", f"test: weaken surviving test_foo.py\n\nTest-Retire: {valid_retire_reason}")
-        res_rn2 = evaluate_range(repo, base_rn2, "HEAD")
-        if (
-            res_rn2["ok"]
-            or res_rn2["retired_test_files"] != []
-            or not any(v.startswith("test_assertions_removed:") for v in res_rn2["violations"])
-        ):
-            print(f"SELFTEST_FAIL retire_neg2_modified_surviving: {res_rn2}", file=sys.stderr)
-            return 1
-
-    # 26d (Negative 3): deleting test_foo.py AND foo.py in SAME commit with valid Test-Retire: -> FAIL.
-    with tempfile.TemporaryDirectory(prefix="ratchet-retire-neg3-") as td:
-        repo = pathlib.Path(td)
-        _init_repo(repo)
-        (repo / "foo.py").write_text("def legacy():\n    return 1\n", encoding="utf-8")
-        (repo / "test_foo.py").write_text("def test_legacy():\n    assert 1 + 1 == 2\n", encoding="utf-8")
-        git(repo, "add", "foo.py", "test_foo.py")
-        git(repo, "commit", "-m", "chore: seed")
-        base_rn3 = git(repo, "rev-parse", "HEAD").stdout.strip()
-        (repo / "test_replacement.py").write_text("def test_new():\n    assert 3 + 3 == 6\n", encoding="utf-8")
-        git(repo, "add", "test_replacement.py")
-        git(repo, "commit", "-m", "test: add replacement")
-        git(repo, "rm", "foo.py", "test_foo.py")
-        git(repo, "commit", "-m", f"refactor: delete both in one commit\n\nTest-Retire: {valid_retire_reason}")
-        res_rn3 = evaluate_range(repo, base_rn3, "HEAD")
-        if (
-            res_rn3["ok"]
-            or res_rn3["retired_test_files"] != []
-            or not any(v.startswith("tests_modified_with_impl:") for v in res_rn3["violations"])
-            or not any(v.startswith("test_assertions_removed:") for v in res_rn3["violations"])
-        ):
-            print(f"SELFTEST_FAIL retire_neg3_same_commit: {res_rn3}", file=sys.stderr)
-            return 1
 
     print("SELFTEST_OK positive=14 negative=21 mutation=13 opt_out=3")
     return 0
@@ -3438,7 +3928,7 @@ def main() -> int:
         )
     if res["ok"]:
         return 0
-    if args.warn and res.get("reason") != "git_log_failed":
+    if args.warn and res.get("reason") not in ("git_log_failed", "git_log_parse_failed"):
         return 0
     return 1
 
