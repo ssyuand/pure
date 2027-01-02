@@ -40,9 +40,10 @@ KEY_SCRIPTS: list[tuple[str, str]] = [
     ("coo/scripts/gen-fsm.py", "Deterministic single-source Chat FSM v2 codegen (coo/specs/chat-fsm.v2.json -> Rust + Python) and cross-language conformance verifier."),
     ("coo/scripts/ops-eval.py", "Fast regression eval suite (built-in checks + optional out-of-git eval-targets.json)."),
     ("coo/scripts/check-test-ratchet.py", "Test-first commit ratchet blocking untested impl commits and assertion removal."),
+    ("coo/scripts/check-wave-guard.py", "Smart risk-aware wave delivery & ADR guard with dependency-ordered auto-split wave recommendations."),
     ("coo/scripts/check-worktree-isolation.py", "Single-writer git worktree isolation checker."),
     ("coo/gemini/plugins/syuan-core/scripts/pre-tool-guard.py", "Cross-harness PreToolUse hook (secrets, reply-lint, protected-paths.json)."),
-    ("coo/scripts/pre-push", "Local blocking pre-push hook (pure hygiene, ops-eval.py, check-test-ratchet.py)."),
+    ("coo/scripts/pre-push", "Local blocking pre-push hook (pure hygiene, gen-fsm, gen-task-fsm, ops-eval.py, check-test-ratchet.py, check-wave-guard.py)."),
 ]
 
 OPTIONAL_DOCS: list[tuple[str, str]] = [

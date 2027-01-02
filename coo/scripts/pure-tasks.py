@@ -929,6 +929,14 @@ def find_wip_conflict(tasks: dict[str, dict], repo: str, exclude_id: str) -> str
     return None
 
 
+def find_unmet_deps(tasks: dict[str, dict], deps: list[str] | None) -> list[str]:
+    return [
+        dep
+        for dep in (deps or [])
+        if (dep not in tasks) or tasks[dep].get("status") != "done"
+    ]
+
+
 find_open_conflict = find_wip_conflict
 
 
@@ -1028,25 +1036,47 @@ def _ledger_lock(ledger: pathlib.Path):
         os.close(fd_lock)
 
 
-def _append_event_unlocked(ledger: pathlib.Path, event: dict) -> None:
-    line = json.dumps(event, ensure_ascii=False, separators=(",", ":")) + "\n"
+def _append_events_unlocked(ledger: pathlib.Path, events: list[dict]) -> None:
+    if not events:
+        return
+    encoded_lines: list[bytes] = []
+    for event in events:
+        raw_line = (json.dumps(event, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+        if len(raw_line) > MAX_LINE_BYTES:
+            raise ValueError(f"serialized event exceeds {MAX_LINE_BYTES} bytes")
+        encoded_lines.append(raw_line)
+    blob = b"".join(encoded_lines)
     nofollow = getattr(os, "O_NOFOLLOW", 0)
     nonblock = getattr(os, "O_NONBLOCK", 0)
     fd = os.open(str(ledger), os.O_CREAT | os.O_APPEND | os.O_WRONLY | nofollow | nonblock, 0o600)
     try:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
             raise OSError(errno.EINVAL, f"refusing non-regular ledger: {redact(str(ledger))}")
+        orig_size = st.st_size
         os.fchmod(fd, 0o600)
-        data = memoryview(line.encode("utf-8"))
+        data = memoryview(blob)
         total = 0
-        while total < len(data):
-            written = os.write(fd, data[total:])
-            if written <= 0:
-                raise OSError("short write to tasks ledger returned 0 bytes")
-            total += written
-        os.fsync(fd)
+        try:
+            while total < len(data):
+                written = os.write(fd, data[total:])
+                if written <= 0:
+                    raise OSError("short write to tasks ledger returned 0 bytes")
+                total += written
+            os.fsync(fd)
+        except Exception:
+            try:
+                os.ftruncate(fd, orig_size)
+                os.fsync(fd)
+            except OSError:
+                pass
+            raise
     finally:
         os.close(fd)
+
+
+def _append_event_unlocked(ledger: pathlib.Path, event: dict) -> None:
+    _append_events_unlocked(ledger, [event])
 
 
 def append_event(ledger: pathlib.Path, event: dict) -> None:
@@ -1169,6 +1199,14 @@ def cmd_add(args: argparse.Namespace) -> int:
                 print(f"error: {cyc_err}", file=sys.stderr)
                 return 2
         if args.status in WIP_ACTIVE_STATES:
+            unmet = find_unmet_deps(tasks, deps)
+            if unmet:
+                print(
+                    f"error: unmet dependencies for '{tid}': {','.join(unmet)} "
+                    "| fix=use --status backlog or complete prerequisite task(s) with --evidence first",
+                    file=sys.stderr,
+                )
+                return 2
             norm_repo = normalize_repo(repo)
             conflict = find_wip_conflict(tasks, norm_repo, tid)
             if conflict is not None:
@@ -1245,6 +1283,16 @@ def cmd_set(args: argparse.Namespace) -> int:
             cyc_err = _validate_cycle_free(tasks, tid, deps)
             if cyc_err:
                 print(f"error: {cyc_err}", file=sys.stderr)
+                return 2
+        if status in WIP_ACTIVE_STATES or status == "done":
+            eff_deps = deps if deps is not None else rec.get("depends_on")
+            unmet = find_unmet_deps(tasks, eff_deps)
+            if unmet:
+                print(
+                    f"error: unmet dependencies for '{tid}': {','.join(unmet)} "
+                    "| fix=complete prerequisite task(s) with --evidence first",
+                    file=sys.stderr,
+                )
                 return 2
         if status in WIP_ACTIVE_STATES:
             norm_repo = normalize_repo(rec.get("repo"))
@@ -1507,6 +1555,14 @@ def cmd_claim(args: argparse.Namespace) -> int:
         if err:
             print(f"error: {err}", file=sys.stderr)
             return 2
+        unmet = find_unmet_deps(tasks, rec.get("depends_on"))
+        if unmet:
+            print(
+                f"error: unmet dependencies for '{tid}': {','.join(unmet)} "
+                "| fix=complete prerequisite task(s) with --evidence first",
+                file=sys.stderr,
+            )
+            return 2
         norm_repo = normalize_repo(rec.get("repo"))
         conflict = find_wip_conflict(tasks, norm_repo, tid)
         if conflict is not None:
@@ -1569,6 +1625,14 @@ def cmd_promote(args: argparse.Namespace) -> int:
         if err:
             print(f"error: {err}", file=sys.stderr)
             return 2
+        unmet = find_unmet_deps(tasks, rec.get("depends_on"))
+        if unmet:
+            print(
+                f"error: unmet dependencies for '{tid}': {','.join(unmet)} "
+                "| fix=complete prerequisite task(s) with --evidence first",
+                file=sys.stderr,
+            )
+            return 2
         norm_repo = normalize_repo(rec.get("repo"))
         conflict = find_wip_conflict(tasks, norm_repo, tid)
         if conflict is not None:
@@ -1612,6 +1676,14 @@ def cmd_submit_review(args: argparse.Namespace) -> int:
         err = _check_transition_allowed("submit_review", rec["status"], "review")
         if err:
             print(f"error: {err}", file=sys.stderr)
+            return 2
+        unmet = find_unmet_deps(tasks, rec.get("depends_on"))
+        if unmet:
+            print(
+                f"error: unmet dependencies for '{tid}': {','.join(unmet)} "
+                "| fix=complete prerequisite task(s) with --evidence first",
+                file=sys.stderr,
+            )
             return 2
         norm_repo = normalize_repo(rec.get("repo"))
         conflict = find_wip_conflict(tasks, norm_repo, tid)
@@ -1667,6 +1739,15 @@ def _cmd_terminal_event(args: argparse.Namespace, event_name: str, target_status
         if err:
             print(f"error: {err}", file=sys.stderr)
             return 2
+        if target_status == "done":
+            unmet = find_unmet_deps(tasks, rec.get("depends_on"))
+            if unmet:
+                print(
+                    f"error: unmet dependencies for '{tid}': {','.join(unmet)} "
+                    "| fix=complete prerequisite task(s) with --evidence first",
+                    file=sys.stderr,
+                )
+                return 2
         ev: dict = {
             "op": "set",
             "event": event_name,
@@ -1818,6 +1899,14 @@ def cmd_unblock(args: argparse.Namespace) -> int:
             print(f"error: {err}", file=sys.stderr)
             return 2
         if target in WIP_ACTIVE_STATES:
+            unmet = find_unmet_deps(tasks, rec.get("depends_on"))
+            if unmet:
+                print(
+                    f"error: unmet dependencies for '{tid}': {','.join(unmet)} "
+                    "| fix=complete prerequisite task(s) with --evidence first",
+                    file=sys.stderr,
+                )
+                return 2
             norm_repo = normalize_repo(rec.get("repo"))
             conflict = find_wip_conflict(tasks, norm_repo, tid)
             if conflict is not None:
@@ -1867,6 +1956,14 @@ def cmd_reopen(args: argparse.Namespace) -> int:
             print(f"error: {err}", file=sys.stderr)
             return 2
         if target in WIP_ACTIVE_STATES:
+            unmet = find_unmet_deps(tasks, rec.get("depends_on"))
+            if unmet:
+                print(
+                    f"error: unmet dependencies for '{tid}': {','.join(unmet)} "
+                    "| fix=complete prerequisite task(s) with --evidence first",
+                    file=sys.stderr,
+                )
+                return 2
             norm_repo = normalize_repo(rec.get("repo"))
             conflict = find_wip_conflict(tasks, norm_repo, tid)
             if conflict is not None:
@@ -2578,6 +2675,148 @@ def cmd_mirror(args: argparse.Namespace) -> int:
     return 0
 
 
+def _count_ledger_lines(ledger: pathlib.Path) -> int:
+    try:
+        raw = _read_ledger_bytes_strict(ledger)
+    except FileNotFoundError:
+        return 0
+    if not raw:
+        return 0
+    return raw.count(b"\n") + (0 if raw.endswith(b"\n") else 1)
+
+
+def _parse_wave_specs(raw_waves: list[str] | None) -> list[tuple[str, str]]:
+    if not raw_waves or len(raw_waves) < 2:
+        raise ValueError("plan-waves requires at least 2 --wave entries")
+    if len(raw_waves) > 26:
+        raise ValueError(f"too many waves: {len(raw_waves)} > 26")
+    parsed: list[tuple[str, str]] = []
+    for idx, raw in enumerate(raw_waves, start=1):
+        s = str(raw or "")
+        if "::" not in s:
+            raise ValueError(f"malformed --wave #{idx} (expected '<title>::<why>')")
+        raw_title, raw_why = s.split("::", 1)
+        title = redact(raw_title.strip())
+        why = redact(raw_why.strip())
+        if not title or not why:
+            raise ValueError(f"--wave #{idx} must have non-empty title and why")
+        parsed.append((title, why))
+    return parsed
+
+
+def cmd_plan_waves(args: argparse.Namespace) -> int:
+    ledger = resolve_ledger(args.ledger)
+    try:
+        prefix = validate_id(args.prefix)
+        if redact(prefix) != prefix:
+            raise ValueError("prefix contains sensitive token or private IP")
+        wave_specs = _parse_wave_specs(args.wave)
+        src_msgs = parse_src_msg_args(args.src_msg, allow_empty=False) if args.src_msg is not None else []
+        wave_ids: list[str] = []
+        for idx in range(len(wave_specs)):
+            label = chr(ord("a") + idx)
+            wave_ids.append(validate_id(f"{prefix}-wave-{label}"))
+    except ValueError as exc:
+        print(f"error: {redact(str(exc))}", file=sys.stderr)
+        return 2
+
+    now_ep = _resolve_now_or_error(args.now)
+    if now_ep is None:
+        return 2
+    repo = redact((args.repo or "").strip())
+    norm_repo = normalize_repo(repo)
+    src_msg = src_msgs[0] if src_msgs else ""
+    falsification = redact((args.falsification or "").strip())
+    note = redact((args.note or "").strip())
+    priority = args.priority
+    base_event_id = redact((getattr(args, "event_id", "") or "").strip())
+    ts_str = iso_utc(dt.datetime.fromtimestamp(now_ep, tz=dt.timezone.utc))
+
+    with _ledger_lock(ledger):
+        tasks, diag = replay_ledger_detailed(ledger)
+        if _fail_if_corrupt(diag):
+            return 2
+        collisions = [wid for wid in wave_ids if wid in tasks]
+        if collisions:
+            print(
+                f"error: wave id collision ({','.join(collisions)}); aborted atomically with zero writes "
+                "| fix=choose a unique --prefix",
+                file=sys.stderr,
+            )
+            return 1
+
+        existing_wip = find_wip_conflict(tasks, norm_repo, "")
+        first_status = "backlog" if (args.backlog_all or existing_wip is not None) else "open"
+
+        events: list[dict] = []
+        summary_waves: list[dict] = []
+        for idx, (wid, (title, why)) in enumerate(zip(wave_ids, wave_specs)):
+            status = first_status if idx == 0 else "backlog"
+            deps = [] if idx == 0 else [wave_ids[idx - 1]]
+            ev: dict = {
+                "op": "add",
+                "id": wid,
+                "title": title,
+                "status": status,
+                "src_msg": src_msg,
+                "src_msgs": src_msgs,
+                "repo": repo,
+                "priority": priority,
+                "depends_on": deps,
+                "why": why,
+                "ts": ts_str,
+            }
+            if falsification:
+                ev["falsification"] = falsification
+            if note:
+                ev["note"] = note
+            if base_event_id:
+                ev["event_id"] = f"{base_event_id}-w{idx + 1}"
+            events.append(ev)
+            summary_waves.append(
+                {
+                    "id": wid,
+                    "status": status,
+                    "depends_on": deps,
+                    "title": title,
+                    "why": why,
+                }
+            )
+
+        existing_lines = _count_ledger_lines(ledger)
+        if existing_lines + len(events) > MAX_LEDGER_LINES:
+            print(f"error: ledger line limit exceeded (max={MAX_LEDGER_LINES})", file=sys.stderr)
+            return 2
+        try:
+            _append_events_unlocked(ledger, events)
+        except ValueError as exc:
+            print(f"error: {redact(str(exc))}", file=sys.stderr)
+            return 2
+
+    if args.json:
+        print(
+            json.dumps(
+                {
+                    "prefix": prefix,
+                    "repo": repo,
+                    "norm_repo": norm_repo,
+                    "wip_conflict": existing_wip,
+                    "waves": summary_waves,
+                },
+                ensure_ascii=False,
+            )
+        )
+    else:
+        print(
+            f"PLANNED_WAVES prefix={prefix} repo={norm_repo} count={len(summary_waves)} "
+            f"first_status={first_status}"
+        )
+        for w in summary_waves:
+            dep_s = ",".join(w["depends_on"]) if w["depends_on"] else "-"
+            print(f"  - {w['id']} status={w['status']} depends_on={dep_s}: {w['title']}")
+    return 0
+
+
 def _add_common_event_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--id", required=True)
     p.add_argument("--note", default="")
@@ -2609,6 +2848,33 @@ def build_parser() -> argparse.ArgumentParser:
     p_add.add_argument("--event-id", default="")
     p_add.add_argument("--now", default=None)
     p_add.set_defaults(func=cmd_add)
+
+    p_plan = sub.add_parser(
+        "plan-waves",
+        parents=[common],
+        help="Atomically create an ordered dependency-linked wave chain (<prefix>-wave-a, b, c, ...)",
+    )
+    p_plan.add_argument("--prefix", required=True, help="Wave ID prefix (<prefix>-wave-a, b, ...)")
+    p_plan.add_argument("--repo", default="", help="Target repository name (normalized for WIP=1)")
+    p_plan.add_argument("--src-msg", action="append", default=None, help="Source message ID(s)")
+    p_plan.add_argument("--priority", choices=PRIORITY_CHOICES, default=TASK_DEFAULT_PRIORITY)
+    p_plan.add_argument(
+        "--wave",
+        action="append",
+        required=True,
+        help="Wave spec in '<title>::<why>' format (repeat >= 2 times)",
+    )
+    p_plan.add_argument(
+        "--backlog-all",
+        action="store_true",
+        help="Start Wave A in backlog even when the repo has 0 active tasks",
+    )
+    p_plan.add_argument("--falsification", default="")
+    p_plan.add_argument("--note", default="")
+    p_plan.add_argument("--event-id", default="")
+    p_plan.add_argument("--now", default=None)
+    p_plan.add_argument("--json", action="store_true")
+    p_plan.set_defaults(func=cmd_plan_waves)
 
     p_set = sub.add_parser("set", parents=[common], help="Update task status (done/dropped require --evidence)")
     p_set.add_argument("--id", required=True)

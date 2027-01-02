@@ -37,33 +37,55 @@ else
   python3 "$ROOT/coo/scripts/ops-eval.py"
 fi
 
-# 4. Test-First Commit Ratchet (fail-closed; supports inline Rust #[cfg(test)] and Ratchet-Skip: <reason>)
-ran_ratchet=0
+# 4. Test-First Commit Ratchet + Smart Wave Delivery Guard (fail-closed)
+saw_stdin_ref=0
 if [[ ! -t 0 ]]; then
-  while read -r _local_ref local_sha _remote_ref remote_sha; do
+  while read -r local_ref local_sha remote_ref remote_sha; do
+    [[ -z "${local_ref:-}" && -z "${local_sha:-}" ]] && continue
+    saw_stdin_ref=1
+    # Skip branch/ref deletions.
     [[ -z "${local_sha:-}" || "$local_sha" == "$ZERO_SHA" ]] && continue
+    # Skip tag pushes (historical tagged commits should not be re-gated).
+    case "${local_ref:-}:${remote_ref:-}" in
+      refs/tags/*:*|*:refs/tags/*) continue ;;
+    esac
     base="$remote_sha"
     if [[ -z "$base" || "$base" == "$ZERO_SHA" ]]; then
+      base=""
       if git -C "$ROOT" rev-parse --verify -q '@{u}' >/dev/null 2>&1; then
         base="$(git -C "$ROOT" rev-parse '@{u}')"
-      elif git -C "$ROOT" rev-parse --verify -q "${local_sha}~1" >/dev/null 2>&1; then
-        base="${local_sha}~1"
       else
-        continue
+        for cand_ref in origin/HEAD origin/main origin/master; do
+          if git -C "$ROOT" rev-parse --verify -q "$cand_ref" >/dev/null 2>&1; then
+            mb="$(git -C "$ROOT" merge-base "$cand_ref" "$local_sha" 2>/dev/null || true)"
+            if [[ -n "$mb" ]]; then
+              base="$mb"
+              break
+            fi
+          fi
+        done
+      fi
+      if [[ -z "$base" ]]; then
+        if git -C "$ROOT" rev-parse --verify -q "${local_sha}~1" >/dev/null 2>&1; then
+          base="${local_sha}~1"
+        else
+          continue
+        fi
       fi
     fi
     [[ "$base" == "$local_sha" ]] && continue
     python3 "$ROOT/coo/scripts/check-test-ratchet.py" --repo "$ROOT" --base "$base" --head "$local_sha"
-    ran_ratchet=1
+    python3 "$ROOT/coo/scripts/check-wave-guard.py" --repo "$ROOT" --base "$base" --head "$local_sha"
   done
 fi
 
-if [[ "$ran_ratchet" -eq 0 ]]; then
+if [[ "$saw_stdin_ref" -eq 0 ]]; then
   if git -C "$ROOT" rev-parse --verify -q '@{u}' >/dev/null 2>&1; then
     upstream="$(git -C "$ROOT" rev-parse '@{u}')"
     head_sha="$(git -C "$ROOT" rev-parse HEAD)"
     if [[ "$upstream" != "$head_sha" ]]; then
       python3 "$ROOT/coo/scripts/check-test-ratchet.py" --repo "$ROOT" --base "$upstream" --head "$head_sha"
+      python3 "$ROOT/coo/scripts/check-wave-guard.py" --repo "$ROOT" --base "$upstream" --head "$head_sha"
     fi
   fi
 fi
