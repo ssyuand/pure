@@ -38,6 +38,7 @@ const DEFAULT_REPO: &str = "_default";
 const MAX_LINE_BYTES: u64 = 64 * 1024;
 pub const MAX_LEDGER_BYTES: u64 = 64 * 1024 * 1024;
 pub const MAX_LEDGER_LINES: usize = 100_000;
+pub const MAX_SRC_MSGS: usize = 64;
 
 impl Default for Priority {
     fn default() -> Self {
@@ -205,6 +206,7 @@ pub struct TaskRecord {
     pub status: TaskState,
     pub repo: String,
     pub src_msg: String,
+    pub src_msgs: Vec<String>,
     pub priority: Priority,
     pub depends_on: Vec<String>,
     pub attempts: u32,
@@ -301,6 +303,22 @@ pub fn is_valid_task_id(id: &str) -> bool {
         && id
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+/// Normalizes a single source message ID, stripping an optional leading `discord:`
+/// prefix (case-insensitive) and rejecting empty, invalid, or sensitive/private-IP tokens.
+pub fn normalize_src_msg_id(raw: &str) -> Option<String> {
+    let mut s = raw.trim();
+    if s.len() >= 8 && s.as_bytes()[..8].eq_ignore_ascii_case(b"discord:") {
+        s = s[8..].trim();
+    }
+    if s.is_empty() || !is_valid_task_id(s) {
+        return None;
+    }
+    if redact_secrets(s) != s {
+        return None;
+    }
+    Some(s.to_string())
 }
 
 /// Saturating exponential retry backoff capped at `BACKOFF_MAX_S`. Zero overflow.
@@ -1211,6 +1229,110 @@ fn parse_rejected_strict(
     }
 }
 
+fn parse_src_msgs_fields(
+    obj: &BTreeMap<String, JsonVal>,
+    line_no: usize,
+    errors: &mut Vec<String>,
+) -> (bool, Vec<String>) {
+    let has_single = obj.contains_key("src_msg");
+    let has_multi = obj.contains_key("src_msgs");
+    if !has_single && !has_multi {
+        return (false, Vec::new());
+    }
+    let mut out: Vec<String> = Vec::new();
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+
+    if let Some(val) = obj.get("src_msg") {
+        match val {
+            JsonVal::Null => {}
+            JsonVal::Str(raw) => {
+                let trimmed = raw.trim();
+                if !trimmed.is_empty() {
+                    let parts: Vec<&str> = trimmed
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|p| !p.is_empty())
+                        .collect();
+                    if parts.is_empty() {
+                        errors.push(redact_secrets(&format!(
+                            "line {line_no}: invalid 'src_msg'"
+                        )));
+                    } else {
+                        for part in parts {
+                            match normalize_src_msg_id(part) {
+                                Some(mid) => {
+                                    if seen.insert(mid.clone()) {
+                                        out.push(mid);
+                                    }
+                                }
+                                None => {
+                                    errors.push(redact_secrets(&format!(
+                                        "line {line_no}: invalid src_msg id"
+                                    )));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {
+                errors.push(redact_secrets(&format!(
+                    "line {line_no}: field 'src_msg' must be string or null"
+                )));
+            }
+        }
+    }
+
+    if let Some(val) = obj.get("src_msgs") {
+        match val {
+            JsonVal::Null => {}
+            JsonVal::Arr(arr) => {
+                if arr.len() > MAX_SRC_MSGS {
+                    errors.push(redact_secrets(&format!(
+                        "line {line_no}: too many src_msgs ({} > {MAX_SRC_MSGS})",
+                        arr.len()
+                    )));
+                }
+                for item in arr {
+                    match item.as_str() {
+                        Some(raw_id) => match normalize_src_msg_id(raw_id) {
+                            Some(mid) => {
+                                if seen.insert(mid.clone()) {
+                                    out.push(mid);
+                                }
+                            }
+                            None => {
+                                errors.push(redact_secrets(&format!(
+                                    "line {line_no}: invalid src_msgs id"
+                                )));
+                            }
+                        },
+                        None => {
+                            errors.push(redact_secrets(&format!(
+                                "line {line_no}: src_msgs entry must be string"
+                            )));
+                        }
+                    }
+                }
+            }
+            _ => {
+                errors.push(redact_secrets(&format!(
+                    "line {line_no}: field 'src_msgs' must be array or null"
+                )));
+            }
+        }
+    }
+
+    if out.len() > MAX_SRC_MSGS {
+        errors.push(redact_secrets(&format!(
+            "line {line_no}: too many src_msgs ({} > {MAX_SRC_MSGS})",
+            out.len()
+        )));
+        out.truncate(MAX_SRC_MSGS);
+    }
+    (true, out)
+}
+
 fn replay_lines(
     lines: impl Iterator<Item = Result<String, String>>,
     now_epoch_s: u64,
@@ -1323,8 +1445,8 @@ fn replay_lines(
             }
             let title = parse_opt_str_field(&obj, "title", line_no, &mut errors).unwrap_or_default();
             let repo = parse_opt_str_field(&obj, "repo", line_no, &mut errors).unwrap_or_default();
-            let src_msg =
-                parse_opt_str_field(&obj, "src_msg", line_no, &mut errors).unwrap_or_default();
+            let (_has_src, src_msgs) = parse_src_msgs_fields(&obj, line_no, &mut errors);
+            let src_msg = src_msgs.first().cloned().unwrap_or_default();
             let note = parse_opt_str_field(&obj, "note", line_no, &mut errors).unwrap_or_default();
             let why = parse_opt_str_field(&obj, "why", line_no, &mut errors)
                 .map(|s| redact_secrets(&s))
@@ -1339,6 +1461,7 @@ fn replay_lines(
                 status,
                 repo,
                 src_msg,
+                src_msgs,
                 priority,
                 depends_on,
                 attempts: att_opt.unwrap_or(0),
@@ -1438,6 +1561,23 @@ fn replay_lines(
             }
             if let Some(rej) = parse_rejected_strict(&obj, line_no, &mut errors) {
                 rec.rejected = rej;
+            }
+            let (has_src, added_srcs) = parse_src_msgs_fields(&obj, line_no, &mut errors);
+            if has_src && !added_srcs.is_empty() {
+                let mut seen: BTreeSet<String> = rec.src_msgs.iter().cloned().collect();
+                for mid in added_srcs {
+                    if seen.insert(mid.clone()) {
+                        rec.src_msgs.push(mid);
+                    }
+                }
+                if rec.src_msgs.len() > MAX_SRC_MSGS {
+                    errors.push(redact_secrets(&format!(
+                        "line {line_no}: task '{tid}' exceeds max src_msgs ({} > {MAX_SRC_MSGS})",
+                        rec.src_msgs.len()
+                    )));
+                    rec.src_msgs.truncate(MAX_SRC_MSGS);
+                }
+                rec.src_msg = rec.src_msgs.first().cloned().unwrap_or_default();
             }
             if !ts.is_empty() {
                 rec.updated_ts = ts;
@@ -1762,6 +1902,7 @@ pub fn task_conformance_report_json() -> Result<String, TaskFsmError> {
                     status: t.status,
                     repo: t.repo.to_string(),
                     src_msg: String::new(),
+                    src_msgs: Vec::new(),
                     priority: t.priority,
                     depends_on: t.depends_on.iter().map(|d| (*d).to_string()).collect(),
                     attempts: 0,
@@ -1850,6 +1991,7 @@ pub fn task_conformance_report_json() -> Result<String, TaskFsmError> {
             status: st.initial_status,
             repo: st.repo.to_string(),
             src_msg: String::new(),
+            src_msgs: Vec::new(),
             priority: DEFAULT_PRIORITY,
             depends_on: Vec::new(),
             attempts: st.initial_attempts,
@@ -1875,6 +2017,7 @@ pub fn task_conformance_report_json() -> Result<String, TaskFsmError> {
                     status: TaskState::Review,
                     repo: wip_repo.to_string(),
                     src_msg: String::new(),
+                    src_msgs: Vec::new(),
                     priority: DEFAULT_PRIORITY,
                     depends_on: Vec::new(),
                     attempts: 0,

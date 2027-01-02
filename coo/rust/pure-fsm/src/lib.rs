@@ -873,9 +873,10 @@ fn redact_private_ips(input: &str) -> String {
 }
 
 /// Redacts common secret formats (PEM private keys, `Bearer`, `sk-`, `AIza`, `AQ.`,
-/// GitHub tokens `ghp_`/`github_pat_`/`gho_`/`ghu_`/`ghs_`/`ghr_`, Discord 3-segment tokens,
-/// `Bot <token>`, Discord webhooks, interaction callbacks, `?key=`/`&key=`, sensitive `KEY=VALUE`,
-/// and RFC1918/RFC6598 private/CGNAT IPv4 addresses).
+/// GitHub tokens `ghp_`/`github_pat_`/`gho_`/`ghu_`/`ghs_`/`ghr_`, Slack tokens
+/// `xox[baprs]-`, 3-segment tokens, `Bot <token>`, Discord webhooks, interaction
+/// callbacks, `?key=`/`&key=`, sensitive `KEY=VALUE`, and RFC1918/RFC6598 private/CGNAT
+/// IPv4 addresses).
 pub fn redact_secrets(input: &str) -> String {
     let s = redact_pem_private_keys(input);
     let s = redact_webhooks(&s);
@@ -891,6 +892,11 @@ pub fn redact_secrets(input: &str) -> String {
     let s = redact_prefixed_keys(&s, b"ghu_", 16, false, false, b"[REDACTED_TOKEN]");
     let s = redact_prefixed_keys(&s, b"ghs_", 16, false, false, b"[REDACTED_TOKEN]");
     let s = redact_prefixed_keys(&s, b"ghr_", 16, false, false, b"[REDACTED_TOKEN]");
+    let s = redact_prefixed_keys(&s, b"xoxb-", 16, false, true, b"[REDACTED_TOKEN]");
+    let s = redact_prefixed_keys(&s, b"xoxa-", 16, false, true, b"[REDACTED_TOKEN]");
+    let s = redact_prefixed_keys(&s, b"xoxp-", 16, false, true, b"[REDACTED_TOKEN]");
+    let s = redact_prefixed_keys(&s, b"xoxr-", 16, false, true, b"[REDACTED_TOKEN]");
+    let s = redact_prefixed_keys(&s, b"xoxs-", 16, false, true, b"[REDACTED_TOKEN]");
     let s = redact_three_segment_tokens(&s);
     let s = redact_key_query_param(&s);
     let s = redact_sensitive_kv(&s);

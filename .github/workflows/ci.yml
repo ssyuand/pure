@@ -87,6 +87,7 @@ jobs:
           python3 coo/evals/skills/run-skill-evals.py --selftest
           python3 coo/scripts/pure-tasks.py check --ledger /tmp/ci-empty-tasks.jsonl
           python3 coo/scripts/test_pure_task_fsm.py
+          python3 coo/scripts/test_pure_tasks_src_msgs.py
           python3 coo/scripts/test_pure_task_mirror.py
           python3 coo/scripts/test_pure_task_dispatcher.py
           python3 coo/scripts/test_w2b_locks.py

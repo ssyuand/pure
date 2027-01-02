@@ -20,6 +20,8 @@ pub const PULSE_MAX_SOURCE_AGE_SEC: f64 = 86400.0;
 pub const PULSE_HISTORY_STALE_GAP_SEC: f64 = 3600.0;
 pub const UNLOGGED_MIN_AGE_MIN_DEFAULT: f64 = 15.0;
 pub const UNLOGGED_MAX_AGE_HOURS_DEFAULT: f64 = 24.0;
+pub const MAX_SRC_MSGS: usize = 64;
+pub const MAX_PATROL_FILE_BYTES: u64 = 64 * 1024 * 1024;
 pub const PROACTIVE_PULSE_HINT: &str = "Autonomous Dot-style check-in pulse: review recent #chief history, docs/STATE.md, content/published.md, and current Taipei time; if genuinely helpful or following up on an open commitment/KPI/pre-stream check, send 1 natural human message in #chief Discord; otherwise stay silent.";
 
 const AI_CMDS: &[&str] = &["agy", "agy-safe", "claude", "codex", "gemini", "opencode", "aider"];
@@ -828,21 +830,69 @@ pub fn load_unlogged_filter_config(cfg_path: Option<&Path>) -> UnloggedFilterCon
     }
     if let Some(arr) = obj.get("ignored_msg_ids").and_then(JsonValue::as_array) {
         for item in arr {
-            if let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
-                cfg.ignored_msg_ids.insert(s.to_string());
+            if let Some(s) = item.as_str().and_then(normalize_src_msg_id) {
+                cfg.ignored_msg_ids.insert(s);
             }
         }
     }
     cfg
 }
 
-/// Reads all `src_msg` IDs referenced in any event of `tasks.jsonl` (`open`,
-/// `blocked_owner`, `done`, `dropped`).
-pub fn load_logged_src_msgs(tasks_path: &Path) -> BTreeSet<String> {
+/// Normalizes a source/Discord message ID by trimming whitespace, stripping a
+/// single optional leading `discord:` prefix (case-insensitive), and enforcing
+/// `[A-Za-z0-9._-]{1,80}` with zero secrets or private/CGNAT IPv4s (3-way parity
+/// with `pure-tasks.py` and `pure-fsm`).
+pub fn normalize_src_msg_id(raw: &str) -> Option<String> {
+    let mut s = raw.trim();
+    if s.len() >= 8 && s.as_bytes()[..8].eq_ignore_ascii_case(b"discord:") {
+        s = s[8..].trim();
+    }
+    let valid_chars = (1..=80).contains(&s.len())
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
+    if !valid_chars || redact_secrets(s) != s {
+        return None;
+    }
+    Some(s.to_string())
+}
+
+/// Bounded regular-file reader refusing symlinks and FIFOs/non-regular files
+/// (`O_NOFOLLOW | O_NONBLOCK` on Unix, capped at `max_bytes`).
+fn read_regular_file_bounded(path: &Path, max_bytes: u64) -> Result<String, String> {
+    let meta = fs::symlink_metadata(path).map_err(|e| format!("stat failed: {e}"))?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err("refusing symlink or non-regular file".to_string());
+    }
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(pure_common::fs::O_NOFOLLOW | pure_common::fs::O_NONBLOCK);
+    }
+    let file = opts.open(path).map_err(|e| format!("open failed: {e}"))?;
+    let fmeta = file.metadata().map_err(|e| format!("fstat failed: {e}"))?;
+    if !fmeta.is_file() {
+        return Err("refusing non-regular file".to_string());
+    }
+    if fmeta.len() > max_bytes {
+        return Err(format!("file exceeds max size ({max_bytes} bytes)"));
+    }
+    let mut buf = Vec::new();
+    let mut limited = std::io::Read::take(file, max_bytes.saturating_add(1));
+    std::io::Read::read_to_end(&mut limited, &mut buf)
+        .map_err(|e| format!("read failed: {e}"))?;
+    if buf.len() as u64 > max_bytes {
+        return Err(format!("file exceeds max size ({max_bytes} bytes)"));
+    }
+    String::from_utf8(buf).map_err(|_| "invalid UTF-8".to_string())
+}
+
+/// Parses all normalized message IDs referenced via `src_msg` (single or comma-separated)
+/// and `src_msgs` (JSON string array) across all `add`/`set`/`link_msg` events in JSONL content,
+/// enforcing the `MAX_SRC_MSGS` per-event cap.
+pub fn parse_logged_src_msgs_str(raw: &str) -> BTreeSet<String> {
     let mut set = BTreeSet::new();
-    let Ok(raw) = fs::read_to_string(tasks_path) else {
-        return set;
-    };
     for ln in raw.lines() {
         let s = ln.trim();
         if s.is_empty() {
@@ -851,14 +901,42 @@ pub fn load_logged_src_msgs(tasks_path: &Path) -> BTreeSet<String> {
         let Ok(JsonValue::Object(rec)) = json::parse(s) else {
             continue;
         };
+        let mut event_ids: BTreeSet<String> = BTreeSet::new();
         if let Some(src) = rec.get("src_msg").and_then(JsonValue::as_str) {
-            let clean = src.trim();
-            if !clean.is_empty() {
-                set.insert(clean.to_string());
+            for part in src.split(',') {
+                if event_ids.len() >= MAX_SRC_MSGS {
+                    break;
+                }
+                if let Some(mid) = normalize_src_msg_id(part) {
+                    event_ids.insert(mid);
+                }
             }
         }
+        if let Some(arr) = rec.get("src_msgs").and_then(JsonValue::as_array) {
+            for item in arr {
+                if event_ids.len() >= MAX_SRC_MSGS {
+                    break;
+                }
+                if let Some(raw_id) = item.as_str()
+                    && let Some(mid) = normalize_src_msg_id(raw_id)
+                {
+                    event_ids.insert(mid);
+                }
+            }
+        }
+        set.extend(event_ids);
     }
     set
+}
+
+/// Reads all `src_msg` and `src_msgs` IDs referenced in any event of `tasks.jsonl`
+/// (`add`, `set`, `link_msg`, across any status including `done`/`dropped`).
+/// Refuses symlinks, FIFOs, and files exceeding `MAX_PATROL_FILE_BYTES`.
+pub fn load_logged_src_msgs(tasks_path: &Path) -> BTreeSet<String> {
+    let Ok(raw) = read_regular_file_bounded(tasks_path, MAX_PATROL_FILE_BYTES) else {
+        return BTreeSet::new();
+    };
+    parse_logged_src_msgs_str(&raw)
 }
 
 #[derive(Debug, Clone)]
@@ -898,7 +976,7 @@ pub fn check_unlogged_owner_tasks_with_config(
     max_age_hours: f64,
     filter: &UnloggedFilterConfig,
 ) -> Vec<UnloggedTaskFinding> {
-    let Ok(raw) = fs::read_to_string(inbox_path) else {
+    let Ok(raw) = read_regular_file_bounded(inbox_path, MAX_PATROL_FILE_BYTES) else {
         return Vec::new();
     };
     let logged = load_logged_src_msgs(tasks_path);
@@ -915,12 +993,16 @@ pub fn check_unlogged_owner_tasks_with_config(
         let Ok(JsonValue::Object(rec)) = json::parse(s) else {
             continue;
         };
-        let Some(msg_id) = rec.get("id").and_then(JsonValue::as_str).map(str::trim).filter(|id| !id.is_empty()) else {
+        let Some(msg_id) = rec
+            .get("id")
+            .and_then(JsonValue::as_str)
+            .and_then(normalize_src_msg_id)
+        else {
             continue;
         };
-        if !seen_ids.insert(msg_id.to_string())
-            || logged.contains(msg_id)
-            || filter.ignored_msg_ids.contains(msg_id)
+        if !seen_ids.insert(msg_id.clone())
+            || logged.contains(&msg_id)
+            || filter.ignored_msg_ids.contains(&msg_id)
         {
             continue;
         }
@@ -948,7 +1030,7 @@ pub fn check_unlogged_owner_tasks_with_config(
         findings.push((
             msg_ep,
             UnloggedTaskFinding {
-                msg_id: msg_id.to_string(),
+                msg_id,
                 ts: ts_str.to_string(),
                 age_min: round1((age_s / 60.0).max(0.0)),
                 preview,
@@ -1612,7 +1694,23 @@ pub fn run_selftest() -> i32 {
         return fail("error log filter wrong");
     }
 
-    println!("SELFTEST_OK checks=5 (waking_hours, pulse_gate, fingerprint, pane_classify, error_filter)");
+    // 6. Multi-message src_msg / src_msgs attribution (comma-split, discord: prefix, link_msg array)
+    let sample_ledger = concat!(
+        "{\"op\":\"add\",\"id\":\"t1\",\"src_msg\":\"m1, discord:m2\"}\n",
+        "{\"op\":\"set\",\"event\":\"link_msg\",\"id\":\"t1\",\"src_msgs\":[\"m3\",\"DISCORD:m4\"]}\n",
+    );
+    let logged_ids = parse_logged_src_msgs_str(sample_ledger);
+    if !logged_ids.contains("m1")
+        || !logged_ids.contains("m2")
+        || !logged_ids.contains("m3")
+        || !logged_ids.contains("m4")
+        || logged_ids.contains("m5")
+        || logged_ids.contains("discord:m2")
+    {
+        return fail("multi_src_msg attribution parse wrong");
+    }
+
+    println!("SELFTEST_OK checks=6 (waking_hours, pulse_gate, fingerprint, pane_classify, error_filter, multi_src_msg)");
     0
 }
 

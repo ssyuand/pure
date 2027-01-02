@@ -22,6 +22,7 @@ import fcntl
 import hashlib
 import importlib.util
 import json
+import math
 import os
 import pathlib
 import re
@@ -79,8 +80,11 @@ ALL_STATUSES = TASK_STATES
 TERMINAL_EVIDENCE_STATUSES = EVIDENCE_REQUIRED_STATES
 
 DEFAULT_LEDGER = pathlib.Path.home() / ".local/share/chief/tasks.jsonl"
+DEFAULT_INBOX = pathlib.Path.home() / ".local/share/chief-discord/inbox.jsonl"
 DEFAULT_REPO = "_default"
 ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,80}$")
+SRC_MSG_ID_RE = ID_RE
+MAX_SRC_MSGS = 64
 MAX_LINE_BYTES = 64 * 1024
 MAX_LEDGER_BYTES = 64 * 1024 * 1024
 MAX_LEDGER_LINES = 100_000
@@ -88,6 +92,9 @@ _MAX_I64 = (1 << 63) - 1
 _MAX_SORT_EPOCH = _MAX_I64
 _RFC3339_RE = re.compile(
     r"^\d{4}-\d{2}-\d{2}[Tt]\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:[Zz]|[+-]\d{2}:\d{2})$"
+)
+_INBOX_ISO_RE = re.compile(
+    r"^\d{4}-\d{2}-\d{2}[Tt ]\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:[Zz]|[+-]\d{2}:?\d{2})$"
 )
 
 _PEM_KEY_RE = re.compile(
@@ -138,8 +145,14 @@ _SECRET_RES = [
     (re.compile(r"AQ\.[A-Za-z0-9._-]{16,}"), "[REDACTED]"),
     (re.compile(r"github_pat_[A-Za-z0-9_]{16,}"), "[REDACTED]"),
     (re.compile(r"gh[pousr]_[A-Za-z0-9]{16,}"), "[REDACTED]"),
-    (re.compile(r"xox[baprs]-[A-Za-z0-9-]{16,}"), "[REDACTED]"),
-    (re.compile(r"[MN][A-Za-z0-9_-]{23,}\.[A-Za-z0-9_-]{6}\.[A-Za-z0-9_-]{24,}"), "[REDACTED]"),
+    (re.compile(r"(?<![A-Za-z0-9])xox[baprs]-[A-Za-z0-9_-]{16,}"), "[REDACTED]"),
+    (
+        re.compile(
+            r"(?<![A-Za-z0-9._-])[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{16,}"
+            r"(?![A-Za-z0-9_-]|\.[A-Za-z0-9_-])"
+        ),
+        "[REDACTED]",
+    ),
     (re.compile(r"([?&]key=)(?!\[REDACTED)[^&\s\"'<>]+"), r"\1[REDACTED]"),
 ]
 _SENSITIVE_KV_RE = re.compile(
@@ -148,7 +161,7 @@ _SENSITIVE_KV_RE = re.compile(
     r"(=|:\s*)([^ \t\r\n,;\"')\]}]{6,})",
     re.IGNORECASE,
 )
-_IPV4_CAND_RE = re.compile(r"(?<![A-Za-z0-9.])(\d+(?:\.\d+)+)(?![A-Za-z0-9.])")
+_IPV4_CAND_RE = re.compile(r"(?<![A-Za-z0-9.])(\d+(?:\.\d+)+)(\.?)(?![A-Za-z0-9.])")
 
 
 def _is_private_or_cgnat_ipv4(token: str) -> bool:
@@ -181,7 +194,8 @@ def _redact_kv_match(match: re.Match[str]) -> str:
 
 def _redact_ip_match(match: re.Match[str]) -> str:
     tok = match.group(1)
-    return "[REDACTED_IP]" if _is_private_or_cgnat_ipv4(tok) else tok
+    trail = match.group(2)
+    return f"[REDACTED_IP]{trail}" if _is_private_or_cgnat_ipv4(tok) else match.group(0)
 
 
 def redact(text: str) -> str:
@@ -291,6 +305,156 @@ def parse_depends_on_args(values: list[str] | None, owner_id: str) -> list[str] 
     if len(deps) > MAX_DEPS:
         raise ValueError(f"too many dependencies: {len(deps)} > {MAX_DEPS}")
     return deps
+
+
+def normalize_src_msg_id(raw: str) -> str:
+    """Normalize a single source message ID (strip optional leading discord: prefix)."""
+    s = (raw or "").strip()
+    if not s:
+        raise ValueError("empty src_msg id")
+    if len(s) >= 8 and s[:8].lower() == "discord:":
+        s = s[8:].strip()
+    if not s:
+        raise ValueError(f"invalid src_msg id '{redact(raw)}'")
+    red = redact(s)
+    if red != s or not SRC_MSG_ID_RE.match(s):
+        raise ValueError(f"invalid src_msg id '{redact(raw)}' (expected [A-Za-z0-9._-]{{1,80}})")
+    return s
+
+
+def parse_src_msg_args(values: list[str] | None, *, allow_empty: bool) -> list[str]:
+    """Parse repeatable/comma-separated --src-msg CLI values into deduplicated IDs."""
+    if values is None:
+        return []
+    ids: list[str] = []
+    seen: set[str] = set()
+    for raw in values:
+        s = str(raw).strip()
+        if not s:
+            if not allow_empty:
+                raise ValueError("empty --src-msg value")
+            continue
+        parts = [p.strip() for p in s.split(",") if p.strip()]
+        if not parts:
+            raise ValueError(f"invalid --src-msg value '{redact(str(raw))}'")
+        for part in parts:
+            mid = normalize_src_msg_id(part)
+            if mid not in seen:
+                seen.add(mid)
+                ids.append(mid)
+    if not ids and not allow_empty:
+        raise ValueError("at least one valid --src-msg id is required")
+    if len(ids) > MAX_SRC_MSGS:
+        raise ValueError(f"too many src_msgs: {len(ids)} > {MAX_SRC_MSGS}")
+    return ids
+
+
+def _parse_inbox_ts_epoch(val: object) -> float | None:
+    if isinstance(val, bool):
+        return None
+    if isinstance(val, (int, float)):
+        try:
+            ep = float(val)
+        except OverflowError:
+            return None
+        return ep if (math.isfinite(ep) and 0.0 < ep < float(_MAX_I64)) else None
+    if not isinstance(val, str):
+        return None
+    s = val.strip()
+    if not s or not _INBOX_ISO_RE.match(s):
+        return None
+    if s.endswith(("Z", "z")):
+        s = s[:-1] + "+00:00"
+    elif re.search(r"[+-]\d{4}$", s):
+        s = s[:-2] + ":" + s[-2:]
+    try:
+        parsed = dt.datetime.fromisoformat(s)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return None
+    try:
+        ep = parsed.astimezone(dt.timezone.utc).timestamp()
+    except (ValueError, OverflowError, OSError):
+        return None
+    return ep if (math.isfinite(ep) and 0.0 < ep < float(_MAX_I64)) else None
+
+
+def _extract_inbox_msg_id(rec: object) -> str | None:
+    if not isinstance(rec, dict):
+        return None
+    raw_id = rec.get("id")
+    if isinstance(raw_id, bool) or not isinstance(raw_id, (str, int)):
+        return None
+    try:
+        return normalize_src_msg_id(str(raw_id))
+    except ValueError:
+        return None
+
+
+def _parse_src_msgs_fields(
+    ev: dict[str, object],
+    line_no: int,
+    diag: dict[str, list],
+) -> tuple[bool, list[str]]:
+    has_single = "src_msg" in ev
+    has_multi = "src_msgs" in ev
+    if not has_single and not has_multi:
+        return (False, [])
+    out: list[str] = []
+    seen: set[str] = set()
+
+    if has_single:
+        raw_single = ev["src_msg"]
+        if raw_single is None:
+            pass
+        elif isinstance(raw_single, str):
+            s = raw_single.strip()
+            if s:
+                parts = [p.strip() for p in s.split(",") if p.strip()]
+                if not parts:
+                    diag["corrupt_lines"].append(redact(f"line {line_no}: invalid 'src_msg'"))
+                else:
+                    for part in parts:
+                        try:
+                            mid = normalize_src_msg_id(part)
+                        except ValueError:
+                            diag["corrupt_lines"].append(redact(f"line {line_no}: invalid src_msg id"))
+                            continue
+                        if mid not in seen:
+                            seen.add(mid)
+                            out.append(mid)
+        else:
+            diag["corrupt_lines"].append(redact(f"line {line_no}: field 'src_msg' must be string or null"))
+
+    if has_multi:
+        raw_multi = ev["src_msgs"]
+        if raw_multi is None:
+            pass
+        elif isinstance(raw_multi, list):
+            if len(raw_multi) > MAX_SRC_MSGS:
+                diag["corrupt_lines"].append(
+                    redact(f"line {line_no}: too many src_msgs ({len(raw_multi)} > {MAX_SRC_MSGS})")
+                )
+            for item in raw_multi:
+                if not isinstance(item, str):
+                    diag["corrupt_lines"].append(redact(f"line {line_no}: src_msgs entry must be string"))
+                    continue
+                try:
+                    mid = normalize_src_msg_id(item)
+                except ValueError:
+                    diag["corrupt_lines"].append(redact(f"line {line_no}: invalid src_msgs id"))
+                    continue
+                if mid not in seen:
+                    seen.add(mid)
+                    out.append(mid)
+        else:
+            diag["corrupt_lines"].append(redact(f"line {line_no}: field 'src_msgs' must be array or null"))
+
+    if len(out) > MAX_SRC_MSGS:
+        diag["corrupt_lines"].append(redact(f"line {line_no}: too many src_msgs ({len(out)} > {MAX_SRC_MSGS})"))
+        out = out[:MAX_SRC_MSGS]
+    return (True, out)
 
 
 def _no_dup_keys_hook(pairs: list[tuple[str, object]]) -> dict[str, object]:
@@ -582,11 +746,13 @@ def _replay_ledger_bytes(raw: bytes) -> tuple[dict[str, dict], dict[str, list]]:
             evidence = _parse_opt_str(ev, "evidence", line_no, diag) or ""
             if raw_status in EVIDENCE_REQUIRED_STATES and not evidence.strip():
                 diag["missing_evidence"].append(f"{tid}:{raw_status}")
+            _, src_msgs = _parse_src_msgs_fields(ev, line_no, diag)
             tasks[tid] = {
                 "id": tid,
                 "title": _parse_opt_str(ev, "title", line_no, diag) or "",
                 "status": raw_status,
-                "src_msg": _parse_opt_str(ev, "src_msg", line_no, diag) or "",
+                "src_msg": src_msgs[0] if src_msgs else "",
+                "src_msgs": src_msgs,
                 "repo": _parse_opt_str(ev, "repo", line_no, diag) or "",
                 "priority": priority,
                 "depends_on": deps if deps is not None else [],
@@ -665,6 +831,23 @@ def _replay_ledger_bytes(raw: bytes) -> tuple[dict[str, dict], dict[str, list]]:
             rej = _parse_rejected_field(ev, line_no, diag)
             if rej is not None:
                 rec["rejected"] = rej
+            has_src, added_srcs = _parse_src_msgs_fields(ev, line_no, diag)
+            if has_src and added_srcs:
+                merged_srcs = list(rec.get("src_msgs") or [])
+                seen_srcs = set(merged_srcs)
+                for mid in added_srcs:
+                    if mid not in seen_srcs:
+                        seen_srcs.add(mid)
+                        merged_srcs.append(mid)
+                if len(merged_srcs) > MAX_SRC_MSGS:
+                    diag["corrupt_lines"].append(
+                        redact(
+                            f"line {line_no}: task '{tid}' exceeds max src_msgs ({len(merged_srcs)} > {MAX_SRC_MSGS})"
+                        )
+                    )
+                    merged_srcs = merged_srcs[:MAX_SRC_MSGS]
+                rec["src_msgs"] = merged_srcs
+                rec["src_msg"] = merged_srcs[0] if merged_srcs else ""
             if ts:
                 rec["updated_ts"] = ts
         else:
@@ -950,8 +1133,9 @@ def cmd_add(args: argparse.Namespace) -> int:
     try:
         tid = validate_id(args.id)
         deps = parse_depends_on_args(args.depends_on, tid)
+        src_msgs = parse_src_msg_args(args.src_msg, allow_empty=True)
     except ValueError as exc:
-        print(f"error: {exc}", file=sys.stderr)
+        print(f"error: {redact(str(exc))}", file=sys.stderr)
         return 2
     title = redact((args.title or "").strip())
     if not title:
@@ -961,7 +1145,7 @@ def cmd_add(args: argparse.Namespace) -> int:
     if now_ep is None:
         return 2
     repo = redact((args.repo or "").strip())
-    src_msg = redact((args.src_msg or "").strip())
+    src_msg = src_msgs[0] if src_msgs else ""
     why = redact((args.why or "").strip())
     falsification = redact((args.falsification or "").strip())
     note = redact((args.note or "").strip())
@@ -1001,6 +1185,7 @@ def cmd_add(args: argparse.Namespace) -> int:
             "title": title,
             "status": args.status,
             "src_msg": src_msg,
+            "src_msgs": src_msgs,
             "repo": repo,
             "priority": priority,
             "depends_on": deps or [],
@@ -1023,8 +1208,9 @@ def cmd_set(args: argparse.Namespace) -> int:
     try:
         tid = validate_id(args.id)
         deps = parse_depends_on_args(args.depends_on, tid)
+        req_srcs = parse_src_msg_args(args.src_msg, allow_empty=False) if args.src_msg is not None else None
     except ValueError as exc:
-        print(f"error: {exc}", file=sys.stderr)
+        print(f"error: {redact(str(exc))}", file=sys.stderr)
         return 2
     now_ep = _resolve_now_or_error(args.now)
     if now_ep is None:
@@ -1071,6 +1257,19 @@ def cmd_set(args: argparse.Namespace) -> int:
                 )
                 return 2
 
+        added_srcs: list[str] = []
+        if req_srcs is not None:
+            existing_srcs = list(rec.get("src_msgs") or [])
+            existing_set = set(existing_srcs)
+            added_srcs = [m for m in req_srcs if m not in existing_set]
+            if len(existing_srcs) + len(added_srcs) > MAX_SRC_MSGS:
+                print(
+                    f"error: too many src_msgs for task '{tid}': "
+                    f"{len(existing_srcs) + len(added_srcs)} > {MAX_SRC_MSGS}",
+                    file=sys.stderr,
+                )
+                return 2
+
         ts_str = iso_utc(dt.datetime.fromtimestamp(now_ep, tz=dt.timezone.utc))
         ev: dict = {"op": "set", "id": tid, "status": status, "ts": ts_str}
         if evidence:
@@ -1085,6 +1284,8 @@ def cmd_set(args: argparse.Namespace) -> int:
             ev["priority"] = args.priority
         if deps is not None:
             ev["depends_on"] = deps
+        if added_srcs:
+            ev["src_msgs"] = added_srcs
         if prev in TERMINAL_STATES and status in ALLOWED_INITIAL_STATES:
             ev["evidence"] = ""
             ev["owner"] = None
@@ -1107,6 +1308,167 @@ def cmd_set(args: argparse.Namespace) -> int:
         _attach_optional_meta(ev, args)
         _append_event_unlocked(ledger, ev)
     print(f"SET {tid} status={status}")
+    return 0
+
+
+def _resolve_inbox_range_ids(inbox_path: pathlib.Path, since_raw: str, until_raw: str) -> list[str]:
+    """Resolve an inclusive [--since, --until] message ID or RFC3339 range from inbox.jsonl."""
+    try:
+        raw = _read_ledger_bytes_strict(inbox_path)
+    except FileNotFoundError as exc:
+        raise ValueError(f"inbox not found: {redact(str(inbox_path))}") from exc
+    try:
+        text = raw.decode("utf-8", errors="replace")
+    except Exception as exc:
+        raise ValueError(f"cannot decode inbox: {redact(str(exc))}") from exc
+
+    entries: list[tuple[str, float | None, int]] = []
+    by_id: dict[str, tuple[float | None, int]] = {}
+    lines = (text[:-1] if text.endswith("\n") else text).split("\n")
+    for idx, line in enumerate(lines):
+        s = line.strip()
+        if not s:
+            continue
+        try:
+            rec = json.loads(s)
+        except json.JSONDecodeError:
+            continue
+        mid = _extract_inbox_msg_id(rec)
+        if mid is None or mid in by_id:
+            continue
+        ep = _parse_inbox_ts_epoch(rec.get("ts"))
+        by_id[mid] = (ep, idx)
+        entries.append((mid, ep, idx))
+
+    def _resolve_bound(raw_val: str, flag: str) -> tuple[str, float | None, int | None]:
+        ts_ep = _parse_inbox_ts_epoch(raw_val)
+        if ts_ep is not None:
+            return ("ts", ts_ep, None)
+        mid = normalize_src_msg_id(raw_val)
+        hit = by_id.get(mid)
+        if hit is None:
+            raise ValueError(f"{flag} message id '{redact(mid)}' not found in inbox")
+        return ("id", hit[0], hit[1])
+
+    s_kind, s_ep, s_idx = _resolve_bound(since_raw, "--since")
+    u_kind, u_ep, u_idx = _resolve_bound(until_raw, "--until")
+
+    matched: list[tuple[float, int, str]] = []
+    if s_kind == "id" and u_kind == "id" and (s_ep is None or u_ep is None):
+        if s_idx is None or u_idx is None:
+            raise ValueError("missing inbox index for --since/--until bounds")
+        if s_idx > u_idx:
+            raise ValueError("--since message occurs after --until message in inbox")
+        for mid, _ep, idx in entries:
+            if s_idx <= idx <= u_idx:
+                matched.append((0.0, idx, mid))
+    else:
+        if s_ep is None or u_ep is None:
+            raise ValueError("cannot compare --since/--until bounds without valid inbox timestamps")
+        if s_ep > u_ep or (
+            s_kind == "id" and u_kind == "id" and s_ep == u_ep and s_idx is not None and u_idx is not None and s_idx > u_idx
+        ):
+            raise ValueError("--since must be <= --until")
+        for mid, ep, idx in entries:
+            if ep is None:
+                continue
+            if ep < s_ep or ep > u_ep:
+                continue
+            if s_kind == "id" and s_idx is not None and ep == s_ep and idx < s_idx:
+                continue
+            if u_kind == "id" and u_idx is not None and ep == u_ep and idx > u_idx:
+                continue
+            matched.append((ep, idx, mid))
+
+    matched.sort(key=lambda item: (item[0], item[1]))
+    ids = [mid for _, _, mid in matched]
+    if not ids:
+        raise ValueError("no inbox messages matched --since/--until range")
+    if len(ids) > MAX_SRC_MSGS:
+        raise ValueError(f"range matched too many messages: {len(ids)} > {MAX_SRC_MSGS}")
+    return ids
+
+
+def cmd_link_msg(args: argparse.Namespace) -> int:
+    ledger = resolve_ledger(args.ledger)
+    since_raw = (args.since or "").strip()
+    until_raw = (args.until or "").strip()
+    if bool(since_raw) != bool(until_raw):
+        print("error: --since and --until must be provided together", file=sys.stderr)
+        return 2
+    if args.src_msg is None and not since_raw:
+        print("error: provide --src-msg and/or --since + --until", file=sys.stderr)
+        return 2
+
+    try:
+        tid = validate_id(args.id)
+        explicit_ids = parse_src_msg_args(args.src_msg, allow_empty=False) if args.src_msg is not None else []
+        range_ids: list[str] = []
+        if since_raw:
+            inbox_path = pathlib.Path(args.inbox).expanduser() if (args.inbox or "").strip() else DEFAULT_INBOX
+            range_ids = _resolve_inbox_range_ids(inbox_path, since_raw, until_raw)
+    except ValueError as exc:
+        print(f"error: {redact(str(exc))}", file=sys.stderr)
+        return 2
+
+    target_ids: list[str] = []
+    seen_targets: set[str] = set()
+    for mid in (*explicit_ids, *range_ids):
+        if mid not in seen_targets:
+            seen_targets.add(mid)
+            target_ids.append(mid)
+    if not target_ids:
+        print("error: at least one valid message id is required", file=sys.stderr)
+        return 2
+    if len(target_ids) > MAX_SRC_MSGS:
+        print(f"error: too many src_msgs: {len(target_ids)} > {MAX_SRC_MSGS}", file=sys.stderr)
+        return 2
+
+    now_ep = _resolve_now_or_error(args.now)
+    if now_ep is None:
+        return 2
+    note = redact((args.note or "").strip())
+
+    with _ledger_lock(ledger):
+        tasks, diag = replay_ledger_detailed(ledger)
+        if _fail_if_corrupt(diag):
+            return 2
+        if tid not in tasks:
+            print(f"error: task '{tid}' not found | fix=run 'add --id {tid} --title ...' first", file=sys.stderr)
+            return 1
+        rec = tasks[tid]
+        existing = list(rec.get("src_msgs") or [])
+        existing_set = set(existing)
+        added = [m for m in target_ids if m not in existing_set]
+        merged = existing + added
+        if len(merged) > MAX_SRC_MSGS:
+            print(
+                f"error: too many src_msgs for task '{tid}': {len(merged)} > {MAX_SRC_MSGS}",
+                file=sys.stderr,
+            )
+            return 2
+        if added or note:
+            ev: dict = {
+                "op": "set",
+                "event": "link_msg",
+                "id": tid,
+                "src_msgs": added,
+                "ts": iso_utc(dt.datetime.fromtimestamp(now_ep, tz=dt.timezone.utc)),
+            }
+            if note:
+                ev["note"] = note
+            _attach_optional_meta(ev, args)
+            _append_event_unlocked(ledger, ev)
+
+    if args.json:
+        print(
+            json.dumps(
+                {"id": tid, "added": added, "src_msgs": merged, "total": len(merged)},
+                ensure_ascii=False,
+            )
+        )
+    else:
+        print(f"LINKED {tid} added={len(added)} total={len(merged)}")
     return 0
 
 
@@ -1648,7 +2010,8 @@ def cmd_list(args: argparse.Namespace) -> int:
     for r in rows:
         age_s = fmt_age(r["age_hours"])
         repo_s = f" [{r['repo']}]" if r.get("repo") else ""
-        src_s = f" src={r['src_msg']}" if r.get("src_msg") else ""
+        src_list = r.get("src_msgs") or ([r["src_msg"]] if r.get("src_msg") else [])
+        src_s = f" src={','.join(src_list)}" if src_list else ""
         ev_s = f" evidence={r['evidence']}" if r.get("evidence") else ""
         prio_s = f" ({r['priority']})" if r.get("priority") and r["priority"] != TASK_DEFAULT_PRIORITY else ""
         print(f"- {r['status']} ({age_s}){prio_s} {r['id']}{repo_s}: {r['title']}{src_s}{ev_s}")
@@ -1680,22 +2043,31 @@ def cmd_check(args: argparse.Namespace) -> int:
     inbox_checked = False
     if args.inbox:
         ip = pathlib.Path(args.inbox).expanduser()
-        if ip.is_file():
-            with ip.open("r", encoding="utf-8", errors="ignore") as f:
-                for ln in f:
-                    s = ln.strip()
-                    if not s:
-                        continue
-                    try:
-                        rec = json.loads(s)
-                    except json.JSONDecodeError:
-                        continue
-                    if isinstance(rec, dict) and rec.get("id") is not None:
-                        inbox_ids.add(str(rec["id"]).strip())
+        try:
+            raw_inbox = _read_ledger_bytes_strict(ip)
+        except FileNotFoundError:
+            raw_inbox = None
+        except ValueError as exc:
+            corrupt_lines.append(redact(f"inbox error: {exc}"))
+            raw_inbox = None
+        if raw_inbox is not None:
+            inbox_text = raw_inbox.decode("utf-8", errors="ignore")
+            inbox_lines = (inbox_text[:-1] if inbox_text.endswith("\n") else inbox_text).split("\n")
+            for ln in inbox_lines:
+                s = ln.strip()
+                if not s:
+                    continue
+                try:
+                    rec = json.loads(s)
+                except json.JSONDecodeError:
+                    continue
+                mid = _extract_inbox_msg_id(rec)
+                if mid is not None:
+                    inbox_ids.add(mid)
             inbox_checked = True
 
-    for rec in tasks.values():
-        tid = rec["id"]
+    for tid in sorted(tasks):
+        rec = tasks[tid]
         st = rec["status"]
         if st == "blocked_owner":
             blocked_count += 1
@@ -1716,9 +2088,10 @@ def cmd_check(args: argparse.Namespace) -> int:
                 if entry not in missing_evidence:
                     missing_evidence.append(entry)
 
-        if st not in TERMINAL_STATES and inbox_checked and rec.get("src_msg"):
-            if str(rec["src_msg"]).strip() not in inbox_ids:
-                missing_src.append(f"{tid}:{rec['src_msg']}")
+        if st not in TERMINAL_STATES and inbox_checked:
+            for mid in rec.get("src_msgs") or []:
+                if mid not in inbox_ids:
+                    missing_src.append(f"{tid}:{mid}")
 
         lease_until = rec.get("lease_until")
         if lease_until is not None:
@@ -2225,7 +2598,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_add = sub.add_parser("add", parents=[common], help="Append a new task commitment")
     p_add.add_argument("--id", required=True)
     p_add.add_argument("--title", required=True)
-    p_add.add_argument("--src-msg", default="")
+    p_add.add_argument("--src-msg", action="append", default=None)
     p_add.add_argument("--repo", default="")
     p_add.add_argument("--status", choices=ALLOWED_INITIAL_STATES, default="open")
     p_add.add_argument("--priority", choices=PRIORITY_CHOICES, default=TASK_DEFAULT_PRIORITY)
@@ -2240,6 +2613,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_set = sub.add_parser("set", parents=[common], help="Update task status (done/dropped require --evidence)")
     p_set.add_argument("--id", required=True)
     p_set.add_argument("--status", choices=TASK_STATES, required=True)
+    p_set.add_argument("--src-msg", action="append", default=None)
     p_set.add_argument("--evidence", default="")
     p_set.add_argument("--note", default="")
     p_set.add_argument("--priority", choices=PRIORITY_CHOICES, default=None)
@@ -2249,6 +2623,22 @@ def build_parser() -> argparse.ArgumentParser:
     p_set.add_argument("--event-id", default="")
     p_set.add_argument("--now", default=None)
     p_set.set_defaults(func=cmd_set)
+
+    p_link = sub.add_parser(
+        "link-msg",
+        parents=[common],
+        help="Attach additional source message IDs (or an inclusive inbox range) to an existing task",
+    )
+    p_link.add_argument("--id", required=True)
+    p_link.add_argument("--src-msg", action="append", default=None)
+    p_link.add_argument("--since", default="", help="Inclusive start message ID or RFC3339 timestamp in --inbox")
+    p_link.add_argument("--until", default="", help="Inclusive end message ID or RFC3339 timestamp in --inbox")
+    p_link.add_argument("--inbox", default="", help="Override inbox JSONL path for --since/--until resolution")
+    p_link.add_argument("--note", default="")
+    p_link.add_argument("--event-id", default="")
+    p_link.add_argument("--now", default=None)
+    p_link.add_argument("--json", action="store_true")
+    p_link.set_defaults(func=cmd_link_msg)
 
     p_claim = sub.add_parser("claim", parents=[common], help="Claim a task with an expiring lease")
     _add_common_event_args(p_claim)
